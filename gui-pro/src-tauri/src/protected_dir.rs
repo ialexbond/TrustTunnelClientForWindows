@@ -1101,6 +1101,7 @@ pub(crate) fn updates_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Security::OBJECT_SECURITY_INFORMATION;
 
     const SY: &str = "S-1-5-18";
     const BA: &str = "S-1-5-32-544";
@@ -1256,6 +1257,27 @@ mod tests {
     /// Give an existing folder exactly the DACL in `sddl` (nothing inherited is merged in),
     /// through a handle opened with `WRITE_DAC`, which the caller must still hold.
     fn set_exact_dacl(path: &Path, sddl: &str) {
+        apply_security(path, sddl, WRITE_DAC.0, DACL_SECURITY_INFORMATION);
+    }
+
+    /// A plain folder owned by the current account. A process that always runs elevated, such as
+    /// a CI runner, creates folders owned by Administrators, and those are repaired in place, not
+    /// rebuilt, so the tests of the rebuild name the owner themselves.
+    fn create_dir_owned_by_me(path: &Path) {
+        use windows::Win32::Storage::FileSystem::WRITE_OWNER;
+        std::fs::create_dir(path).expect("pre-create");
+        let me = crate::task_scheduler::current_user_id().expect("sid").sid;
+        apply_security(
+            path,
+            &format!("O:{me}"),
+            WRITE_OWNER.0,
+            OWNER_SECURITY_INFORMATION,
+        );
+    }
+
+    /// Set the part of a folder's security that `part` names from `sddl`, through a handle
+    /// opened with just `access`.
+    fn apply_security(path: &Path, sddl: &str, access: u32, part: OBJECT_SECURITY_INFORMATION) {
         use windows::Win32::Security::SetKernelObjectSecurity;
         let wide_path = to_wide(path);
         let wide_sddl = to_wide_str(sddl);
@@ -1272,18 +1294,18 @@ mod tests {
             .expect("sddl");
             let handle = CreateFileW(
                 PCWSTR(wide_path.as_ptr()),
-                WRITE_DAC.0,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 None,
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                 None,
             )
-            .expect("open with WRITE_DAC");
-            let set = SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, descriptor);
+            .expect("open to change the security");
+            let set = SetKernelObjectSecurity(handle, part, descriptor);
             let _ = CloseHandle(handle);
             let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-            set.expect("set the DACL");
+            set.expect("set the security");
         }
     }
 
@@ -1311,7 +1333,7 @@ mod tests {
         ensure(Area::Updates).expect("root exists");
         let runtime = root().expect("root").join("runtime");
         remove_anything(&runtime);
-        std::fs::create_dir(&runtime).expect("pre-create");
+        create_dir_owned_by_me(&runtime);
         std::fs::write(runtime.join("marker.txt"), b"keep").expect("marker");
         // OWNER RIGHTS replaces the owner's implicit READ_CONTROL: this account (the owner)
         // keeps list, delete-child and WRITE_DAC but can no longer read the security, the way
@@ -1349,7 +1371,7 @@ mod tests {
         ensure(Area::Updates).expect("root exists");
         let runtime = root().expect("root").join("runtime");
         remove_anything(&runtime);
-        std::fs::create_dir(&runtime).expect("pre-create");
+        create_dir_owned_by_me(&runtime);
         std::fs::write(runtime.join("marker.txt"), b"planted").expect("marker");
         // Readable (OWNER RIGHTS keeps READ_CONTROL) but neither listable nor emptiable: the
         // shape of a folder another account created with a DACL that shuts Administrators out.
@@ -1422,8 +1444,8 @@ mod tests {
         ensure(Area::Updates).expect("root exists");
         let runtime = root().expect("root").join("runtime");
         remove_anything(&runtime);
-        // A plain create_dir inherits an unprotected DACL and is owned by the current user.
-        std::fs::create_dir(&runtime).expect("pre-create");
+        // A plain folder inherits an unprotected DACL.
+        create_dir_owned_by_me(&runtime);
         std::fs::write(runtime.join("marker.txt"), b"planted").expect("marker");
         assert_eq!(validate(&runtime, &policy()).unwrap_err().class, "acl");
 

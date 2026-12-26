@@ -94,6 +94,12 @@ jobs:
       run:
         working-directory: gui-pro/src-tauri
     steps:
+      # Some tests read the sources and look for exact line ends; without this the runner's Git
+      # checks the files out with CRLF.
+      - name: Keep the line ends of the repository
+        working-directory: .
+        run: git config --global core.autocrlf false
+
       - name: Checkout source code
         uses: actions/checkout@v4
 
