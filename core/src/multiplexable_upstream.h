@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <optional>
 
 #include "vpn/internal/server_upstream.h"
 
@@ -52,6 +53,36 @@ public:
     }
 
     virtual void do_health_check(bool need_result) = 0;
+
+    /**
+     * How long the endpoint has been silent since something that needs an answer was sent to it.
+     * Has no value if nothing like that has been sent after the last received data.
+     */
+    [[nodiscard]] virtual std::optional<Millis> silence_duration() const {
+        return std::nullopt;
+    }
+
+    /**
+     * Whether anything has come from the endpoint since the session was opened. That a session has opened does not
+     * tell this: what follows the TLS handshake may get lost on the way.
+     */
+    [[nodiscard]] virtual bool has_answered() const {
+        return true;
+    }
+
+    /**
+     * How much has come from the endpoint since the session was opened, the TLS handshake does not count
+     */
+    [[nodiscard]] virtual size_t received_bytes_num() const {
+        return 0;
+    }
+
+    /**
+     * Ask the endpoint for a sign of life: starts the silence unless it has already started, a reply ends it.
+     * Repeated calls during the same silence have no effect.
+     */
+    virtual void ping() {
+    }
 
 protected:
     int m_id = 0;

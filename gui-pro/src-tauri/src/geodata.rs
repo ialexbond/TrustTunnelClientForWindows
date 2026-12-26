@@ -1,8 +1,12 @@
-﻿use toml_edit::{DocumentMut, value, Array};
 use crate::ssh::user_data_dir;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+use tauri::Emitter;
 
 const WHITELIST_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/hxehex/russia-mobile-internet-whitelist/main/whitelist.txt",
@@ -14,11 +18,48 @@ const WHITELIST_URLS: &[&str] = &[
 
 const IPLIST_BASE_URL: &str = "https://iplist.opencck.org";
 
+/// The host of `IPLIST_BASE_URL`. Its name tells an observer what this PC is busy with, so the app
+/// asks it by itself only through the VPN (`geodata_scheduler`), and the routing policy sends it
+/// there (`routing_policy::keep_inside`).
+pub(crate) const IPLIST_HOST: &str = "iplist.opencck.org"; // pii-gate-allow: the public source of the site lists
+
 /// The reserved cache key for the RU whitelist. It is not an iplist group — it is the union of the
 /// five `WHITELIST_URLS` — but it is stored under the same cache directory and the same id rules
 /// (lowercase + underscore, so `is_valid_group_id` accepts it with no special case). Named here
 /// because Plan 23-03 gave it a second call site: the scheduler branches on it to pick the fetcher.
 pub(crate) const RU_WHITELIST_GROUP_ID: &str = "ru_whitelist";
+
+/// Largest text list (a whitelist source or an iplist group answer) the app accepts, counted in
+/// raw bytes while the body streams in (SEC-03, D-10). It applies ONLY to these small text lists:
+/// `geosite.dat` / `geoip.dat` keep their own 256 MB ceiling in `geodata_v2ray`, which is a
+/// different, much larger file class.
+pub(crate) const MAX_GEODATA_TEXT_BYTES: u64 = 10 * 1024 * 1024;
+
+/// The stable code a fetch command returns when a list source was refused for size. The frontend
+/// maps it to a readable sentence; it never carries a URL or a group id.
+pub(crate) const GEODATA_LIST_TOO_LARGE: &str = "GEODATA_LIST_TOO_LARGE";
+
+/// The stable code for a group id that fails the whitelist. Returned instead of the id itself: the
+/// id is typed by the user and must not travel back through an IPC error.
+const INVALID_GROUP_ID: &str = "INVALID_GROUP_ID";
+
+/// The stable code for an iplist group that answered with no usable domains. The previous cache
+/// stays; the code names no group.
+const GEODATA_GROUP_EMPTY: &str = "GEODATA_GROUP_EMPTY";
+
+/// Why one text-list body could not be used. Carries no text on purpose: the request URL lives in
+/// reqwest's own error `Display`, and none of these variants may leak it into a returned string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextListError {
+    /// More than `MAX_GEODATA_TEXT_BYTES` arrived, or the server advertised more.
+    TooLarge,
+    /// The connection failed while the body streamed in.
+    Transport,
+    /// The bytes were not valid UTF-8 (the cap counts raw bytes, never a lossy decode).
+    Parse,
+    /// The server answered with a non-success status.
+    Http,
+}
 
 /// Available iplist.opencck.org groups (English labels — frontend localizes via i18n)
 const IPLIST_GROUPS: &[(&str, &str)] = &[
@@ -96,6 +137,173 @@ pub fn group_cache_path_pub(group_id: &str) -> std::path::PathBuf {
     group_cache_path(group_id)
 }
 
+/// One text list the app refused for size, as the geodata card shows it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TextListIssue {
+    /// A list id from the constants (`RU_WHITELIST_GROUP_ID` or an `IPLIST_GROUPS` id); never a URL.
+    pub list: String,
+    /// Whether a cache file existed before the refused attempt, i.e. whether a previous list is in
+    /// use. False means the list is simply unavailable and routing works without it.
+    pub had_previous: bool,
+}
+
+/// The event the card listens to; the payload is the full current list of issues.
+pub(crate) const LIST_ISSUE_EVENT: &str = "geodata-list-issue";
+
+/// The one activity-log line a refusal writes: a fixed class, with no URL and no group id.
+const LIST_TOO_LARGE_LOG_CLASS: &str = "geodata.list_too_large";
+
+/// Current issues by list id. In memory only: after a restart the message reappears when the
+/// scheduler re-runs shortly after launch. Behind one mutex so the manual button and the scheduler
+/// share it and the last finished result wins.
+static TEXT_LIST_ISSUES: Mutex<BTreeMap<String, TextListIssue>> = Mutex::new(BTreeMap::new());
+
+/// The issue map, poison-tolerant: a panic elsewhere must not turn the card's message into a
+/// second panic.
+fn lock_issues() -> std::sync::MutexGuard<'static, BTreeMap<String, TextListIssue>> {
+    TEXT_LIST_ISSUES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Tell the card the full current list. Called with the map locked, so two results finishing at
+/// once reach the card in the order they reached the map: the last finished result wins.
+fn emit_issues(app: Option<&tauri::AppHandle>, issues: &BTreeMap<String, TextListIssue>) {
+    if let Some(app) = app {
+        let current: Vec<TextListIssue> = issues.values().cloned().collect();
+        let _ = app.emit(LIST_ISSUE_EVENT, current);
+    }
+}
+
+/// Record a size refusal. Returns true when the issue is new or changed, which is also the only
+/// time the activity log is written and the event is emitted: a scheduler that keeps failing every
+/// cycle neither logs nor notifies again while the same issue persists (D-11, E-09).
+fn record_text_list_issue(list: &str, had_previous: bool, app: Option<&tauri::AppHandle>) -> bool {
+    let issue = TextListIssue {
+        list: list.to_string(),
+        had_previous,
+    };
+    let mut issues = lock_issues();
+    if issues.get(list) == Some(&issue) {
+        return false;
+    }
+    issues.insert(list.to_string(), issue);
+    // The class only (T-35-27): no URL and no group id reach the activity log.
+    let _ = crate::commands::activity_log::write_activity_log(
+        "GEODATA".to_string(),
+        LIST_TOO_LARGE_LOG_CLASS.to_string(),
+        None,
+    );
+    emit_issues(app, &issues);
+    true
+}
+
+/// Drop a list's issue after a fetch that fit the cap. Returns true when there was one.
+fn clear_text_list_issue(list: &str, app: Option<&tauri::AppHandle>) -> bool {
+    let mut issues = lock_issues();
+    if issues.remove(list).is_none() {
+        return false;
+    }
+    emit_issues(app, &issues);
+    true
+}
+
+/// Apply the outcome of one fetch to the issue map. A size refusal records the issue; a fetch that
+/// fit the cap clears it (the message says the file is too large, which is no longer true, even if
+/// a later guard still declines to apply the result); any other failure changes nothing, so a
+/// network blip cannot hide an unresolved refusal.
+fn note_list_result(
+    list: &str,
+    had_previous: bool,
+    result: &Result<Vec<String>, String>,
+    app: Option<&tauri::AppHandle>,
+) {
+    match result {
+        Ok(_) => {
+            clear_text_list_issue(list, app);
+        }
+        Err(code) if code == GEODATA_LIST_TOO_LARGE => {
+            record_text_list_issue(list, had_previous, app);
+        }
+        Err(_) => {}
+    }
+}
+
+/// WR-08: drop the issues of lists the routing setup stopped using. `before` and `after` are the
+/// in-use sets (`groups_to_refresh`) around one save. Nothing fetches a dropped list again, so
+/// without this its "too large" message would stay until a restart and wrongly say a previous
+/// list is in use. Only dropped ids are touched: an issue of a list still in use stays.
+pub(crate) fn forget_dropped_list_issues(
+    before: &[String],
+    after: &[String],
+    app: Option<&tauri::AppHandle>,
+) {
+    let dropped: Vec<&String> = before.iter().filter(|id| !after.contains(id)).collect();
+    if dropped.is_empty() {
+        return;
+    }
+    let mut issues = lock_issues();
+    let count = issues.len();
+    for id in dropped {
+        issues.remove(id);
+    }
+    if issues.len() != count {
+        emit_issues(app, &issues);
+    }
+}
+
+/// The current issues, for the card's first paint (later changes arrive as events).
+#[tauri::command]
+pub fn get_text_list_issues() -> Vec<TextListIssue> {
+    lock_issues().values().cloned().collect()
+}
+
+/// Read a text body from a chunk stream, refusing it once more than `cap` bytes have arrived.
+///
+/// The advertised length is only an early exit: the streamed count decides, so an absent or lying
+/// `Content-Length` cannot bypass the cap. The buffer never grows beyond `cap` plus one chunk.
+async fn read_text_capped_from<S, B, E>(
+    stream: S,
+    declared_len: Option<u64>,
+    cap: u64,
+) -> Result<String, TextListError>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    if declared_len.is_some_and(|len| len > cap) {
+        return Err(TextListError::TooLarge);
+    }
+    futures_util::pin_mut!(stream);
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|_| TextListError::Transport)?;
+        let bytes = chunk.as_ref();
+        // Checked BEFORE the chunk is appended, so the buffer never holds more than `cap` bytes.
+        if (buf.len() as u64).saturating_add(bytes.len() as u64) > cap {
+            return Err(TextListError::TooLarge);
+        }
+        buf.extend_from_slice(bytes);
+    }
+    String::from_utf8(buf).map_err(|_| TextListError::Parse)
+}
+
+/// `read_text_capped_from` over a live HTTP response.
+async fn read_text_capped(resp: reqwest::Response, cap: u64) -> Result<String, TextListError> {
+    let declared_len = resp.content_length();
+    read_text_capped_from(resp.bytes_stream(), declared_len, cap).await
+}
+
+/// The text shown to callers for a failed list read; never contains a URL.
+fn text_list_error_message(err: TextListError) -> String {
+    match err {
+        TextListError::TooLarge => GEODATA_LIST_TOO_LARGE.to_string(),
+        TextListError::Transport => "Read error".to_string(),
+        TextListError::Parse => "Parse error".to_string(),
+        TextListError::Http => "HTTP error".to_string(),
+    }
+}
+
 #[tauri::command]
 pub fn load_exclusion_json() -> Result<Vec<String>, String> {
     let path = exclusions_json_path();
@@ -112,67 +320,15 @@ pub fn load_exclusion_json() -> Result<Vec<String>, String> {
 #[tauri::command]
 pub fn save_exclusion_json(domains: Vec<String>) -> Result<(), String> {
     let path = exclusions_json_path();
-    let json = serde_json::to_string_pretty(&domains)
-        .map_err(|e| format!("Failed to serialize: {e}"))?;
-    std::fs::write(&path, json)
+    let json =
+        serde_json::to_string_pretty(&domains).map_err(|e| format!("Failed to serialize: {e}"))?;
+    crate::commands::manifest::write_bytes_atomic(&path, json.as_bytes())
         .map_err(|e| format!("Failed to write exclusions.json: {e}"))?;
-    eprintln!("[exclusions] {} domains backed up to {}", domains.len(), path.display());
-    Ok(())
-}
-
-#[tauri::command]
-pub fn load_exclusion_list(config_path: String) -> Result<Vec<String>, String> {
-    let content = match std::fs::read_to_string(&config_path) {
-        Ok(c) => c,
-        Err(_) => return Ok(Vec::new()),
-    };
-    let doc: DocumentMut = content
-        .parse()
-        .map_err(|e: toml_edit::TomlError| format!("Failed to parse config: {e}"))?;
-    let domains = doc
-        .get("exclusions")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(domains)
-}
-
-#[tauri::command]
-pub fn save_exclusion_list(config_path: String, domains: Vec<String>) -> Result<(), String> {
-    let content = std::fs::read_to_string(&config_path)
-        .map_err(|e| format!("Failed to read config: {e}"))?;
-    let mut doc: DocumentMut = content
-        .parse()
-        .map_err(|e: toml_edit::TomlError| format!("Failed to parse config: {e}"))?;
-
-    let mut arr = Array::new();
-    for d in &domains {
-        arr.push(d.as_str());
-    }
-    doc["exclusions"] = value(arr);
-
-    // F4 (17-review): atomic write — this rewrites the ACTIVE password-bearing config; a
-    // truncate-then-write cut short by ENOSPC / power loss would strand the endpoint
-    // host/login/password. Route through the same temp → fsync → rename → parent-dir fsync writer
-    // every other .toml save uses (PP-1), so the file is swapped in whole or not at all. D-29: the
-    // writer never logs the bytes (the eprintln below carries only the count + path, no content).
-    crate::commands::manifest::write_bytes_atomic(
-        std::path::Path::new(&config_path),
-        doc.to_string().as_bytes(),
-    )
-    .map_err(|e| format!("Failed to write config: {e}"))?;
-    eprintln!("[exclusions] {} domains saved to {}", domains.len(), config_path);
-
-    // Also backup to JSON for persistence across config deletions
-    let json_path = exclusions_json_path();
-    if let Ok(json) = serde_json::to_string_pretty(&domains) {
-        std::fs::write(&json_path, json).ok();
-    }
-
+    eprintln!(
+        "[exclusions] {} domains backed up to {}",
+        domains.len(),
+        path.display()
+    );
     Ok(())
 }
 
@@ -183,20 +339,40 @@ pub fn save_exclusion_list(config_path: String, domains: Vec<String>) -> Result<
 /// "download returns data, a separate guarded step owns the write" shape Plan 23-01 introduced for
 /// the `.dat` files. Previously the write was inline here and its error was swallowed with `.ok()`.
 #[tauri::command]
-pub async fn fetch_whitelist_domains() -> Result<Vec<String>, String> {
-    let domains = fetch_whitelist_domains_inner().await?;
-    // D-15/D-18: what used to stand here was a plain truncate-then-write of the ru_whitelist cache
-    // file whose error was dropped with `.ok()`. It is replaced by the shared atomic writer
-    // (`write_bytes_atomic`, reached through `commit_group_cache`), and the error is propagated. A
-    // truncate-then-write cut short leaves a resolve reading half a domain list; a rename cannot.
-    commit_group_cache(RU_WHITELIST_GROUP_ID, &domains)?;
+pub async fn fetch_whitelist_domains(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    fetch_and_commit_list(
+        RU_WHITELIST_GROUP_ID,
+        Some(&app),
+        fetch_whitelist_domains_inner(),
+    )
+    .await
+}
+
+/// Fetch, then commit atomically. The commit is reached only when the fetch succeeded, so a
+/// refusal (size, empty, network) leaves the previous cache file exactly as it was.
+///
+/// D-15/D-18: the write is the shared atomic writer (`write_bytes_atomic`, reached through
+/// `commit_group_cache`) and its error is propagated. A truncate-then-write cut short leaves a
+/// resolve reading half a domain list; a rename cannot.
+async fn fetch_and_commit_list<Fut>(
+    group_id: &str,
+    app: Option<&tauri::AppHandle>,
+    fetch: Fut,
+) -> Result<Vec<String>, String>
+where
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
+    let had_previous = group_cache_path(group_id).exists();
+    let fetched = fetch.await;
+    note_list_result(group_id, had_previous, &fetched, app);
+    let domains = fetched?;
+    commit_group_cache(group_id, &domains)?;
     Ok(domains)
 }
 
 /// The fetch half of the RU whitelist: five sources unioned, per-source failure tolerated, empty
 /// total rejected. Writes nothing.
 async fn fetch_whitelist_domains_inner() -> Result<Vec<String>, String> {
-    let mut all = HashSet::new();
     // CR-02: the SHARED geodata client, not a bare `reqwest::Client::builder()`. The bare builder
     // inherits reqwest's default `Policy::limited(10)` — ten redirects to any host, https → http
     // downgrade included — which reduced the `validate_geodata_url` call below to a first-hop-only
@@ -205,32 +381,72 @@ async fn fetch_whitelist_domains_inner() -> Result<Vec<String>, String> {
     // that then land in `group_cache/ru_whitelist.json` and steer what bypasses the tunnel.
     let client = crate::geodata_v2ray::geodata_http_client(15)?;
 
-    for url in WHITELIST_URLS {
-        // T-23-17: HTTPS + host allowlist, reusing the geodata validator rather than adding a third
-        // one. These five URLs are compile-time constants, so this is defence against future drift,
-        // not a fix for a live injection. A rejected URL is skipped like any other unreachable
-        // source — the shrunken result is then caught by `refresh_is_acceptable` on the auto path.
-        if let Err(e) = crate::geodata_v2ray::validate_geodata_url(url) {
-            eprintln!("[whitelist]   Refusing {url}: {e}");
-            continue;
-        }
-        eprintln!("[whitelist] Fetching {url}");
-        match client.get(*url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(text) = resp.text().await {
-                    let count_before = all.len();
-                    for line in text.lines() {
-                        let d = line.trim().to_lowercase();
-                        if !d.is_empty() && !d.starts_with('#') {
-                            all.insert(d);
-                        }
-                    }
-                    eprintln!("[whitelist]   +{} domains from {url}", all.len() - count_before);
+    union_whitelist_sources(WHITELIST_URLS, |url| {
+        let client = client.clone();
+        async move {
+            // T-23-17: HTTPS + host allowlist, reusing the geodata validator rather than adding a
+            // third one. These five URLs are compile-time constants, so this is defence against
+            // future drift, not a fix for a live injection. A rejected URL is skipped like any
+            // other unreachable source — the shrunken result is then caught by
+            // `refresh_is_acceptable` on the auto path.
+            if let Err(e) = crate::geodata_v2ray::validate_geodata_url(url) {
+                eprintln!("[whitelist]   Refusing {url}: {e}");
+                return Err(TextListError::Transport);
+            }
+            eprintln!("[whitelist] Fetching {url}");
+            match client.get(url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    read_text_capped(resp, MAX_GEODATA_TEXT_BYTES).await
+                }
+                Ok(resp) => {
+                    eprintln!("[whitelist]   HTTP {} for {url}", resp.status());
+                    Err(TextListError::Http)
+                }
+                Err(e) => {
+                    eprintln!("[whitelist]   Error fetching {url}: {e}");
+                    Err(TextListError::Transport)
                 }
             }
-            Ok(resp) => eprintln!("[whitelist]   HTTP {} for {url}", resp.status()),
-            Err(e) => eprintln!("[whitelist]   Error fetching {url}: {e}"),
         }
+    })
+    .await
+}
+
+/// Union the domain lists of `urls`, one body per source, via `fetch`.
+///
+/// A source that fails for any reason except size is skipped, as it always was: the union is
+/// best-effort and the collapse guard on the automatic path catches a badly shrunken result. A
+/// source refused for SIZE is different (SEC-03, E-08): dropping it would apply a partial union and
+/// silently change what bypasses the tunnel, so the whole union is abandoned and the previous list
+/// stays on disk. The result is sorted and de-duplicated.
+async fn union_whitelist_sources<F, Fut>(
+    urls: &[&'static str],
+    fetch: F,
+) -> Result<Vec<String>, String>
+where
+    F: Fn(&'static str) -> Fut,
+    Fut: Future<Output = Result<String, TextListError>>,
+{
+    let mut all = HashSet::new();
+
+    for url in urls {
+        let text = match fetch(url).await {
+            Ok(text) => text,
+            // SEC-03: never fold a size refusal into the skipped-source path.
+            Err(TextListError::TooLarge) => return Err(GEODATA_LIST_TOO_LARGE.to_string()),
+            Err(_) => continue,
+        };
+        let count_before = all.len();
+        for line in text.lines() {
+            let d = line.trim().to_lowercase();
+            if !d.is_empty() && !d.starts_with('#') {
+                all.insert(d);
+            }
+        }
+        eprintln!(
+            "[whitelist]   +{} domains from {url}",
+            all.len() - count_before
+        );
     }
 
     if all.is_empty() {
@@ -239,7 +455,11 @@ async fn fetch_whitelist_domains_inner() -> Result<Vec<String>, String> {
 
     let mut domains: Vec<String> = all.into_iter().collect();
     domains.sort();
-    eprintln!("[whitelist] Total: {} unique domains from {} sources", domains.len(), WHITELIST_URLS.len());
+    eprintln!(
+        "[whitelist] Total: {} unique domains from {} sources",
+        domains.len(),
+        urls.len()
+    );
     Ok(domains)
 }
 
@@ -259,12 +479,16 @@ pub fn get_iplist_groups() -> Vec<IplistGroup> {
 /// Split like `fetch_whitelist_domains` so the automatic path can apply its guards before any
 /// write; see `fetch_whitelist_domains` for the reasoning.
 #[tauri::command]
-pub async fn fetch_iplist_group_domains(group_id: String) -> Result<Vec<String>, String> {
-    let result = fetch_iplist_group_domains_inner(&group_id).await?;
-    // D-15/D-18: replaces the inline non-atomic write of the group cache file, whose error was
-    // dropped, with the shared atomic writer (`write_bytes_atomic`, via `commit_group_cache`).
-    commit_group_cache(&group_id, &result)?;
-    Ok(result)
+pub async fn fetch_iplist_group_domains(
+    app: tauri::AppHandle,
+    group_id: String,
+) -> Result<Vec<String>, String> {
+    fetch_and_commit_list(
+        &group_id,
+        Some(&app),
+        fetch_iplist_group_domains_inner(&group_id),
+    )
+    .await
 }
 
 /// The fetch half of an iplist group: validate, fetch, filter, reject an empty result. Writes
@@ -274,7 +498,7 @@ async fn fetch_iplist_group_domains_inner(group_id: &str) -> Result<Vec<String>,
     // or a cache filename. A manual `iplist_group:<id>` entry is user-controlled; without this a
     // value like `../etc` would traverse the cache dir and taint the fetch URL. Whitelist-only.
     if !is_valid_group_id(group_id) {
-        return Err(format!("Invalid group id: {group_id}"));
+        return Err(INVALID_GROUP_ID.to_string());
     }
 
     let url = format!("{IPLIST_BASE_URL}/?format=json&data=domains&group={group_id}");
@@ -289,21 +513,33 @@ async fn fetch_iplist_group_domains_inner(group_id: &str) -> Result<Vec<String>,
     // the weakest link: the fetched JSON becomes `group_cache/<id>.json` verbatim.
     let client = crate::geodata_v2ray::geodata_http_client(30)?;
 
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {e}"))?;
+    let resp = client.get(&url).send().await.map_err(iplist_send_error)?;
 
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
 
-    let text = resp.text().await.map_err(|e| format!("Read error: {e}"))?;
+    // SEC-03: streamed 10 MB cap. The error text is a fixed class, never reqwest's `Display`,
+    // which carries the request URL.
+    let text = read_text_capped(resp, MAX_GEODATA_TEXT_BYTES)
+        .await
+        .map_err(text_list_error_message)?;
 
+    parse_iplist_domains(group_id, &text)
+}
+
+/// Reqwest's `Display` for a failed send carries the request URL, and that URL carries the typed
+/// group id, so the error is dropped and the fixed transport class is returned.
+fn iplist_send_error<E: std::fmt::Display>(_e: E) -> String {
+    text_list_error_message(TextListError::Transport)
+}
+
+/// The text half of an iplist fetch: parse the portal map, filter, sort, refuse an empty result.
+/// Pure, so tests can feed it any answer without a network.
+fn parse_iplist_domains(group_id: &str, text: &str) -> Result<Vec<String>, String> {
     // Parse JSON: {"portal": ["domain1", "domain2", ...], ...}
     let portal_map: HashMap<String, Vec<String>> =
-        serde_json::from_str(&text).map_err(|e| format!("Parse error: {e}"))?;
+        serde_json::from_str(text).map_err(|e| format!("Parse error: {e}"))?;
 
     // Extract unique base domains, filtering out massive subdomain lists
     let mut domains = HashSet::new();
@@ -349,7 +585,7 @@ async fn fetch_iplist_group_domains_inner(group_id: &str) -> Result<Vec<String>,
     // this; the iplist fetcher did not. Nothing beats an empty answer, so refuse it here and let
     // the previous cache stand.
     if result.is_empty() {
-        return Err(format!("iplist group '{group_id}' returned no domains"));
+        return Err(GEODATA_GROUP_EMPTY.to_string());
     }
 
     Ok(result)
@@ -364,15 +600,15 @@ async fn fetch_iplist_group_domains_inner(group_id: &str) -> Result<Vec<String>,
 /// path and we would create a junk file rather than report the problem.
 fn commit_group_cache(group_id: &str, domains: &[String]) -> Result<(), String> {
     if !is_valid_group_id(group_id) {
-        return Err(format!("Invalid group id: {group_id}"));
+        return Err(INVALID_GROUP_ID.to_string());
     }
     // The on-disk shape stays a bare JSON array of strings. TWO independent deserializers read it
     // (`load_group_cache` here and the `iplist_group` arm in routing_rules), so any envelope would
     // be a two-reader migration; see `cache_is_stale` for why freshness lives in the mtime instead.
     let json = serde_json::to_string_pretty(domains)
-        .map_err(|e| format!("Failed to serialize cache for {group_id}: {e}"))?;
+        .map_err(|e| format!("Failed to serialize cache: {e}"))?;
     crate::commands::manifest::write_bytes_atomic(&group_cache_path(group_id), json.as_bytes())
-        .map_err(|e| format!("Failed to write cache for {group_id}: {e}"))
+        .map_err(|e| format!("Failed to write cache: {e}"))
 }
 
 /// Check if a domain is a numbered regional subdomain like "atlanta1068.discord.gg"
@@ -385,14 +621,21 @@ fn is_numbered_subdomain(domain: &str) -> bool {
         // "us-east1234" or "atlanta1234" but not "cdn" or "api"
         if has_letters && has_digits && first_part.len() > 4 {
             // Count trailing digits
-            let digit_count = first_part.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+            let digit_count = first_part
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
             if digit_count >= 2 && !has_hyphen {
                 return true;
             }
             // Patterns like "us-east1234.discord.gg" or "buenos-aires500.discord.gg"
             if has_hyphen && digit_count >= 1 {
                 // check if it ends with digits after a word
-                let without_digits: String = first_part.chars().take(first_part.len() - digit_count).collect();
+                let without_digits: String = first_part
+                    .chars()
+                    .take(first_part.len() - digit_count)
+                    .collect();
                 if without_digits.ends_with(|c: char| c.is_ascii_alphabetic()) {
                     return true;
                 }
@@ -413,16 +656,30 @@ pub fn load_active_groups() -> Result<ActiveGroups, String> {
 }
 
 #[tauri::command]
-pub fn save_active_groups(groups: ActiveGroups) -> Result<(), String> {
+pub fn save_active_groups(app: tauri::AppHandle, groups: ActiveGroups) -> Result<(), String> {
+    save_active_groups_with(groups, Some(&app))
+}
+
+fn save_active_groups_with(
+    groups: ActiveGroups,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(), String> {
+    // The rules stay as they are; only this record changes what is in use.
+    let rules = crate::routing_rules::load_routing_rules().unwrap_or_default();
+    let before = load_active_groups()
+        .map(|g| crate::geodata_scheduler::groups_to_refresh(&g, &rules))
+        .unwrap_or_default();
     let path = active_groups_path();
-    let json = serde_json::to_string_pretty(&groups)
-        .map_err(|e| format!("Failed to serialize: {e}"))?;
-    std::fs::write(&path, json)
+    let json =
+        serde_json::to_string_pretty(&groups).map_err(|e| format!("Failed to serialize: {e}"))?;
+    crate::commands::manifest::write_bytes_atomic(&path, json.as_bytes())
         .map_err(|e| format!("Failed to write active_groups.json: {e}"))?;
     eprintln!(
         "[groups] Saved: ru_whitelist={}, iplist={:?}",
         groups.ru_whitelist, groups.iplist_groups
     );
+    let after = crate::geodata_scheduler::groups_to_refresh(&groups, &rules);
+    forget_dropped_list_issues(&before, &after, app);
     Ok(())
 }
 
@@ -430,8 +687,9 @@ pub fn save_active_groups(groups: ActiveGroups) -> Result<(), String> {
 pub fn load_group_cache(group_id: String) -> Result<Vec<String>, String> {
     let path = group_cache_path(&group_id);
     match std::fs::read_to_string(&path) {
-        Ok(content) => serde_json::from_str(&content)
-            .map_err(|e| format!("Failed to parse cache for {group_id}: {e}")),
+        Ok(content) => {
+            serde_json::from_str(&content).map_err(|e| format!("Failed to parse cache: {e}"))
+        }
         Err(_) => Ok(Vec::new()),
     }
 }
@@ -531,7 +789,11 @@ pub fn refresh_is_acceptable(previous_len: usize, new_len: usize) -> bool {
 /// neither.
 ///
 /// D-16 still holds for both: an empty result is never a valid update.
-pub fn automatic_refresh_is_acceptable(group_id: &str, previous_len: usize, new_len: usize) -> bool {
+pub fn automatic_refresh_is_acceptable(
+    group_id: &str,
+    previous_len: usize,
+    new_len: usize,
+) -> bool {
     if group_id == RU_WHITELIST_GROUP_ID {
         refresh_is_acceptable(previous_len, new_len)
     } else {
@@ -546,6 +808,12 @@ fn cached_domain_count(group_id: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Would an automatic refresh of this group ask its source now? False for an invalid id: the
+/// refresh itself refuses that one.
+pub(crate) fn group_cache_wants_refresh(group_id: &str, ttl: Duration) -> bool {
+    is_valid_group_id(group_id) && cache_is_stale(SystemTime::now(), cache_age(group_id), ttl)
+}
+
 /// The ONE public entry point for the automatic path (the scheduler, Plan 23-03 Task 2).
 ///
 /// Deliberately the only new export: `is_valid_group_id` stays module-private, as Phase 22 decided,
@@ -557,23 +825,46 @@ fn cached_domain_count(group_id: &str) -> usize {
 pub async fn refresh_group_cache_if_stale(
     group_id: &str,
     ttl: Duration,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<GroupRefreshOutcome, String> {
     if !is_valid_group_id(group_id) {
-        return Err(format!("Invalid group id: {group_id}"));
+        return Err(INVALID_GROUP_ID.to_string());
     }
 
+    // The reserved whitelist id is the union of five sources; everything else is one iplist group.
+    if group_id == RU_WHITELIST_GROUP_ID {
+        refresh_group_cache_with(group_id, ttl, app, fetch_whitelist_domains_inner).await
+    } else {
+        refresh_group_cache_with(group_id, ttl, app, || {
+            fetch_iplist_group_domains_inner(group_id)
+        })
+        .await
+    }
+}
+
+/// The automatic refresh with the fetch injected, so the guards around it are testable without a
+/// network. `fetch` runs only when the cache is stale; a failure from it (size included) returns
+/// before anything is written, so the previous cache file stays byte-identical.
+async fn refresh_group_cache_with<F, Fut>(
+    group_id: &str,
+    ttl: Duration,
+    app: Option<&tauri::AppHandle>,
+    fetch: F,
+) -> Result<GroupRefreshOutcome, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
     if !cache_is_stale(SystemTime::now(), cache_age(group_id), ttl) {
         return Ok(GroupRefreshOutcome::Fresh);
     }
 
     let previous_len = cached_domain_count(group_id);
 
-    // The reserved whitelist id is the union of five sources; everything else is one iplist group.
-    let fetched = if group_id == RU_WHITELIST_GROUP_ID {
-        fetch_whitelist_domains_inner().await?
-    } else {
-        fetch_iplist_group_domains_inner(group_id).await?
-    };
+    let had_previous = group_cache_path(group_id).exists();
+    let fetched = fetch().await;
+    note_list_result(group_id, had_previous, &fetched, app);
+    let fetched = fetched?;
 
     // WR-03: the collapse guard applies to the whitelist only — the iplist fetch is all-or-nothing,
     // so a smaller list from it is a real upstream edit, and refusing it stranded the group on a
@@ -611,6 +902,31 @@ pub async fn refresh_group_cache_if_stale(
 mod tests {
     use super::*;
 
+    /// Serializes the tests that write the sandbox `active_groups.json`.
+    static ACTIVE_GROUPS_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn active_groups_round_trip_and_leave_no_temp_file() {
+        let _g = ACTIVE_GROUPS_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let groups = ActiveGroups {
+            ru_whitelist: true,
+            iplist_groups: vec!["games".to_string(), "youtube".to_string()],
+        };
+        save_active_groups_with(groups.clone(), None).expect("save must succeed");
+        let loaded = load_active_groups().expect("load must succeed");
+        assert!(loaded.ru_whitelist);
+        assert_eq!(loaded.iplist_groups, groups.iplist_groups);
+        let leftovers: Vec<_> = std::fs::read_dir(user_data_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("active_groups.json") && n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+    }
+
     #[test]
     fn is_valid_group_id_accepts_known_ids_and_rejects_traversal() {
         // Accepts every known iplist group id (the 17 in IPLIST_GROUPS)…
@@ -627,7 +943,10 @@ mod tests {
         assert!(is_valid_group_id("group-1_x"));
 
         // Rejects path traversal and separators (the core threat).
-        assert!(!is_valid_group_id("../etc"), "path traversal must be rejected");
+        assert!(
+            !is_valid_group_id("../etc"),
+            "path traversal must be rejected"
+        );
         assert!(!is_valid_group_id("a/b"), "forward slash must be rejected");
         assert!(!is_valid_group_id("a\\b"), "backslash must be rejected");
         // Rejects uppercase (ids are lowercase in IPLIST_GROUPS).
@@ -643,7 +962,10 @@ mod tests {
         assert!(!is_valid_group_id("a.b"), "dot must be rejected");
         assert!(!is_valid_group_id("a b"), "space must be rejected");
         assert!(!is_valid_group_id("a;b"), "semicolon must be rejected");
-        assert!(!is_valid_group_id("iplist_group:games"), "prefixed value must be rejected");
+        assert!(
+            !is_valid_group_id("iplist_group:games"),
+            "prefixed value must be rejected"
+        );
     }
 
     // ─── Phase 23 (D-14): the automatic refresh rules ───
@@ -688,13 +1010,31 @@ mod tests {
     /// through and that would overwrite a working cache with a fraction of itself.
     #[test]
     fn refresh_is_acceptable_rejects_empty_and_collapsed_results() {
-        assert!(!refresh_is_acceptable(1000, 0), "an empty fetch never replaces a cache");
-        assert!(!refresh_is_acceptable(0, 0), "empty is refused even with no previous cache");
-        assert!(!refresh_is_acceptable(1000, 499), "under half the previous size is a collapse");
+        assert!(
+            !refresh_is_acceptable(1000, 0),
+            "an empty fetch never replaces a cache"
+        );
+        assert!(
+            !refresh_is_acceptable(0, 0),
+            "empty is refused even with no previous cache"
+        );
+        assert!(
+            !refresh_is_acceptable(1000, 499),
+            "under half the previous size is a collapse"
+        );
         assert!(refresh_is_acceptable(1000, 500), "exactly half is accepted");
-        assert!(refresh_is_acceptable(1000, 990), "a small legitimate slimming is accepted");
-        assert!(refresh_is_acceptable(1000, 5000), "growth is always accepted");
-        assert!(refresh_is_acceptable(0, 42), "a first fetch has nothing to collapse from");
+        assert!(
+            refresh_is_acceptable(1000, 990),
+            "a small legitimate slimming is accepted"
+        );
+        assert!(
+            refresh_is_acceptable(1000, 5000),
+            "growth is always accepted"
+        );
+        assert!(
+            refresh_is_acceptable(0, 42),
+            "a first fetch has nothing to collapse from"
+        );
         assert!(
             !refresh_is_acceptable(usize::MAX, 1),
             "no overflow panic on an absurd previous size"
@@ -758,6 +1098,8 @@ mod tests {
     fn every_group_fetch_url_passes_the_geodata_allowlist() {
         use crate::geodata_v2ray::validate_geodata_url;
 
+        // The scheduler asks the routes for this name, the requests go to the address.
+        assert_eq!(IPLIST_BASE_URL.strip_prefix("https://"), Some(IPLIST_HOST));
         for url in WHITELIST_URLS {
             assert!(
                 validate_geodata_url(url).is_ok(),
@@ -775,5 +1117,577 @@ mod tests {
         assert!(validate_geodata_url("http://iplist.opencck.org/?group=games").is_err());
         assert!(validate_geodata_url("https://iplist.opencck.org.evil.com/?group=games").is_err());
         assert!(validate_geodata_url("https://evil-githubusercontent.com/x").is_err());
+    }
+
+    // ─── Phase 35 (SEC-03): the 10 MB text-list cap ───
+    //
+    // Everything below runs on in-memory streams and injected source bodies: no test reaches the
+    // network (the dev VM's only internet path is the owner's VPN).
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn chunk_stream(chunks: Vec<Vec<u8>>) -> impl Stream<Item = Result<Vec<u8>, std::io::Error>> {
+        futures_util::stream::iter(chunks.into_iter().map(Ok))
+    }
+
+    /// The read outcome by length only, so a failing assertion never dumps a 10 MB body.
+    async fn capped<S, B, E>(
+        stream: S,
+        declared_len: Option<u64>,
+        cap: u64,
+    ) -> Result<usize, TextListError>
+    where
+        S: Stream<Item = Result<B, E>>,
+        B: AsRef<[u8]>,
+    {
+        read_text_capped_from(stream, declared_len, cap)
+            .await
+            .map(|text| text.len())
+    }
+
+    #[tokio::test]
+    async fn a_body_of_exactly_the_cap_is_accepted() {
+        let chunks = vec![vec![b'a'; 1024 * 1024]; 10];
+        let text = read_text_capped_from(chunk_stream(chunks), None, MAX_GEODATA_TEXT_BYTES)
+            .await
+            .expect("exactly 10 MB must be accepted");
+        assert_eq!(text.len() as u64, MAX_GEODATA_TEXT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_body_one_byte_over_the_cap_is_rejected() {
+        let mut chunks = vec![vec![b'a'; 1024 * 1024]; 10];
+        chunks.push(vec![b'a']);
+        let result = capped(chunk_stream(chunks), None, MAX_GEODATA_TEXT_BYTES).await;
+        assert_eq!(result, Err(TextListError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn many_small_chunks_crossing_the_cap_stop_the_read_early() {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        let stream = chunk_stream(vec![vec![b'x'; 10]; 1000]).map(move |item| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            item
+        });
+        let result = capped(stream, None, 100).await;
+        assert_eq!(result, Err(TextListError::TooLarge));
+        // 100 bytes fit in ten chunks; the eleventh crosses the cap and ends the read.
+        assert!(
+            pulled.load(Ordering::SeqCst) <= 11,
+            "the reader pulled {} chunks, buffering past the cap plus one chunk",
+            pulled.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_advertised_length_over_the_cap_is_rejected_before_reading() {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        let stream = chunk_stream(vec![b"example.com\n".to_vec()]).map(move |item| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            item
+        });
+        let result = capped(stream, Some(20 * 1024 * 1024), MAX_GEODATA_TEXT_BYTES).await;
+        assert_eq!(result, Err(TextListError::TooLarge));
+        assert_eq!(
+            pulled.load(Ordering::SeqCst),
+            0,
+            "no byte may be read after an early reject"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_absent_or_lying_length_cannot_bypass_the_streamed_count() {
+        let chunks = vec![vec![b'a'; 1024 * 1024]; 11];
+        let absent = capped(chunk_stream(chunks.clone()), None, MAX_GEODATA_TEXT_BYTES).await;
+        assert_eq!(
+            absent,
+            Err(TextListError::TooLarge),
+            "11 MB with no Content-Length"
+        );
+        let lying = capped(chunk_stream(chunks), Some(10), MAX_GEODATA_TEXT_BYTES).await;
+        assert_eq!(
+            lying,
+            Err(TextListError::TooLarge),
+            "11 MB claiming 10 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_under_the_cap_is_a_parse_failure_not_a_lossy_decode() {
+        let result = read_text_capped_from(
+            chunk_stream(vec![vec![b'o', b'k', 0xFF, 0xFE, b'\n']]),
+            None,
+            MAX_GEODATA_TEXT_BYTES,
+        )
+        .await;
+        assert_eq!(result, Err(TextListError::Parse));
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_mid_body_is_a_transport_failure() {
+        let stream = futures_util::stream::iter(vec![
+            Ok(b"example.com\n".to_vec()),
+            Err(std::io::Error::other("connection reset")),
+        ]);
+        let result = read_text_capped_from(stream, None, MAX_GEODATA_TEXT_BYTES).await;
+        assert_eq!(result, Err(TextListError::Transport));
+    }
+
+    const FIVE_URLS: [&str; 5] = ["s://1", "s://2", "s://3", "s://4", "s://5"];
+
+    /// Five fake sources. Each carries one shared domain (in a different case, so the union must
+    /// lowercase and de-duplicate) and one entry of its own.
+    fn fake_source(
+        oversized: Option<&'static str>,
+        failing: Option<&'static str>,
+    ) -> impl Fn(&'static str) -> std::future::Ready<Result<String, TextListError>> {
+        move |url| {
+            std::future::ready(if Some(url) == oversized {
+                Err(TextListError::TooLarge)
+            } else if Some(url) == failing {
+                Err(TextListError::Transport)
+            } else {
+                Ok(format!(
+                    "# comment\nShared.Example\nonly-{}.example\n",
+                    &url[4..]
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_union_stays_sorted_and_deduplicated() {
+        let domains = union_whitelist_sources(&FIVE_URLS, fake_source(None, None))
+            .await
+            .expect("five good sources union");
+        let mut expected = domains.clone();
+        expected.sort();
+        expected.dedup();
+        assert_eq!(domains, expected);
+        assert_eq!(domains.iter().filter(|d| *d == "shared.example").count(), 1);
+        assert_eq!(domains.len(), 6, "one shared entry plus one per source");
+    }
+
+    #[tokio::test]
+    async fn one_plain_network_failure_still_unions_the_other_four() {
+        let domains = union_whitelist_sources(&FIVE_URLS, fake_source(None, Some("s://2")))
+            .await
+            .expect("a failed source is skipped as before");
+        assert!(domains.contains(&"shared.example".to_string()));
+        assert_eq!(
+            domains.len(),
+            5,
+            "shared entry plus four distinct source entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_size_rejection_of_one_source_abandons_the_whole_union() {
+        let result = union_whitelist_sources(&FIVE_URLS, fake_source(Some("s://3"), None)).await;
+        assert_eq!(result, Err(GEODATA_LIST_TOO_LARGE.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_size_rejection_keeps_the_previous_cache_byte_identical_on_the_manual_path() {
+        let id = "t35-12-manual-whitelist";
+        commit_group_cache(
+            id,
+            &["old-a.example".to_string(), "old-b.example".to_string()],
+        )
+        .unwrap();
+        let before = std::fs::read(group_cache_path(id)).unwrap();
+
+        let result = fetch_and_commit_list(
+            id,
+            None,
+            union_whitelist_sources(&FIVE_URLS, fake_source(Some("s://3"), None)),
+        )
+        .await;
+
+        assert_eq!(result, Err(GEODATA_LIST_TOO_LARGE.to_string()));
+        assert_eq!(std::fs::read(group_cache_path(id)).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_size_rejection_keeps_the_previous_cache_byte_identical_on_the_scheduler_path() {
+        let id = "t35-12-auto-whitelist";
+        commit_group_cache(
+            id,
+            &["old-a.example".to_string(), "old-b.example".to_string()],
+        )
+        .unwrap();
+        let before = std::fs::read(group_cache_path(id)).unwrap();
+
+        let result = refresh_group_cache_with(id, Duration::ZERO, None, || {
+            union_whitelist_sources(&FIVE_URLS, fake_source(Some("s://3"), None))
+        })
+        .await;
+
+        assert_eq!(result, Err(GEODATA_LIST_TOO_LARGE.to_string()));
+        assert_eq!(std::fs::read(group_cache_path(id)).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn a_good_union_still_replaces_the_cache() {
+        let id = "t35-12-good-whitelist";
+        let fetched = fetch_and_commit_list(
+            id,
+            None,
+            union_whitelist_sources(&FIVE_URLS, fake_source(None, None)),
+        )
+        .await
+        .unwrap();
+        let on_disk: Vec<String> =
+            serde_json::from_slice(&std::fs::read(group_cache_path(id)).unwrap()).unwrap();
+        assert_eq!(on_disk, fetched);
+    }
+
+    #[test]
+    fn the_text_cap_is_ten_megabytes_and_does_not_touch_the_dat_ceiling() {
+        assert_eq!(MAX_GEODATA_TEXT_BYTES, 10 * 1024 * 1024);
+        let v2ray = include_str!("geodata_v2ray.rs");
+        assert!(
+            v2ray.contains("const MAX_GEODATA_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;"),
+            "the .dat ceiling must stay 256 MB"
+        );
+        assert!(
+            !v2ray.contains("MAX_GEODATA_TEXT_BYTES"),
+            "the 10 MB text cap must not be applied to geosite.dat / geoip.dat (D-10)"
+        );
+    }
+
+    #[test]
+    fn list_read_errors_never_carry_a_url() {
+        for err in [
+            TextListError::TooLarge,
+            TextListError::Transport,
+            TextListError::Parse,
+            TextListError::Http,
+        ] {
+            let text = text_list_error_message(err);
+            assert!(!text.contains("http") && !text.contains("://"), "{text}");
+        }
+        assert_eq!(
+            text_list_error_message(TextListError::TooLarge),
+            "GEODATA_LIST_TOO_LARGE"
+        );
+    }
+
+    // ─── Phase 35 (D-11, E-08): the issue the card shows ───
+    //
+    // Each test owns a distinct list id, so the process-wide issue map needs no reset between them.
+
+    /// WR-08 (batch review): the UI keeps groups in routing rules, so a rule the user deletes
+    /// drops its list's issue; a list another rule still uses keeps its issue.
+    #[test]
+    fn dropping_a_rule_group_drops_only_its_list_issue() {
+        use crate::geodata_scheduler::groups_to_refresh;
+        use crate::routing_rules::{RoutingRules, RuleEntry};
+        let rule = |id: &str| RuleEntry {
+            id: format!("rule-{id}"),
+            entry_type: "iplist_group".to_string(),
+            value: format!("iplist_group:{id}"),
+            label: None,
+        };
+        let (gone, kept) = ("wr08-rule-gone", "wr08-rule-kept");
+        let active = ActiveGroups::default();
+        let before_rules = RoutingRules {
+            direct: vec![rule(gone)],
+            proxy: vec![rule(kept)],
+            ..RoutingRules::default()
+        };
+        let after_rules = RoutingRules {
+            proxy: vec![rule(kept)],
+            ..RoutingRules::default()
+        };
+        record_text_list_issue(gone, true, None);
+        record_text_list_issue(kept, true, None);
+
+        forget_dropped_list_issues(
+            &groups_to_refresh(&active, &before_rules),
+            &groups_to_refresh(&active, &after_rules),
+            None,
+        );
+
+        assert!(
+            issue_for(gone).is_none(),
+            "the deleted rule's issue must go"
+        );
+        assert!(
+            issue_for(kept).is_some(),
+            "a list still in use keeps its issue"
+        );
+        clear_text_list_issue(kept, None);
+    }
+
+    /// WR-08 (whole-phase review): a group the user removed is no longer in use, so its
+    /// "list too large" issue goes with it instead of staying until a restart.
+    #[test]
+    fn removing_a_group_drops_its_list_issue() {
+        let _g = ACTIVE_GROUPS_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let list = "wr08-removed-group";
+        save_active_groups_with(
+            ActiveGroups {
+                ru_whitelist: false,
+                iplist_groups: vec![list.to_string()],
+            },
+            None,
+        )
+        .expect("save must succeed");
+        record_text_list_issue(list, true, None);
+        assert!(issue_for(list).is_some());
+
+        save_active_groups_with(ActiveGroups::default(), None).expect("save must succeed");
+
+        assert!(
+            issue_for(list).is_none(),
+            "the removed group's issue must be dropped"
+        );
+    }
+
+    fn issue_for(list: &str) -> Option<TextListIssue> {
+        get_text_list_issues().into_iter().find(|i| i.list == list)
+    }
+
+    fn too_large() -> std::future::Ready<Result<Vec<String>, String>> {
+        std::future::ready(Err(GEODATA_LIST_TOO_LARGE.to_string()))
+    }
+
+    fn fine() -> std::future::Ready<Result<Vec<String>, String>> {
+        std::future::ready(Ok(vec!["fresh.example".to_string()]))
+    }
+
+    #[test]
+    fn a_recorded_issue_is_reported_once_and_cleared_on_success() {
+        let list = "t35-12-record-clear";
+        assert!(
+            record_text_list_issue(list, true, None),
+            "a new issue is a change"
+        );
+        assert_eq!(
+            issue_for(list),
+            Some(TextListIssue {
+                list: list.to_string(),
+                had_previous: true
+            })
+        );
+        assert!(
+            !record_text_list_issue(list, true, None),
+            "the same issue again is not a change, so it neither logs nor emits again"
+        );
+        assert!(
+            clear_text_list_issue(list, None),
+            "clearing an existing issue is a change"
+        );
+        assert_eq!(issue_for(list), None);
+        assert!(
+            !clear_text_list_issue(list, None),
+            "clearing nothing is not a change"
+        );
+        assert!(
+            record_text_list_issue(list, true, None),
+            "a new refusal after a clear logs again"
+        );
+        clear_text_list_issue(list, None);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_with_a_cache_on_disk_records_had_previous() {
+        let id = "t35-12-issue-had-previous";
+        commit_group_cache(id, &["old.example".to_string()]).unwrap();
+        let result = fetch_and_commit_list(id, None, too_large()).await;
+        assert_eq!(result, Err(GEODATA_LIST_TOO_LARGE.to_string()));
+        assert_eq!(
+            issue_for(id),
+            Some(TextListIssue {
+                list: id.to_string(),
+                had_previous: true
+            })
+        );
+        clear_text_list_issue(id, None);
+    }
+
+    #[tokio::test]
+    async fn a_first_fetch_refusal_records_that_no_previous_list_exists() {
+        let id = "t35-12-issue-no-previous";
+        let _ = std::fs::remove_file(group_cache_path(id));
+        let result = fetch_and_commit_list(id, None, too_large()).await;
+        assert_eq!(result, Err(GEODATA_LIST_TOO_LARGE.to_string()));
+        assert_eq!(
+            issue_for(id),
+            Some(TextListIssue {
+                list: id.to_string(),
+                had_previous: false
+            })
+        );
+        assert!(
+            !group_cache_path(id).exists(),
+            "a refusal must not create a list"
+        );
+        clear_text_list_issue(id, None);
+    }
+
+    #[tokio::test]
+    async fn the_next_successful_manual_update_clears_the_issue() {
+        let id = "t35-12-issue-manual-clear";
+        let _ = fetch_and_commit_list(id, None, too_large()).await;
+        assert!(issue_for(id).is_some());
+        fetch_and_commit_list(id, None, fine()).await.unwrap();
+        assert_eq!(issue_for(id), None);
+    }
+
+    #[tokio::test]
+    async fn the_scheduler_path_records_and_clears_through_the_same_map() {
+        let id = "t35-12-issue-auto";
+        commit_group_cache(id, &["old.example".to_string()]).unwrap();
+        let refused = refresh_group_cache_with(id, Duration::ZERO, None, too_large).await;
+        assert_eq!(refused, Err(GEODATA_LIST_TOO_LARGE.to_string()));
+        assert!(issue_for(id).is_some());
+        let ok = refresh_group_cache_with(id, Duration::ZERO, None, fine).await;
+        assert_eq!(ok, Ok(GroupRefreshOutcome::Refreshed { domains: 1 }));
+        assert_eq!(issue_for(id), None);
+    }
+
+    #[tokio::test]
+    async fn a_plain_network_failure_leaves_an_existing_issue_alone() {
+        let id = "t35-12-issue-network";
+        let _ = fetch_and_commit_list(id, None, too_large()).await;
+        let failed = fetch_and_commit_list(
+            id,
+            None,
+            std::future::ready(Err("Request failed".to_string())),
+        )
+        .await;
+        assert!(failed.is_err());
+        assert!(
+            issue_for(id).is_some(),
+            "only a fetch that fit the cap clears the message"
+        );
+        clear_text_list_issue(id, None);
+    }
+
+    #[test]
+    fn the_log_entry_is_a_fixed_class_without_a_url_or_group_id() {
+        assert_eq!(LIST_TOO_LARGE_LOG_CLASS, "geodata.list_too_large");
+        assert!(!LIST_TOO_LARGE_LOG_CLASS.contains("://"));
+        for (id, _) in IPLIST_GROUPS {
+            assert!(!LIST_TOO_LARGE_LOG_CLASS.contains(id), "{id}");
+        }
+        assert!(!LIST_TOO_LARGE_LOG_CLASS.contains(RU_WHITELIST_GROUP_ID));
+    }
+
+    // ─── Phase 35 (SEC-03, WR-06): no URL and no typed group id in a returned error ───
+
+    #[tokio::test]
+    async fn an_invalid_group_id_returns_the_fixed_code_from_every_entry_point() {
+        let fetched = fetch_iplist_group_domains_inner("../x").await;
+        assert_eq!(fetched, Err("INVALID_GROUP_ID".to_string()));
+        assert_eq!(
+            commit_group_cache("../x", &[]),
+            Err("INVALID_GROUP_ID".to_string())
+        );
+        let refreshed = refresh_group_cache_if_stale("../x", Duration::ZERO, None).await;
+        assert_eq!(refreshed, Err("INVALID_GROUP_ID".to_string()));
+        for err in [fetched.unwrap_err(), refreshed.unwrap_err()] {
+            assert!(!err.contains("../x"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_cache_write_failure_names_no_group_id() {
+        let id = "t35-28-write";
+        // A directory where the cache file belongs makes the atomic rename fail.
+        let path = group_cache_path(id);
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).unwrap();
+
+        let err = commit_group_cache(id, &["a.example".to_string()])
+            .expect_err("a directory in place of the file must fail the write");
+
+        let _ = std::fs::remove_dir_all(&path);
+        assert!(err.starts_with("Failed to write cache"), "{err}");
+        assert!(!err.contains(id), "{err}");
+    }
+
+    #[test]
+    fn a_cache_parse_failure_names_no_group_id() {
+        let id = "t35-28-parse";
+        let path = group_cache_path(id);
+        std::fs::write(&path, "not json").unwrap();
+
+        let err = load_group_cache(id.to_string()).expect_err("a broken cache must not parse");
+
+        let _ = std::fs::remove_file(&path);
+        assert!(err.starts_with("Failed to parse cache"), "{err}");
+        assert!(!err.contains(id), "{err}");
+    }
+
+    #[test]
+    fn production_geodata_errors_never_echo_the_group_id_or_reqwest_text() {
+        let source = include_str!("geodata.rs");
+        let production = &source[..source
+            .find("#[cfg(test)]")
+            .expect("the test module marker exists")];
+        let offenders: Vec<(usize, &str)> = production
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                (line.contains("Err(format!(") && line.contains("{group_id}"))
+                    || line.contains("for {group_id}")
+                    || line.contains("Request failed: {e}")
+            })
+            .map(|(i, line)| (i + 1, line.trim()))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "a production error text echoes the group id or reqwest's Display: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn an_iplist_answer_without_domains_returns_the_fixed_empty_code() {
+        let id = "t35-28-empty";
+        assert_eq!(
+            parse_iplist_domains(id, "{}"),
+            Err("GEODATA_GROUP_EMPTY".to_string())
+        );
+        // A numbered regional subdomain is filtered out, so nothing is left.
+        assert_eq!(
+            parse_iplist_domains(id, r#"{"portal":["atlanta1068.discord.gg"]}"#),
+            Err("GEODATA_GROUP_EMPTY".to_string())
+        );
+        assert_eq!(
+            parse_iplist_domains(id, r#"{"portal":["Real.Example"]}"#),
+            Ok(vec!["real.example".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_iplist_answer_keeps_the_previous_cache_byte_identical() {
+        let id = "t35-28-empty";
+        commit_group_cache(id, &["old-a.example".to_string()]).unwrap();
+        let before = std::fs::read(group_cache_path(id)).unwrap();
+
+        let result =
+            fetch_and_commit_list(id, None, std::future::ready(parse_iplist_domains(id, "{}")))
+                .await;
+
+        assert_eq!(result, Err("GEODATA_GROUP_EMPTY".to_string()));
+        assert_eq!(std::fs::read(group_cache_path(id)).unwrap(), before);
+        let _ = std::fs::remove_file(group_cache_path(id));
+    }
+
+    #[test]
+    fn an_iplist_send_failure_is_the_fixed_transport_class() {
+        let reqwest_text = "error sending request for url             (https://iplist.opencck.org/?format=json&data=domains&group=secret-grp)";
+        let message = iplist_send_error(reqwest_text);
+        assert_eq!(message, text_list_error_message(TextListError::Transport));
+        assert!(!message.contains("secret-grp"), "{message}");
+        assert!(!message.contains("https://"), "{message}");
     }
 }

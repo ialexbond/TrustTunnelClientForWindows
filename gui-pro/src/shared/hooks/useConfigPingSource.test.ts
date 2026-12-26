@@ -1,5 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
 import type { ConfigSummary } from "./useConfigList";
 import type { ConfigPing } from "../../components/connection/ConfigPingPill";
 import type { PingTarget } from "./usePerConfigPing";
@@ -25,6 +26,11 @@ vi.mock("./useConfigList", () => ({
 // connected, and returns a controllable live-ping map keyed by id (only for the ids in `targets`).
 let lastTargets: PingTarget[] = [];
 let liveMap: Record<string, ConfigPing> = {};
+// One function for the life of the hook, like the real one.
+const dropPing = (path: string) => {
+  const target = lastTargets.find((t) => t.path === path);
+  if (target) delete liveMap[target.id];
+};
 vi.mock("./usePerConfigPing", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./usePerConfigPing")>();
   return {
@@ -36,7 +42,7 @@ vi.mock("./usePerConfigPing", async (importOriginal) => {
       lastTargets = targets;
       const out: Record<string, ConfigPing> = {};
       for (const t of targets) if (liveMap[t.id]) out[t.id] = liveMap[t.id];
-      return { pings: out, refreshPings: async () => {}, pinging: false };
+      return { pings: out, refreshPings: async () => {}, pinging: false, dropPing };
     },
   };
 });
@@ -139,46 +145,86 @@ describe("useConfigPingSource — F24/F26 freeze (no live probe while connected)
     expect(candB?.reading).toEqual({ status: "ok", ms: 85 });
   });
 
-  it("F29: seedRetainedPing fills the freeze cache so a connected card shows the seeded ping", () => {
-    // Simulate autostart: connect immediately with NO warm probe reading (usePerConfigPing returns {}
-    // while connected anyway). The active card A has no retained value → honest «—» (absent).
-    liveMap = {};
-    const { result } = renderHook(() => useConfigPingSource("/cfg/a.toml", "connected"));
-    expect(result.current.pings.a).toBeUndefined();
+  // The core measures the round trip at every connect; the card takes that number on every path.
+  describe("the ping of the session", () => {
+    const answers = (answer: () => Promise<unknown>) => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+        cmd === "session_ping" ? answer() : null,
+      );
+    };
+    const mount = async (first: "disconnected" | "connecting" | "connected") => {
+      const hook = renderHook(
+        ({ status }: { status: "disconnected" | "connecting" | "connected" }) =>
+          useConfigPingSource("/cfg/a.toml", status),
+        { initialProps: { status: first } as { status: "disconnected" | "connecting" | "connected" } },
+      );
+      await act(async () => {});
+      return hook;
+    };
 
-    // useAutoConnect (or a manual connect) delivers the honest pre-connect RTT via seedRetainedPing.
-    act(() => {
-      result.current.seedRetainedPing("/cfg/a.toml", 62);
+    beforeEach(() => {
+      vi.mocked(invoke).mockReset();
+      liveMap = {};
     });
-    // The connected card now shows the seeded ping (not «—», not a fabricated number).
-    expect(result.current.pings.a).toEqual({ band: "green", valueMs: 62 });
-  });
 
-  it("D-29: a seeded band carries ONLY a band + numeric ms — no config content / password", () => {
-    // BUG-B (17-uat): the seed path stores a { band, valueMs } pill only. Assert the seeded entry has no
-    // extra keys that could leak config content (the .toml path/password never becomes part of the band).
-    liveMap = {};
-    const { result } = renderHook(() => useConfigPingSource("/cfg/a.toml", "connected"));
-    act(() => {
-      result.current.seedRetainedPing("/cfg/a.toml", 62);
+    it("lands on the card of the connected server with nothing measured before", async () => {
+      answers(async () => ({ path: "/cfg/a.toml", ms: 62 }));
+      const { result, rerender } = await mount("connecting");
+      expect(result.current.pings.a).toBeUndefined();
+      expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("session_ping");
+
+      rerender({ status: "connected" });
+      await act(async () => {});
+
+      expect(result.current.pings.a).toEqual({ band: "green", valueMs: 62 });
+      expect(result.current.activeReading).toEqual({ status: "ok", ms: 62 });
     });
-    const seeded = result.current.pings.a as unknown as Record<string, unknown>;
-    // Only the pill shape — band + valueMs. No path/password/host/user key crossed into the cached band.
-    expect(Object.keys(seeded).sort()).toEqual(["band", "valueMs"]);
-    for (const forbidden of ["path", "password", "host", "user", "config", "configPath"]) {
-      expect(seeded).not.toHaveProperty(forbidden);
-    }
-  });
 
-  it("G-19-PING v2: getRetainedPing reads the live frozen band from the ref (null when absent)", () => {
-    // The D-05 revert reads A's honest last-known ping from THIS getter (a live ref read), NOT a
-    // `pings` snapshot a callback closed over, and NOT a fresh probe (which fails through the just-failed
-    // B's killswitch on real hardware → «—»). Disconnected direct probes populate the freeze cache.
-    const { result } = renderHook(() => useConfigPingSource("/cfg/a.toml", "disconnected"));
-    // A's + B's frozen bands come straight from the live direct readings (liveMap 70 / 85).
-    expect(result.current.getRetainedPing("/cfg/a.toml")).toBe(70);
-    expect(result.current.getRetainedPing("/cfg/b.toml")).toBe(85);
-    // A path with no cached band → null (the caller then falls back to a probe).
-    expect(result.current.getRetainedPing("/cfg/unknown.toml")).toBeNull();
+    it("lands in a window that opens while the VPN is connected", async () => {
+      answers(async () => ({ path: "/cfg/a.toml", ms: 62 }));
+      const { result } = await mount("connected");
+
+      expect(result.current.pings.a).toEqual({ band: "green", valueMs: 62 });
+    });
+
+    it("replaces an older number, and belongs to the profile it names", async () => {
+      // The numbers of the round before the connect are still there, as in the app.
+      liveMap = { a: { band: "green", valueMs: 120 }, b: { band: "yellow", valueMs: 260 } };
+      answers(async () => ({ path: "/cfg/a.toml", ms: 86 }));
+      const { result, rerender } = await mount("disconnected");
+
+      rerender({ status: "connected" });
+      await act(async () => {});
+
+      expect(result.current.pings.a).toEqual({ band: "green", valueMs: 86 });
+      expect(result.current.pings.b).toEqual({ band: "yellow", valueMs: 260 });
+
+      // It stays after the disconnect, and a round of the user is newer again.
+      rerender({ status: "disconnected" });
+      expect(result.current.pings.a).toEqual({ band: "green", valueMs: 86 });
+      liveMap = { ...liveMap, a: { band: "green", valueMs: 91 } };
+      rerender({ status: "disconnected" });
+      expect(result.current.pings.a).toEqual({ band: "green", valueMs: 91 });
+    });
+
+    it.each([
+      ["the core gave none", async () => null],
+      [
+        "the call fails",
+        async () => {
+          throw new Error("unknown command");
+        },
+      ],
+    ])("keeps the number the card has when %s", async (_name, answer) => {
+      liveMap = { a: { band: "green", valueMs: 70 } };
+      answers(answer);
+      const { result, rerender } = await mount("disconnected");
+      liveMap = {};
+
+      rerender({ status: "connected" });
+      await act(async () => {});
+
+      expect(result.current.pings.a).toEqual({ band: "green", valueMs: 70 });
+    });
   });
 });

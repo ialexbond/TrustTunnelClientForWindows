@@ -2,7 +2,6 @@ import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronRight, ChevronDown, Info } from "lucide-react";
 import { Input } from "../../shared/ui/Input";
-import { Toggle } from "../../shared/ui/Toggle";
 import { CharCounter } from "../../shared/ui/CharCounter";
 import { DnsUpstreamsInput } from "../server/DnsUpstreamsInput";
 import { validateDisplayName } from "../../shared/utils/userValidators";
@@ -15,18 +14,17 @@ import type { DeeplinkFields } from "../server/useUserFormState";
  * UAT (06-uat fix 3): the block previously reused the Users-tab `DeeplinkSection`
  * VERBATIM, exposing 8 controls. That was too much for the one-button install flow,
  * and several of those controls don't apply at install time. The first-user block is
- * now TRIMMED to the three controls that make sense during a fresh install, rendered
+ * now TRIMMED to the two controls that make sense during a fresh install, rendered
  * directly with the SAME shared primitives DeeplinkSection uses so look + validation
  * stay identical:
  *
- *   1. Защита от DPI    — Toggle bound to deeplink.antiDpi
- *   2. Имя конфига       — label + CharCounter + Input with validateDisplayName
- *   3. DNS серверы      — DnsUpstreamsInput bound to deeplink.dnsUpstreams
+ *   1. Имя конфига       — label + CharCounter + Input with validateDisplayName
+ *   2. DNS серверы      — DnsUpstreamsInput bound to deeplink.dnsUpstreams
  *
  * REMOVED from the first-user block (user decision): custom SNI + allowlist chips,
  * skip-verification, pin-certificate + fingerprint card, upstream-protocol segmented,
- * and the CIDR field (CIDR is removed from the wizard — it isn't applied at install
- * anyway). The effective SNI is AUTO-FILLED from the Let's Encrypt domain at
+ * the CIDR field (CIDR is removed from the wizard — it isn't applied at install
+ * anyway) and the personal mark, which only the CIDR needs. The effective SNI is AUTO-FILLED from the Let's Encrypt domain at
  * config-export time (replacing the manual Custom SNI input).
  *
  * POSTURE (C-04): the removed toggles keep their safe DEFAULT_DEEPLINK values
@@ -100,18 +98,10 @@ export function FirstUserAdvanced({
             </p>
           </div>
 
-          {/* The trimmed 3-field set, rendered with the SAME primitives the Users-tab
+          {/* The trimmed 2-field set, rendered with the SAME primitives the Users-tab
               DeeplinkSection uses so look + validation stay identical. */}
           <div className="flex flex-col gap-[var(--space-4)]">
-            {/* 1. Anti-DPI (D-5: ON by default) */}
-            <Toggle
-              checked={deeplink.antiDpi}
-              onChange={(v) => updateField("antiDpi", v)}
-              label={t("server.users.toggle_anti_dpi")}
-              description={t("server.users.toggle_anti_dpi_help")}
-            />
-
-            {/* 2. Display name with CharCounter aligned right above the field */}
+            {/* 1. Display name with CharCounter aligned right above the field */}
             <div>
               <div className="flex items-baseline justify-between mb-1.5">
                 <label

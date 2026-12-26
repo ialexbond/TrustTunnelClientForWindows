@@ -12,7 +12,7 @@ pub async fn server_get_uptime(
     app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
 ) -> Result<serde_json::Value, String> {
-    let (output, _) = exec_command(handle, app, "cat /proc/uptime").await?;
+    let (output, _) = ended(exec_command(handle, app, "cat /proc/uptime").await?)?;
 
     let uptime_seconds: f64 = output
         .split_whitespace()

@@ -25,6 +25,15 @@ COMPILE_COMMANDS = $(BUILD_DIR)/compile_commands.json
 EXPORT_DIR ?= bin
 SETUP_WIZARD_DIR = trusttunnel/setup_wizard
 
+# Optional compiler launcher (e.g. sccache). Set on the make command line
+# like `make test CMAKE_LAUNCHER=sccache`; environment values are ignored so a
+# stray exported variable cannot enable it for local builds.
+ifeq ($(origin CMAKE_LAUNCHER),environment)
+CMAKE_LAUNCHER :=
+endif
+CMAKE_LAUNCHER ?=
+CMAKE_LAUNCHER_FLAGS = $(if $(CMAKE_LAUNCHER),-DCMAKE_C_COMPILER_LAUNCHER=$(CMAKE_LAUNCHER) -DCMAKE_CXX_COMPILER_LAUNCHER=$(CMAKE_LAUNCHER))
+
 ifeq ($(OS), Windows_NT)
 EXE_SUFFIX = .exe
 NPROC ?= $(or $(NUMBER_OF_PROCESSORS),8)
@@ -33,6 +42,14 @@ NPROC ?= $(shell (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8) 
 UNAME_S := $(shell uname -s)
 endif
 
+# Parallelism level for clangd-tidy. Capped at half the CPU count (NPROC / 2,
+# not the full NPROC) because each clangd worker can consume hundreds of MB to
+# over 1 GB of RSS; running one per CPU can exhaust memory on memory-limited
+# CI builders (the docker build on the remote buildkit has --resource
+# memory=6g), OOM-killing clangd mid-analysis. Override per-invocation, e.g.
+# `make clangd-tidy CLANGD_TIDY_JOBS=1`.
+CLANGD_TIDY_JOBS ?= $(shell echo $$(( $(NPROC) / 2 > 0 ? $(NPROC) / 2 : 1 )))
+
 # On macOS CMake would otherwise build for whatever architecture the toolchain
 # defaults to, so pin it to the host. Override with ARCH, which also takes a
 # semicolon-separated list for a universal binary, e.g.
@@ -40,9 +57,8 @@ endif
 #   make ARCH='arm64;x86_64' all
 # Not applied to the cross-compiling presets, which don't target Apple.
 #
-# Raise the deployment target to 11.0 once the code starts using
-# <stop_token>: libc++ marks it unavailable before macOS 11.
-MACOS_DEPLOYMENT_TARGET ?= 10.15
+# Xcode 27 supports macOS deployment targets from 12.0 only.
+MACOS_DEPLOYMENT_TARGET ?= 12.0
 ifeq ($(UNAME_S), Darwin)
 ifeq ($(findstring cross,$(PRESET)),)
 ARCH ?= $(shell uname -m)
@@ -61,8 +77,8 @@ help:
 		{doc = ""}' $(MAKEFILE_LIST)
 
 .PHONY: all
-## Build all binaries (client + wizard). Default target.
-all: build_trusttunnel_client build_wizard
+## Build the client binary. Default target.
+all: build_trusttunnel_client
 
 .PHONY: init
 ## Initialize the development environment (git hooks, etc.)
@@ -112,7 +128,7 @@ $(BUILD_DIR)/CMakeCache.txt:
 else
 $(BUILD_DIR)/CMakeCache.txt: | bootstrap_deps
 endif
-	cmake --preset $(PRESET) -B $(BUILD_DIR) $(OSX_ARCH_ARGS) $(CMAKE_ARGS)
+	cmake --preset $(PRESET) -B $(BUILD_DIR) $(OSX_ARCH_ARGS) $(CMAKE_LAUNCHER_FLAGS) $(CMAKE_ARGS)
 
 .PHONY: reconfigure
 ## Re-run the CMake configure step from scratch, e.g. after changing CMAKE_ARGS.
@@ -123,7 +139,7 @@ reconfigure:
 .PHONY: compile_commands
 ## Generate compile_commands.json for IDE / clang-tidy integration.
 compile_commands:
-	cmake --preset $(PRESET) -B $(BUILD_DIR) $(OSX_ARCH_ARGS) $(CMAKE_ARGS) \
+	cmake --preset $(PRESET) -B $(BUILD_DIR) $(OSX_ARCH_ARGS) $(CMAKE_LAUNCHER_FLAGS) $(CMAKE_ARGS) \
 		-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
 .PHONY: build_libs
@@ -136,17 +152,11 @@ build_libs: setup_cmake
 build_trusttunnel_client: setup_cmake
 	cmake --build $(BUILD_DIR) --target trusttunnel_client -j$(NPROC)
 
-.PHONY: build_wizard
-## Build the setup wizard binary for the VPN client
-build_wizard: setup_cmake
-	cmake --build $(BUILD_DIR) --target setup_wizard -j$(NPROC)
-
 .PHONY: build_and_export_bin
-## Build and copy all binaries in the specified directory
-build_and_export_bin: build_trusttunnel_client build_wizard
+## Build and copy the client binary in the specified directory
+build_and_export_bin: build_trusttunnel_client
 	mkdir -p $(EXPORT_DIR)
 	cp $(BUILD_DIR)/trusttunnel/trusttunnel_client$(EXE_SUFFIX) \
-		$(BUILD_DIR)/trusttunnel/setup_wizard$(EXE_SUFFIX) \
 		$(EXPORT_DIR)
 	@echo "Binaries are stored in $(EXPORT_DIR)"
 
@@ -194,7 +204,7 @@ ifeq ($(SKIP_VENV),1)
 	jq -r '.[] | select(.file | endswith(".cpp")) | .file' $(COMPILE_COMMANDS) \
 		| grep -vE '(^|/)(third-party)(/|$$)' \
 		| sort -u \
-		| xargs clangd-tidy -p $(BUILD_DIR) --tqdm -j$(NPROC)
+		| xargs clangd-tidy -p $(BUILD_DIR) --tqdm -j$(CLANGD_TIDY_JOBS)
 else
 	python3 -m venv env && \
 	. env/bin/activate && \
@@ -202,7 +212,7 @@ else
 	jq -r '.[] | select(.file | endswith(".cpp")) | .file' $(COMPILE_COMMANDS) \
 		| grep -vE '(^|/)(third-party)(/|$$)' \
 		| sort -u \
-		| xargs clangd-tidy -p $(BUILD_DIR) --tqdm -j$(NPROC)
+		| xargs clangd-tidy -p $(BUILD_DIR) --tqdm -j$(CLANGD_TIDY_JOBS)
 endif
 
 ## Lint markdown files.
@@ -221,6 +231,7 @@ lint-md:
 .PHONY: lint-rust
 lint-rust:
 	cargo clippy --manifest-path $(SETUP_WIZARD_DIR)/Cargo.toml -- -D warnings
+	cargo clippy --manifest-path $(SETUP_WIZARD_DIR)/Cargo.toml -p trusttunnel-client-ffi -- -D warnings
 	cargo fmt --all --manifest-path $(SETUP_WIZARD_DIR)/Cargo.toml -- --check
 
 ## Fix linter issues that are auto-fixable.

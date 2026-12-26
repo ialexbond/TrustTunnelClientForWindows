@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { screen, fireEvent, act, waitFor } from "@testing-library/react";
+import { screen, fireEvent, act, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
@@ -9,21 +9,9 @@ import { getVersion } from "@tauri-apps/api/app";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import i18n from "./shared/i18n";
 import App from "./App";
+import { publishUnsaved } from "./shared/utils/saveCoordinator";
 import { renderWithProviders as render } from "./test/test-utils";
-
-// Mock recharts
-vi.mock("recharts", () => ({
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  ResponsiveContainer: ({ children }: any) => <div>{children}</div>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  LineChart: ({ children }: any) => <div>{children}</div>,
-  Line: () => null,
-  XAxis: () => null,
-  YAxis: () => null,
-  Tooltip: () => null,
-  CartesianGrid: () => null,
-  ReferenceLine: () => null,
-}));
+import { useControlPanelShown } from "./shared/context/ControlPanelShownContext";
 
 // Mock heavy child components to keep tests fast — capture props for assertions
 vi.mock("./components/SetupWizard", () => ({
@@ -37,9 +25,20 @@ vi.mock("./components/ControlPanelPage", () => ({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ControlPanelPage: (props: any) => {
     controlPanelProps = props;
-    return <div data-testid="control-panel-page">ControlPanelPage</div>;
+    // FE-02: what the sections inside learn about the app tab being on screen.
+    return (
+      <div data-testid="control-panel-page" data-shown={String(useControlPanelShown())}>
+        ControlPanelPage
+        {/* The welcome tour puts the cursor here; that the real login form has it is checked in
+            SshConnectForm.test.tsx. */}
+        <input data-server-address="" />
+      </div>
+    );
   },
 }));
+
+// «Добавить DNS» opens the server's settings through the panel handle; the double records the path.
+const openEditSpy = vi.fn();
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let connectionPanelProps: any = {};
@@ -59,7 +58,13 @@ vi.mock("./components/connection/ConnectionPanel", async () => {
       // eslint-disable-next-line react-hooks/globals
       connectionPanelProps = props;
       // Expose no-op reload()/refresh() so App's connectionPanelRef.current?.reload()/refresh() are safe.
-      React.useImperativeHandle(ref, () => ({ reload: () => {}, refresh: () => {} }), []);
+      React.useImperativeHandle(
+        ref,
+        () => ({ reload: () => {}, refresh: () => {}, openEdit: (path: string, options?: { focus?: "password" }) =>
+            options ? openEditSpy(path, options) : openEditSpy(path),
+        }),
+        [],
+      );
       return <div data-testid="connection-panel">ConnectionPanel</div>;
     }),
   };
@@ -90,11 +95,6 @@ vi.mock("./components/AboutPanel", () => ({
     aboutPanelProps = props;
     return <div data-testid="about-panel">AboutPanel</div>;
   },
-}));
-
-vi.mock("./components/DashboardPanel", () => ({
-  __esModule: true,
-  default: () => <div data-testid="dashboard-panel">DashboardPanel</div>,
 }));
 
 vi.mock("./components/AppSettingsPanel", () => ({
@@ -315,6 +315,19 @@ describe("App", () => {
     expect(screen.queryByTestId("log-panel")).not.toBeInTheDocument();
   });
 
+  it("closes the log overlay when another tab is picked", async () => {
+    await act(async () => {
+      render(<App />);
+    });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("logs.toggle_aria") }));
+    expect(screen.getByTestId("log-panel")).toBeInTheDocument();
+
+    // The overlay covers the tab body: a click that only changed the tab below looked dead.
+    await gotoSettings();
+    expect(screen.queryByTestId("log-panel")).not.toBeInTheDocument();
+    expect(screen.getByTestId("app-settings-panel")).toBeInTheDocument();
+  });
+
   // ─── Setup wizard overlay — no overlay-level × (06-uat, user request) ───
   // The overlay-level close (×) was REMOVED: the install flow is self-contained
   // (ServerStep «Назад» + the Done/Found buttons exit via onClose), and switching
@@ -431,7 +444,7 @@ describe("App", () => {
     // (ConfigList's empty-state «Импортировать конфиг» CTA — covered by
     // ConfigList.production.test.tsx). At the App level the panel is mocked, so we assert
     // the App wires an `onImport` callback to the panel and that invoking it opens the
-    // reused ImportConfigModal. There is no «Забрать с сервера» fetch entry anywhere.
+    // import window. There is no «Забрать с сервера» fetch entry anywhere.
     it("wires an onImport callback into ConnectionPanel and never a «Забрать с сервера» fetch entry", async () => {
       await act(async () => {
         render(<App />);
@@ -464,7 +477,7 @@ describe("App", () => {
       expect(
         screen.getByRole("dialog", { name: i18n.t("connection.import.title") }),
       ).toBeInTheDocument();
-      // The legacy wizard ImportConfigModal is NO LONGER mounted in the Connection tabpanel.
+      // The import window of the wizard is gone.
       expect(screen.queryByText(i18n.t("wizard.import.title"))).not.toBeInTheDocument();
     });
   });
@@ -931,7 +944,7 @@ describe("App", () => {
   });
 
   it("calls check_vpn_status_full on mount", async () => {
-    // Phase 1 (Codex MEDIUM): the mount snapshot now uses check_vpn_status_full so
+    // Phase 1: the mount snapshot now uses check_vpn_status_full so
     // a late-mounting window recovers BOTH status and error, not just status.
     await act(async () => {
       render(<App />);
@@ -1124,7 +1137,7 @@ describe("App", () => {
     });
     expect(statusPanelProps.status).toBe("recovering");
 
-    // F0 (Codex M1): from «Восстановление» a "disconnected" is TERMINAL — the network
+    // F0: from «Восстановление» a "disconnected" is TERMINAL — the network
     // came back but there is no saved config to reconnect to (WR-03), or a give-up
     // cleanup resolved to Disconnected. It must NOT be suppressed; the old no-dwell guard
     // hid it and stuck the UI on red «Восстановление» forever.
@@ -1195,22 +1208,162 @@ describe("App", () => {
       configPath: "/my/config.json",
       logLevel: "debug",
     });
-    // Phase 13 (13-08b): the active-config connect pushes the config's known reachability ping BEFORE
-    // vpn_connect so the notification plate shows a real number (replacing the fresh probe of the
-    // active endpoint, which read Unreachable by design → «—»). No ping probe has resolved for this
-    // config in this test, so the pushed value is `null` (→ the plate renders «—», honest no-data).
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_pending_connect_ping", { ms: null });
-    // The push must PRECEDE the connect (mirrors the origin-before-connect pattern).
-    const pingIdx = vi
-      .mocked(invoke)
-      .mock.calls.findIndex(
-        (c) => c[0] === "set_pending_connect_ping" && (c[1] as { ms?: number | null })?.ms === null,
-      );
-    const connectIdx = vi
-      .mocked(invoke)
-      .mock.calls.findIndex((c) => c[0] === "vpn_connect");
-    expect(pingIdx).toBeGreaterThanOrEqual(0);
-    expect(pingIdx).toBeLessThan(connectIdx);
+  });
+
+  // D-06: StatusPanel's «Ввести пароль» switches to «Подключение» and opens the editor of the
+  // profile it was asked about, with the focus on the password field.
+  it("StatusPanel onEnterPassword opens the connection tab and the editor on the password field", async () => {
+    localStorage.setItem("tt_config_path", "/my/config.json");
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return { vpn_mode: "general" };
+      return null;
+    });
+    await act(async () => {
+      render(<App />);
+    });
+    await gotoSettings();
+    expect(screen.getByRole("tab", { name: /Настройки/ })).toHaveAttribute("aria-selected", "true");
+    openEditSpy.mockClear();
+
+    await act(async () => {
+      statusPanelProps.onEnterPassword("/my/config.json");
+    });
+
+    expect(openEditSpy).toHaveBeenCalledWith("/my/config.json", { focus: "password" });
+    expect(screen.getByRole("tab", { name: /Подключение/ })).toHaveAttribute("aria-selected", "true");
+    expect(statusPanelProps.activeConfigPath).toBe("/my/config.json");
+  });
+
+  // D-06 (38-10 review): a save of the active profile makes the strips ask about the password again;
+  // a save of another profile does not.
+  it("bumps the strips' password check after the active profile is saved", async () => {
+    localStorage.setItem("tt_config_path", "/my/config.json");
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return { vpn_mode: "general" };
+      return null;
+    });
+    await act(async () => {
+      render(<App />);
+    });
+    await gotoSettings();
+    const before = statusPanelProps.passwordCheckKey;
+    expect(typeof before).toBe("number");
+
+    await act(async () => {
+      connectionPanelProps.onConfigSaved("/my/other.json");
+    });
+    expect(statusPanelProps.passwordCheckKey).toBe(before);
+
+    await act(async () => {
+      connectionPanelProps.onConfigSaved("/my/config.json");
+    });
+    expect(statusPanelProps.passwordCheckKey).toBe(before + 1);
+    expect(routingPanelProps.passwordCheckKey).toBe(before + 1);
+  });
+
+  // D-06 (38-10 review): with a saved config the app opens on «Подключение», which has no StatusPanel.
+  // That tab must get the error status and the active path for its own missing-password block, and
+  // the Routing strip must get the same «Ввести пароль» handler as the shell strip.
+  it("starts on «Подключение» and hands the connection and routing tabs what D-06 needs", async () => {
+    localStorage.setItem("tt_config_path", "/my/config.json");
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return { vpn_mode: "general" };
+      return null;
+    });
+    await act(async () => {
+      render(<App />);
+    });
+    expect(screen.getByRole("tab", { name: /Подключение/ })).toHaveAttribute("aria-selected", "true");
+
+    await act(async () => {
+      emitEvent("vpn-status", { status: "error", error: "profile-password-missing" });
+    });
+    expect(connectionPanelProps.status).toBe("error");
+    expect(connectionPanelProps.isSwitching).toBe(false);
+    expect(connectionPanelProps.activeConfigPath).toBe("/my/config.json");
+    // The tab shows this block only for this error, by App's flag for it, never by comparing the text.
+    expect(connectionPanelProps.isPasswordMissingError).toBe(true);
+    expect(connectionPanelProps.offersHttp3).toBe(false);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /Маршрутизация/ }));
+    });
+    expect(screen.getByRole("tab", { name: /Маршрутизация/ })).toHaveAttribute("aria-selected", "true");
+    openEditSpy.mockClear();
+    await act(async () => {
+      routingPanelProps.onEnterPassword("/my/config.json");
+    });
+    expect(openEditSpy).toHaveBeenCalledWith("/my/config.json", { focus: "password" });
+    expect(screen.getByRole("tab", { name: /Подключение/ })).toHaveAttribute("aria-selected", "true");
+  });
+
+  // Phase-close review: the flag is decided when the error is set, so a language switch while the
+  // error is shown keeps the Connection tab's block; a different error drops it. Both reasons to
+  // ask for a password count: none is stored, or the stored one belongs to another server.
+  it.each([
+    "profile-password-missing",
+    "profile-endpoint-changed",
+  ])("keeps the missing-password flag of %s across a language switch and drops it for another error", async (reason) => {
+    localStorage.setItem("tt_config_path", "/my/config.json");
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return { vpn_mode: "general" };
+      return null;
+    });
+    await act(async () => {
+      render(<App />);
+    });
+    await act(async () => {
+      emitEvent("vpn-status", { status: "error", error: reason });
+    });
+    expect(connectionPanelProps.isPasswordMissingError).toBe(true);
+
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+    expect(connectionPanelProps.isPasswordMissingError).toBe(true);
+
+    await act(async () => {
+      emitEvent("vpn-status", { status: "error", error: "core-server-unreachable" });
+    });
+    expect(connectionPanelProps.isPasswordMissingError).toBe(false);
+  });
+
+  // «Подключение» has no StatusPanel: the reason of a failed connect used to live only in a toast.
+  it.each([
+    ["core-server-silent-http2", true],
+    ["core-server-unreachable-http2", true],
+    ["core-server-unreachable", false],
+  ])("gives every surface the sentence for %s and offers HTTP/3: %s", async (reason, offers) => {
+    localStorage.setItem("tt_config_path", "/my/config.json");
+    await act(async () => {
+      render(<App />);
+    });
+    await gotoSettings();
+    await act(async () => {
+      emitEvent("vpn-status", { status: "error", error: reason });
+    });
+    const sentence = connectionPanelProps.error;
+    expect(sentence).toMatch(/[а-яё]/i);
+    for (const props of [connectionPanelProps, statusPanelProps, routingPanelProps]) {
+      expect(props.error ?? props.vpnError).toBe(sentence);
+      expect(props.offersHttp3).toBe(offers);
+      expect(props.onTryHttp3).toEqual(expect.any(Function));
+    }
+
+    // The way out must not leave with the language the sentence was written in.
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+    expect(connectionPanelProps.offersHttp3).toBe(offers);
+
+    // Closing it clears the error in the backend too, so the tray and the other tabs follow.
+    vi.mocked(invoke).mockClear();
+    await act(async () => {
+      connectionPanelProps.onDismissError();
+    });
+    expect(connectionPanelProps.error).toBeNull();
+    expect(connectionPanelProps.offersHttp3).toBe(false);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("clear_vpn_error");
   });
 
   it("manual connect stamps origin=Manual before vpn_connect (13-10 §B no origin leak)", async () => {
@@ -1256,59 +1409,43 @@ describe("App", () => {
     expect(originIdx).toBeLessThan(connectIdx);
   });
 
-  // ─── Manual connect/switch plate ping (13-12: fresh-probe fallback mirrors the launch path) ───
+  // ─── The ping of a connect comes from the core ───
   //
-  // Owner UAT (phase 13): the connect plate showed «—» on a MANUAL connect/switch but a real
-  // number on the LAUNCH auto-connect — asymmetric ping supply. The manual path read ONLY the
-  // background usePerConfigPing map (numeric `valueMs` exists just for an ok band; a timed-out /
-  // not-yet-probed target pushed null), while the launch path fresh-probed the still-disconnected
-  // target. pushPendingConnectPing now mirrors the launch probe as a SLOW-PATH fallback, and every
-  // caller AWAITS the push before connecting (a direct connect has no teardown window, so a
-  // fire-and-forget probe would land its push AFTER the Rust Connected edge already peeked the cell).
-
-  it("manual switch pushes the target's numeric map ping before vpn_connect (fast path — no fresh probe)", async () => {
+  // The core measures the round trip to its server at every connect. The window used to probe the server
+  // itself before each connect: up to 1.5 s of waiting, and «—» whenever one probe was lost.
+  it("a switch waits for no probe of the window, and the card shows the ping of the core", async () => {
     localStorage.setItem("tt_config_path", "/config.json");
     localStorage.setItem("tt_log_level", "info");
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+    let session: string | null = "/config.json";
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "read_client_config") return { vpn_mode: "general" };
-      if (cmd === "auto_detect_config") return null;
       if (cmd === "list_configs")
         return [
           { id: "id-1", name: "C1", host: "h1.example.com", user: "u", path: "/config.json", order: 0, last_used: true },
           { id: "id-2", name: "C2", host: "h2.example.com", user: "u", path: "/other.toml", order: 1, last_used: false },
         ];
-      // A MANUAL ping round lands a NUMERIC band for the target (ok → valueMs) in the App-level map.
-      if (cmd === "ping_config_endpoint") return { status: "ok", ms: 42 };
-      if (cmd === "vpn_connect") return null;
+      if (cmd === "vpn_connect") session = (args as { configPath: string }).configPath;
+      if (cmd === "session_ping") return session && { path: session, ms: session === "/other.toml" ? 87 : 48 };
       return null;
     });
+    const ping = (id: string) => connectionPanelProps.source.pings[id]?.valueMs;
 
     await act(async () => {
       render(<App />);
     });
-    // The ping loop is MANUAL now (no auto sweep). Trigger one round through the App-level source so the
-    // target's numeric band lands in the ping map — the fast path of pushPendingConnectPing reads it.
     await act(async () => {
-      await connectionPanelProps.source.refreshPings();
+      emitEvent("vpn-status", { status: "connected" });
     });
+    expect(ping("id-1")).toBe(48);
+    expect(ping("id-2")).toBeUndefined();
 
-    // F23 (14-UAT round 2): count probes of the SWITCH TARGET only. The manual round probed the
-    // inactive target already; the fast-path contract is only that the TARGET (/other.toml) is not
-    // freshly RE-probed at switch time (its map value is used), so we snapshot the count now and assert
-    // it does not grow across the switch.
-    const targetProbesBefore = vi
-      .mocked(invoke)
-      .mock.calls.filter(
-        (c) => c[0] === "ping_config_endpoint" && (c[1] as { configPath?: string })?.configPath === "/other.toml",
-      ).length;
-
-    // Manual switch to the inactive config (ConnectionPanel's onSwitchTo → handleConnectConfig).
-    // FAB-02: performSwitch now PARKS on the terminal `vpn-status` edge after B spawns, so fire the
-    // switch (capturing its promise), let the ping/connect chain run, then settle it with a
-    // `connected` edge. The ping-before-connect ordering asserted below all happens BEFORE the park.
     let switchPromise: Promise<unknown> | undefined;
     await act(async () => {
       switchPromise = connectionPanelProps.onSwitchTo("/other.toml");
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    await act(async () => {
+      emitEvent("vpn-status", { status: "disconnected" });
       await vi.advanceTimersByTimeAsync(10);
     });
     await act(async () => {
@@ -1316,195 +1453,31 @@ describe("App", () => {
       await switchPromise;
     });
 
-    // The EXACT map number was pushed…
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_pending_connect_ping", { ms: 42 });
-    // …with NO fresh probe (the fast path reads the map synchronously — no manual round ran during the
-    // switch, so any new probe of the target here would be the — forbidden — slow-path fallback)…
-    const targetProbesAfter = vi
-      .mocked(invoke)
-      .mock.calls.filter(
-        (c) => c[0] === "ping_config_endpoint" && (c[1] as { configPath?: string })?.configPath === "/other.toml",
-      ).length;
-    expect(targetProbesAfter).toBe(targetProbesBefore);
-    // …and BEFORE vpn_connect (mirrors the origin-before-connect ordering contract).
-    const calls = vi.mocked(invoke).mock.calls;
-    const pingIdx = calls.findIndex(
-      (c) => c[0] === "set_pending_connect_ping" && (c[1] as { ms?: number | null })?.ms === 42,
-    );
-    const connectIdx = calls.findIndex((c) => c[0] === "vpn_connect");
-    expect(pingIdx).toBeGreaterThanOrEqual(0);
-    expect(connectIdx).toBeGreaterThanOrEqual(0);
-    expect(pingIdx).toBeLessThan(connectIdx);
+    expect(ping("id-2")).toBe(87);
+    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("ping_config_endpoint", expect.anything());
   });
 
-  it("manual switch with NO numeric band falls back to a fresh ping_config_endpoint probe and pushes its ms before vpn_connect", async () => {
-    localStorage.setItem("tt_config_path", "/config.json");
-    localStorage.setItem("tt_log_level", "info");
-    // The background sweep answers no-data (a band WITHOUT valueMs — e.g. a timed-out sweep);
-    // the switch-time FRESH probe then answers ok/87. This is the exact owner-UAT case: a
-    // genuinely reachable target whose background band is non-numeric must still show a real
-    // plate ping instead of «—».
-    let probeResult: { status: string; ms?: number } = { status: "no-data" };
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "read_client_config") return { vpn_mode: "general" };
-      if (cmd === "auto_detect_config") return null;
-      if (cmd === "list_configs")
-        return [
-          { id: "id-1", name: "C1", host: "h1.example.com", user: "u", path: "/config.json", order: 0, last_used: true },
-          { id: "id-2", name: "C2", host: "h2.example.com", user: "u", path: "/other.toml", order: 1, last_used: false },
-        ];
-      if (cmd === "ping_config_endpoint") return probeResult;
-      if (cmd === "vpn_connect") return null;
-      return null;
-    });
-
-    await act(async () => {
-      render(<App />);
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
-    });
-
-    // From now on the endpoint answers — only the fresh switch-time probe sees this.
-    probeResult = { status: "ok", ms: 87 };
-
-    // FAB-02: fire the switch, let the probe/connect chain run, then settle on the terminal edge.
-    let switchPromise: Promise<unknown> | undefined;
-    await act(async () => {
-      switchPromise = connectionPanelProps.onSwitchTo("/other.toml");
-      await vi.advanceTimersByTimeAsync(10);
-    });
-    await act(async () => {
-      emitEvent("vpn-status", { status: "connected" });
-      await switchPromise;
-    });
-
-    // The fallback probe targeted the SWITCH TARGET with the launch-path bound (1500ms — not the
-    // 3000ms background-sweep bound; distinguishes the fresh probe from sweep probes)…
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("ping_config_endpoint", {
-      configPath: "/other.toml",
-      timeoutMs: 1500,
-    });
-    // …its number was pushed…
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_pending_connect_ping", { ms: 87 });
-    // …BEFORE vpn_connect (the awaited push means the Rust Connected edge cannot outrun it).
-    const calls = vi.mocked(invoke).mock.calls;
-    const pingIdx = calls.findIndex(
-      (c) => c[0] === "set_pending_connect_ping" && (c[1] as { ms?: number | null })?.ms === 87,
-    );
-    const connectIdx = calls.findIndex((c) => c[0] === "vpn_connect");
-    expect(pingIdx).toBeGreaterThanOrEqual(0);
-    expect(connectIdx).toBeGreaterThanOrEqual(0);
-    expect(pingIdx).toBeLessThan(connectIdx);
-  });
-
-  it("manual switch fallback pushes null when the fresh probe answers non-ok (honest «—»)", async () => {
-    localStorage.setItem("tt_config_path", "/config.json");
-    localStorage.setItem("tt_log_level", "info");
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "read_client_config") return { vpn_mode: "general" };
-      if (cmd === "auto_detect_config") return null;
-      if (cmd === "list_configs")
-        return [
-          { id: "id-1", name: "C1", host: "h1.example.com", user: "u", path: "/config.json", order: 0, last_used: true },
-          { id: "id-2", name: "C2", host: "h2.example.com", user: "u", path: "/other.toml", order: 1, last_used: false },
-        ];
-      // Both the background sweep AND the fresh fallback probe read unreachable → no number exists.
-      if (cmd === "ping_config_endpoint") return { status: "unreachable" };
-      if (cmd === "vpn_connect") return null;
-      return null;
-    });
-
-    await act(async () => {
-      render(<App />);
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
-    });
-
-    // FAB-02: fire the switch, let the probe/connect chain run, then settle on the terminal edge.
-    let switchPromise: Promise<unknown> | undefined;
-    await act(async () => {
-      switchPromise = connectionPanelProps.onSwitchTo("/other.toml");
-      await vi.advanceTimersByTimeAsync(10);
-    });
-    await act(async () => {
-      emitEvent("vpn-status", { status: "connected" });
-      await switchPromise;
-    });
-
-    // A non-ok fresh probe pushes an honest null («—») — and the switch still connects.
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_pending_connect_ping", { ms: null });
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("vpn_connect", {
-      configPath: "/other.toml",
-      logLevel: "info",
-    });
-    const calls = vi.mocked(invoke).mock.calls;
-    const pingIdx = calls.findIndex(
-      (c) => c[0] === "set_pending_connect_ping" && (c[1] as { ms?: number | null })?.ms === null,
-    );
-    const connectIdx = calls.findIndex((c) => c[0] === "vpn_connect");
-    expect(pingIdx).toBeGreaterThanOrEqual(0);
-    expect(connectIdx).toBeGreaterThanOrEqual(0);
-    expect(pingIdx).toBeLessThan(connectIdx);
-  });
-
-  it("manual connect pushes null and still connects when the fresh probe THROWS (never blocks the connect)", async () => {
-    localStorage.setItem("tt_config_path", "/my/config.json");
-    localStorage.setItem("tt_log_level", "debug");
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "read_client_config") return { vpn_mode: "general" };
-      if (cmd === "auto_detect_config") return null;
-      // Older backend / non-Tauri env: the probe command itself rejects — the push must
-      // degrade to null and the connect must proceed (no error state, no hang).
-      if (cmd === "ping_config_endpoint") throw new Error("unknown command");
-      if (cmd === "vpn_connect") return null;
-      return null;
-    });
-
-    await act(async () => {
-      render(<App />);
-    });
-    await gotoSettings();
-
-    // The ACTIVE-config entry point (handleConnectActive — status panel / shortcut).
-    await act(async () => {
-      await statusPanelProps.onConnect();
-    });
-
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_pending_connect_ping", { ms: null });
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("vpn_connect", {
-      configPath: "/my/config.json",
-      logLevel: "debug",
-    });
-    // The throw was contained: the connect flow reached "connecting", not "error".
-    expect(statusPanelProps.status).toBe("connecting");
-  });
-
-  // ─── Fable-A review #1/#2: the synchronous in-flight guard over the manual connect initiators ───
+  // ─── review #1/#2: the synchronous in-flight guard over the manual connect initiators ───
   //
-  // The 13-12 awaited pre-connect probe opened a ≤1500ms window in which status stays
-  // "disconnected" while nothing is visibly happening — the «Подключить» button and the
-  // Ctrl-connect shortcut gate stayed live. A second activation in that window ran a FULL second
-  // connect: it either hit the Rust R8 guard («VPN is already running» → the FE catch flipped to
-  // "error" over a live tunnel) or, in the tighter race, two vpn_connect calls both passed the
-  // guard.is_none() pre-flight window and spawned TWO sidecars (leaking the first
-  // killswitch-owning process). connectInFlightRef closes the window synchronously.
+  // Until the render that shows `connecting` the «Подключить» button and the Ctrl-connect shortcut gate
+  // stay live. A second activation in that window ran a FULL second connect: it either hit the Rust R8
+  // guard («VPN is already running» → the FE catch flipped to "error" over a live tunnel) or, in the
+  // tighter race, two vpn_connect calls both passed the guard.is_none() pre-flight window and spawned
+  // TWO sidecars (leaking the first killswitch-owning process). connectInFlightRef closes the window
+  // synchronously.
 
-  it("a second manual activation during the awaited pre-connect probe window is a NO-OP (in-flight guard)", async () => {
+  it("a second manual activation while the connect is on its way is a NO-OP (in-flight guard)", async () => {
     localStorage.setItem("tt_config_path", "/my/config.json");
     localStorage.setItem("tt_log_level", "info");
-    // Hold the slow-path fresh probe OPEN so the test can activate again mid-await — the exact
-    // window the guard exists to close.
-    let resolveProbe: ((v: unknown) => void) | undefined;
+    // Hold the connect OPEN so the test can activate again while it is awaited.
+    let acceptConnect: ((v: unknown) => void) | undefined;
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "read_client_config") return { vpn_mode: "general" };
       if (cmd === "auto_detect_config") return null;
-      if (cmd === "ping_config_endpoint")
+      if (cmd === "vpn_connect")
         return new Promise((res) => {
-          resolveProbe = res;
+          acceptConnect = res;
         });
-      if (cmd === "vpn_connect") return null;
       return null;
     });
 
@@ -1515,10 +1488,11 @@ describe("App", () => {
 
     await act(async () => {
       const first = statusPanelProps.onConnect();
-      // The double-fire: a second click / Ctrl-shortcut while the first is still awaiting the
-      // probe. The guard must swallow it — NOT run a second connect.
+      // The double-fire: a second click / Ctrl-shortcut while the first is still awaited. The guard
+      // must swallow it — NOT run a second connect.
       const second = statusPanelProps.onConnect();
-      resolveProbe?.({ status: "ok", ms: 55 });
+      await vi.advanceTimersByTimeAsync(0);
+      acceptConnect?.(null);
       await Promise.all([first, second]);
     });
 
@@ -1529,67 +1503,116 @@ describe("App", () => {
     // (a failed/hung guard would have wedged the button forever).
     await act(async () => {
       const third = statusPanelProps.onConnect();
-      resolveProbe?.({ status: "ok", ms: 56 });
+      await vi.advanceTimersByTimeAsync(0);
+      acceptConnect?.(null);
       await third;
     });
     expect(vi.mocked(invoke).mock.calls.filter((c) => c[0] === "vpn_connect").length).toBe(2);
   });
 
-  // ─── Fable-A review #3: the save-and-reconnect plate ping ───
+  // ─── T-36-32 / T-36-35: the save-and-reconnect of the live server asks about DNS first (D-17) ───
 
-  it("save-and-reconnect pushes origin=manual + the fresh-probe ping AFTER the teardown and BEFORE its vpn_connect", async () => {
-    // handleReconnect («Сохранить и переподключить») was the ONLY initiator reaching vpn_connect
-    // without pushing pending_connect_ping / stamping origin=Manual — its terminal «Подключено»
-    // plate deterministically rendered ping «—». It now runs App's pushPendingConnectPing (threaded
-    // into useVpnActions) after the teardown wait (endpoint inactive → the fresh probe reads a real
-    // number) and before the reconnect's vpn_connect.
-    localStorage.setItem("tt_config_path", "/my/config.json");
-    localStorage.setItem("tt_log_level", "info");
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "read_client_config") return { vpn_mode: "general" };
-      if (cmd === "auto_detect_config") return null;
-      if (cmd === "ping_config_endpoint") return { status: "ok", ms: 33 };
-      return null;
+  describe("save-and-reconnect asks about DNS before it touches the session (D-17)", () => {
+    const LIVE = "/my/config.json";
+
+    /** The live server is in the list; `get_dns_warning` answers `warning` (null = no warning). */
+    function liveServer(warning: string | null) {
+      localStorage.setItem("tt_config_path", LIVE);
+      localStorage.setItem("tt_welcome_completed", "true");
+      localStorage.setItem("tt_log_level", "info");
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "read_client_config") return { vpn_mode: "general" };
+        if (cmd === "get_auto_connect") return false;
+        if (cmd === "auto_detect_config") return null;
+        if (cmd === "list_configs")
+          return [
+            { id: "id-live", name: "Германия", host: "h1.example.com", user: "u1", path: LIVE, order: 0, last_used: true },
+          ];
+        if (cmd === "get_dns_warning") return warning;
+        if (cmd === "ping_config_endpoint") return { status: "ok", ms: 33 };
+        return null;
+      });
+    }
+
+    const called = (name: string) => vi.mocked(invoke).mock.calls.filter((c) => c[0] === name).length;
+
+    async function startReconnect() {
+      await act(async () => {
+        render(<App />);
+      });
+      await act(async () => {
+        emitEvent("vpn-status", { status: "connected" });
+      });
+      await act(async () => {
+        // RoutingPanel stays mounted on every tab; its onReconnect is App's guarded reconnect.
+        await routingPanelProps.onReconnect();
+      });
+    }
+
+    beforeEach(() => {
+      openEditSpy.mockClear();
     });
 
-    await act(async () => {
-      render(<App />);
-    });
-    // A live session: the reconnect is only reachable while connected.
-    await act(async () => {
-      emitEvent("vpn-status", { status: "connected" });
+    it("shows the warning and leaves the session alone until the user chooses", async () => {
+      liveServer("router-filter-bypassed");
+      await startReconnect();
+
+      const dialog = await screen.findByRole("dialog", { name: /В профиле нет DNS-серверов/ });
+      expect(dialog).toHaveTextContent("Германия");
+      expect(called("get_dns_warning")).toBe(1);
+      expect(vi.mocked(invoke)).toHaveBeenCalledWith("get_dns_warning", { id: "id-live" });
+      expect(called("vpn_disconnect")).toBe(0);
+      expect(called("vpn_connect")).toBe(0);
     });
 
-    let reconnectPromise: Promise<void>;
-    await act(async () => {
-      // RoutingPanel stays mounted on every tab; its onReconnect is App's guarded reconnect.
-      reconnectPromise = routingPanelProps.onReconnect();
-      await Promise.resolve();
-    });
-    // The teardown completes (sidecar down) → resolves the reconnect wait; push + connect follow.
-    await act(async () => {
-      emitEvent("vpn-status", { status: "disconnected" });
-      await reconnectPromise!;
+    it("«Подключить всё равно» runs the reconnect: teardown first, then the connect", async () => {
+      liveServer("no-dns");
+      await startReconnect();
+      await screen.findByRole("dialog");
+
+      fireEvent.click(screen.getByRole("button", { name: "Подключить всё равно" }));
+      await waitFor(() => expect(called("vpn_disconnect")).toBe(1));
+      await act(async () => {
+        emitEvent("vpn-status", { status: "disconnected" });
+      });
+      await waitFor(() => expect(called("vpn_connect")).toBe(1));
     });
 
-    // The reconnect leg now wears the same belts as every other connect initiator:
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_pending_connect_origin", {
-      origin: "manual",
+    it("«Добавить DNS» opens that server's settings and does not reconnect", async () => {
+      liveServer("router-filter-bypassed");
+      await startReconnect();
+      await screen.findByRole("dialog");
+
+      fireEvent.click(screen.getByRole("button", { name: "Добавить DNS" }));
+      expect(openEditSpy).toHaveBeenCalledWith(LIVE);
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(called("vpn_disconnect")).toBe(0);
+      expect(called("vpn_connect")).toBe(0);
     });
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_pending_connect_ping", { ms: 33 });
-    // Ordering: teardown vpn_disconnect → ping push → reconnect vpn_connect. Pushing BEFORE the
-    // teardown would probe the still-active endpoint (reads Unreachable by design → «—»); pushing
-    // after vpn_connect could lose to the Rust Connected edge.
-    const calls = vi.mocked(invoke).mock.calls;
-    const names = calls.map((c) => c[0]);
-    const disconnectIdx = names.indexOf("vpn_disconnect");
-    const pingIdx = calls.findIndex(
-      (c) => c[0] === "set_pending_connect_ping" && (c[1] as { ms?: number | null })?.ms === 33,
-    );
-    const connectIdx = names.indexOf("vpn_connect");
-    expect(disconnectIdx).toBeGreaterThanOrEqual(0);
-    expect(pingIdx).toBeGreaterThan(disconnectIdx);
-    expect(connectIdx).toBeGreaterThan(pingIdx);
+
+    it("Esc closes the warning, opens nothing and does not reconnect", async () => {
+      liveServer("router-filter-bypassed");
+      await startReconnect();
+      await screen.findByRole("dialog");
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(openEditSpy).not.toHaveBeenCalled();
+      expect(called("vpn_disconnect")).toBe(0);
+      expect(called("vpn_connect")).toBe(0);
+    });
+
+    it("reconnects without a dialog when the server has no warning (or it was dismissed)", async () => {
+      liveServer(null);
+      await startReconnect();
+
+      await waitFor(() => expect(called("vpn_disconnect")).toBe(1));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await act(async () => {
+        emitEvent("vpn-status", { status: "disconnected" });
+      });
+      await waitFor(() => expect(called("vpn_connect")).toBe(1));
+    });
   });
 
   // IN-04: removed the "handleConnect sets error when configPath is empty"
@@ -1810,8 +1833,8 @@ describe("App", () => {
       });
     });
 
-    it("Fable F1: a REAL button-click cancel (connecting → click «Отмена» → disconnected event) toasts «Подключение отменено»", async () => {
-      // The Fable F1 regression guard: this drives the ACTUAL button path, NOT a synthesized
+    it("F1: a REAL button-click cancel (connecting → click «Отмена» → disconnected event) toasts «Подключение отменено»", async () => {
+      // The F1 regression guard: this drives the ACTUAL button path, NOT a synthesized
       // recovering→disconnected edge (which passed spuriously). handleUserCancel sets connectCancelledRef
       // + handleDisconnect sets the optimistic `disconnecting`, so the terminal `disconnected` arrives
       // with prev="disconnecting" — the FLAG (not prev) must carry the cancel to «Подключение отменено».
@@ -1863,7 +1886,7 @@ describe("App", () => {
       pushSpy.mockRestore();
     });
 
-    it("Fable F1: a connected «Отключить» (connectCancelledRef stays false) toasts the neutral «VPN отключён»", async () => {
+    it("F1: a connected «Отключить» (connectCancelledRef stays false) toasts the neutral «VPN отключён»", async () => {
       // A genuine live-tunnel disconnect: handleUserCancel does NOT set connectCancelledRef (statusRef is
       // `connected`, not connecting/recovering), so the terminal edge routes the neutral «VPN отключён».
       localStorage.setItem("tt_config_path", "/my/config.json");
@@ -1904,7 +1927,7 @@ describe("App", () => {
       pushSpy.mockRestore();
     });
 
-    it("Fable F1: a genuine connect FAILURE (error payload) toasts the red snack:error, not «отменено»", async () => {
+    it("F1: a genuine connect FAILURE (error payload) toasts the red snack:error, not «отменено»", async () => {
       // A real failure arrives as an `error` status with a reason; the connectCancelledRef is not set
       // (no user cancel), so it routes the localized red error snackbar — never the cancel toast.
       localStorage.setItem("tt_config_path", "/my/config.json");
@@ -2333,7 +2356,7 @@ describe("App", () => {
   });
 
   it("syncs to error status AND restores the reason on late mount", async () => {
-    // Phase 1 (Codex MEDIUM): a window that mounts AFTER an error event must
+    // Phase 1: a window that mounts AFTER an error event must
     // recover BOTH the status and the backend's (sanitized) reason via the
     // check_vpn_status_full snapshot — not render "error" with no detail.
     localStorage.setItem("tt_config_path", "/config.json");
@@ -2714,10 +2737,6 @@ describe("App", () => {
     expect(statusPanelProps.connectedSince).toBeInstanceOf(Date);
   });
 
-  // ─── Dashboard panel props ───
-
-  // DashboardPanel test removed — Dashboard disbanded per D-04, no longer rendered in App.tsx
-
   // ─── Routing panel props ───
 
   it("passes correct props to RoutingPanel", async () => {
@@ -2785,6 +2804,25 @@ describe("App", () => {
 
     // With config present, app starts on connection tab — onSwitchToSetup doesn't navigate
     expect(localStorage.getItem("tt_active_tab")).toBe("connection");
+  });
+
+  it("FE-02: the control panel is told whether its app tab is the one on screen", async () => {
+    localStorage.setItem("tt_config_path", "/config.json");
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return { vpn_mode: "general" };
+      if (cmd === "auto_detect_config") return null;
+      return null;
+    });
+    await act(async () => {
+      render(<App />);
+    });
+
+    // The app starts on the connection tab; the control panel stays mounted behind it.
+    expect(screen.getByTestId("control-panel-page")).toHaveAttribute("data-shown", "false");
+    fireEvent.click(screen.getByRole("tab", { name: /Панель управления/ }));
+    expect(screen.getByTestId("control-panel-page")).toHaveAttribute("data-shown", "true");
+    fireEvent.click(screen.getByRole("tab", { name: /Подключение/ }));
+    expect(screen.getByTestId("control-panel-page")).toHaveAttribute("data-shown", "false");
   });
 
   it("ControlPanelPage onNavigateToSettings navigates to settings", async () => {
@@ -2915,141 +2953,221 @@ describe("App", () => {
     expect(aboutPanelProps.updateInfo?.sha256).toBe("b".repeat(64));
   });
 
-  // ─── Phase 18 — Welcome tour mount logic (REQ-18-ONBOARDING-01..04) ───
+  // ─── The welcome tour: who sees it and where its last step leads ───
 
   describe("Welcome tour", () => {
-    it("first-run user (нет tt_welcome_completed + нет tt_ssh_last_host) видит WelcomeTour", async () => {
-      localStorage.clear();
-
+    const tour = () => screen.queryByTestId("welcome-tour");
+    const panelShown = (tab: string) =>
+      document.getElementById(`tabpanel-${tab}`)?.getAttribute("aria-hidden") === "false";
+    const start = async () => {
       await act(async () => {
         render(<App />);
       });
-
-      expect(screen.getByTestId("welcome-tour-overlay")).toBeVisible();
-      // Active screen — Screen 1.
-      expect(screen.getByTestId("welcome-tour-screen-1")).toBeVisible();
-    });
-
-    it("existing user (tt_ssh_last_host есть) НЕ видит WelcomeTour даже без tt_welcome_completed (REQ-18-ONBOARDING-04, Pitfall 8)", async () => {
-      localStorage.setItem("tt_ssh_last_host", "1.2.3.4");
-
+    };
+    const click = async (name: string) => {
       await act(async () => {
-        render(<App />);
+        fireEvent.click(within(screen.getByTestId("welcome-tour")).getByRole("button", { name }));
       });
-
-      expect(screen.queryByTestId("welcome-tour-overlay")).not.toBeInTheDocument();
-    });
-
-    it("existing user может вручную вызвать WelcomeTour событием tt-show-welcome-tour (About → «Приветственный тур»)", async () => {
-      // Configured user: auto-skip suppresses the first-run tour.
-      localStorage.setItem("tt_ssh_last_host", "1.2.3.4");
-      localStorage.setItem("tt_welcome_completed", "true");
-
-      await act(async () => {
-        render(<App />);
-      });
-
-      expect(screen.queryByTestId("welcome-tour-overlay")).not.toBeInTheDocument();
-
-      // The manual trigger (the window event AboutPanel dispatches) re-opens the
-      // tour on demand, bypassing the existing-user auto-skip.
+    };
+    const openAgain = async () => {
       await act(async () => {
         window.dispatchEvent(new CustomEvent("tt-show-welcome-tour"));
       });
+    };
 
-      expect(screen.getByTestId("welcome-tour-overlay")).toBeVisible();
-    });
-
-    it("completed user (tt_welcome_completed === \"true\") НЕ видит WelcomeTour", async () => {
-      localStorage.setItem("tt_welcome_completed", "true");
-
-      await act(async () => {
-        render(<App />);
-      });
-
-      expect(screen.queryByTestId("welcome-tour-overlay")).not.toBeInTheDocument();
-    });
-
-    it("после complete() WelcomeTour unmount-ится (state flip)", async () => {
+    beforeEach(() => {
       localStorage.clear();
+    });
 
-      await act(async () => {
-        render(<App />);
-      });
+    it("a new user sees it, and nothing under it can be reached", async () => {
+      await start();
+      expect(tour()).toBeVisible();
+      expect(document.getElementById("tabpanel-control")?.closest("[inert]")).not.toBeNull();
+      expect(screen.getByRole("tablist", { hidden: true }).closest("[inert]")).not.toBeNull();
+    });
 
-      // Тур видим.
-      expect(screen.getByTestId("welcome-tour-overlay")).toBeVisible();
+    it.each([
+      ["has logged in to a server before", "tt_ssh_last_host", "198.51.100.7"],
+      ["has a config", "tt_config_path", "/config.toml"],
+      ["has seen it", "tt_welcome_completed", "true"],
+    ])("whoever %s does not", async (_who, key, value) => {
+      localStorage.setItem(key, value);
+      await start();
+      expect(tour()).not.toBeInTheDocument();
+      expect(document.getElementById("tabpanel-control")?.closest("[inert]")).toBeNull();
+    });
 
-      // X corner close → complete writes localStorage + onComplete('skip') flips state.
-      await act(async () => {
-        fireEvent.click(screen.getByTestId("welcome-tour-close"));
-      });
-
-      // Overlay больше не в DOM.
-      expect(screen.queryByTestId("welcome-tour-overlay")).not.toBeInTheDocument();
+    it("«Добавить конфиг» opens the import window on «Подключение»", async () => {
+      await start();
+      await click("Пропустить");
+      await click("Добавить конфиг");
+      expect(tour()).not.toBeInTheDocument();
       expect(localStorage.getItem("tt_welcome_completed")).toBe("true");
+      expect(panelShown("connection")).toBe(true);
+      expect(screen.getByRole("dialog", { name: i18n.t("connection.import.title") })).toBeInTheDocument();
+    });
+
+    it("«Открыть панель управления» opens the panel with the cursor in the address", async () => {
+      await start();
+      await click("Пропустить");
+      const address = document.querySelector<HTMLInputElement>("[data-server-address]");
+      expect(address).not.toHaveFocus();
+      await click("Открыть панель управления");
+      expect(tour()).not.toBeInTheDocument();
+      expect(localStorage.getItem("tt_welcome_completed")).toBe("true");
+      expect(panelShown("control")).toBe(true);
+      expect(address).toHaveFocus();
+    });
+
+    it("«Осмотреться» opens «Подключение»", async () => {
+      await start();
+      await click("Пропустить");
+      await click("Осмотреться");
+      expect(tour()).not.toBeInTheDocument();
+      expect(localStorage.getItem("tt_welcome_completed")).toBe("true");
+      expect(panelShown("connection")).toBe(true);
+    });
+
+    it("«О программе» opens it again for everybody, and closing it changes nothing", async () => {
+      localStorage.setItem("tt_ssh_last_host", "198.51.100.7");
+      localStorage.setItem("tt_welcome_completed", "true");
+      await start();
+      const shown = ["control", "connection", "routing", "settings", "about"].filter(panelShown);
+      await openAgain();
+      expect(tour()).toBeVisible();
+      await click("Закрыть");
+      expect(tour()).not.toBeInTheDocument();
+      expect(["control", "connection", "routing", "settings", "about"].filter(panelShown)).toEqual(shown);
+    });
+
+    it("a clicked link goes first, and the tour comes back when nothing was imported", async () => {
+      await start();
+      await act(async () => {
+        emitEvent("deep-link-url", { url: "tt://?ZmFrZQ" });
+      });
+      const importWindow = screen.getByRole("dialog", { name: i18n.t("connection.import.title") });
+      expect(tour()).not.toBeInTheDocument();
+      expect(document.getElementById("tabpanel-connection")?.closest("[inert]")).toBeNull();
+      // The first click goes back from the link to the choice of the window, the second closes it.
+      for (let i = 0; i < 2; i++) {
+        await act(async () => {
+          fireEvent.click(within(importWindow).getByRole("button", { name: i18n.t("buttons.close") }));
+        });
+      }
+      expect(tour()).toBeVisible();
+      expect(localStorage.getItem("tt_welcome_completed")).toBeNull();
+    });
+
+    it("a config imported from a clicked link ends the tour", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "get_auto_connect") return false;
+        if (cmd === "decode_deeplink") return "[endpoint]";
+        if (cmd === "import_config_from_string") return "/path/friend.toml";
+        return null;
+      });
+      await start();
+      await act(async () => {
+        emitEvent("deep-link-url", { url: "tt://?ZmFrZQ" });
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: i18n.t("connection.import.cta") }));
+      });
+      await waitFor(() => {
+        expect(
+          screen.queryByRole("dialog", { name: i18n.t("connection.import.title") }),
+        ).not.toBeInTheDocument();
+      });
+      expect(tour()).not.toBeInTheDocument();
+      expect(localStorage.getItem("tt_welcome_completed")).toBe("true");
+      expect(panelShown("connection")).toBe(true);
+    });
+
+    it("whoever has servers but none of the browser's memory does not see it, then or later", async () => {
+      // This is how an older version's data arrives when it was moved from another folder.
+      vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+        cmd === "auto_detect_config" ? "/moved.toml" : null,
+      );
+      await start();
+      expect(tour()).not.toBeInTheDocument();
+      expect(panelShown("connection")).toBe(true);
+      expect(document.getElementById("tabpanel-connection")?.closest("[inert]")).toBeNull();
+      expect(localStorage.getItem("tt_welcome_completed")).toBe("true");
+
+      await act(async () => {
+        emitEvent("config-file-changed", { exists: false, path: "/moved.toml" });
+      });
+      expect(tour()).not.toBeInTheDocument();
+    });
+
+    it("does not flash up before a clicked link or a found config is known", async () => {
+      const answers: Record<string, (value: string | null) => void> = {};
+      vi.mocked(invoke).mockImplementation((cmd: string) =>
+        cmd === "poll_pending_deeplink" || cmd === "auto_detect_config"
+          ? new Promise((resolve) => {
+              answers[cmd] = resolve as (value: string | null) => void;
+            })
+          : Promise.resolve(null),
+      );
+      const seen = vi.fn();
+      const watcher = new MutationObserver(() => {
+        if (tour()) seen();
+      });
+      watcher.observe(document.body, { childList: true, subtree: true });
+      await start();
+      expect(screen.getByTestId("welcome-tour-pending")).toBeInTheDocument();
+      expect(document.getElementById("tabpanel-control")?.closest("[inert]")).not.toBeNull();
+
+      await act(async () => answers.auto_detect_config(null));
+      expect(screen.getByTestId("welcome-tour-pending")).toBeInTheDocument();
+      await act(async () => answers.poll_pending_deeplink("tt://?ZmFrZQ"));
+      expect(screen.getByRole("dialog", { name: i18n.t("connection.import.title") })).toBeInTheDocument();
+      expect(screen.queryByTestId("welcome-tour-pending")).not.toBeInTheDocument();
+      watcher.disconnect();
+      expect(seen).not.toHaveBeenCalled();
+    });
+
+    it("opened again, it gives the focus back when it is closed", async () => {
+      localStorage.setItem("tt_welcome_completed", "true");
+      await start();
+      const opener = screen.getByRole("button", { name: i18n.t("logs.toggle_aria") });
+      opener.focus();
+      await openAgain();
+      expect(tour()).toHaveFocus();
+      await click("Закрыть");
+      expect(opener).toHaveFocus();
+    });
+
+    it("opened again, it ends when another tab is opened from the keyboard or by a notification", async () => {
+      localStorage.setItem("tt_welcome_completed", "true");
+      await start();
+      await openAgain();
+      await act(async () => {
+        fireEvent.keyDown(document.body, { key: "3", code: "Digit3", ctrlKey: true });
+      });
+      expect(tour()).not.toBeInTheDocument();
+      expect(panelShown("routing")).toBe(true);
+
+      await openAgain();
+      await act(async () => {
+        emitEvent("navigate-to-tab", "connection");
+      });
+      expect(tour()).not.toBeInTheDocument();
+      expect(panelShown("connection")).toBe(true);
+    });
+
+    it("another step closes the log that lies over it", async () => {
+      await start();
+      const logs = screen.getByRole("button", { name: i18n.t("logs.toggle_aria") });
+      fireEvent.click(logs);
+      expect(logs).toHaveAttribute("aria-pressed", "true");
+      await click("Далее");
+      expect(logs).toHaveAttribute("aria-pressed", "false");
     });
   });
 
-  // ─── 06-17 — Cross-app entry-flow unification (C-21/D-17, C-24) ───
+  // ─── 06-17 — Cross-app entry-flow unification (C-24) ───
 
   describe("06-17 entry flow", () => {
-    // Drives the WelcomeTour to its final screen and clicks «Начать».
-    async function finishOnboardingStart() {
-      // Navigate Screen 1 → 2 → 3 via the right arrow, then click start.
-      await act(async () => {
-        fireEvent.click(screen.getByTestId("welcome-tour-arrow-right"));
-      });
-      await act(async () => {
-        fireEvent.click(screen.getByTestId("welcome-tour-arrow-right"));
-      });
-      await act(async () => {
-        fireEvent.click(screen.getByTestId("welcome-tour-start"));
-      });
-    }
-
-    it("C-21/D-17: onboarding «Начать» с НЕТ конфига → вкладка «Панель управления» (control), не в петлю Подключения", async () => {
-      localStorage.clear();
-      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-        if (cmd === "auto_detect_config") return null;
-        return null;
-      });
-
-      await act(async () => {
-        render(<App />);
-      });
-      // First-run tour is visible (no config, no tt_ssh_last_host).
-      expect(screen.getByTestId("welcome-tour-overlay")).toBeVisible();
-
-      await finishOnboardingStart();
-
-      // The control tabpanel is active (aria-hidden=false), Connection is hidden.
-      expect(document.getElementById("tabpanel-control")).toHaveAttribute("aria-hidden", "false");
-      expect(document.getElementById("tabpanel-connection")).toHaveAttribute("aria-hidden", "true");
-    });
-
-    it("C-21/D-17: onboarding «Начать» С конфигом → вкладка «Подключение» (connection)", async () => {
-      localStorage.clear();
-      // Config present → wizard auto-skip is NOT engaged because tt_ssh_last_host is
-      // absent, so the tour still shows; but completion must route to connection.
-      localStorage.setItem("tt_config_path", "/config.json");
-      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-        if (cmd === "read_client_config") return { vpn_mode: "general" };
-        if (cmd === "auto_detect_config") return null;
-        return null;
-      });
-
-      await act(async () => {
-        render(<App />);
-      });
-      expect(screen.getByTestId("welcome-tour-overlay")).toBeVisible();
-
-      await finishOnboardingStart();
-
-      expect(document.getElementById("tabpanel-connection")).toHaveAttribute("aria-hidden", "false");
-      expect(document.getElementById("tabpanel-control")).toHaveAttribute("aria-hidden", "true");
-    });
-
     // C-24 «Забрать с сервера» fetch-entry test REMOVED (06-uat): the fetch flow was
     // removed end-to-end from the Connection no-config affordance (fetching an existing
     // user's config is done from the Control Panel via per-user QR/Link). There is no
@@ -3110,12 +3228,7 @@ describe("App", () => {
             { id: "id-a", name: "A", host: "a.example.com", user: "u", path: CFG_A, order: 0, last_used: true },
             { id: "id-b", name: "B", host: "b.example.com", user: "u", path: CFG_B, order: 1, last_used: false },
           ];
-        // 14-02 fix: consult the per-test `extra` override BEFORE the default ping response, so a
-        // test that holds `ping_config_endpoint` open (to park the switch handler at its first await
-        // and observe the synchronously-set isSwitching flag) actually takes effect. Previously the
-        // default `{status:"ok", ms:30}` returned first, so config B always had a NUMERIC ping →
-        // pushPendingConnectPing took the fast path (no await), the switch completed synchronously,
-        // and the finally cleared isSwitching before the assertion could see it true.
+        // The override of a test comes before every default below.
         const e = extra?.(cmd, args);
         if (e !== undefined) return e;
         if (cmd === "ping_config_endpoint") return { status: "ok", ms: 30 };
@@ -3129,25 +3242,11 @@ describe("App", () => {
     // config promote — before any await resolves — so the very first re-render already carries the
     // hero-preserving gate + control lock (Pitfall 1: a flag set after the first await flickers one
     // frame). Assert the panel sees isSwitching===true on the first re-render after the switch is
-    // triggered, WITHOUT flushing the awaited probe/switch.
+    // triggered, WITHOUT flushing the awaited switch.
     it("sets isSwitching synchronously on switch start (before any await resolves)", async () => {
       localStorage.setItem("tt_config_path", CFG_A);
       localStorage.setItem("tt_log_level", "info");
-      // Hold the pre-connect probe OPEN so the switch handler is suspended at its FIRST await — the
-      // exact window in which the sync-set flag must already be true. F23 (14-UAT round 2): promoting
-      // to B makes the FORMER active A a NEW inactive ping target, so useConfigPingSource fires an
-      // EXTRA ping_config_endpoint(A) that would overwrite a single resolver — collect ALL held probe
-      // resolvers and settle them together so the switch's own B-probe is always resolved.
-      const probeResolvers: Array<(v: unknown) => void> = [];
-      vi.mocked(invoke).mockImplementation(
-        twoConfigInvoke((cmd) => {
-          if (cmd === "ping_config_endpoint")
-            return new Promise((res) => {
-              probeResolvers.push(res);
-            });
-          return undefined;
-        }),
-      );
+      vi.mocked(invoke).mockImplementation(twoConfigInvoke());
 
       await act(async () => {
         render(<App />);
@@ -3160,7 +3259,7 @@ describe("App", () => {
         emitEvent("vpn-status", { status: "connected" });
       });
 
-      // Trigger the switch but DO NOT resolve the probe yet — the handler is parked at its first
+      // Trigger the switch but DO NOT end the teardown of A yet — the handler is parked at its first
       // await. A synchronously-set flag is already visible on the re-render that the promote caused.
       let switchPromise: Promise<void> | undefined;
       await act(async () => {
@@ -3169,18 +3268,10 @@ describe("App", () => {
       });
       expect(connectionPanelProps.isSwitching).toBe(true);
 
-      // Let it settle: switchTo tears down A (disconnected). BUG-B (17-uat) B1: the destination probe
-      // now runs POST-teardown (honest), so it fires AFTER the disconnected event — resolve any probe
-      // resolvers again after emitting disconnected so the seeded post-teardown probe is settled too
-      // (before the seeded probe existed, the pre-teardown probe was resolved up front). Then the
-      // terminal connected edge it parks on (FAB-02) settles the switch.
+      // Let it settle: switchTo tears down A (disconnected), then the terminal connected edge it parks
+      // on (FAB-02) settles the switch.
       await act(async () => {
-        probeResolvers.forEach((res) => res({ status: "ok", ms: 30 }));
-        await vi.advanceTimersByTimeAsync(1);
         emitEvent("vpn-status", { status: "disconnected" });
-        await vi.advanceTimersByTimeAsync(1);
-        // The post-teardown seeded probe fired now — resolve it (and any A-reprobe) so switchTo proceeds.
-        probeResolvers.forEach((res) => res({ status: "ok", ms: 30 }));
         await vi.advanceTimersByTimeAsync(5);
         emitEvent("vpn-status", { status: "connected" });
         await switchPromise;
@@ -3315,7 +3406,7 @@ describe("App", () => {
       expect(connectionPanelProps.isSwitching).toBe(false);
     });
 
-    // R2-2 (Fable-5 re-review): a FAILED switch (B errors) must revert to A INSTANTLY — skipTeardown,
+    // R2-2 (re-review): a FAILED switch (B errors) must revert to A INSTANTLY — skipTeardown,
     // no spurious SECOND vpn_disconnect (and thus no 5s F-4-silenced «Отключение» dwell). The revert's
     // skipTeardown is now derived from the park OUTCOME (`error` ⇒ B settled), not a stale statusRef
     // re-read in the settle microtask. Lock it: exactly ONE vpn_disconnect (the initial A→B teardown).
@@ -3358,22 +3449,14 @@ describe("App", () => {
       expect(disconnectCalls).toBe(1);
     });
 
-    // G-19-PING (owner UAT): a failed switch that REVERTS to A must push A's connect-time ping, so A's
-    // terminal «Подключено» plate + active card show a real number — NOT «—» (the "восстанавливает
-    // подключение к предыдущему конфигу и не отображает ping"). revertToPrevious was the last path reaching
-    // vpn_connect without a ping push: switchTo's own seeded push lives INSIDE its teardown block, which the
-    // common skipTeardown (error-edge) revert bypasses. Assert the switch+revert pushes set_pending_connect_ping
-    // TWICE — once for the forward switch to B, once for the revert to A. Before the fix the revert pushed none
-    // (only the forward B push), so A rendered «—».
-    it("G-19-PING: an error-edge revert pushes A's connect-time ping (not «—»)", async () => {
+    // G-19-PING (owner UAT): after a failed switch that REVERTS to A its card must show a real number,
+    // NOT «—» («восстанавливает подключение к предыдущему конфигу и не отображает ping»).
+    it("G-19-PING: the way back to A shows the ping the core measured for it (not «—»)", async () => {
       localStorage.setItem("tt_config_path", CFG_A);
       localStorage.setItem("tt_log_level", "info");
-      let pingPushes = 0;
+      let ms: number | null = null;
       vi.mocked(invoke).mockImplementation(
-        twoConfigInvoke((cmd) => {
-          if (cmd === "set_pending_connect_ping") pingPushes += 1;
-          return undefined;
-        }),
+        twoConfigInvoke((cmd) => (cmd === "session_ping" && ms ? { path: CFG_A, ms } : undefined)),
       );
 
       await act(async () => {
@@ -3386,8 +3469,7 @@ describe("App", () => {
         emitEvent("vpn-status", { status: "connected" });
       });
 
-      // Snapshot AFTER the initial connect settles, so only the switch+revert pushes are counted.
-      const before = pingPushes;
+      expect(connectionPanelProps.source.pings["id-a"]).toBeUndefined();
 
       let switchPromise: Promise<unknown> | undefined;
       await act(async () => {
@@ -3395,19 +3477,21 @@ describe("App", () => {
         await Promise.resolve();
       });
       await act(async () => {
-        emitEvent("vpn-status", { status: "disconnected" }); // A→B teardown settles → forward B push
+        emitEvent("vpn-status", { status: "disconnected" }); // A→B teardown settles
         await vi.advanceTimersByTimeAsync(5);
-        emitEvent("vpn-status", { status: "error", error: "sidecar-exit" }); // B dies → revert to A → A push
+        emitEvent("vpn-status", { status: "error", error: "sidecar-exit" }); // B dies → revert to A
         await switchPromise;
+      });
+      ms = 61;
+      await act(async () => {
+        emitEvent("vpn-status", { status: "connected" }); // A is back
       });
 
       expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
-      // TWO pushes since the switch began: the forward switch to B AND the revert to A. Before the fix
-      // the revert reconnected A without a push (only the forward B push landed) → A's plate showed «—».
-      expect(pingPushes - before).toBeGreaterThanOrEqual(2);
+      expect(connectionPanelProps.source.pings["id-a"]?.valueMs).toBe(61);
     });
 
-    // FAB-02 + F-1 (Fable-5) status-aware backstop: B spawns but NEVER reaches connected AND never
+    // FAB-02 + F-1 status-aware backstop: B spawns but NEVER reaches connected AND never
     // emits a terminal edge (a wedged connect that stays «Подключение»). Under 3.8 delay-green a
     // HEALTHY http3 B legitimately warms this long, so the backstop RE-ARMS while the status is still
     // "connecting" and reverts only after the ceiling (SWITCH_SETTLE_MAX_TICKS × 15s = 75s), NOT the
@@ -3461,6 +3545,12 @@ describe("App", () => {
       });
       expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
       expect(connectionPanelProps.isSwitching).toBe(false);
+
+      // Nothing named a reason here, so the notice says what the app saw: no answer in time.
+      await act(async () => {
+        emitEvent("vpn-status", { status: "connected" });
+      });
+      expect(connectionPanelProps.revertNotice.reason).toBe("connect-timeout");
     });
 
     // FAB-02: a failed B is NEVER stamped last-used. `set_last_used` must be called for B ONLY after
@@ -3698,9 +3788,234 @@ describe("App", () => {
         emitEvent("vpn-status", { status: "connected" });
       });
       // F6 (14-UAT): the revert notice renders EMBEDDED inside the lead ConfigCard (not a window-level
-      // banner), so App passes it DOWN as the `revertNotice` prop naming the server we stayed on (the
-      // info-variant / role="status" / never-red rendering is covered by ConfigCard's own tests).
-      expect(connectionPanelProps.revertNotice).toMatch(/восстановлено/);
+      // banner), so App passes it DOWN as the `revertNotice` prop with both servers and the reason (the
+      // info-variant / role="status" / never-red rendering is covered by SwitchFailedNotice's tests).
+      expect(connectionPanelProps.revertNotice).toEqual({
+        failedName: "B",
+        failedPath: CFG_B,
+        name: "A",
+        reason: "B connect failed",
+      });
+    });
+
+    /** A live A, a switch to B that starts and then dies with `reason`, and A back again. */
+    async function failedSwitch(reason: string) {
+      await act(async () => {
+        render(<App />);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      await act(async () => {
+        emitEvent("vpn-status", { status: "connected" });
+      });
+      await act(async () => {
+        connectionPanelProps.onSwitchTo(CFG_B);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        emitEvent("vpn-status", { status: "disconnected" });
+        await vi.advanceTimersByTimeAsync(5);
+        emitEvent("vpn-status", { status: "connecting" });
+        emitEvent("vpn-status", { status: "error", error: reason });
+        await vi.advanceTimersByTimeAsync(5);
+      });
+      await act(async () => {
+        emitEvent("vpn-status", { status: "connected" });
+      });
+    }
+
+    // Owner UAT 2026-12-26: the notice only said that the switch had failed, so nothing in the app
+    // told why, though the core had named the reason.
+    it("keeps the reason of a B that started and died, for the notice on A's card", async () => {
+      localStorage.setItem("tt_config_path", CFG_A);
+      vi.mocked(invoke).mockImplementation(twoConfigInvoke());
+      await failedSwitch("core-server-silent-http2");
+      expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
+      expect(connectionPanelProps.revertNotice).toEqual({
+        failedName: "B",
+        failedPath: CFG_B,
+        name: "A",
+        reason: "core-server-silent-http2",
+      });
+    });
+
+    // The notice carries a button now: shown again over a later session it would offer to leave it.
+    it("drops the notice with the session it was shown over", async () => {
+      localStorage.setItem("tt_config_path", CFG_A);
+      vi.mocked(invoke).mockImplementation(twoConfigInvoke());
+      await failedSwitch("core-server-silent-http2");
+      expect(connectionPanelProps.revertNotice).not.toBeNull();
+      await act(async () => {
+        emitEvent("vpn-status", { status: "disconnected" });
+      });
+      expect(connectionPanelProps.revertNotice).toBeNull();
+      await act(async () => {
+        emitEvent("vpn-status", { status: "connected" });
+      });
+      expect(connectionPanelProps.revertNotice).toBeNull();
+    });
+
+    it.each(["tray", "failover"])("drops the notice when %s connects another server", async (origin) => {
+      localStorage.setItem("tt_config_path", CFG_A);
+      vi.mocked(invoke).mockImplementation(twoConfigInvoke());
+      await failedSwitch("core-server-silent-http2");
+      expect(connectionPanelProps.revertNotice).not.toBeNull();
+      await act(async () => {
+        emitEvent("vpn-flow", { action: "connect", origin, configPath: CFG_B });
+        await vi.advanceTimersByTimeAsync(5);
+      });
+      expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+      expect(connectionPanelProps.revertNotice).toBeNull();
+    });
+
+    describe("«Включить HTTP/3 и подключиться»", () => {
+      /** The commands that matter here, in the order they were sent. */
+      const sent = () =>
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([cmd]) => ["save_client_config", "vpn_disconnect", "vpn_connect"].includes(cmd))
+          .map(([cmd, args]) => [cmd, (args as { configPath?: string } | undefined)?.configPath]);
+
+      async function press(path: string) {
+        vi.mocked(invoke).mockClear();
+        await act(async () => {
+          connectionPanelProps.onTryHttp3(path);
+          await vi.advanceTimersByTimeAsync(5);
+        });
+      }
+
+      afterEach(() => {
+        publishUnsaved("routing", null);
+      });
+
+      it("from the notice: writes only the protocol of B, then switches from A to B", async () => {
+        localStorage.setItem("tt_config_path", CFG_A);
+        vi.mocked(invoke).mockImplementation(twoConfigInvoke());
+        await failedSwitch("core-server-silent-http2");
+
+        await press(CFG_B);
+        expect(vi.mocked(invoke)).toHaveBeenCalledWith("save_client_config", {
+          configPath: CFG_B,
+          config: { endpoint: { upstream_protocol: "http3" } },
+        });
+        expect(vi.mocked(invoke)).toHaveBeenCalledWith("write_activity_log", {
+          tag: "USER",
+          message: "connection.http3_enabled source=failure_notice",
+          details: "App",
+        });
+        expect(connectionPanelProps.isSwitching).toBe(true);
+        expect(connectionPanelProps.revertNotice).toBeNull();
+        await act(async () => {
+          emitEvent("vpn-status", { status: "disconnected" });
+          await vi.advanceTimersByTimeAsync(5);
+          emitEvent("vpn-status", { status: "connected" });
+          await vi.advanceTimersByTimeAsync(5);
+        });
+        expect(sent()).toEqual([
+          ["save_client_config", CFG_B],
+          ["vpn_disconnect", undefined],
+          ["vpn_connect", CFG_B],
+        ]);
+        expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+        expect(connectionPanelProps.isSwitching).toBe(false);
+      });
+
+      it("from the error above the list: connects the same server again, nothing to tear down", async () => {
+        localStorage.setItem("tt_config_path", CFG_A);
+        vi.mocked(invoke).mockImplementation(twoConfigInvoke());
+        await act(async () => {
+          render(<App />);
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        await act(async () => {
+          emitEvent("vpn-status", { status: "error", error: "core-server-silent-http2" });
+        });
+        await press(CFG_A);
+        expect(sent()).toEqual([
+          ["save_client_config", CFG_A],
+          ["vpn_connect", CFG_A],
+        ]);
+        expect(connectionPanelProps.isSwitching).toBe(false);
+      });
+
+      it("says that the setting was not saved and does not connect", async () => {
+        localStorage.setItem("tt_config_path", CFG_A);
+        vi.mocked(invoke).mockImplementation(
+          twoConfigInvoke((cmd) => {
+            if (cmd === "save_client_config") throw new Error("PROFILE_READ_FAILED|x");
+            return undefined;
+          }),
+        );
+        await act(async () => {
+          render(<App />);
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        await press(CFG_B);
+        expect(sent()).toEqual([["save_client_config", CFG_B]]);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(300); // the toast fades in
+        });
+        expect(screen.getByText(i18n.t("errors.action.save_settings"))).toBeVisible();
+        expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
+      });
+
+      it("leaves the profile as it was while the connection is being restored, and says so", async () => {
+        localStorage.setItem("tt_config_path", CFG_A);
+        vi.mocked(invoke).mockImplementation(twoConfigInvoke());
+        await failedSwitch("core-server-silent-http2");
+        await act(async () => {
+          emitEvent("vpn-status", { status: "reconnecting" });
+        });
+        await press(CFG_B);
+        expect(sent()).toEqual([]);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(300); // the toast fades in
+        });
+        expect(screen.getByText(i18n.t("errors.wait_for_reconnect"))).toBeVisible();
+      });
+
+      it("leaves the profile as it was when the DNS question is cancelled", async () => {
+        localStorage.setItem("tt_config_path", CFG_A);
+        vi.mocked(invoke).mockImplementation(
+          twoConfigInvoke((cmd) => (cmd === "get_dns_warning" ? "no-dns" : undefined)),
+        );
+        await act(async () => {
+          render(<App />);
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        await press(CFG_B);
+        expect(screen.getByRole("dialog")).toBeVisible();
+        await act(async () => {
+          fireEvent.keyDown(document, { key: "Escape" });
+          await vi.advanceTimersByTimeAsync(300);
+        });
+        expect(sent()).toEqual([]);
+      });
+
+      it("leaves the profile as it was when the question about unsaved Routing edits is cancelled", async () => {
+        localStorage.setItem("tt_config_path", CFG_A);
+        vi.mocked(invoke).mockImplementation(twoConfigInvoke());
+        await failedSwitch("core-server-silent-http2");
+        await act(async () => {
+          publishUnsaved("routing", { dirty: true, affectsTunnel: true, invalid: false });
+        });
+        await press(CFG_B);
+        const dialog = screen.getByRole("dialog");
+        await act(async () => {
+          fireEvent.click(within(dialog).getByRole("button", { name: i18n.t("buttons.cancel") }));
+          await vi.advanceTimersByTimeAsync(300);
+        });
+        expect(sent()).toEqual([]);
+        // The notice stays: the user may still want it after dealing with the edits.
+        expect(connectionPanelProps.revertNotice).not.toBeNull();
+      });
     });
 
     // WR-02: the honesty case — when the revert's A-reconnect ALSO fails, the calm blue «остались на A»
@@ -3811,6 +4126,81 @@ describe("App", () => {
       // Aborted without a revert: no notice, lock released.
       expect(connectionPanelProps.revertNotice).toBeFalsy();
       expect(connectionPanelProps.isSwitching).toBe(false);
+    });
+  });
+
+  // ─── Unsaved-changes bar and Routing dot (Phase 37, D-12, E-05) ───
+
+  describe("unsaved-changes bar host", () => {
+    const DIRTY = { dirty: true, affectsTunnel: true, invalid: false } as const;
+    const bar = () => screen.queryByRole("group", { name: "Несохранённые изменения" });
+
+    afterEach(() => {
+      publishUnsaved("routing", null);
+    });
+
+    async function mountOnRoutingConnected() {
+      localStorage.setItem("tt_config_path", "/config.json");
+      localStorage.setItem("tt_active_page", "routing");
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "read_client_config") return { vpn_mode: "general" };
+        if (cmd === "auto_detect_config") return null;
+        return null;
+      });
+      await act(async () => {
+        render(<App />);
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("tab", { name: /Маршрутизация/ }));
+      });
+      await act(async () => {
+        emitEvent("vpn-status", { status: "connected" });
+      });
+    }
+
+    it("floats over the Routing tab with the VPN on; leaving the tab swaps the bar for the Routing dot and back", async () => {
+      await mountOnRoutingConnected();
+      expect(bar()).toBeNull();
+      expect(screen.queryByTestId("routing-unsaved-dot")).toBeNull();
+
+      await act(async () => {
+        publishUnsaved("routing", DIRTY);
+        // Fake timers also hold the animation frames that slide the bar in.
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(bar()).toBeVisible();
+      // The tab being looked at never carries its own dot.
+      expect(screen.queryByTestId("routing-unsaved-dot")).toBeNull();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("tab", { name: /Настройки/ }));
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(bar()).toBeNull();
+      expect(screen.getByTestId("routing-unsaved-dot")).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("tab", { name: /Маршрутизация/ }));
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(bar()).toBeVisible();
+      expect(screen.queryByTestId("routing-unsaved-dot")).toBeNull();
+    });
+
+    it("shows neither the bar nor the dot while the VPN is off (the edit auto-saves)", async () => {
+      localStorage.setItem("tt_config_path", "/config.json");
+      localStorage.setItem("tt_active_page", "routing");
+      await act(async () => {
+        render(<App />);
+      });
+      await act(async () => {
+        publishUnsaved("routing", DIRTY);
+      });
+      expect(bar()).toBeNull();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("tab", { name: /Настройки/ }));
+      });
+      expect(screen.queryByTestId("routing-unsaved-dot")).toBeNull();
     });
   });
 });

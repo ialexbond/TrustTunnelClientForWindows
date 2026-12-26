@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { samePath } from "../utils/samePath";
 
 /**
  * `usePerConfigPing` — pings the INACTIVE configs' endpoints ON DEMAND (D-16 / manual-refresh)
@@ -17,10 +18,11 @@ import { invoke } from "@tauri-apps/api/core";
  *   - `invoke<PingResult>("ping_config_endpoint", { configPath, timeoutMs })` per config (the Rust side
  *     reads host:port from the config's own .toml — SSRF-safe).
  *
- * It returns `{ pings, refreshPings, pinging }`:
+ * It returns `{ pings, refreshPings, pinging, dropPing }`:
  *   - `pings` — a map of config id → resolved `ConfigPing` band the `ConfigPingPill` renders;
  *   - `refreshPings()` — run one manual ping round over the current targets (resolves when done);
- *   - `pinging` — true while a round is in flight (drives the button's spinner + disabled state).
+ *   - `pinging` — true while a round is in flight (drives the button's spinner + disabled state);
+ *   - `dropPing(path)` — forget the number of one config, because a newer one came from elsewhere.
  *
  * F23 / BUG-B (17-uat B2): the caller (`useConfigPingSource`) now includes the ACTIVE config in
  * `targets` too — the former F23/D-02 active-exclusion was REMOVED (owner wants the active card
@@ -106,10 +108,12 @@ export interface PerConfigPing {
   refreshPings: () => Promise<void>;
   /** True while a manual round is in flight (drives the refresh button's spinner + disabled state). */
   pinging: boolean;
+  /** Forget the number of the config with this path: a newer one came from elsewhere. */
+  dropPing: (path: string) => void;
 }
 
 /**
- * Ping the given inactive configs ON DEMAND. Returns `{ pings, refreshPings, pinging }`.
+ * Ping the given inactive configs ON DEMAND. Returns `{ pings, refreshPings, pinging, dropPing }`.
  *
  * There is NO automatic ping — nothing fires on mount and there is no interval. The caller triggers a
  * round by calling `refreshPings()` (wired to the «Обновить пинг» button). Changing the target set
@@ -234,5 +238,15 @@ export function usePerConfigPing(targets: PingTarget[]): PerConfigPing {
     }
   }, []);
 
-  return { pings, refreshPings, pinging };
+  const dropPing = useCallback((path: string): void => {
+    const target = targetsRef.current.find((tg) => samePath(tg.path, path));
+    if (!target) return;
+    setPings((prev) => {
+      if (!(target.id in prev)) return prev;
+      const { [target.id]: _older, ...rest } = prev;
+      return rest;
+    });
+  }, []);
+
+  return { pings, refreshPings, pinging, dropPing };
 }

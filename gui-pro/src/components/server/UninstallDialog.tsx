@@ -3,10 +3,10 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { Modal } from "../../shared/ui/Modal";
-import { Button } from "../../shared/ui/Button";
+import { ActionRow } from "../../shared/ui/ActionRow";
 import { Checkbox } from "../../shared/ui/Checkbox";
-import { formatError } from "../../shared/utils/formatError";
-import { translateSshError } from "../../shared/utils/translateSshError";
+import { ErrorBanner } from "../../shared/ui/ErrorBanner";
+import { usePresentError, type PresentedError } from "../../shared/utils/presentError";
 import {
   useUninstallSelection,
   type UninstallSshParams,
@@ -19,10 +19,12 @@ interface UninstallDialogProps {
   onClose: () => void;
   /** Called after a successful uninstall (clear server info + success snackbar). */
   onSuccess: () => void;
-  /** Called with the translated error message on failure (the dialog stays open). */
-  onError: (message: string) => void;
+  /** Called with the presented error (sentence plus copyable detail) on failure; the dialog stays open. */
+  onError: (error: PresentedError) => void;
   /** Reflect the in-flight state on the section button (DangerZone loader). */
   onLoadingChange?: (loading: boolean) => void;
+  /** Phase 42: the server has a relay. Only this server knows of it, so afterwards the app cannot remove it. */
+  hasRelay?: boolean;
 }
 
 // The selection fields, in render order (ufw/fail2ban/bbr/mtproto). ufw/fail2ban may carry
@@ -47,9 +49,11 @@ export function UninstallDialog({
   onSuccess,
   onError,
   onLoadingChange,
+  hasRelay = false,
 }: UninstallDialogProps) {
   const { t } = useTranslation();
-  const { loading: detecting, detected, selection, setSelection } =
+  const presentErr = usePresentError();
+  const { loading: detecting, detected, incomplete, selection, setSelection } =
     useUninstallSelection(sshParams, open);
   const [submitting, setSubmitting] = useState(false);
 
@@ -68,8 +72,12 @@ export function UninstallDialog({
       onClose();
     } catch (e) {
       // Surface the failure translated; keep the dialog open so the user can retry or
-      // cancel (mirrors DangerZone's prior error handling via translateSshError).
-      onError(translateSshError(formatError(e), t));
+      // cancel. Every typed value is scrubbed by exact match before the log line and detail (D-29).
+      onError(
+        presentErr(e, "errors.action.uninstall_server", {
+          secrets: [sshParams.password, sshParams.host, sshParams.user],
+        }),
+      );
     } finally {
       setSubmitting(false);
       onLoadingChange?.(false);
@@ -87,11 +95,42 @@ export function UninstallDialog({
       showCloseButton
       size="md"
       title={t("server.uninstall.title")}
+      // Danger footer (Phase 37, D-18): Cancel (left) + destructive «Удалить» (right) stay in view
+      // below a long checklist; same lock semantics as ConfirmDialog (loading + disabled in flight).
+      footer={
+        <ActionRow
+          surface="dialog"
+          actions={[
+            {
+              key: "cancel",
+              label: t("buttons.cancel"),
+              variant: "ghost",
+              onClick: onClose,
+              disabled: submitting,
+            },
+            {
+              key: "confirm",
+              label: t("server.uninstall.confirm"),
+              variant: "danger",
+              icon: <AlertTriangle className="w-3.5 h-3.5" />,
+              loading: submitting,
+              disabled: submitting || detecting,
+              onClick: () => void handleConfirm(),
+            },
+          ]}
+        />
+      }
     >
       <div className="flex flex-col gap-[var(--space-4)]">
         <p className="text-xs leading-relaxed" style={{ color: "var(--color-text-muted)" }}>
           {t("server.uninstall.description")}
         </p>
+
+        {hasRelay && <ErrorBanner variant="warning" message={t("server.uninstall.relay_first")} />}
+
+        {incomplete && !detecting && (
+          <ErrorBanner variant="warning" message={t("server.uninstall.check_incomplete")} />
+        )}
 
         {detecting ? (
           <div className="flex items-center justify-center py-8">
@@ -113,6 +152,18 @@ export function UninstallDialog({
               onChange={() => {}}
               label={t("server.uninstall.components.protocol")}
             />
+
+            {/* Site camouflage (Phase 39, D-21) — part of the protocol, so a fixed, disabled,
+                checked row like the one above. Shown only when the app manages the site; a
+                hand-made site is never listed and never touched. */}
+            {detected.site && (
+              <Checkbox
+                checked
+                disabled
+                onChange={() => {}}
+                label={t("server.uninstall.components.site")}
+              />
+            )}
 
             {/* ufw — shown when detected. The package purge is still ownership-gated in the
                 backend; the on-screen «package also removed» caption was removed (18-UAT). */}
@@ -153,27 +204,6 @@ export function UninstallDialog({
             )}
           </div>
         )}
-
-        {/* Danger footer — Cancel (left) + destructive «Удалить» (right); mirror
-            ConfirmDialog lock semantics (loading + disabled while in-flight). */}
-        <div
-          className="flex items-center justify-end gap-[var(--space-3)] pt-[var(--space-3)] border-t"
-          style={{ borderColor: "var(--color-border)" }}
-        >
-          <Button variant="ghost" size="sm" onClick={onClose} disabled={submitting}>
-            {t("buttons.cancel")}
-          </Button>
-          <Button
-            variant="danger"
-            size="sm"
-            icon={<AlertTriangle className="w-3.5 h-3.5" />}
-            loading={submitting}
-            disabled={submitting || detecting}
-            onClick={() => void handleConfirm()}
-          >
-            {t("server.uninstall.confirm")}
-          </Button>
-        </div>
       </div>
     </Modal>
   );

@@ -29,7 +29,13 @@ export const INTERNET_STATUS_EVENT = "internet-status" as const;
 export const ADAPTER_CONFLICT_EVENT = "vpn-adapter-conflict" as const;
 
 /**
- * Stable action code the `"internet-status"` event carries. F10/F15 (Fable-5 review): narrowed
+ * The `"import-sites-left-out"` event channel — a profile was added whose own list of sites stayed
+ * behind (Rust `config.rs::tell_sites_left_out`). No payload: nothing of the file goes with it.
+ */
+export const IMPORT_SITES_LEFT_OUT_EVENT = "import-sites-left-out" as const;
+
+/**
+ * Stable action code the `"internet-status"` event carries. F10/F15 (review): narrowed
  * from a plain `string` to the closed literal union of the ACTUAL codes the Rust side emits, so a
  * mistyped comparison in a consumer (`action === "give-up"`) is a tsc error, not a silent
  * banner-kill. Mirrors the Rust `InternetStatusAction` enum's serde renames (verified byte-identical
@@ -74,6 +80,59 @@ export interface AdapterConflictEvent {
   adapters: string[];
   message: string;
 }
+
+/**
+ * The `"vpn-dns-notice"` event channel (38-25, G-38-12): the connect gate got no answer to a name
+ * lookup through the tunnel, so «Подключено» carries the notice «DNS не отвечает» until a later
+ * lookup is answered. Mirrors Rust `name_check::DnsNoticePayload { active }`. A flag, never a
+ * host, an address or a DNS server (D-29); the window maps it to its own words.
+ */
+export const DNS_NOTICE_EVENT = "vpn-dns-notice" as const;
+
+export interface DnsNoticeEvent {
+  active: boolean;
+  /** AdGuard runs on this PC: the likely cause (CONN-DNS-03). */
+  adguard?: boolean;
+  /** Not only names: nothing at all has come back through the VPN yet. */
+  no_answer?: boolean;
+}
+
+/**
+ * The `"vpn-adguard-dns"` event channel (CONN-DNS-03): AdGuard's DNS protection answers the names of
+ * this PC, so the core does not see them. Mirrors Rust `adguard::AdguardPayload { active }`. A flag
+ * only (D-29).
+ */
+export const ADGUARD_DNS_EVENT = "vpn-adguard-dns" as const;
+
+export interface AdguardDnsEvent {
+  active: boolean;
+}
+
+/**
+ * The `"vpn-adguard-wait"` event channel (CONN-DNS-04): between two cores of one connect the backend
+ * waits for a starting AdGuard to answer names. Mirrors Rust `adguard::AdguardPayload { active }`. A
+ * flag only (D-29).
+ */
+export const ADGUARD_WAIT_EVENT = "vpn-adguard-wait" as const;
+
+export interface AdguardWaitEvent {
+  active: boolean;
+}
+
+/**
+ * The `"vpn-held"` event channel (40-12, K4/K6): the Kill Switch keeps the internet closed while
+ * the server is unreachable, so the card and panel can say «Нет связи» instead of a plain
+ * reconnect. Rust `commands/vpn.rs` emits it from `set_held`; the payload type is `VpnHeldPayload`
+ * in `shared/types.ts`. A flag, never a reason or an address (D-29).
+ */
+export const VPN_HELD_EVENT = "vpn-held" as const;
+
+/**
+ * The `"hotspot-sharing"` event channel (Phase 41): whether this computer can share the VPN over the
+ * Windows hotspot, and what keeps the hotspot from it right now. Two closed words, sent when one of
+ * them changes (D-22, D-29). Parsed in `components/settings/HotspotSharingRow.tsx`.
+ */
+export const HOTSPOT_SHARING_EVENT = "hotspot-sharing" as const;
 
 /**
  * The `"vpn-flow"` event channel — Rust telling the window about a connect/disconnect the

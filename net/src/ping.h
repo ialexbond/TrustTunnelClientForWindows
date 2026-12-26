@@ -53,7 +53,7 @@ struct PingInfo {
      * @see `VpnUpstreamConfig.main_protocol` for full description.
      */
     VpnUpstreamProtocol main_protocol;
-    bool anti_dpi = false; ///< Enable anti-DPI measures
+    bool anti_dpi = false; ///< @see `VpnUpstreamConfig.anti_dpi`
     bool handoff = false;  ///< Enable connection hand-off.
 
     /// The list of relay addresses to try if an endpoint is unresponsive on its normal address.

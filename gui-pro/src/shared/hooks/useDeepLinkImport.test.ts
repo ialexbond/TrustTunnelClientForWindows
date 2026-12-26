@@ -61,6 +61,22 @@ describe("useDeepLinkImport (06-18 C-22/D-14)", () => {
     expect(result.current.pendingUrl).toBeNull();
   });
 
+  it("says that it has looked, whether a link was found, none was there or the question failed", async () => {
+    captureListeners();
+    for (const answer of [
+      () => Promise.resolve("tt://?x"),
+      () => Promise.resolve(null),
+      () => Promise.reject(new Error("no command")),
+    ]) {
+      vi.mocked(invoke).mockImplementation(answer);
+      const { result, unmount } = renderHook(() => useDeepLinkImport());
+      expect(result.current.checked).toBe(false);
+      await act(async () => {});
+      expect(result.current.checked).toBe(true);
+      unmount();
+    }
+  });
+
   it("consume() clears pendingUrl", async () => {
     const events = captureListeners();
 

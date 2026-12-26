@@ -104,6 +104,47 @@ describe("ServerPanel", () => {
     expect(screen.queryByText("Connection refused")).toBeNull();
   });
 
+  it("D-12: a changed key shows the host-key plate with the forget button, not the generic text", () => {
+    mockState = {
+      ...mockState,
+      loading: false,
+      error: "Не удалось подключиться к серверу",
+      hostKeyProblem: "hostKeyChanged",
+      serverInfo: null,
+    };
+    render(<ServerPanel {...defaultProps} />);
+    expect(screen.getByRole("heading", { name: "Ключ сервера изменился" })).toBeVisible();
+    expect(screen.getByText(/перехват соединения/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Забыть ключ сервера" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Повторить" })).toBeVisible();
+    expect(screen.getByRole("button", { name: /Отключ/ })).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Сервер недоступен" })).toBeNull();
+  });
+
+  it("a refused login is not reported as an unreachable server", () => {
+    const why = i18n.t("sshErrors.keyRejected");
+    mockState = { ...mockState, loading: false, error: why, loginRefusal: why, serverInfo: null };
+    render(<ServerPanel {...defaultProps} />);
+    expect(screen.getByRole("heading", { name: i18n.t("server.unavailable.refused") })).toBeVisible();
+    expect(screen.getByText(why)).toBeVisible();
+    expect(screen.queryByText(i18n.t("server.unavailable.body"))).toBeNull();
+  });
+
+  it("a key nobody confirmed is not reported as an unreachable server", () => {
+    mockState = {
+      ...mockState,
+      loading: false,
+      error: i18n.t("sshErrors.hostKeyNotAccepted"),
+      hostKeyProblem: "hostKeyNotAccepted",
+      serverInfo: null,
+    };
+    render(<ServerPanel {...defaultProps} />);
+    expect(screen.getByRole("heading", { name: "Ключ сервера не подтверждён" })).toBeVisible();
+    expect(screen.queryByText(i18n.t("server.unavailable.body"))).toBeNull();
+    expect(screen.queryByRole("button", { name: "Забыть ключ сервера" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Повторить" })).toBeVisible();
+  });
+
   it("shows retry and disconnect buttons on error", () => {
     mockState = {
       ...mockState,
@@ -245,11 +286,16 @@ describe("ServerPanel", () => {
       error: "",
       serverInfo: { installed: false, version: "", serviceActive: false, users: [] },
     };
+    localStorage.setItem("trusttunnel_wizard", JSON.stringify({ sshKeyPath: "C:/keys/another-server" }));
     render(<ServerPanel {...defaultProps} />);
     const installBtn = screen.getByRole("button", { name: new RegExp(i18n.t("buttons.install")) });
     installBtn.click();
     const stored = JSON.parse(localStorage.getItem("trusttunnel_wizard") || "{}");
     expect(stored.host).toBe("10.0.0.1");
+    // This server takes the password: the key of another one is not left for the wizard.
+    expect(stored.sshKeyPath).toBe("");
+    // The storage of the window is a plain file: the password of the server never goes there.
+    expect(localStorage.getItem("trusttunnel_wizard")).not.toContain("pass");
     // CANONICAL `step` (persist.ts reads `step`, not the legacy `wizardStep`) + the
     // one-shot install-entry marker so the wizard opens straight on Settings, no probe.
     expect(stored.step).toBe("endpoint");
@@ -384,7 +430,7 @@ describe("ServerPanel", () => {
     };
     const { unmount } = render(<ServerPanel {...defaultProps} onServerInfoVersionChange={cb1} />);
     await waitFor(() => {
-      expect(cb1).toHaveBeenCalledWith("1.0.33");
+      expect(cb1).toHaveBeenCalledWith("1.0.33", []);
     });
     unmount();
 
@@ -392,12 +438,41 @@ describe("ServerPanel", () => {
     const cb2 = vi.fn();
     mockState = {
       ...mockState,
-      serverInfo: { installed: true, version: "1.0.31", serviceActive: true, users: ["u1"] },
+      serverInfo: {
+        installed: true,
+        version: "1.0.31",
+        serviceActive: true,
+        users: ["u1"],
+        shippedVersions: ["1.3.1", "1.3.1-mod.2"],
+      },
     };
     render(<ServerPanel {...defaultProps} onServerInfoVersionChange={cb2} />);
     await waitFor(() => {
-      expect(cb2).toHaveBeenCalledWith("1.0.31");
+      expect(cb2).toHaveBeenCalledWith("1.0.31", ["1.3.1", "1.3.1-mod.2"]);
     });
+  });
+
+  it("a relay shows its panel, never the offer to install a VPN, and nothing to update", async () => {
+    const onVersion = vi.fn();
+    mockState = {
+      ...mockState,
+      loading: false,
+      error: "",
+      serverInfo: {
+        installed: false,
+        version: "1.0.31",
+        serviceActive: false,
+        users: [],
+        shippedVersions: ["1.3.1"],
+        relay: { active: true, port: 443, targets: [] },
+      },
+      panelDataLoaded: true,
+    };
+    render(<ServerPanel {...defaultProps} onServerInfoVersionChange={onVersion} />);
+    expect(screen.getByTestId("overview-section")).toBeVisible();
+    expect(screen.queryByRole("button", { name: i18n.t("buttons.install") })).not.toBeInTheDocument();
+    await waitFor(() => expect(onVersion).toHaveBeenCalledWith("", []));
+    expect(onVersion).not.toHaveBeenCalledWith("1.0.31", expect.anything());
   });
 
   // ── E-11: unreachable server → calm plate (not the raw SSH error) ──────────

@@ -17,6 +17,7 @@ import {
 import { useAppSettings } from "../../shared/hooks/useAppSettings";
 import { useConfigList, type ConfigSummary } from "../../shared/hooks/useConfigList";
 import { applyQueueArrangement, visibleQueueConfigs } from "../../shared/utils/queueArrangement";
+import { HotspotSharingRow } from "./HotspotSharingRow";
 
 /**
  * «Авто-режим» — the failover card of the «Настройки» tab (Phase 28, plan 28-08).
@@ -38,8 +39,11 @@ import { applyQueueArrangement, visibleQueueConfigs } from "../../shared/utils/q
  * WHAT THE CARD OWNS versus what it merely displays: it owns the master permission
  * (`tt_auto_switch_enabled`, mirrored into the Rust-readable store) and the per-server participation
  * set (27 D-08, an EXCLUSION set so a newly added server is in the queue by default). The ORDER is
- * the config manifest's own order — the same one the «Подключение» tab shows — persisted through
- * `reorder_configs`. The card does not decide WHEN to switch; the connectivity layer does.
+ * the stored failover order (`app_settings.json`, read with `get_failover_settings` and written
+ * with `set_failover_order`). It is separate from the manifest `order` that «Подключение» shows:
+ * the manifest order is only the fallback for rows the stored order does not mention, and moving a
+ * server here never moves it there (36 D-01). The card does not decide WHEN to switch; the
+ * connectivity layer does.
  *
  * The geometry is the Phase-27 design, assembled from the shared primitives promoted in 28-04/28-05
  * rather than redrawn here.
@@ -80,6 +84,11 @@ interface AutoModeSettingsProps {
    * that made them show different COUNTS.
    */
   activeConfigPath?: string;
+  /**
+   * Whether the «Настройки» tab is the one on screen. The tab is always mounted and only hidden by
+   * style, so a setting that can change elsewhere is re-read through this.
+   */
+  active?: boolean;
 }
 
 // The props object carries NO `= {}` default. It used to, apparently harmlessly — every field is
@@ -94,6 +103,7 @@ export function AutoModeSettings({
   onSaveFailed,
   locked = false,
   activeConfigPath,
+  active = true,
 }: AutoModeSettingsProps) {
   const { t } = useTranslation();
   const {
@@ -111,10 +121,10 @@ export function AutoModeSettings({
   /** «Подробнее: <подпись строки>» — the accessible name of a row's «?» trigger. */
   const helpLabel = (label: string) => t("settings.help_more_about", { label });
 
-  // WR-02: list_configs always returns the list sorted last-used-first (manifest.rs sorts
-  // `last_used DESC, order ASC`), but this list must show the user's SWITCH ORDER — the raw manifest
-  // `order` — independent of the lead-card last-used sort. Sort by `order` ascending here so a
-  // refresh never snaps the last-used config to slot 1 and clobbers the drag the user just performed.
+  // WR-02: this list must show the user's SWITCH ORDER, not the order of whatever `list_configs`
+  // returns. The rows are sorted by manifest `order` here only to give the stored failover order
+  // (laid over them below) a stable fallback for servers it does not mention, so a refresh never
+  // clobbers the drag the user just performed.
   //
   // DE-DUPLICATED first, with the same helper and the same active-path tiebreak «Подключение» uses
   // (`ConnectionPanel`). The manifest can hold same-server twins — two `.toml` files with one
@@ -176,6 +186,28 @@ export function AutoModeSettings({
   //
   // Empty means «never rearranged» → the manifest's own order stands.
   const [arrangement, setArrangement] = useState<string[]>([]);
+  // True from the first move the user makes in this mount. The stored order is read once, after the
+  // first paint, and an answer that lands later than a move is OLDER than that move: applying it
+  // would silently undo the drag (E-06). Set by every move path before it persists.
+  const userMovedRef = useRef(false);
+  // Seed the arrangement ONCE from the stored failover order (E-02). The write happens in the
+  // promise callback, never in the effect body, so there is no setState-in-effect cascade. A
+  // refused read is not an error to show (E-03): the manifest order simply stands.
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<{ order?: string[] } | null>("get_failover_settings")
+      .then((stored) => {
+        if (cancelled || userMovedRef.current) return;
+        const storedOrder = stored?.order;
+        if (Array.isArray(storedOrder) && storedOrder.length > 0) {
+          setArrangement(storedOrder);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const order = useMemo(
     () => applyQueueArrangement(arrangement, orderedConfigs),
     [arrangement, orderedConfigs],
@@ -242,7 +274,8 @@ export function AutoModeSettings({
   // ref — it reads the pre-move arrangement straight out of its own render closure.
   const arrangementBeforeDrag = useRef<string[]>([]);
 
-  // Persist the current top-to-bottom id order to the manifest.
+  // Persist the current top-to-bottom id order to the stored failover order. «Подключение» is not
+  // touched: only `set_failover_order` is called, with ids and nothing else (D-29).
   //
   // The RENDER stays optimistic on purpose: the local order already reflects the move, so the row
   // does not snap back under the user's hand while the IPC is in flight.
@@ -261,9 +294,10 @@ export function AutoModeSettings({
   // known locally, so no extra round-trip to Rust is needed to restore it.
   //
   // `previous` is the arrangement BEFORE the gesture, including the empty array that means «never
-  // rearranged» — restoring that correctly hands the list back to the manifest's own order.
+  // rearranged» — restoring that correctly hands the list back to the manifest's own order (or to
+  // the stored order the list was seeded with).
   const persistOrder = (next: ConfigSummary[], previous: string[], moved: ConfigSummary) => {
-    void invoke("reorder_configs", { ids: next.map((c) => c.id) })
+    void invoke("set_failover_order", { ids: next.map((c) => c.id) })
       .then(() => {
         onSaved?.();
       })
@@ -303,7 +337,7 @@ export function AutoModeSettings({
   //
   // WR-01 (Phase-28 review): the whole body used to run INSIDE a `setOrder` updater, which is not
   // a place side effects may live. React 19 double-invokes updaters under StrictMode
-  // (`main.tsx:129` wraps the app in it), so every arrow press fired TWO `reorder_configs` writes,
+  // (`main.tsx:129` wraps the app in it), so every arrow press fired TWO order writes,
   // two live-region pushes and two snackbars in dev; and `onSaved` resolves to
   // `AppSettingsPanel.showSaved` → `pushSnack`, i.e. a setState in `SnackBarProvider`, a DIFFERENT
   // component, from inside a render pass — the «Cannot update a component while rendering a
@@ -311,12 +345,14 @@ export function AutoModeSettings({
   // committed order; the effects now run once, outside it, against the order computed here.
   const moveBy = (id: string, dir: "up" | "down") => {
     // Phase 14 (D-13): a mid-switch reorder is a competing state change — it re-persists the queue
-    // the failover path reads. While locked, swallow the move: no reorder_configs fires.
+    // the failover path reads. While locked, swallow the move: no set_failover_order fires.
     if (locked) return;
     const from = order.findIndex((c) => c.id === id);
     if (from === -1) return;
     const to = dir === "up" ? from - 1 : from + 1;
     if (to < 0 || to >= order.length) return; // bounds
+    // From here the user's arrangement is newer than anything still loading (E-06).
+    userMovedRef.current = true;
     const next = [...order];
     const [moved] = next.splice(from, 1);
     next.splice(to, 0, moved);
@@ -347,10 +383,14 @@ export function AutoModeSettings({
   const reorderOver = (overId: string) => {
     if (locked) return; // D-13: no drag reorder while a switch is in flight
     if (!dragId || dragId === overId) return;
-    // An UPDATER, so a burst of `dragenter` events in one batch each sees the move before it. Falls
-    // back to the manifest order the first time, when the user has not rearranged anything yet.
+    userMovedRef.current = true;
+    // An UPDATER, so a burst of `dragenter` events in one batch each sees the move before it. The
+    // base is the order ON SCREEN, not the raw arrangement: a stored order need not mention every
+    // row (a server added after it was written is shown last), and looking the rows up in it alone
+    // found no slot for such a row, so the top server could not reach the bottom nor the bottom the
+    // top (owner report). An empty arrangement resolves to the manifest order here too.
     setArrangement((prev) => {
-      const base = prev.length > 0 ? prev : orderedConfigs.map((c) => c.id);
+      const base = applyQueueArrangement(prev, orderedConfigs).map((c) => c.id);
       const from = base.indexOf(dragId);
       const to = base.indexOf(overId);
       if (from === -1 || to === -1) return prev;
@@ -537,6 +577,7 @@ export function AutoModeSettings({
                   // Item 9: snapshot the arrangement before this drag starts mutating it on every
                   // `dragenter`, so a refused drop can be put back where the user found it.
                   arrangementBeforeDrag.current = arrangement;
+                  userMovedRef.current = true;
                   setDragId(cfg.id);
                   event.dataTransfer.effectAllowed = "move";
                 }}
@@ -557,7 +598,7 @@ export function AutoModeSettings({
                   // captured by this row's render closure.
                   // WR-01 (Phase-28 review): read it from `orderRef`, not from a no-op `setOrder`
                   // updater. An updater must be pure and React 19 double-invokes it under
-                  // StrictMode, so that shape fired two `reorder_configs` writes and two
+                  // StrictMode, so that shape fired two order writes and two
                   // live-region pushes per drop in dev, and called `onSaved` (→ a setState in
                   // `SnackBarProvider`) from inside a render pass.
                   const current = orderRef.current;
@@ -718,6 +759,7 @@ export function AutoModeSettings({
               />
             }
           />
+          <HotspotSharingRow active={active} onSaved={onSaved} onSaveFailed={onSaveFailed} />
           {/* D-06: the notifications toggle persists a real boolean the notification layer reads. */}
           <SettingsRow
             separated

@@ -28,6 +28,11 @@ export interface SelectProps {
   // the same tokens Input already uses (CC-1).
   error?: string;
   helperText?: string;
+  /**
+   * Accessible name of the trigger, for a Select whose visible label sits in another cell (a
+   * settings row). `label` above draws its own visible caption; this one draws nothing.
+   */
+  "aria-label"?: string;
 }
 
 export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select(
@@ -44,6 +49,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
     className,
     error,
     helperText,
+    "aria-label": ariaLabel,
   },
   ref,
 ) {
@@ -178,6 +184,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
           }}
           type="button"
           role="combobox"
+          aria-label={ariaLabel}
           aria-expanded={open}
           aria-haspopup="listbox"
           aria-activedescendant={activeDescendantId}

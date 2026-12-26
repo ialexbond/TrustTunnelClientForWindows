@@ -1,10 +1,17 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { renderHook, act } from "@testing-library/react";
+import { renderHook, act, screen } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { useSettingsState } from "./useSettingsState";
+import { useSettingsState, configChangeAffectsTunnel } from "./useSettingsState";
 import type { SettingsProps, ClientConfig } from "./useSettingsState";
 import { hookWrapper as wrapper } from "../../test/test-utils";
+import i18n from "../../shared/i18n";
+import {
+  saveAndReconnect,
+  discardAll,
+  getUnsavedSnapshot,
+  publishUnsaved,
+} from "../../shared/utils/saveCoordinator";
 
 const mockedInvoke = vi.mocked(invoke);
 const mockedOpen = vi.mocked(open);
@@ -91,6 +98,23 @@ describe("useSettingsState", () => {
     });
     expect(result.current.config).toEqual(fakeConfig);
     expect(result.current.dirty).toBe(false);
+  });
+
+  // FIX-03: a failed load shows the action sentence; the raw backend text stays out of the toast.
+  it("a failed load shows an action sentence, not the raw backend text", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") throw "os error 2: The system cannot find the file";
+      return null as never;
+    });
+
+    const props = makeProps();
+    renderHook(() => useSettingsState(props), { wrapper });
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+
+    expect(screen.getByText(i18n.t("errors.action.load_settings"))).toBeInTheDocument();
+    expect(screen.queryByText(/os error 2/)).not.toBeInTheDocument();
   });
 
   // ─── updateField ───
@@ -291,7 +315,7 @@ describe("useSettingsState", () => {
     expect(result.current.dirty).toBe(true);
   });
 
-  it("with autoSave:false, a tt-peer-save event while dirty does NOT auto-save", async () => {
+  it("with autoSave:false, a sibling panel's save-and-reconnect does NOT flush this config (not a peer)", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "read_client_config") return fakeConfig as never;
       if (cmd === "save_client_config") return null as never;
@@ -310,10 +334,11 @@ describe("useSettingsState", () => {
     });
     expect(result.current.dirty).toBe(true);
 
-    // A sibling panel dispatches the peer-save signal — must be ignored when opted out.
+    // A sibling panel runs the save coordinator — this opted-out config is not registered as a peer.
     await act(async () => {
-      window.dispatchEvent(new Event("tt-peer-save"));
+      const pending = saveAndReconnect({ reconnect: async () => {} });
       await vi.runAllTimersAsync();
+      await pending;
     });
 
     const saveCalls = mockedInvoke.mock.calls.filter(
@@ -358,14 +383,14 @@ describe("useSettingsState", () => {
 
   // Sanity: the peer-save flush STILL works for the DEFAULT (autoSave omitted/true) callers —
   // the inline Settings/Routing panels keep live-apply.
-  it("with autoSave default (true), a tt-peer-save event while dirty DOES auto-save", async () => {
+  it("with autoSave default (true), a sibling panel's save-and-reconnect saves this config when dirty", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "read_client_config") return fakeConfig as never;
       if (cmd === "save_client_config") return null as never;
       return null as never;
     });
 
-    const props = makeProps({ status: "disconnected" });
+    const props = makeProps({ status: "connected" });
     const { result } = renderHook(() => useSettingsState(props), { wrapper });
 
     await act(async () => {
@@ -377,15 +402,149 @@ describe("useSettingsState", () => {
     });
     expect(result.current.dirty).toBe(true);
 
+    const reconnect = vi.fn(async () => {});
     await act(async () => {
-      window.dispatchEvent(new Event("tt-peer-save"));
+      const pending = saveAndReconnect({ reconnect });
       await vi.runAllTimersAsync();
+      await pending;
     });
 
     const saveCalls = mockedInvoke.mock.calls.filter(
       (call) => call[0] === "save_client_config",
     );
-    expect(saveCalls.length).toBeGreaterThanOrEqual(1);
+    expect(saveCalls.length).toBe(1);
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it("a registered settings peer with nothing dirty does not call save_client_config", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return fakeConfig as never;
+      return null as never;
+    });
+
+    const props = makeProps({ status: "connected" });
+    renderHook(() => useSettingsState(props), { wrapper });
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+
+    await act(async () => {
+      const pending = saveAndReconnect({ reconnect: async () => {} });
+      await vi.runAllTimersAsync();
+      await pending;
+    });
+
+    const saveCalls = mockedInvoke.mock.calls.filter(
+      (call) => call[0] === "save_client_config",
+    );
+    expect(saveCalls.length).toBe(0);
+  });
+
+  // ─── UI-04 / D-12: handleSaveAndReconnect ───
+  it("handleSaveAndReconnect saves, then reconnects once when the VPN is up", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return fakeConfig as never;
+      return null as never;
+    });
+    const onReconnect = vi.fn().mockResolvedValue(undefined);
+    const props = makeProps({ status: "connected", onReconnect });
+    const { result } = renderHook(() => useSettingsState(props), { wrapper });
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+
+    await act(async () => {
+      const pending = result.current.handleSaveAndReconnect();
+      await vi.runAllTimersAsync();
+      await pending;
+    });
+
+    const saveCalls = mockedInvoke.mock.calls.filter((c) => c[0] === "save_client_config");
+    expect(saveCalls.length).toBe(1);
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+    expect(result.current.dirty).toBe(false);
+    expect(result.current.saving).toBe(false);
+  });
+
+  it("handleSaveAndReconnect does not reconnect after a failed save and keeps the edit (D-12)", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return fakeConfig as never;
+      if (cmd === "save_client_config") throw "os error 32: file in use";
+      return null as never;
+    });
+    const onReconnect = vi.fn().mockResolvedValue(undefined);
+    const props = makeProps({ status: "connected", onReconnect });
+    const { result } = renderHook(() => useSettingsState(props), { wrapper });
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+
+    await act(async () => {
+      const pending = result.current.handleSaveAndReconnect();
+      await vi.runAllTimersAsync();
+      await pending;
+    });
+
+    expect(onReconnect).not.toHaveBeenCalled();
+    expect(result.current.dirty).toBe(true);
+    expect(result.current.saving).toBe(false);
+  });
+
+  // ─── IN-08: a save that worked but whose reconnect failed says so ───
+  async function mountEdited(onReconnect: () => Promise<void>, saveError?: string) {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return fakeConfig as never;
+      if (cmd === "save_client_config" && saveError) throw saveError;
+      return null as never;
+    });
+    const props = makeProps({ status: "connected", onReconnect });
+    const hook = renderHook(() => useSettingsState(props), { wrapper });
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+    act(() => {
+      hook.result.current.updateField("loglevel", "debug");
+    });
+    return hook;
+  }
+
+  it("handleSave(true) with a working write and a rejected reconnect says saved, not reconnected", async () => {
+    const onReconnect = vi.fn().mockRejectedValue(new Error("spawn refused"));
+    const { result } = await mountEdited(onReconnect);
+
+    let saved: boolean | undefined;
+    await act(async () => {
+      saved = await result.current.handleSave(true);
+    });
+
+    expect(saved).toBe(true);
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(i18n.t("messages.saved_reconnect_failed"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("errors.save_failed_not_reconnected"))).not.toBeInTheDocument();
+    expect(result.current.saving).toBe(false);
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it("handleSave(true) with a rejected write still says the VPN was not reconnected (D-12)", async () => {
+    const onReconnect = vi.fn().mockResolvedValue(undefined);
+    const { result } = await mountEdited(onReconnect, "os error 32: file in use");
+
+    let saved: boolean | undefined;
+    await act(async () => {
+      saved = await result.current.handleSave(true);
+    });
+
+    expect(saved).toBe(false);
+    expect(onReconnect).not.toHaveBeenCalled();
+    expect(screen.getByText(i18n.t("errors.save_failed_not_reconnected"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("messages.saved_reconnect_failed"))).not.toBeInTheDocument();
   });
 
   // ─── browseConfig ───
@@ -411,10 +570,38 @@ describe("useSettingsState", () => {
     expect(mockedOpen).toHaveBeenCalledWith(
       expect.objectContaining({
         multiple: false,
-        filters: [{ name: "TOML Config", extensions: ["toml"] }],
+        filters: [{ name: expect.any(String), extensions: ["toml"] }],
       }),
     );
     expect(result.current.localPath).toBe("/new/copied/path.toml");
+  });
+
+  // WR-06 (whole-phase review): a file that could not be copied into the data folder is not
+  // registered from its original place (every path-checked command would refuse it later);
+  // the user sees the import sentence instead.
+  it("browseConfig reports a failed copy and keeps the current config", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return fakeConfig as never;
+      if (cmd === "copy_config_to_app_dir") throw new Error("CONFIG_COPY_FAILED");
+      return null as never;
+    });
+    mockedOpen.mockResolvedValue("/selected/file.toml" as never);
+    const props = makeProps();
+    const { result } = renderHook(() => useSettingsState(props), { wrapper });
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+    const before = result.current.localPath;
+
+    await act(async () => {
+      await result.current.browseConfig();
+    });
+
+    expect(result.current.localPath).toBe(before);
+    expect(props.onConfigChange).not.toHaveBeenCalledWith(
+      expect.objectContaining({ configPath: "/selected/file.toml" }),
+    );
+    expect(screen.getByText(i18n.t("errors.action.import_config"))).toBeInTheDocument();
   });
 
   // ─── clearConfig ───
@@ -721,4 +908,257 @@ describe("useSettingsState", () => {
     expect(okResult.current.loadError).toBe(false);
   });
 
+});
+
+// ── Phase 37 (D-02, D-09, D-11): VPN-on rule, revert, affectsTunnel ──────────────────────────
+
+describe("useSettingsState — Phase 37 unsaved state", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    mockedInvoke.mockResolvedValue(null as never);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    publishUnsaved("settings", null);
+  });
+
+  function serveConfig(config: ClientConfig = fakeConfig) {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") return structuredClone(config) as never;
+      return null as never;
+    });
+  }
+
+  async function mount(overrides: Partial<SettingsProps> = {}) {
+    serveConfig();
+    const props = makeProps(overrides);
+    const hook = renderHook(() => useSettingsState(props), { wrapper });
+    await act(async () => {
+      await vi.runAllTimersAsync();
+    });
+    return hook;
+  }
+
+  const savedCalls = () => mockedInvoke.mock.calls.filter((c) => c[0] === "save_client_config");
+
+  it.each(["reconnecting", "recovering"] as const)(
+    "does not auto-save an edit while the VPN is %s (D-02)",
+    async (status) => {
+      const { result } = await mount({ status });
+      act(() => {
+        result.current.updateField("loglevel", "debug");
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1300);
+      });
+
+      expect(savedCalls()).toHaveLength(0);
+      expect(result.current.dirty).toBe(true);
+    },
+  );
+
+  it("still auto-saves an edit once while the status is error (D-03)", async () => {
+    const { result } = await mount({ status: "error" });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1300);
+    });
+
+    expect(savedCalls()).toHaveLength(1);
+  });
+
+  it("handleSave(true) while recovering asks for a reconnect once after the write", async () => {
+    const onReconnect = vi.fn().mockResolvedValue(undefined);
+    const { result } = await mount({ status: "recovering", onReconnect });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+
+    await act(async () => {
+      await result.current.handleSave(true);
+    });
+
+    expect(savedCalls()).toHaveLength(1);
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("revert re-reads the config from disk and clears dirty", async () => {
+    const { result } = await mount({ status: "connected" });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+    expect(result.current.dirty).toBe(true);
+    const onDisk: ClientConfig = { ...fakeConfig, loglevel: "trace" };
+    mockedInvoke.mockClear();
+    serveConfig(onDisk);
+
+    await act(async () => {
+      await result.current.revert?.();
+    });
+
+    expect(mockedInvoke.mock.calls.filter((c) => c[0] === "read_client_config")).toHaveLength(1);
+    expect(result.current.config).toEqual(onDisk);
+    expect(result.current.dirty).toBe(false);
+  });
+
+  // 37.2 D-13: the editor drops a revealed password whenever the profile is read again; a field
+  // edit is not a reload.
+  it("loadVersion changes on every read of the profile and not on a field edit", async () => {
+    const { result } = await mount({ status: "disconnected" });
+    const first = result.current.loadVersion;
+    expect(first).toBeGreaterThan(0);
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+    expect(result.current.loadVersion).toBe(first);
+    await act(async () => {
+      await result.current.revert?.();
+    });
+    expect(result.current.loadVersion).toBeGreaterThan(first as number);
+  });
+
+  it("with autoSave on, an edit is published as source settings and discardAll reverts it", async () => {
+    const { result } = await mount({ status: "connected" });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+
+    expect(getUnsavedSnapshot().sources).toEqual(["settings"]);
+
+    await act(async () => {
+      await discardAll();
+    });
+
+    expect(result.current.config?.loglevel).toBe("info");
+    expect(result.current.dirty).toBe(false);
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+  });
+
+  it("with autoSave off, nothing is published and discardAll leaves the draft alone", async () => {
+    const { result } = await mount({ status: "connected", autoSave: false });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+    mockedInvoke.mockClear();
+
+    await act(async () => {
+      await discardAll();
+    });
+
+    expect(mockedInvoke.mock.calls.filter((c) => c[0] === "read_client_config")).toHaveLength(0);
+    expect(result.current.config?.loglevel).toBe("debug");
+  });
+
+  it("clears the published flag when the hook unmounts", async () => {
+    const { result, unmount } = await mount({ status: "connected" });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+    expect(getUnsavedSnapshot().dirty).toBe(true);
+
+    unmount();
+
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+  });
+
+  describe("configChangeAffectsTunnel", () => {
+    const withName = (name: string, over: Partial<ClientConfig> = {}): ClientConfig => ({
+      ...fakeConfig,
+      ...over,
+      endpoint: { ...fakeConfig.endpoint, name },
+    });
+
+    it("is false when only endpoint.name differs", () => {
+      expect(configChangeAffectsTunnel(withName("B"), withName("A"))).toBe(false);
+    });
+
+    it("is true when another key differs", () => {
+      const draft = withName("A", {
+        listener: { tun: { ...fakeConfig.listener.tun!, mtu_size: 1280 } },
+      });
+      expect(configChangeAffectsTunnel(draft, withName("A"))).toBe(true);
+    });
+
+    it("is true when the name and another key both differ", () => {
+      const draft = withName("B", { loglevel: "debug" });
+      expect(configChangeAffectsTunnel(draft, withName("A"))).toBe(true);
+    });
+
+    it("is false for identical objects", () => {
+      expect(configChangeAffectsTunnel(withName("A"), withName("A"))).toBe(false);
+    });
+  });
+
+  it("exposes affectsTunnel as dirty AND a tunnel-relevant change", async () => {
+    const { result } = await mount({ status: "connected" });
+    expect(result.current.affectsTunnel).toBe(false);
+
+    act(() => {
+      result.current.updateField("endpoint.name", "Renamed");
+    });
+    expect(result.current.dirty).toBe(true);
+    expect(result.current.affectsTunnel).toBe(false);
+
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+    expect(result.current.affectsTunnel).toBe(true);
+  });
+  // ─── 37-07: success text override ───
+  it("handleSave with successText pushes that text once and not the default (D-04)", async () => {
+    const { result } = await mount({ status: "connected" });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+
+    await act(async () => {
+      await result.current.handleSave(false, { successText: "Saved for later" });
+    });
+
+    expect(screen.getAllByText("Saved for later")).toHaveLength(1);
+    expect(screen.queryByText(i18n.t("messages.settings_saved"))).not.toBeInTheDocument();
+  });
+
+  it("handleSave without successText still pushes the default text", async () => {
+    const { result } = await mount({ status: "connected" });
+    act(() => {
+      result.current.updateField("loglevel", "debug");
+    });
+
+    await act(async () => {
+      await result.current.handleSave(false);
+    });
+
+    expect(screen.getAllByText(i18n.t("messages.settings_saved"))).toHaveLength(1);
+  });
+  // ─── 37-07: the draft the exit path stashes ───
+  it("draftForSave is null while no config is loaded", () => {
+    mockedInvoke.mockImplementation(() => new Promise(() => {}) as never);
+    const { result } = renderHook(() => useSettingsState(makeProps()), { wrapper });
+    expect(result.current.draftForSave).toBeNull();
+  });
+
+  it("draftForSave equals the config handleSave writes, edits included", async () => {
+    const { result } = await mount({ status: "disconnected", autoSave: false });
+    act(() => {
+      result.current.updateField("endpoint.anti_dpi", true);
+    });
+
+    const draft = result.current.draftForSave;
+    expect(draft).not.toBeNull();
+    await act(async () => {
+      await result.current.handleSave(false);
+    });
+
+    expect(savedCalls()).toHaveLength(1);
+    expect((savedCalls()[0][1] as { config: unknown }).config).toEqual(draft);
+  });
 });

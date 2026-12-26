@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Shield, Trash2, Plus, Loader2 } from "lucide-react";
 import { Modal } from "../../shared/ui/Modal";
 import { Button } from "../../shared/ui/Button";
+import { ActionRow, type ActionRowItem } from "../../shared/ui/ActionRow";
 import { Input } from "../../shared/ui/Input";
 import { Select } from "../../shared/ui/Select";
 import { useConfirm } from "../../shared/ui/useConfirm";
@@ -11,9 +12,8 @@ import type { SecurityState } from "./useSecurityState";
 /**
  * Phase 16 Plan 05 — FirewallModal compound (D-3.1 / D-3.2 / D-3.3).
  *
- * Extracts UFW rules table + Add Rule form + Toggle UFW logic out of inline
- * `FirewallSection.tsx` into a Modal triggered from the Security tab summary
- * cards (4-card layout in `SecuritySection.tsx`).
+ * UFW rules table + Add Rule form + Toggle UFW logic in a Modal triggered from the
+ * Security tab summary cards (4-card layout in `SecuritySection.tsx`).
  *
  * Four parts inside the Modal (owner UAT 2026-08-20 swapped the two buttons — the
  * arrangement below is a REQUIREMENT and is pinned by tests in FirewallModal.test.tsx,
@@ -27,8 +27,8 @@ import type { SecurityState } from "./useSecurityState";
  *      that calls `state.deleteRule(n)` (pre-wrapped in a ConfirmDialog inside the hook).
  *   3. Add Rule form — D-3.2, opened by the trigger above and rendered under the table.
  *      Reuses `state.newRule` + `state.setNewRule` so the validation surface (`addRule`
- *      with port/source/comment validators) is identical to the legacy inline
- *      FirewallSection. No double validation here.
+ *      with port/source/comment validators) is the one of the hook. No double
+ *      validation here.
  *   4. Enable/disable toggle (bottom-right) — D-3.3. Calls `state.startFirewall` /
  *      `state.stopFirewall`, sharing the corner with the install CTA so the action that
  *      changes what the firewall DOES is always in the same place (unified with
@@ -160,26 +160,46 @@ export function FirewallModal({ isOpen, onClose, state, onSecurityChanged }: Fir
     void onSecurityChanged?.();
   };
 
-  // SACRED SSH PORT (post-UAT brick fix): the rule for the port THIS session rides on
-  // must never be deletable — deleting it (with ufw default-deny) locks the admin out
-  // entirely (no app, no terminal). The backend also refuses it (SECURITY_UFW_REFUSE_
-  // DELETE_SSH); disabling the trash here hides the trap so the user never triggers it.
-  const sshPortStr = String(state.status?.firewall?.current_ssh_port ?? "");
-  const isSshRule = (to: string) => {
-    if (sshPortStr === "") return false;
-    const base = to.split("/")[0];
-    const lower = base.toLowerCase();
-    // `ufw allow OpenSSH`/`ssh` app profile opens port 22 (Fable HIGH-1).
-    if ((lower === "openssh" || lower === "ssh") && sshPortStr === "22") return true;
-    if (base === sshPortStr) return true;
-    // Port range a:b that contains the SSH port.
-    const [a, b] = base.split(":");
-    if (b !== undefined) {
-      const lo = Number(a), hi = Number(b), p = Number(sshPortStr);
-      if (Number.isFinite(lo) && Number.isFinite(hi)) return lo <= p && p <= hi;
-    }
-    return false;
-  };
+  // Pinned footer (Phase 37, D-18): every action the window offers sits here so it never scrolls
+  // away under a long rules list. Order is the old DOM order: the open add-rule form's pair first
+  // (dismissive, then primary), then the window-level toggle / install button.
+  const footerActions: ActionRowItem[] = [];
+  if (fwInstalled && fwActive && state.showAddRule) {
+    // Modal-footer standard (09-25, owner §6): «Отмена» (ghost) first, «Добавить правило» (primary) last.
+    footerActions.push(
+      {
+        key: "add-rule-cancel",
+        label: t("buttons.cancel"),
+        variant: "ghost",
+        onClick: () => state.setShowAddRule(false),
+        testId: "add-rule-cancel",
+      },
+      {
+        key: "add-rule-submit",
+        label: t("server.security.firewall.add_rule"),
+        variant: "primary",
+        onClick: () => void state.addRule(),
+        loading: state.isBusy("add-rule"),
+        disabled: !state.newRule.port || state.isBusy("add-rule"),
+        testId: "add-rule-submit",
+      },
+    );
+  }
+  // Enable/disable toggle once UFW is installed, install CTA before: bottom-right, unified with
+  // MtProtoModal / Fail2banModal (owner UAT 2026-08-20).
+  footerActions.push({
+    key: "ufw-toggle",
+    label: !fwInstalled
+      ? t("server.security.firewall.action_install")
+      : fwActive
+        ? t("server.security.firewall.action_disable")
+        : t("server.security.firewall.action_enable"),
+    variant: fwInstalled && fwActive ? "secondary" : "primary",
+    onClick: () => void handleToggle(),
+    loading: state.fwBusy,
+    disabled: state.fwBusy,
+    testId: "ufw-toggle-button",
+  });
 
   return (
     <Modal
@@ -193,15 +213,19 @@ export function FirewallModal({ isOpen, onClose, state, onSecurityChanged }: Fir
       role="dialog"
       ariaModal
       ariaLabelledby="firewall-modal-title"
+      // Pinned layout (Phase 37): the header and the footer stay in view, only the body scrolls.
+      header={
+        <div className="flex items-center gap-2 pr-[var(--space-7)]">
+          <Shield
+            className="w-5 h-5"
+            style={{ color: "var(--color-accent-interactive)" }}
+            aria-hidden="true"
+          />
+          <h2 id="firewall-modal-title" className="text-title">{t("server.security.firewall.modal_title")}</h2>
+        </div>
+      }
+      footer={<ActionRow surface="dialog" actions={footerActions} />}
     >
-      <div className="flex items-center gap-2 mb-3">
-        <Shield
-          className="w-5 h-5"
-          style={{ color: "var(--color-accent-interactive)" }}
-          aria-hidden="true"
-        />
-        <h2 id="firewall-modal-title" className="text-title">{t("server.security.firewall.modal_title")}</h2>
-      </div>
 
       {/* Section 1 — UFW status row (D-3.3). The enable/disable toggle NO LONGER lives
           here — owner UAT 2026-08-20 moved it to the bottom-right footer and gave this row
@@ -367,11 +391,15 @@ export function FirewallModal({ isOpen, onClose, state, onSecurityChanged }: Fir
               >
                 {r.comment ? `# ${r.comment}` : ""}
               </span>
+              {/* SACRED SSH PORT (post-UAT brick fix): the rule THIS session rides on (`keeps_ssh`)
+                  must never be deletable — deleting it (with ufw default-deny) locks the admin out
+                  entirely (no app, no terminal). The backend also refuses it (SECURITY_UFW_REFUSE_
+                  DELETE_SSH); disabling the trash here hides the trap so the user never triggers it. */}
               <button
                 onClick={() => void handleDeleteRule(r.number)}
-                disabled={state.loading || state.fwWriting || isSshRule(r.to)}
+                disabled={state.loading || state.fwWriting || r.keeps_ssh}
                 className="justify-self-end p-1 rounded hover:bg-[var(--color-bg-secondary)] disabled:opacity-[var(--opacity-disabled)] disabled:cursor-not-allowed"
-                title={isSshRule(r.to) ? t("server.security.firewall.delete_ssh_protected") : t("server.security.firewall.delete")}
+                title={r.keeps_ssh ? t("server.security.firewall.delete_ssh_protected") : t("server.security.firewall.delete")}
                 aria-label={`${t("server.security.firewall.delete")} #${r.number}`}
                 data-testid={`delete-rule-${r.number}`}
               >
@@ -504,67 +532,6 @@ export function FirewallModal({ isOpen, onClose, state, onSecurityChanged }: Fir
                   data-testid="comment-input"
                 />
               </div>
-              {/* Modal-footer standard (09-25, owner §6): «Отмена» (ghost)
-                  LEFT, «Добавить правило» (primary) RIGHT, content-width. */}
-              <div className="flex justify-end gap-2 pt-1">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => state.setShowAddRule(false)}
-                  data-testid="add-rule-cancel"
-                >
-                  {t("buttons.cancel")}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => void state.addRule()}
-                  loading={state.isBusy("add-rule")}
-                  disabled={!state.newRule.port || state.isBusy("add-rule")}
-                  data-testid="add-rule-submit"
-                >
-                  {t("server.security.firewall.add_rule")}
-                </Button>
-              </div>
-        </div>
-      )}
-
-      {/* Enable/disable toggle — modal-footer standard (owner UAT 2026-08-20): bottom-right,
-          the same corner the install CTA below already uses. It moved out of the status row
-          so the row can carry the add-rule trigger; putting the state-changing action in the
-          footer also matches MtProtoModal / Fail2banModal, where the action that changes what
-          the service DOES is always the bottom-right button rather than a header control. */}
-      {fwInstalled && (
-        <div className="flex justify-end gap-2 mt-4">
-          <Button
-            variant={fwActive ? "secondary" : "primary"}
-            size="sm"
-            onClick={handleToggle}
-            loading={state.fwBusy}
-            disabled={state.fwBusy}
-            data-testid="ufw-toggle-button"
-          >
-            {fwActive
-              ? t("server.security.firewall.action_disable")
-              : t("server.security.firewall.action_enable")}
-          </Button>
-        </div>
-      )}
-
-      {/* Install CTA — modal-footer standard (owner UAT): bottom-right, unified with
-          MtProtoModal / Fail2banModal so the install button is always in the same place. */}
-      {!fwInstalled && (
-        <div className="flex justify-end gap-2 mt-4">
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={handleToggle}
-            loading={state.fwBusy}
-            disabled={state.fwBusy}
-            data-testid="ufw-toggle-button"
-          >
-            {t("server.security.firewall.action_install")}
-          </Button>
         </div>
       )}
     </Modal>

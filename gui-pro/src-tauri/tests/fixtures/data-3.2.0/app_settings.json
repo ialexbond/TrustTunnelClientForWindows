@@ -1,0 +1,7 @@
+{
+  "geodata_auto_update": false,
+  "failover_enabled": true,
+  "failover_excluded_ids": [
+    "config-3c3a98e1-89e2753bca380001"
+  ]
+}

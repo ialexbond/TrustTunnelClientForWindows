@@ -1,10 +1,13 @@
+import { useState } from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { screen, waitFor, fireEvent, within } from "@testing-library/react";
+import { screen, waitFor, fireEvent, within, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import i18n from "../shared/i18n";
 import RoutingPanel from "./RoutingPanel";
 import { renderWithProviders as render } from "../test/test-utils";
 import type { VpnStatus } from "../shared/types";
+import { UnsavedChangesHost } from "./layout/UnsavedChangesHost";
+import { discardAll } from "../shared/utils/saveCoordinator";
 
 describe("RoutingPanel", () => {
   const defaultProps = {
@@ -156,11 +159,22 @@ describe("RoutingPanel", () => {
     });
   });
 
-  it("renders save and reconnect button after loading", async () => {
-    render(<RoutingPanel {...defaultProps} />);
-    await waitFor(() => {
-      expect(screen.getByText("Сохранить и переподключить")).toBeInTheDocument();
-    });
+  it("has no inline save-and-reconnect button: the floating bar owns it (D-10)", async () => {
+    render(<RoutingPanel {...defaultProps} status="connected" />);
+    await screen.findByText("example.com");
+    expect(screen.queryByRole("button", { name: "Сохранить и переподключить" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: i18n.t("routing.exportRules") })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: i18n.t("routing.importRules") })).toBeInTheDocument();
+  });
+
+  it("reserves room for the unsaved-changes bar under the last rows (UI-09)", async () => {
+    const { container } = render(<RoutingPanel {...defaultProps} />);
+    await screen.findByText("example.com");
+    const scroller = container.querySelector<HTMLElement>(".scroll-overlay");
+    expect(scroller).not.toBeNull();
+    const reserve = "calc(var(--unsaved-bar-height, 0px) + var(--space-3))";
+    expect(scroller!.style.paddingBottom).toBe(reserve);
+    expect(scroller!.style.getPropertyValue("scroll-padding-bottom")).toBe(reserve);
   });
 
   it("renders rule entries inside direct block", async () => {
@@ -240,7 +254,7 @@ describe("RoutingPanel", () => {
     expect(invoke).not.toHaveBeenCalledWith("update_vpn_mode", expect.anything());
   });
 
-  it("handles vpn mode change error gracefully", async () => {
+  it("says so when the mode could not be saved, and keeps it", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "load_routing_rules") {
         return { direct: [], proxy: [], block: [], process_mode: "exclude", processes: [] };
@@ -260,7 +274,6 @@ describe("RoutingPanel", () => {
       return null;
     });
 
-    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     render(<RoutingPanel {...defaultProps} />);
     await waitFor(() => {
       expect(screen.getByText("Всё через VPN")).toBeInTheDocument();
@@ -271,10 +284,8 @@ describe("RoutingPanel", () => {
     expect(selectiveBtn).toBeTruthy();
     fireEvent.click(selectiveBtn!);
 
-    await waitFor(() => {
-      expect(consoleSpy).toHaveBeenCalled();
-    });
-    consoleSpy.mockRestore();
+    expect(await screen.findByText(i18n.t("errors.action.save_settings"))).toBeInTheDocument();
+    expect(defaultProps.onVpnModeChange).not.toHaveBeenCalled();
   });
 
   // ── Selective VPN mode description ──
@@ -293,15 +304,39 @@ describe("RoutingPanel", () => {
     });
   });
 
-  // ── Save button states ──
+  // ── Discard restores the saved VPN mode (carried from 37-01) ──
 
-  it("save button is disabled when VPN is not active", async () => {
-    render(<RoutingPanel {...defaultProps} status="disconnected" />);
-    await waitFor(() => {
-      expect(screen.getByText("Сохранить и переподключить")).toBeInTheDocument();
+  it("tells the parent the saved mode when a discard writes it back", async () => {
+    const onVpnModeChange = vi.fn();
+    function Harness() {
+      const [mode, setMode] = useState("general");
+      return (
+        <RoutingPanel
+          {...defaultProps}
+          status="connected"
+          vpnMode={mode}
+          onVpnModeChange={(m) => {
+            onVpnModeChange(m);
+            setMode(m);
+          }}
+        />
+      );
+    }
+    render(<Harness />);
+    await screen.findByText("example.com");
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("vpn_modes.selective") }));
+    await waitFor(() => expect(onVpnModeChange).toHaveBeenLastCalledWith("selective"));
+
+    await act(async () => {
+      expect(await discardAll()).toEqual({ kind: "ok" });
     });
-    const saveBtn = screen.getByText("Сохранить и переподключить").closest("button");
-    expect(saveBtn).toBeDisabled();
+
+    expect(onVpnModeChange).toHaveBeenLastCalledWith("general");
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("update_vpn_mode", {
+      configPath: "/test/config.toml",
+      mode: "general",
+    });
   });
 
   // ── Export/Import buttons ──
@@ -461,8 +496,8 @@ describe("RoutingPanel", () => {
     expect(screen.queryByText("Режим VPN")).not.toBeInTheDocument();
   });
 
-  // ── Fable F4 (BUG-A2 fix-all-paths): the Routing tab's OWN StatusPanel threads switching/connectPending ──
-  describe("Fable F4 — StatusPanel switch/pending threading", () => {
+  // ── F4 (BUG-A2 fix-all-paths): the Routing tab's OWN StatusPanel threads switching/connectPending ──
+  describe("F4 — StatusPanel switch/pending threading", () => {
     it("shows a LIVE, working «Отмена» during a plain connecting (isSwitching false)", async () => {
       const onDisconnect = vi.fn();
       render(<RoutingPanel {...defaultProps} status="connecting" onDisconnect={onDisconnect} />);
@@ -485,6 +520,44 @@ describe("RoutingPanel", () => {
       });
       // No live cancel; the status strip's only action button in this area is the inert spinner.
       expect(screen.queryByRole("button", { name: /Отмена/ })).not.toBeInTheDocument();
+    });
+  });
+
+  // ── D-06 (38-10 review): the Routing strip shows the missing-password sentence too ──────────
+  describe("D-06 — «Ввести пароль» on the Routing strip", () => {
+    function answerMissing(answer: boolean) {
+      const base = vi.mocked(invoke).getMockImplementation();
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "endpoint_password_problem") return answer ? "profile-password-missing" : null;
+        return base?.(cmd, args as never);
+      });
+    }
+
+    it("asks for this profile and the button calls onEnterPassword with its path", async () => {
+      answerMissing(true);
+      const onEnterPassword = vi.fn();
+      render(
+        <RoutingPanel
+          {...defaultProps}
+          status="error"
+          vpnError={i18n.t("errors.profile_password_missing")}
+          onEnterPassword={onEnterPassword}
+        />,
+      );
+      const button = await screen.findByRole("button", { name: "Ввести пароль" });
+      expect(invoke).toHaveBeenCalledWith("endpoint_password_problem", { configPath: "/test/config.toml" });
+      fireEvent.click(button);
+      expect(onEnterPassword).toHaveBeenCalledWith("/test/config.toml");
+    });
+
+    it("shows no button when the password is on this computer", async () => {
+      answerMissing(false);
+      render(<RoutingPanel {...defaultProps} status="error" vpnError="Ошибка" onEnterPassword={vi.fn()} />);
+      await waitFor(() => {
+        expect(screen.getByText("Режим VPN")).toBeInTheDocument();
+      });
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith("endpoint_password_problem", expect.anything()));
+      expect(screen.queryByRole("button", { name: "Ввести пароль" })).not.toBeInTheDocument();
     });
   });
 
@@ -652,6 +725,114 @@ describe("RoutingPanel", () => {
       await waitFor(() => {
         expect(screen.getByText("Режим VPN")).toBeInTheDocument();
       });
+    });
+  });
+
+  // ── UI-04 / D-12 / E-03: save-and-reconnect through the coordinator ──
+
+  describe("save and reconnect through the bar", () => {
+    const SAVED = "Настройки сохранены";
+    const D12 = "Не удалось сохранить настройки. VPN не переподключён.";
+    const RECONNECT_FAILED = "Настройки сохранены, но переподключиться не удалось.";
+
+    const callsOf = (cmd: string) =>
+      vi.mocked(invoke).mock.calls.filter((c) => c[0] === cmd).length;
+    const saveButton = () => screen.getByRole("button", { name: "Сохранить и переподключить" });
+
+    // The bar lives in App; here it sits next to the panel in a Routing tab panel like App's.
+    function WithBar({
+      status,
+      onReconnect,
+    }: {
+      status: VpnStatus;
+      onReconnect: () => Promise<void>;
+    }) {
+      return (
+        <div id="tabpanel-routing" style={{ position: "relative" }}>
+          <RoutingPanel {...defaultProps} status={status} onReconnect={onReconnect} />
+          <UnsavedChangesHost activeTab="routing" status={status} onReconnect={onReconnect} />
+        </div>
+      );
+    }
+
+    async function addRule() {
+      await screen.findByText("example.com");
+      const direct = screen.getByRole("region", { name: "Напрямую" });
+      const input = within(direct.parentElement!).getByPlaceholderText(i18n.t("routing.addRulePlaceholder"));
+      fireEvent.change(input, { target: { value: "added.example.com" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      await screen.findByText("added.example.com");
+      await waitFor(() => expect(saveButton()).not.toBeDisabled());
+    }
+
+    it("saves, applies and reconnects exactly once", async () => {
+      const onReconnect = vi.fn().mockResolvedValue(undefined);
+      render(<WithBar status="connected" onReconnect={onReconnect} />);
+      await addRule();
+
+      fireEvent.click(saveButton());
+
+      await waitFor(() => expect(screen.getByText(SAVED)).toBeInTheDocument());
+      expect(callsOf("save_routing_rules")).toBe(1);
+      expect(callsOf("resolve_and_apply")).toBe(1);
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("two quick clicks give one save and one reconnect", async () => {
+      const onReconnect = vi.fn().mockResolvedValue(undefined);
+      render(<WithBar status="connected" onReconnect={onReconnect} />);
+      await addRule();
+
+      const button = saveButton();
+      fireEvent.click(button);
+      fireEvent.click(button);
+
+      await waitFor(() => expect(screen.getByText(SAVED)).toBeInTheDocument());
+      await new Promise((r) => setTimeout(r, 50));
+      expect(callsOf("save_routing_rules")).toBe(1);
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+    });
+
+    it("a failed save does not reconnect, keeps the edit and says so (D-12)", async () => {
+      const base = vi.mocked(invoke).getMockImplementation()!;
+      vi.mocked(invoke).mockImplementation(async (cmd: string, ...rest: unknown[]) => {
+        if (cmd === "save_routing_rules") throw "os error 5: access is denied";
+        return (base as (c: string, ...a: unknown[]) => Promise<unknown>)(cmd, ...rest);
+      });
+      const onReconnect = vi.fn().mockResolvedValue(undefined);
+      render(<WithBar status="connected" onReconnect={onReconnect} />);
+      await addRule();
+
+      fireEvent.click(saveButton());
+
+      await waitFor(() => expect(screen.getByText(D12)).toBeInTheDocument());
+      expect(onReconnect).not.toHaveBeenCalled();
+      expect(screen.queryByText(/access is denied/)).not.toBeInTheDocument();
+      expect(screen.getByText("added.example.com")).toBeVisible();
+      expect(saveButton()).not.toBeDisabled();
+    });
+
+    it("a reconnect that ends in error shows the saved-but-not-reconnected message once", async () => {
+      function Harness() {
+        const [status, setStatus] = useState<VpnStatus>("connected");
+        return (
+          <WithBar
+            status={status}
+            onReconnect={async () => {
+              setStatus("error");
+            }}
+          />
+        );
+      }
+      render(<Harness />);
+      await addRule();
+
+      fireEvent.click(saveButton());
+
+      await waitFor(() => expect(screen.getByText(RECONNECT_FAILED)).toBeInTheDocument());
+      expect(screen.getAllByText(RECONNECT_FAILED)).toHaveLength(1);
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+      expect(callsOf("save_routing_rules")).toBe(1);
     });
   });
 });

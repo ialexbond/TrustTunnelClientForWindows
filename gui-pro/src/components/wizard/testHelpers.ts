@@ -47,7 +47,7 @@ export function makeWizardState(overrides: Partial<WizardState> = {}): WizardSta
     setVpnPassword: vi.fn(),
     showVpnPassword: false,
     setShowVpnPassword: vi.fn(),
-    // D-11 (06-13) first-user advanced posture (default = Users-tab DEFAULTS, anti-DPI ON)
+    // D-11 (06-13) first-user advanced posture (default = Users-tab DEFAULTS)
     firstUserAdvanced: DEFAULT_DEEPLINK,
     setFirstUserAdvanced: vi.fn(),
     updateFirstUserAdvanced: vi.fn(),
@@ -68,15 +68,18 @@ export function makeWizardState(overrides: Partial<WizardState> = {}): WizardSta
     setCertKeyPath: vi.fn(),
     showAdvanced: false,
     setShowAdvanced: vi.fn(),
-    // D-10 (06-09) advanced settings — only the 407/405 chooser remains in the wizard.
+    // D-10 (06-09) advanced settings — only the 404/403/405/407 chooser remains in the wizard.
     // Metrics/SOCKS5/Allow-private were removed; ICMP/IPv6 toggles were hidden.
-    authFailureStatusCode: 407,
-    setAuthFailureStatusCode: vi.fn(),
+    nonConnectAuthFailureStatusCode: 404,
+    setNonConnectAuthFailureStatusCode: vi.fn(),
     // WIZARD-06 / D-01: install-time server-protection toggles default ON.
     enableFirewall: true,
     setEnableFirewall: vi.fn(),
     enableFail2ban: true,
     setEnableFail2ban: vi.fn(),
+    // 39-19: install-time site option, off by default.
+    camouflageEnabled: false,
+    setCamouflageEnabled: vi.fn(),
 
     serverInfo: null,
     checkError: "",
@@ -108,8 +111,10 @@ export function makeWizardState(overrides: Partial<WizardState> = {}): WizardSta
     showLogs: false,
     setShowLogs: vi.fn(),
     errorMessage: "",
+    errorAction: "errors.action.install_server",
     // Save-As outcome rendered by DoneStep — separate from errorMessage (see useWizardState)
     saveAsError: "",
+    saveAsDetail: "",
     configPath: "",
     copied: false,
     logsEndRef: createRef<HTMLDivElement>(),
@@ -142,6 +147,7 @@ export function makeWizardState(overrides: Partial<WizardState> = {}): WizardSta
     handleDeleteUser: vi.fn(),
     handleSaveAs: vi.fn(),
     copyLogsToClipboard: vi.fn(),
+    wizardSecrets: [],
     saveField: vi.fn(),
     onSetupComplete: vi.fn(),
     onClose: vi.fn(),

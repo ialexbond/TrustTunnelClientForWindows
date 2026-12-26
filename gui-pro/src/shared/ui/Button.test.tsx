@@ -160,4 +160,46 @@ describe("Button", () => {
       expect(screen.getByRole("button").className).toContain("text-white");
     });
   });
+
+  // Owner rule 9 (39-UAT G-39-25 correction, G-39-20): a pressed button looks like its
+  // disabled neighbours while work runs. The 39-39 full-colour loading look is undone.
+  describe("loading dims like disabled (owner rule 9)", () => {
+    const DIMMED = "disabled:opacity-[var(--opacity-disabled)]";
+    const opacityClasses = (el: HTMLElement) =>
+      el.className.split(/\s+/).filter((c) => c.includes("opacity")).sort();
+
+    it("loading is disabled and busy, shows the spinner, blocks clicks and carries no full-opacity override", () => {
+      const onClick = vi.fn();
+      render(<Button loading onClick={onClick}>Обновить</Button>);
+      const btn = screen.getByRole("button");
+      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute("aria-busy", "true");
+      expect(btn.querySelector("svg")!.classList.toString()).toContain("animate-spin");
+      // The only opacity class is the shared disabled dimming: no override on top of it.
+      expect(opacityClasses(btn)).toEqual([DIMMED]);
+      expect(btn.className).toContain("cursor-not-allowed");
+      expect(btn.className).toContain("pointer-events-none");
+      fireEvent.click(btn);
+      expect(onClick).not.toHaveBeenCalled();
+    });
+
+    it("a loading button and a disabled button carry the same opacity classes", () => {
+      render(
+        <>
+          <Button loading>Занят</Button>
+          <Button disabled>Нет</Button>
+        </>
+      );
+      const [busy, off] = screen.getAllByRole("button");
+      expect(opacityClasses(busy)).toEqual(opacityClasses(off));
+      expect(opacityClasses(busy)).toEqual([DIMMED]);
+    });
+
+    it("a plain disabled button keeps the dimming token and is not busy", () => {
+      render(<Button disabled>Нет</Button>);
+      const btn = screen.getByRole("button");
+      expect(opacityClasses(btn)).toEqual([DIMMED]);
+      expect(btn).not.toHaveAttribute("aria-busy");
+    });
+  });
 });

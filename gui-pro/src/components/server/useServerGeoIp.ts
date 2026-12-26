@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { errorLogCode } from "../../shared/utils/presentError";
+import type { SshParams } from "./useServerStats";
 
 // ═══════════════════════════════════════════════════════
-// Types mirroring Rust commands::geoip::GeoIpInfo struct.
-// Source: gui-pro/src-tauri/src/commands/geoip.rs
+// Types mirroring Rust server_geoip::GeoIpInfo struct.
+// Source: gui-pro/src-tauri/src/ssh/server/server_geoip.rs
 // ═══════════════════════════════════════════════════════
 
 export interface GeoIpInfo {
@@ -119,11 +121,12 @@ export function readCachedCountryCode(host: string): string {
  * useServerGeoIp — fire-once GeoIP lookup с TTL-кешем в localStorage.
  *
  * - При монтировании: cache hit → сразу geo; cache miss/expired → invoke + save.
- * - Ошибка invoke → geo=null, error=String(e). Карточка Страна покажет `—` (D-14).
+ * - Ошибка invoke → geo=null, error=<stable code>. Карточка Страна покажет `—` (D-14).
  * - Повторные renders не вызывают invoke (fire-once на host).
  */
-export function useServerGeoIp(sshParams: { host: string }) {
-  const { host } = sshParams;
+export function useServerGeoIp(sshParams: SshParams) {
+  // Only these five go into the call, never the whole object (H-01).
+  const { host, port, user, password, keyPath } = sshParams;
 
   // WR-03 fix: reduce loadCache calls per mount (was 3 — two lazy initializers
   // plus one in the effect body). Now: 1 call at mount for `geo` lazy init +
@@ -164,7 +167,7 @@ export function useServerGeoIp(sshParams: { host: string }) {
       setLoading(true);
       setError(null);
 
-      invoke<GeoIpInfo>("get_server_geoip", { host })
+      invoke<GeoIpInfo>("get_server_geoip", { host, port, user, password, keyPath })
         .then((info) => {
           if (cancelled) return;
           setGeo(info);
@@ -173,7 +176,9 @@ export function useServerGeoIp(sshParams: { host: string }) {
         .catch((e) => {
           if (cancelled) return;
           setGeo(null);
-          setError(String(e)); // D-14: keep geo=null, card shows `—`
+          // D-14: keep geo=null, card shows `—`. Only the stable code is kept (D-29): the raw
+          // text can carry the typed host or user and nothing renders this state.
+          setError(errorLogCode(e));
         })
         .finally(() => {
           if (cancelled) return;
@@ -184,7 +189,7 @@ export function useServerGeoIp(sshParams: { host: string }) {
     return () => {
       cancelled = true;
     };
-  }, [host]);
+  }, [host, port, user, password, keyPath]);
 
   return { geo, loading, error };
 }

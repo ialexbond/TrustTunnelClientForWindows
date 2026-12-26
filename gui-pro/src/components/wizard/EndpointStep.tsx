@@ -1,3 +1,4 @@
+import { useId, useRef, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
   User, Lock, Globe, Mail,
@@ -17,12 +18,58 @@ import { ActionPasswordInput } from "../../shared/ui/ActionPasswordInput";
 import { Button } from "../../shared/ui/Button";
 import { Tooltip } from "../../shared/ui/Tooltip";
 import { generateUsername, generatePassword } from "../../shared/utils/credentialGenerator";
+import { NON_CONNECT_AUTH_CODES, isNonConnectAuthCode } from "../../shared/utils/validators";
 import { FirstUserAdvanced } from "./FirstUserAdvanced";
 import { Toggle } from "../../shared/ui/Toggle";
 import type { WizardState } from "./useWizardState";
 
 export function EndpointStep(w: WizardState) {
   const { t } = useTranslation();
+  // The chooser is one radiogroup: a single Tab stop, arrow keys move selection and focus.
+  const authCodeRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const selectedAuthIndex = NON_CONNECT_AUTH_CODES.findIndex(
+    (code) => code === w.nonConnectAuthFailureStatusCode,
+  );
+  // With no valid selection the first option stays reachable, so the group is never skipped.
+  const tabStopIndex = selectedAuthIndex === -1 ? 0 : selectedAuthIndex;
+
+  // D-25: the site needs a real certificate, which the wizard can only promise for Let's Encrypt
+  // with a structurally valid domain. The backend re-checks it (camouflage_should_run), and
+  // useWizardState drops the option by itself when this stops being true.
+  const siteOptionAllowed =
+    w.certType === "letsencrypt" && w.domain.trim().length > 0 && !w.leDomainError;
+  const siteUnavailableId = useId();
+
+  const onAuthCodeKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    // IN-31: a key with Ctrl, Alt or Meta belongs to the system or the browser.
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const last = NON_CONNECT_AUTH_CODES.length - 1;
+    let next: number;
+    switch (e.key) {
+      case "ArrowRight":
+      case "ArrowDown":
+        // With nothing selected the first arrow selects the focused first option.
+        next = selectedAuthIndex === -1 ? 0 : tabStopIndex >= last ? 0 : tabStopIndex + 1;
+        break;
+      case "ArrowLeft":
+      case "ArrowUp":
+        next = selectedAuthIndex === -1 ? 0 : tabStopIndex <= 0 ? last : tabStopIndex - 1;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = last;
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    w.setNonConnectAuthFailureStatusCode(NON_CONNECT_AUTH_CODES[next]);
+    // user-navigation: an arrow, Home or End key pressed inside the radiogroup; focus follows
+    // the selection the user just moved.
+    authCodeRefs.current[next]?.focus();
+  };
 
   return (
     <>
@@ -95,6 +142,8 @@ export function EndpointStep(w: WizardState) {
                 // ActionPasswordInput — never dropped; backend re-validates regardless.
                 onChange={(e) => w.setVpnPassword(e.target.value.replace(/[^a-zA-Z0-9!@#$%^&*()_+\-=[\]{};:|,./<>?`~]/g, ""))}
                 placeholder="••••••••"
+                showPasswordAriaLabel={t("common.show_password")}
+                hidePasswordAriaLabel={t("common.hide_password")}
                 actions={[
                   <Tooltip key="gen" text={t("common.generate_password")}>
                     <button
@@ -124,15 +173,15 @@ export function EndpointStep(w: WizardState) {
 
             {/* ── First-user «Дополнительно» (D-11, C-04) ──
                 Collapsed-by-default block giving the FIRST user a TRIMMED advanced set:
-                anti-DPI, display name, DNS upstreams (06-uat fix 3 — was the full 8-field
+                display name, DNS upstreams (06-uat fix 3 — was the full 8-field
                 Users-tab composition). The effective SNI is auto-filled from the LE domain
                 in useWizardState. Everything here is OPTIONAL — install proceeds on
                 username+password only; these are deeplink-TLV params applied at
                 CONFIG-EXPORT time (DoneStep). It lives next to the credentials because it
                 configures THIS user, not the server. The component owns its own collapse +
                 non-blocking optional banner. */}
-            {/* UAT (06-uat fix 3): the first-user advanced block is now 3 fields
-                (anti-DPI / display name / DNS) — it no longer hosts the pin-cert
+            {/* UAT (06-uat fix 3): the first-user advanced block is now 2 fields
+                (display name / DNS) — it no longer hosts the pin-cert
                 fingerprint probe, so sshParams is no longer passed. */}
             <FirstUserAdvanced
               deeplink={w.firstUserAdvanced}
@@ -311,6 +360,30 @@ export function EndpointStep(w: WizardState) {
             />
           </div>
 
+          {/* ── Маскировка под сайт (D-14, D-25) ──
+              Off by default. The switch is only usable with Let's Encrypt and a valid domain;
+              otherwise the reason stays visible as text (not just a disabled look) and is tied to
+              the switch for screen readers. No error banner: the option simply cannot be chosen. */}
+          <div className="glass-card p-3 space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-[var(--color-text-secondary)]">
+              <Globe className="w-5 h-5" />
+              {t('wizard.endpoint.camouflage_title')}
+            </div>
+            <Toggle
+              checked={w.camouflageEnabled}
+              onChange={w.setCamouflageEnabled}
+              label={t('wizard.endpoint.camouflage_label')}
+              description={t('wizard.endpoint.camouflage_description')}
+              disabled={!siteOptionAllowed}
+              aria-describedby={siteOptionAllowed ? undefined : siteUnavailableId}
+            />
+            {!siteOptionAllowed && (
+              <p id={siteUnavailableId} className="text-xs text-[var(--color-text-muted)]">
+                {t('wizard.endpoint.camouflage_unavailable')}
+              </p>
+            )}
+          </div>
+
           {/* ── Advanced settings ── */}
           <button
             type="button"
@@ -332,13 +405,13 @@ export function EndpointStep(w: WizardState) {
                 helperText={t('wizard.endpoint.listen_address_help')}
               />
 
-              {/* D-10 (06-09): the 407/405 auth-failure chooser. UAT (06-uat fix 3): now uses
-                  the SAME joined-button segmented control as the H2/H3 upstream selector
-                  (DeeplinkSection) so the whole app's segmented choices read as one family —
-                  NOT a raw <select>, so the value stays enum-constrained by construction; the
-                  backend re-validates to 405|407 (validate_auth_status_code) regardless. The
-                  role=radiogroup/radio + aria-checked + the i18n text labels + the
-                  setAuthFailureStatusCode(407|405) onClick are PRESERVED verbatim. */}
+              {/* D-10 (06-09) / CAM-01: the 404/403/405/407 chooser for what the server answers
+                  to requests without a password. Same joined-button segmented control as the
+                  H2/H3 upstream selector (DeeplinkSection), NOT a raw <select>, so the value
+                  stays enum-constrained by construction; the backend re-validates it
+                  (validate_auth_status_code) regardless. role=radiogroup/radio + aria-checked +
+                  i18n text labels are kept; the active option's explanation sits under the group.
+                  The CONNECT code is not user-chosen: it is always 407 (see useWizardState). */}
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-[var(--color-text-primary)]">
                   {t('wizard.endpoint.auth_failure_label')}
@@ -346,19 +419,23 @@ export function EndpointStep(w: WizardState) {
                 <div
                   role="radiogroup"
                   aria-label={t('wizard.endpoint.auth_failure_label')}
+                  onKeyDown={onAuthCodeKeyDown}
                   className="flex rounded-[var(--radius-md)] border border-[var(--color-border)] overflow-hidden"
                 >
-                  {([407, 405] as const).map((code) => {
-                    const active = w.authFailureStatusCode === code;
+                  {NON_CONNECT_AUTH_CODES.map((code, index) => {
+                    const active = w.nonConnectAuthFailureStatusCode === code;
                     return (
                       <button
                         key={code}
+                        ref={(el) => { authCodeRefs.current[index] = el; }}
                         type="button"
                         role="radio"
                         aria-checked={active}
-                        onClick={() => w.setAuthFailureStatusCode(code)}
+                        tabIndex={index === tabStopIndex ? 0 : -1}
+                        onClick={() => w.setNonConnectAuthFailureStatusCode(code)}
                         className={cn(
-                          "flex-1 flex items-center justify-center py-1.5 text-xs font-medium transition-colors",
+                          // D-22: bare codes never wrap, so all four stay on one line at ~560px.
+                          "flex-1 flex items-center justify-center py-1.5 text-xs font-medium whitespace-nowrap transition-colors",
                           "border-r border-[var(--color-border)] last:border-r-0",
                           "focus-visible:shadow-[var(--focus-ring)] outline-none",
                           active
@@ -366,14 +443,24 @@ export function EndpointStep(w: WizardState) {
                             : "bg-[var(--color-input-bg)] text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)]",
                         )}
                       >
-                        {code === 407
-                          ? t('wizard.endpoint.auth_failure_407')
-                          : t('wizard.endpoint.auth_failure_405')}
+                        {t(`wizard.endpoint.auth_failure_${code}`)}
                       </button>
                     );
                   })}
                 </div>
+                {/* D-22: static on purpose — it names the default, it does not follow the selection. */}
+                <p className="text-xs text-[var(--color-text-muted)]">{t('wizard.endpoint.auth_failure_default_note')}</p>
+                {isNonConnectAuthCode(w.nonConnectAuthFailureStatusCode) && (
+                  <p className="text-xs text-[var(--color-text-secondary)]">
+                    {t(`wizard.endpoint.auth_failure_${w.nonConnectAuthFailureStatusCode}_hint`)}
+                  </p>
+                )}
                 <p className="text-xs text-[var(--color-text-muted)]">{t('wizard.endpoint.auth_failure_help')}</p>
+                {/* D-20: with the site on, browsers get the site, so this choice must not read as
+                    if it still changed what they see. The chooser itself stays enabled. */}
+                {w.camouflageEnabled && (
+                  <p className="text-xs text-[var(--color-text-muted)]">{t('wizard.endpoint.auth_failure_site_note')}</p>
+                )}
               </div>
             </div>
           )}

@@ -1,190 +1,226 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
-import { X, ChevronLeft, ChevronRight } from "lucide-react";
-import { useWelcomeTour } from "../../shared/hooks/useWelcomeTour";
-import { WelcomeScreen1 } from "./screens/WelcomeScreen1";
-import { WelcomeScreen2 } from "./screens/WelcomeScreen2";
-import { WelcomeScreen3 } from "./screens/WelcomeScreen3";
-import { WelcomeDotIndicator } from "./WelcomeDotIndicator";
-
-/** Intent contract: parent узнаёт КАК тур был закрыт чтобы решить навигацию. */
-export type WelcomeTourCompleteIntent = "skip" | "start";
-
-export interface WelcomeTourProps {
-  /**
-   * Вызывается когда тур завершён или пропущен. Hook `useWelcomeTour.complete()`
-   * уже отметит флаг в localStorage — callback нужен parent'у для триггера
-   * re-render (unmount overlay) И для conditional navigate.
-   *
-   * Intent:
-   * - `'skip'` → user закрыл через X corner — остаёмся где были
-   * - `'start'` → user нажал «Начать» на S3 — parent navigates на connection
-   */
-  onComplete: (intent: WelcomeTourCompleteIntent) => void;
-}
+import { Button } from "../../shared/ui/Button";
+import { CornerClose } from "../../shared/ui/Modal";
+import { cn } from "../../shared/lib/cn";
+import { WelcomeChoice, type WelcomeChoiceIntent } from "./WelcomeChoice";
+import { WelcomeScene } from "./WelcomeScene";
+import { COMPACT_ROWS, TALL_ROWS, type SceneStep } from "./sceneLayout";
 
 /**
- * Phase 18 — Welcome Tour overlay (3 screens, REQ-18-ONBOARDING-01..03).
- *
- * Mount mechanism: overlay `fixed top-[32px] inset-x-0 bottom-0` — оставляет
- * 32px TitleBar видимым (drag region + window controls). Mirror pattern с
- * Setup Wizard (post-UAT 2026-05-20 v2). Background — solid `--color-bg-primary`.
- *
- * Все 3 screens render simultaneously, видна только active через
- * opacity+visibility 200ms crossfade. ScreenSlot имеет фиксированный
- * minHeight 360px — layout не «прыгает» при переходе S2 → S3 (Start кнопка
- * живёт внутри Screen 3 контейнера).
- *
- * Navigation:
- * - **X corner close** (top-right) → `onComplete('skip')` — mark completed,
- *   parent остаётся на текущей вкладке.
- * - **Стрелочки слева/справа посередине** (Instagram-carousel pattern):
- *   S1 только правая · S2 обе · S3 только левая.
- * - **«Начать» внутри Screen 3** → `onComplete('start')` — mark completed,
- *   parent navigates на connection вкладку.
- *
- * ARIA: `role="dialog"` `aria-modal="true"` `aria-labelledby="welcome-heading"`.
- * Escape **НЕ** закрывает overlay (D-DECISION-UI-1.2).
+ * How the tour ended. `import`: the window «Добавить конфиг». `control`: «Панель управления».
+ * `look`: just the program. `close`: the user had opened the tour again and stays where they were.
  */
-export function WelcomeTour({ onComplete }: WelcomeTourProps) {
+export type WelcomeTourIntent = WelcomeChoiceIntent | "close";
+
+export interface WelcomeTourProps {
+  /** Opened again from «О программе»: it can be closed at any step and nothing has to be chosen. */
+  replay?: boolean;
+  onComplete: (intent: WelcomeTourIntent) => void;
+  /** The user went to another step: whatever lies over the tour has to go. */
+  onNavigate?: () => void;
+  /** The log lies over the tour: the keys are not for the steps nobody sees. */
+  covered?: boolean;
+}
+
+const STEPS = 4;
+const LAST = STEPS - 1;
+
+const TALL_WINDOW = "(min-height: 780px)";
+const watchHeight = (changed: () => void) => {
+  const query = window.matchMedia?.(TALL_WINDOW);
+  query?.addEventListener?.("change", changed);
+  return () => query?.removeEventListener?.("change", changed);
+};
+const isTall = () => Boolean(window.matchMedia?.(TALL_WINDOW)?.matches);
+
+/**
+ * The first thing a new user sees: what the VPN changes, shown in one picture over three steps, and
+ * then the choice of what they already have, a link or a server.
+ *
+ * It lies over the whole window below the title bar, and its buttons take the place of the tab bar.
+ * The first run has no way around the last step: «Пропустить» and Escape lead there, because without
+ * a server the program can do nothing.
+ */
+export function WelcomeTour({ replay = false, onComplete, onNavigate, covered = false }: WelcomeTourProps) {
   const { t } = useTranslation();
-  const { complete } = useWelcomeTour();
-  const [currentStep, setCurrentStep] = useState<0 | 1 | 2>(0);
+  const [step, setStep] = useState(0);
+  const [turned, setTurned] = useState(false);
+  const tall = useSyncExternalStore(watchHeight, isTall);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
+  const nextRef = useRef<HTMLButtonElement>(null);
+  const choiceRef = useRef<HTMLDivElement>(null);
+  const last = step === LAST;
 
-  const handleClose = useCallback(() => {
-    complete();
-    onComplete("skip");
-  }, [complete, onComplete]);
+  const go = useCallback(
+    (to: number) => {
+      onNavigate?.();
+      const next = Math.min(LAST, Math.max(0, to));
+      // The left arrow on the first step leads nowhere: its words must not come in once more.
+      if (next !== step) setTurned(true);
+      setStep(next);
+    },
+    [onNavigate, step],
+  );
+  const close = useCallback(() => onComplete("close"), [onComplete]);
 
-  const handleStart = useCallback(() => {
-    complete();
-    onComplete("start");
-  }, [complete, onComplete]);
+  // The keyboard must not stay on something that has just disappeared.
+  const shownStep = useRef(-1);
+  useEffect(() => {
+    const before = shownStep.current;
+    shownStep.current = step;
+    const focus = (el: HTMLElement | null) => el?.focus({ preventScroll: true });
+    if (before === -1 || before === step) focus(rootRef.current);
+    else if (step === LAST) focus(choiceRef.current);
+    else if (step === 0 && document.activeElement === backRef.current) focus(nextRef.current);
+    else if (choiceRef.current?.contains(document.activeElement)) focus(rootRef.current);
+  }, [step]);
 
-  const handleBack = useCallback(() => {
-    setCurrentStep((step) => (step > 0 ? ((step - 1) as 0 | 1) : step));
-  }, []);
+  useEffect(() => {
+    if (covered) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+      const target = event.target as Node | null;
+      if (target !== document.body && !rootRef.current?.contains(target)) return;
+      // A window over the tour (a question of the program, for example) has the keyboard.
+      const windows = document.querySelectorAll("[data-modal-open]");
+      if (windows[windows.length - 1] !== rootRef.current) return;
 
-  const handleNext = useCallback(() => {
-    setCurrentStep((step) => (step < 2 ? ((step + 1) as 1 | 2) : step));
-  }, []);
+      if (event.key === "ArrowRight") go(step + 1);
+      else if (event.key === "ArrowLeft") go(step - 1);
+      else if (event.key === "Enter" && target === rootRef.current) go(step + 1);
+      else if (event.key === "Escape") {
+        if (replay) close();
+        else go(LAST);
+      } else return;
+      event.preventDefault();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [close, covered, go, replay, step]);
 
-  const canGoBack = currentStep > 0;
-  const canGoNext = currentStep < 2;
+  const headings = [
+    t("app.welcome.step1.heading"),
+    t("app.welcome.step2.heading"),
+    t("app.welcome.step3.heading"),
+    t("app.welcome.step4.heading"),
+  ];
+  const leads = [
+    t("app.welcome.step1.lead"),
+    t("app.welcome.step2.lead"),
+    t("app.welcome.step3.lead"),
+    t("app.welcome.step4.lead"),
+  ];
+  const position = t("app.welcome.position", { current: step + 1, total: STEPS });
 
   return (
     <div
+      ref={rootRef}
       role="dialog"
       aria-modal="true"
       aria-labelledby="welcome-heading"
-      data-testid="welcome-tour-overlay"
-      className="fixed inset-x-0 bottom-0 flex flex-col items-center justify-center"
-      style={{
-        top: 32,
-        backgroundColor: "var(--color-bg-primary)",
-        zIndex: "var(--z-modal)" as unknown as number,
-      }}
+      aria-describedby="welcome-lead"
+      tabIndex={-1}
+      // An open window for the rest of the program, but a config file may be dropped on it: whoever
+      // was sent one must not have to find the right button first.
+      data-modal-open=""
+      data-accepts-file-drop=""
+      data-testid="welcome-tour"
+      className="fixed inset-x-0 bottom-0 top-[32px] z-[var(--z-modal)] flex flex-col bg-[var(--color-bg-primary)] outline-none"
     >
-      {/* Close (X) — top-right corner. Mark completed → unmount. */}
-      <button
-        type="button"
-        onClick={handleClose}
-        aria-label={t("app.welcome.close_aria")}
-        data-testid="welcome-tour-close"
-        className="absolute top-3 right-3 w-9 h-9 rounded-full flex items-center justify-center transition-colors hover:opacity-100"
-        style={{
-          color: "var(--color-text-muted)",
-          backgroundColor: "transparent",
-        }}
-      >
-        <X size={20} />
-      </button>
-
-      {/* Left arrow — плоский ChevronLeft. Без bg/shadow/border/hover-scale.
-          Padding 12px на каждой стороне даёт расширенную click area без
-          visible button chrome. */}
-      {canGoBack && (
-        <button
-          type="button"
-          onClick={handleBack}
-          aria-label={t("app.welcome.back")}
-          data-testid="welcome-tour-arrow-left"
-          className="absolute left-3 top-1/2 -translate-y-1/2 p-3 flex items-center justify-center"
-          style={{ color: "var(--color-text-secondary)" }}
+      {replay && <CornerClose onClick={close} />}
+      <div className="mx-auto flex min-h-0 w-full max-w-[900px] flex-1 flex-col justify-center gap-[clamp(16px,5vh,40px)] px-[var(--space-8)]">
+        {/* Two lines of text always have their room, so the picture below never moves. Each sentence
+            takes its own line, and none may be longer than the smallest window. */}
+        <header
+          key={step}
+          className="h-[96px] shrink-0"
+          // The words of the next step come as softly as its picture; the first ones are just there.
+          style={{ animation: turned ? "fadeIn var(--transition-slow) var(--ease-in-out)" : undefined }}
         >
-          <ChevronLeft size={28} />
-        </button>
-      )}
-
-      {/* Right arrow — плоский ChevronRight. Скрыт на S3. */}
-      {canGoNext && (
-        <button
-          type="button"
-          onClick={handleNext}
-          aria-label={t("app.welcome.next")}
-          data-testid="welcome-tour-arrow-right"
-          className="absolute right-3 top-1/2 -translate-y-1/2 p-3 flex items-center justify-center"
-          style={{ color: "var(--color-text-secondary)" }}
-        >
-          <ChevronRight size={28} />
-        </button>
-      )}
-
-      <div className="max-w-[480px] w-full mx-auto px-6 flex-1 flex flex-col items-center justify-center">
-        {/* Horizontal slide carousel — все 3 slot'а live в DOM. Active
-            slot transform: translateX(0), off-screen left = translateX(-100%),
-            right = translateX(+100%). overflow:hidden на parent скрывает
-            off-screen контент. transition 300ms cubic-bezier даёт smooth
-            push-pull slide эффект (Instagram-style). */}
-        <div
-          className="w-full relative"
-          style={{ minHeight: 360, overflow: "hidden" }}
-        >
-          <ScreenSlot offset={0 - currentStep}>
-            <WelcomeScreen1 />
-          </ScreenSlot>
-          <ScreenSlot offset={1 - currentStep}>
-            <WelcomeScreen2 />
-          </ScreenSlot>
-          <ScreenSlot offset={2 - currentStep}>
-            <WelcomeScreen3 onStart={handleStart} />
-          </ScreenSlot>
+          <h1 id="welcome-heading" className="text-display-sm" style={{ color: "var(--color-text-primary)" }}>
+            {headings[step]}
+          </h1>
+          <p
+            id="welcome-lead"
+            className="mt-[var(--space-2)] whitespace-pre-line text-body"
+            style={{ color: "var(--color-text-secondary)" }}
+          >
+            {leads[step]}
+          </p>
+        </header>
+        <div className="grid">
+          <Layer visible={!last}>
+            <WelcomeScene
+              step={Math.min(step, LAST - 1) as SceneStep}
+              rows={tall ? TALL_ROWS : COMPACT_ROWS}
+              className="block h-auto max-h-[calc(100vh-236px)] w-full"
+            />
+          </Layer>
+          <Layer visible={last}>
+            <WelcomeChoice ref={choiceRef} withLookAround={!replay} onChoose={onComplete} />
+          </Layer>
         </div>
       </div>
 
-      {/* Dot indicator зафиксирован в нижней части overlay'я (вне flex
-          contentaaa). bottom=80px = ~16px над линией где была бы верхняя
-          грань нижней TabNavigation (64px), чтобы визуально совпадало с
-          edge tab bar'а независимо от высоты content area. */}
-      <div className="absolute inset-x-0 flex justify-center" style={{ bottom: 80 }}>
-        <WelcomeDotIndicator currentStep={currentStep} />
-      </div>
+      <p className="sr-only" aria-live="polite">
+        {`${position}. ${headings[step]}. ${leads[step]}`}
+      </p>
+
+      <footer className="h-[64px] shrink-0 border-t border-t-[var(--color-border)]">
+        <div className="mx-auto grid h-full w-full max-w-[900px] grid-cols-[1fr_auto_1fr] items-center px-[var(--space-8)]">
+          <Button
+            ref={backRef}
+            variant="ghost"
+            // It keeps its place on the first step, and it goes at once: a fading button still looks
+            // as if it could be pressed.
+            className={cn("justify-self-start", step === 0 && "invisible transition-none")}
+            onClick={() => go(step - 1)}
+          >
+            {t("app.welcome.back")}
+          </Button>
+          <div role="img" aria-label={position} className="flex gap-[var(--space-2)]">
+            {headings.map((heading, i) => (
+              <span
+                key={heading}
+                className="h-[4px] w-[24px] rounded-full transition-colors"
+                style={{
+                  backgroundColor: i === step ? "var(--color-text-primary)" : "var(--color-bg-active)",
+                }}
+              />
+            ))}
+          </div>
+          {!last && (
+            <div className="flex gap-[var(--space-2)] justify-self-end">
+              {!replay && (
+                <Button variant="ghost" onClick={() => go(LAST)}>
+                  {t("app.welcome.skip")}
+                </Button>
+              )}
+              <Button ref={nextRef} onClick={() => go(step + 1)}>
+                {t("app.welcome.next")}
+              </Button>
+            </div>
+          )}
+        </div>
+      </footer>
     </div>
   );
 }
 
-function ScreenSlot({
-  offset,
-  children,
-}: {
-  /** offset = (slotIndex - currentStep). 0 = active (centered), <0 = left
-   *  off-screen, >0 = right off-screen. Transform 300ms slide + opacity
-   *  fade — opacity:0 предотвращает subpixel-leak краёв off-screen content
-   *  через overflow:hidden parent (Tauri WebView2 subpixel artifact). */
-  offset: number;
-  children: React.ReactNode;
-}) {
-  const active = offset === 0;
+/** Both layers lie in one place; the one that is not shown keeps its room and takes no part. */
+function Layer({ visible, children }: { visible: boolean; children: React.ReactNode }) {
   return (
     <div
-      aria-hidden={!active}
-      className="absolute inset-0 flex items-center justify-center"
+      inert={!visible}
+      className="col-start-1 row-start-1 min-w-0"
       style={{
-        transform: `translateX(${offset * 100}%)`,
-        opacity: active ? 1 : 0,
-        transition:
-          "transform 300ms cubic-bezier(0.4, 0, 0.2, 1), opacity 300ms ease",
-        pointerEvents: active ? "auto" : "none",
+        opacity: visible ? 1 : 0,
+        visibility: visible ? "visible" : "hidden",
+        // What goes is gone at once and what comes fades in, so the two are never seen through each
+        // other and the focus can enter the new one right away.
+        transition: visible ? "opacity var(--transition-slow) var(--ease-out)" : "none",
       }}
     >
       {children}

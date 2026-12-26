@@ -1,8 +1,7 @@
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Activity, Check, Clock, ClipboardList, Copy, Globe, Loader2, Pencil, Power, QrCode, Settings, Trash2, X } from "lucide-react";
 import { Card } from "../../shared/ui/Card";
-import { ErrorBanner } from "../../shared/ui/ErrorBanner";
 import { Button } from "../../shared/ui/Button";
 import { IconButton } from "../../shared/ui/IconButton";
 import { StatusBadge } from "../../shared/ui/StatusBadge";
@@ -17,6 +16,14 @@ import { InlineNameEdit } from "./InlineNameEdit";
 import type { VpnStatus, ReconnectProgress } from "../../shared/types";
 import type { ConfigSummary } from "../../shared/hooks/useConfigList";
 import { reconnectLabel } from "../../shared/utils/reconnectLabel";
+import { useSessionOverrides, type ProtocolInUse } from "../../shared/hooks/useSessionOverrides";
+import { isLiveStatus } from "../settings/useSettingsState";
+import { Http2SwitchNotice } from "./Http2SwitchNotice";
+import { SwitchFailedNotice, type RevertNotice } from "./SwitchFailedNotice";
+import { HeldNotice } from "./HeldNotice";
+import { heldView, useVpnHeld } from "../../shared/hooks/useVpnHeld";
+import { useAdguardWait } from "../../shared/hooks/useAdguardWait";
+import { TruncatedText } from "./TruncatedText";
 
 /**
  * `ConfigCard` (production, Phase 11 Plan 11-03) — one horizontal config card. It mirrors
@@ -42,43 +49,6 @@ import { reconnectLabel } from "../../shared/utils/reconnectLabel";
  * wire-state and NO new VpnStatus value are introduced (Pitfall 4).
  */
 
-// ─── TruncatedText (production helper, lifted from connectionDemos) ───────────
-
-/** Tooltip width for the full-text reveal — wide so a long name/host reads on 1–2 lines. */
-const FULL_TEXT_TOOLTIP_W = 600;
-
-/**
- * A single-line text that clips with «…» AND reveals its FULL value in the Tooltip on
- * hover, but ONLY when it is actually clipped (measured via ResizeObserver). Used for every
- * truncatable datum on the card so the full text is always reachable at the 672px card
- * width (Pitfall 7). Needs a width-bounded parent (min-w-0 cell), which all call-sites give.
- */
-function TruncatedText({ text, className }: { text: string; className?: string }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  const [clipped, setClipped] = useState(false);
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    // Measure once up-front (also the only measurement in jsdom, which lacks
-    // ResizeObserver), then observe width changes when the API is available.
-    const measure = () => setClipped(el.scrollWidth > el.clientWidth + 1);
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [text]);
-
-  return (
-    <Tooltip text={text} maxWidth={FULL_TEXT_TOOLTIP_W} disabled={!clipped} className="flex min-w-0 max-w-full">
-      <span ref={ref} className={`block w-full select-none truncate ${className ?? ""}`}>
-        {text}
-      </span>
-    </Tooltip>
-  );
-}
-
 // ─── Lifecycle helpers (VpnStatus only — no deferred switching states) ────────
 
 /** In-flight lifecycles → the lead primary shows a SPINNER (loading) instead of a text
@@ -97,6 +67,17 @@ function isInFlight(status: VpnStatus): boolean {
  *  During any in-flight transition or error a stale ping must NOT paint (F03). */
 function shouldShowPing(status: VpnStatus): boolean {
   return status === "connected" || status === "disconnected";
+}
+
+/**
+ * The protocol named after the server's name on the live lead card (owner UAT 2026-10-28: «Имя ·
+ * HTTP/3», «Имя · HTTP/2» after a switch). An «auto» profile or an unknown answer names nothing:
+ * the app cannot tell which one the core picked.
+ */
+function protocolLabelFor(protocolInUse: ProtocolInUse | null): string | null {
+  if (protocolInUse === "http2") return "HTTP/2";
+  if (protocolInUse === "http3") return "HTTP/3";
+  return null;
 }
 
 export interface ConfigCardProps {
@@ -123,7 +104,7 @@ export interface ConfigCardProps {
   locked?: boolean;
   /**
    * F28 (14-UAT round 3): THIS card's connect was just clicked and is in the window BEFORE the live
-   * status becomes `connecting` (the awaited pre-connect ping probe). Shows an INSTANT spinner on the
+   * status becomes `connecting`. Shows an INSTANT spinner on the
    * primary so the click is never a silent no-op; the real status spinner takes over once it lands.
    */
   connectPending?: boolean;
@@ -142,12 +123,14 @@ export interface ConfigCardProps {
   /**
    * Phase 14 (F6, 14-UAT): the seamless-switch REVERT notice, rendered EMBEDDED inside the lead card
    * (NOT a floating window-level banner). Set by App on a switch that failed and silently reverted to
-   * the previous server — a calm `ErrorBanner variant="info"` (never red — D-05). Only the lead card
-   * renders it; `null`/undefined shows nothing. Mirrors the story-tier «switch-failed-reverted».
+   * the previous server — a calm `SwitchFailedNotice` (never red — D-05) that says which server did
+   * not connect and why. Only the lead card renders it; `null`/undefined shows nothing.
    */
-  revertNotice?: string | null;
+  revertNotice?: RevertNotice | null;
   /** Dismiss the embedded revert notice (clears App's revertNotice state). */
   onRevertDismiss?: () => void;
+  /** The notice's «Включить HTTP/3 и подключиться», with the path of the server that did not connect. */
+  onTryHttp3?: (path: string) => void;
   /**
    * F20 (14-UAT round 2): the live reconnect attempt progress {attempt, max}. Rendered ONLY on the
    * lead card in the `reconnecting` status as «Попытка N из M» under the badge, so an auto-reconnect
@@ -196,6 +179,7 @@ function ConfigCardImpl({
   switching = false,
   revertNotice,
   onRevertDismiss,
+  onTryHttp3,
   reconnectProgress,
   onConnect,
   onDisconnect,
@@ -210,6 +194,40 @@ function ConfigCardImpl({
 
   const effectivePing: ConfigPing = ping ?? { band: "no-data" };
   const isConnected = status === "connected";
+  // G-36-7: asked only for the live lead card. Inactive cards are always "disconnected" and never
+  // ask. Display only, the profile is never touched.
+  const { http2Reason, protocolInUse } = useSessionOverrides(
+    config.id,
+    leadCard && isLiveStatus(status),
+    status,
+  );
+  const protocolLabel = isConnected && !switching ? protocolLabelFor(protocolInUse) : null;
+
+  // 40-14 (S1, D-12): while the Kill Switch holds the internet closed and the lead card is already
+  // trying to get the link back, the card says so and offers one way out. `heldView` ignores a stale
+  // flag on any other status, so a connected card never shows it.
+  const { held } = useVpnHeld();
+  const showHeld = leadCard && heldView(held, status);
+  const waitsForAdguard = useAdguardWait(status);
+  // «Отключить» was pressed during this hold: shows loading until the held layout ends. Reset while
+  // rendering when the layout turns off (React's «state from a changed prop» pattern, as DnsNotice
+  // does), so a later hold starts with a fresh enabled button.
+  const [heldPressPending, setHeldPressPending] = useState(false);
+  if (!showHeld && heldPressPending) setHeldPressPending(false);
+
+  // The HTTP/2 note shows once per switch: closing it hides it until the session leaves HTTP/2 and
+  // switches again (a later core recovery) or a new session starts (connectedSince moves).
+  const http2NoticeKey = `${http2Reason}|${connectedSince?.getTime() ?? ""}`;
+  const [dismissedHttp2Notice, setDismissedHttp2Notice] = useState<string | null>(null);
+  // Back on HTTP/3: the next switch is a new event, so its notice shows again. Adjusted while
+  // rendering (React's «state from a changed prop» pattern), not in an effect.
+  const [seenHttp2Reason, setSeenHttp2Reason] = useState(http2Reason);
+  if (seenHttp2Reason !== http2Reason) {
+    setSeenHttp2Reason(http2Reason);
+    if (http2Reason === "none") setDismissedHttp2Notice(null);
+  }
+  const showHttp2Notice =
+    leadCard && isConnected && http2Reason !== "none" && dismissedHttp2Notice !== http2NoticeKey;
 
   // IN-58: an EMPTY name is VALID, and the card TITLE then falls back to the config's
   // username (owner: «при пустом имени отображается username из конфига»). The Rust list
@@ -448,21 +466,39 @@ function ConfigCardImpl({
       {leadCard ? (
         <>
         {/* ── Lead card: one vertically-centred 3-column strip ── */}
-        <div className="grid min-h-[3.75rem] grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-[var(--space-3)]">
+        {/* The left column may shrink below its one-line width (minmax(0,max-content)) while the
+            name keeps at least 8rem: the protocol line «HTTP/2 · HTTP/3 в этой сети замедляется»
+            used to widen an `auto` column and crush the server name to a few letters at ~560 px. */}
+        <div className="grid min-h-[3.75rem] grid-cols-[minmax(0,max-content)_minmax(8rem,1fr)_auto] items-center gap-[var(--space-3)]">
           {/* Left: status badge. Phase 14 (D-12): while switching the band is FORCED to the
               amber `connecting` variant (reusing the existing variant — no 5th) rather than
               derived from the grey `disconnecting` teardown status (Pitfall 4). F20: during an
               auto-reconnect a second row shows «Попытка N из M» under the badge. */}
           <div className="flex min-w-0 flex-col items-start gap-[var(--space-1)]">
             <StatusBadge
-              variant={switching ? "connecting" : statusBadgeVariant(status)}
-              label={leadStatusLabel}
+              variant={showHeld || switching ? "connecting" : statusBadgeVariant(status)}
+              label={showHeld ? t("status.held_short") : leadStatusLabel}
             />
+            {/* 40-14: while held the line under the badge says why nothing works; the attempt counter
+                is not shown (it would imply the app is still trying with the internet open). */}
+            {showHeld && (
+              <span className="min-w-0 select-none truncate text-xs text-[var(--color-text-muted)]">
+                {t("status.held_detail")}
+              </span>
+            )}
+            {/* CONN-DNS-04: after a PC start this can take some seconds, so the card says what it
+                waits for. The line fits under the badge, in the height kept for the attempt line, so
+                nothing moves. */}
+            {waitsForAdguard && (
+              <span className="min-w-0 select-none truncate text-xs text-[var(--color-text-muted)]">
+                {t("status.adguard_wait")}
+              </span>
+            )}
             {/* F20 (14-UAT round 2): show the reconnect attempt progress so the user sees it is
                 actively retrying, not silently waiting (the backend already emits attempt/max). Only
                 for the genuine `reconnecting` status (never during a manual switch); the reserved grid
                 min-height (3.75rem) keeps the card from growing/jumping between connected and reconnecting. */}
-            {status === "reconnecting" && !switching && reconnectProgress && (
+            {!showHeld && status === "reconnecting" && !switching && reconnectProgress && (
               <span className="min-w-0 select-none truncate text-xs tabular-nums text-[var(--color-text-muted)]">
                 {/* Same sentence as the status line above it — both call `reconnectLabel`. This card
                     used to hardcode «Попытка N из M», which is why it kept saying «Попытка 1 из 1»
@@ -479,10 +515,25 @@ function ConfigCardImpl({
               meta. The active config's title is edited in «Изменить» (ConfigEditView), not
               inline — inline rename is a resting-row affordance only. */}
           <div className="flex min-w-0 flex-col items-center gap-[var(--space-1)] text-center">
-            <TruncatedText
-              text={displayName}
-              className="max-w-full text-base font-semibold text-[var(--color-text-primary)]"
-            />
+            {/* The protocol follows the name in a lighter, smaller face so the two never read as one
+                title; the name truncates first and the protocol always stays whole. */}
+            <div className="flex min-w-0 max-w-full items-baseline justify-center gap-[var(--space-1)]">
+              <TruncatedText
+                text={displayName}
+                className="max-w-full text-base font-semibold text-[var(--color-text-primary)]"
+              />
+              {protocolLabel && (
+                <span
+                  data-testid="lead-protocol"
+                  className="shrink-0 select-none whitespace-nowrap text-sm font-medium text-[var(--color-text-secondary)]"
+                >
+                  <span aria-hidden="true" className="text-[var(--color-text-muted)]">
+                    ·{" "}
+                  </span>
+                  {protocolLabel}
+                </span>
+              )}
+            </div>
             <div className="flex min-w-0 max-w-full items-center justify-center gap-[var(--space-3)] text-xs text-[var(--color-text-muted)]">
               <span className="flex min-w-0 items-center gap-[var(--space-1)]">
                 {/* Phase 16 (T-22): a bare-IP endpoint (no domain) shows a leading LETTER-glyph
@@ -592,7 +643,28 @@ function ConfigCardImpl({
                 therefore precisely «this one is the backend's, and the cancel will land».
                 The inert-spinner branch below stays the exact complement, so the show-condition
                 still matches the handler's works-condition — no dead button, and no hidden live one. */}
-            {(status === "connecting" ||
+            {showHeld ? (
+              // The way out of a hold (D-14, K6): never disabled by `busy` or `locked`, no
+              // confirmation. It reaches the same race-safe disconnect as «Отмена»; only its own press
+              // blocks a second one, until the held layout ends.
+              <Button
+                variant="danger"
+                size="sm"
+                onClick={() => {
+                  setHeldPressPending(true);
+                  onDisconnect?.();
+                }}
+                loading={heldPressPending}
+                disabled={heldPressPending}
+                aria-label={t("buttons.disconnect")}
+                data-focus-key="disconnect"
+                // `icon` prop, not a child: `loading` swaps the prop for the spinner (40-21).
+                icon={<Power className="w-3.5 h-3.5" />}
+                className="min-w-[9rem] justify-center"
+              >
+                {t("buttons.disconnect")}
+              </Button>
+            ) : (status === "connecting" ||
               status === "recovering" ||
               (status === "reconnecting" && !connectPending)) &&
             !switching ? (
@@ -601,6 +673,7 @@ function ConfigCardImpl({
                 size="sm"
                 onClick={() => onDisconnect?.()}
                 aria-label={t("buttons.cancel")}
+                data-focus-key="cancel"
                 className="min-w-[9rem] justify-center"
               >
                 <Power className="w-3.5 h-3.5" />
@@ -623,6 +696,7 @@ function ConfigCardImpl({
                 onClick={() => onConnect?.()}
                 disabled={busy || locked}
                 aria-label={primaryLabel}
+                data-focus-key="connect"
                 className="min-w-[9rem] justify-center"
               >
                 {primaryLabel}
@@ -635,16 +709,24 @@ function ConfigCardImpl({
             />
           </div>
         </div>
-        {/* F6 (14-UAT): the switch-failed-reverted notice EMBEDDED in the lead card — a calm,
-            dismissible ErrorBanner variant="info" (never the red banner — D-05). Mirrors the
-            story-tier connectionDemos «switch-failed-reverted». The aria-label names the
-            role="status" live region (name only — D-29). */}
-        {revertNotice && (
-          <ErrorBanner
-            variant="info"
-            message={revertNotice}
+        {/* F6 (14-UAT): the switch-failed-reverted notice is EMBEDDED in the lead card, calm and
+            dismissible (never the red banner — D-05). */}
+        {/* 40-14 (D-13): while held the Wi-Fi hint is the only banner; the others keep their state and
+            return after the hold if still relevant. */}
+        {showHeld && <HeldNotice className="mt-[var(--space-2)]" />}
+        {!showHeld && showHttp2Notice && (
+          <Http2SwitchNotice
+            reason={http2Reason}
+            onDismiss={() => setDismissedHttp2Notice(http2NoticeKey)}
+            className="mt-[var(--space-2)]"
+          />
+        )}
+        {!showHeld && revertNotice && (
+          <SwitchFailedNotice
+            notice={revertNotice}
+            onTryHttp3={onTryHttp3}
+            disabled={!isConnected || busy || locked}
             onDismiss={onRevertDismiss}
-            aria-label={revertNotice}
             className="mt-[var(--space-2)]"
           />
         )}
@@ -717,6 +799,7 @@ function ConfigCardImpl({
               // the window before the live status flips to connecting (Button.loading also disables it).
               loading={connectPending}
               aria-label={primaryLabel}
+              data-focus-key="connect"
               className="min-w-[9rem] justify-center"
             >
               {primaryLabel}

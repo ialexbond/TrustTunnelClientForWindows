@@ -1,16 +1,17 @@
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Emitter;
 use tauri::Manager;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
-use crate::sidecar;
-use crate::routing_rules;
+use crate::drop_journal::EndedBy;
 use crate::geodata_v2ray::GeoDataState;
+use crate::routing_rules;
+use crate::sidecar;
 // `crate::ssh` is no longer imported by name: the one place in this module that reached for it
 // unqualified was the pid-path composition, and phase 32 moved the pid file off the data root.
 // The remaining uses are fully qualified `crate::ssh::user_data_dir()` calls, which is the
@@ -29,7 +30,7 @@ pub enum VpnStatus {
     Disconnected,
     Connecting,
     Connected,
-    /// 3.4 R-DCT (Fable-5 Phase-14 investigation, F13/F10) — TEARDOWN IN PROGRESS. The user (or the
+    /// 3.4 R-DCT (Phase-14 investigation, F13/F10) — TEARDOWN IN PROGRESS. The user (or the
     /// tray) asked to disconnect; the sidecar is being killed (up to the confirm-exit window — 3.2)
     /// and the WinTUN adapter released. Wire string `"disconnecting"` — the SAME token the FE
     /// (`VpnStatus` type, `statusBadgeVariant` → grey) and the tray already spoke as an FE-local /
@@ -68,7 +69,7 @@ pub enum VpnStatus {
     Error,
 }
 
-/// 3.5 F-VERDICT (Fable-5 Phase-14 investigation, F11) — the result of `vpn_connect`, so the FE can
+/// 3.5 F-VERDICT (Phase-14 investigation, F11) — the result of `vpn_connect`, so the FE can
 /// tell a real spawn from a NO-SPAWN bail. Before this, all three bail paths (FAB-R4 genuine-disconnect,
 /// pre-spawn cancel, post-spawn cancel) returned a bare `Ok(())` indistinguishable from "B spawned" —
 /// so `switchTo` believed B spawned and `performSwitch` parked 15s on a terminal edge that never came
@@ -90,11 +91,17 @@ pub struct ConnectOutcome {
 impl ConnectOutcome {
     /// A sidecar was spawned + stored for this connect.
     fn spawned() -> Self {
-        Self { spawned: true, reason: None }
+        Self {
+            spawned: true,
+            reason: None,
+        }
     }
     /// The connect bailed without spawning because a genuine disconnect/cancel superseded it (F11).
     fn superseded() -> Self {
-        Self { spawned: false, reason: Some("superseded-by-disconnect".to_string()) }
+        Self {
+            spawned: false,
+            reason: Some("superseded-by-disconnect".to_string()),
+        }
     }
 }
 
@@ -108,7 +115,7 @@ pub struct AppState {
     /// straggler remained).
     pub vpn_status: Arc<Mutex<VpnStatus>>,
     /// The last error detail that accompanied `vpn_status`, persisted alongside it
-    /// (Codex MEDIUM — late-mount loses the error reason). Written ONLY through
+    /// (late-mount loses the error reason). Written ONLY through
     /// `set_vpn_status` from the same sanitized `error` argument, so it can never
     /// carry a raw credential (D-29). A window mounting AFTER an `error` event can
     /// restore BOTH the status AND its reason via the snapshot command, instead of
@@ -141,7 +148,7 @@ pub struct AppState {
     /// `"BENCHMARK_ALREADY_RUNNING"` when this field is `Some`. Cleared to `None` on
     /// ALL exit paths (success / cancel / error / watchdog-forced) in `server_run_benchmark`.
     pub benchmark_cancel_tx: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-    /// 3.3 R-SERIAL (Fable-5 Phase-14 investigation, F13/F14) — serializes the FOUR user-facing
+    /// 3.3 R-SERIAL (Phase-14 investigation, F13/F14) — serializes the FOUR user-facing
     /// lifecycle COMMANDS (`vpn_connect`, `vpn_disconnect`, and the spawned bodies of
     /// `tray_vpn_connect` / `tray_vpn_disconnect`) so a connect issued mid-teardown WAITS for the
     /// confirmed teardown instead of interleaving (and can no longer reset the disconnect's own
@@ -161,16 +168,18 @@ pub struct AppState {
     /// (not oneshot) because checks are sync between awaits — no need to .await
     /// the cancel signal.
     pub mtproto_install_cancel: Arc<AtomicBool>,
-    /// Phase 18 — cooperative sidecar-update cancel flag (REQ-18-UPDATE-FLOW-07).
+    /// Phase 39 (G-39-9) -- cooperative cancel flag of the panel's site switch-on and the
+    /// replacement of a hand-made site.
     ///
-    /// Set to `true` by `cancel_update_sidecar` Tauri command; checked between
-    /// each pipeline step inside `ssh::server::server_update::update_sidecar`
-    /// AND inside `restart_trusttunnel_and_wait` 12s verify retry loop
-    /// (PLAN-REVIEW Blocker #4 — без этого user Cancel click в verify window dead).
-    /// Reset to `false` on every install start AND every exit path. AtomicBool
-    /// pattern mirror Phase 17.1 `mtproto_install_cancel` precedent.
-    pub update_sidecar_cancel: Arc<AtomicBool>,
-    /// Phase 2 — monotonic connection generation (Codex HIGH stale-actor guard).
+    /// Set to `true` by the `camouflage_cancel` command; read at each step boundary of
+    /// `camouflage_enable` / `camouflage_replace_manual`, which stop through their normal way back
+    /// (the last boundary is before the endpoint restart). Reset to `false` when a run starts and
+    /// on every exit path, so a late click never pre-cancels the next run. Pattern mirrors
+    /// `mtproto_install_cancel`.
+    pub camouflage_cancel: Arc<AtomicBool>,
+    /// Phase 42 -- the same for a running relay setup (`relay_cancel`).
+    pub relay_cancel: Arc<AtomicBool>,
+    /// Phase 2 — monotonic connection generation (stale-actor guard).
     ///
     /// Bumped with `fetch_add(1, SeqCst)` on every connect AND every disconnect, so
     /// each VPN session owns a distinct generation number. The connect-timeout
@@ -182,9 +191,9 @@ pub struct AppState {
     pub connection_generation: Arc<AtomicU64>,
     /// Phase 2 — single-supervisor guard (CR-02 nested-supervisor race).
     ///
-    /// Set to `true` by `start_reconnect_supervisor` BEFORE its bounded loop and
-    /// cleared on EVERY exit path (Recovered / Aborted / GaveUp). While it is `true`
-    /// a supervisor is live and OWNS recovery for the current drop, so the sidecar's
+    /// Taken by `start_reconnect_supervisor` BEFORE its bounded loop and
+    /// freed on EVERY exit path (Recovered / Aborted / GaveUp). While it is taken for
+    /// a generation, a supervisor is live and OWNS recovery for the current drop, so the sidecar's
     /// `Terminated` arm must NOT spawn a SECOND supervisor when the supervisor's own
     /// respawned child dies again (server still down). Without this guard, a
     /// supervisor-respawned child that connected (`was_connected = true`) then died
@@ -192,8 +201,8 @@ pub struct AppState {
     /// raced (both respawning, both killing each other's child) — the generation
     /// guard did NOT separate them because `respawn_sidecar` shares the captured
     /// generation. A genuine NEW drop AFTER the supervisor gives up still starts a
-    /// fresh supervisor, because the flag is cleared on GaveUp. Starts at `false`.
-    pub reconnect_in_progress: Arc<AtomicBool>,
+    /// fresh supervisor, because the slot is freed on GaveUp. Starts free.
+    pub reconnect_in_progress: Arc<crate::connectivity::RecoveryOwner>,
     /// Phase 2 Plan 09 (UAT Gap #2) — per-attempt pre-flight connectivity result.
     ///
     /// Set on EVERY `vpn_connect` BEFORE the sidecar spawns: `true` when the
@@ -218,6 +227,15 @@ pub struct AppState {
     /// decision point (including AFTER a successful respawn) to abort to a clean
     /// Disconnected instead of Connected. Starts at `false`.
     pub user_disconnect_requested: Arc<AtomicBool>,
+    /// Phase 40 (D-09, K4): the Kill Switch block is held after a give-up, because the app keeps
+    /// one hold core whose block is up (R-02). A flag beside the status, never a status value and
+    /// never `Error`; the status stays `Reconnecting` while it is true.
+    ///
+    /// Written ONLY by `set_held`, which also emits `vpn-held` and refreshes the tray. Read by the
+    /// snapshot (`check_vpn_status_full`), the tray (40-16), the quiet mode and the release guard
+    /// in `write_vpn_status_and_emit`. Session-only: never written to a profile or storage.
+    /// Starts `false`.
+    pub held: Arc<AtomicBool>,
     /// G-03.1-7 — generation-keyed count of the automatic core restarts after Windows did not
     /// create the WinTUN adapter: `(connection_generation, retries used)`.
     ///
@@ -253,25 +271,6 @@ pub struct AppState {
     /// connect reads `Manual`. `Mutex` (not Atomic) because `ConnectOrigin` is a 3-variant
     /// enum, not a bool. Starts at `Manual`.
     pub pending_connect_origin: Arc<Mutex<crate::notify::ConnectOrigin>>,
-    /// Phase 13 (13-08b) — the pending connect-time reachability PING (ms) the next `Connected`
-    /// consumes for the plate's detail block.
-    ///
-    /// FOLLOW-UP fix (build 2cr041 defect): the plate USED to ping the ACTIVE endpoint fresh at
-    /// connect time via `ping_config_endpoint`, but a direct TCP connect to the active/connected
-    /// endpoint reads Unreachable while the tunnel is up — BY DESIGN (see `usePerConfigPing.ts`
-    /// "the active/connected config is NOT pinged here" and `ping.rs` "a tunnel-internal IP will
-    /// fail a direct TCP connect and read Unreachable forever, even [connected]"). So the fresh
-    /// connect-time ping of the active server was architecturally wrong and always rendered «—».
-    /// The RELIABLE source is the config's reachability ping measured JUST BEFORE connecting (while
-    /// it was still INACTIVE), which the FE already has in the `usePerConfigPing` map. The FE pushes
-    /// that known ping here via `set_pending_connect_ping` right before each connect (at the SAME
-    /// sites that set `pending_connect_origin`), and `notify::maybe_fire` READS AND CONSUMES it on
-    /// the terminal Connected edge — exactly like the origin — using it as the plate's `ping_ms`.
-    /// `None` → the plate renders «—» (honest no-data). Consumed (reset to `None`) whenever the
-    /// origin is consumed so a failed attempt cannot leak a stale ping into the next connect.
-    /// `Mutex<Option<u32>>` mirrors `pending_connect_origin`'s lock shape. D-29: a numeric ms — no
-    /// config content or password. Starts at `None`.
-    pub pending_connect_ping: Arc<Mutex<Option<u32>>>,
     /// Phase 13 (BL-01/WR-01) — a compound switch/reconnect TEARDOWN is in flight.
     ///
     /// `switchTo` and `handleReconnect` are plain `disconnect → connect`; their teardown leg writes
@@ -310,7 +309,7 @@ pub struct AppState {
     /// terminal edges the origin is consumed, so a cancel flag can never leak into a later disconnect.
     /// AtomicBool because it is a single bool with no compound invariant. Starts at `false`.
     pub pending_cancel: Arc<AtomicBool>,
-    /// FAB-R4 (Fable-5 review of Phase 14) — the `connection_generation` value
+    /// FAB-R4 (review of Phase 14) — the `connection_generation` value
     /// STAMPED at the moment a config switch is AUTHORIZED (the FE's
     /// `set_switch_or_reconnect_pending(isSwitch:true)` raise, BEFORE the switch's
     /// teardown-disconnect).
@@ -375,9 +374,243 @@ pub struct AppState {
     /// one of the two whitelisted values ("ru"/"en") — `set_plate_language` coerces any other input to
     /// "ru". D-29: a 2-value language enum-like string, no secret.
     pub plate_language: Arc<Mutex<String>>,
+    /// E-11 / E-12 — overrides and facts of the live session. The overrides ride every spawn of the
+    /// session (the app's own reconnects, the adapter retry, a save-and-reconnect of the same
+    /// server) and are dropped by any manual connect or switch and by a user disconnect; the
+    /// facts say what the last spawn actually started with, so the next drop knows the lost
+    /// session's Kill Switch, protocol and local-network value. D-29: booleans, an enum and
+    /// canonical path keys; never logged, never emitted. A std `Mutex`: never held across an await.
+    pub session_context: Arc<Mutex<crate::session_override::SessionContext>>,
+    /// E-12 — the disconnect that is about to run belongs to a save-and-reconnect of the same
+    /// server (`set_switch_or_reconnect_pending(true, Some(false))`). `vpn_disconnect` consumes it
+    /// with a swap and carries the session's overrides over to the connect that follows; a
+    /// connect entry point also clears it, so a leftover raise can never make a later, unrelated
+    /// disconnect carry anything. Starts at `false`.
+    pub reconnect_same_server_pending: Arc<AtomicBool>,
 }
 
 impl AppState {
+    /// E-12 — mirror the webview's save-and-reconnect raise into `reconnect_same_server_pending`.
+    /// A raise (`pending == true`) records whether it is a save-and-reconnect of the same server
+    /// (`is_switch == Some(false)`); the clear leg is left alone, because the frontend sends it
+    /// BEFORE `vpn_connect` and the bit must not be erased before the disconnect that follows the
+    /// raise has consumed it. The webview controls this bool, but all it can do with it is ask to
+    /// keep settings the app already forced for the very same server (T-36-16).
+    pub fn record_reconnect_same_server(&self, pending: bool, is_switch: Option<bool>) {
+        if pending {
+            self.reconnect_same_server_pending
+                .store(is_switch == Some(false), Ordering::SeqCst);
+        }
+    }
+
+    /// E-12 — a user disconnect ends the session: the overrides follow the carry rule (kept only
+    /// for a save-and-reconnect of the session's own server) and the facts of the ended session
+    /// are dropped. `reconnect_same_server_pending` is consumed in the same step.
+    ///
+    /// D-07: a drop that is still open when the user ends the session closes here as «you
+    /// disconnected». The draft is taken under the lock this function already holds and recorded
+    /// after it is released, by this function and not by the caller, so no door can drop a taken
+    /// draft unrecorded (the tray door would otherwise lose the summary). `app` is only needed for
+    /// the `drop-recorded` event: tests pass `None` and still get the journal entry.
+    pub fn end_session_by_user(
+        &self,
+        allow_carry: bool,
+        ended_by: EndedBy,
+        app: Option<&tauri::AppHandle>,
+    ) {
+        let same_server = self
+            .reconnect_same_server_pending
+            .swap(false, Ordering::SeqCst);
+        let config_path = self.config_path.lock().ok().and_then(|g| g.clone());
+        let session_key = config_path
+            .as_deref()
+            .map(crate::lifecycle::canonical_path_key);
+        let (draft, session_end, planned) = {
+            let mut ctx = self
+                .session_context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // D-07: a session ended with no drop open gets one short line. Decided first: the facts
+            // that name its protocol and the open draft are both gone a few lines below.
+            let session_end =
+                crate::session_override::session_end_due(&ctx, std::time::Instant::now());
+            // G-36-4: the profile values the ended session was spawned from travel with the carry, so
+            // the connect that takes it can tell what the save changed. Taken BEFORE the facts go.
+            let baseline = ctx.facts.as_ref().map(|f| f.profile.clone());
+            ctx.overrides = crate::session_override::overrides_after_disconnect(
+                &ctx.overrides,
+                allow_carry && same_server,
+                session_key.as_deref(),
+                baseline.as_ref(),
+            );
+            crate::session_override::record_spawn(&mut ctx, None);
+            // The user's action wins over a failover walk still in flight (E-15): its hold and its
+            // notes end here, so the user's own plates are never silenced.
+            ctx.notify_hold = false;
+            ctx.pending_notes.clear();
+            // The ended session's walk report goes with it: «Повторить» belongs to the session that
+            // failed, never to the next one (D-15).
+            ctx.walk_report = None;
+            // A stamp from a respawn that never reached its listener must not become a bogus gap.
+            ctx.last_core_exit_at = None;
+            // D-07: the open drop leaves with the session, and the ended session's start with it.
+            let draft = crate::session_override::take_drop(&mut ctx);
+            ctx.session_connected_at = None;
+            ctx.phase_started_at = None;
+            // LC-01: a user disconnect ends a planned restart, except the disconnect leg of the
+            // save-and-reconnect that is the planned reconnect itself.
+            let planned = crate::session_override::planned_end_on_user_disconnect(
+                &mut ctx,
+                allow_carry && same_server,
+                std::time::Instant::now(),
+            );
+            (draft, session_end, planned)
+        };
+        if let Some(planned) = planned {
+            crate::connectivity::record_planned_end(
+                app,
+                planned,
+                crate::drop_journal::PlannedEnd::UserDisconnected,
+            );
+        }
+        if let Some(draft) = draft {
+            let entry = draft.close(
+                crate::drop_journal::DropAction::UserDisconnected,
+                None,
+                std::time::Instant::now(),
+            );
+            crate::drop_journal::record(&entry, app);
+        }
+        if let Some((protocol, session_secs)) = session_end {
+            // The manifest is read after the session lock is released. A name that cannot be found
+            // is no name, never an error.
+            let name = config_path
+                .as_deref()
+                .and_then(crate::connectivity::config_id_for_path)
+                .and_then(|id| crate::drop_journal::server_name(&id));
+            // D-21: the save-and-reconnect flag turns the disconnect leg into a reconnect.
+            let ended_by = if same_server && ended_by == EndedBy::Disconnect {
+                EndedBy::Reconnect
+            } else {
+                ended_by
+            };
+            crate::drop_journal::log_session_end(
+                name.as_deref(),
+                protocol,
+                Some(session_secs),
+                ended_by,
+            );
+        }
+        // D-21: the session is over whichever line was written. A user disconnect inside a planned
+        // restart writes none, and its marker must not be reported at the next start.
+        crate::session_marker::clear();
+    }
+
+    /// LC-05: the app is exiting (tray «Выход», Windows shutdown or sign-out, the updater). The
+    /// open drop is recorded as ended by the user and a connected session gets its session-end
+    /// line, the same legs as a user disconnect, so the drop the user quit over is in the report
+    /// and the log says how the session ended. Called after `begin_shutdown` and before the core is
+    /// killed; a second call finds nothing left. The journal is written synchronously; the app.log
+    /// writer is a background task, so this waits for it, at most `EXIT_LOG_FLUSH_LIMIT`.
+    pub fn end_session_on_exit(&self, app: Option<&tauri::AppHandle>) {
+        self.end_session_by_user(false, EndedBy::AppExit, app);
+        // D-21: the exit is a recorded end; clear is idempotent, so this also covers a session that
+        // had no line to write.
+        crate::session_marker::clear();
+        crate::logging::flush_app_log(EXIT_LOG_FLUSH_LIMIT);
+    }
+
+    /// D-07: a manual connect (window or tray, any server) ends whatever drop is still open. The
+    /// user took over, so the drop is summarised with what actually happened (`UserConnected`)
+    /// instead of waiting for the next user disconnect to call it «you disconnected». The old
+    /// session's start is forgotten as well: the new session stamps its own at its Connected edge,
+    /// so a disconnect before it connects writes no line. The draft is taken under the lock and
+    /// recorded after it, like in `end_session_by_user`; `app` is only needed for the
+    /// `drop-recorded` event.
+    pub fn end_open_drop_for_manual_connect(&self, app: Option<&tauri::AppHandle>) {
+        let draft = {
+            let mut ctx = self
+                .session_context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ctx.session_connected_at = None;
+            ctx.phase_started_at = None;
+            crate::session_override::take_drop(&mut ctx)
+        };
+        if let Some(draft) = draft {
+            let entry = draft.close(
+                crate::drop_journal::DropAction::UserConnected,
+                None,
+                std::time::Instant::now(),
+            );
+            crate::drop_journal::record(&entry, app);
+        }
+    }
+
+    /// LC-01: a connect of another server ends the planned restart of the session it replaces,
+    /// as «you connected by hand»; a connect of the same server is the planned reconnect and keeps
+    /// it. Taken under the lock and recorded after it.
+    pub fn end_planned_restart_for_connect(
+        &self,
+        connect_key: &str,
+        app: Option<&tauri::AppHandle>,
+    ) {
+        let planned = crate::session_override::planned_end_on_connect(
+            &mut self
+                .session_context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            connect_key,
+            std::time::Instant::now(),
+        );
+        if let Some(planned) = planned {
+            crate::connectivity::record_planned_end(
+                app,
+                planned,
+                crate::drop_journal::PlannedEnd::UserConnected,
+            );
+        }
+    }
+
+    /// E-12 / D-09 / D-11 — a manual connect (window or tray) asks which overrides it starts
+    /// with: the carried ones when it is the connect of a save-and-reconnect of the same server,
+    /// none otherwise. The result replaces the stored overrides, so everything the app forced for
+    /// an earlier session is gone before this connect prepares its own spawn. `saved` is the
+    /// profile as it is on disk (read by the caller BEFORE this call, never under the session
+    /// lock): what the user changed in it wins over the carried overrides (G-36-4).
+    pub fn overrides_for_manual_connect(
+        &self,
+        requested_path_key: &str,
+        saved: Option<&crate::session_override::ProfileValues>,
+    ) -> crate::session_override::SessionOverrides {
+        self.reconnect_same_server_pending
+            .store(false, Ordering::SeqCst);
+        let mut ctx = self
+            .session_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ctx.overrides = crate::session_override::overrides_for_connect(
+            &ctx.overrides,
+            requested_path_key,
+            saved,
+        );
+        // D-10: a new user connect starts a new session that has not connected yet, and no hold core
+        // of an earlier session limits it (A2).
+        ctx.session_connected_once = false;
+        ctx.overrides.hold_core = false;
+        ctx.hold_core_started_at = None;
+        ctx.hold_core_ways_out = Default::default();
+        // A manual connect ends any walk's silence and starts without its notes (E-15).
+        ctx.notify_hold = false;
+        ctx.pending_notes.clear();
+        // A new session never shows the walk report of an older one (D-15).
+        ctx.walk_report = None;
+        ctx.last_core_exit_at = None;
+        // The user wants it now: the count of useless runs starts again.
+        ctx.useless_runs = None;
+        ctx.overrides.clone()
+    }
+
     /// CR-01 (Phase 28 review) — repoint the BACKEND's own record of which config the live
     /// sidecar was launched from.
     ///
@@ -410,14 +643,27 @@ impl AppState {
     /// struct: a poisoned pointer must not silently keep the STALE value, which is the failure this
     /// method exists to end.
     pub fn commit_live_config_path(&self, config_path: &str) {
-        let mut slot = self
-            .config_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.config_path.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(config_path.to_string());
     }
 
-    /// FAB-R4 (Fable-5 re-fix) — STAMP `switch_authorized_generation` with the live
+    /// What `session_ping` answers.
+    fn session_ping(&self) -> Option<SessionPing> {
+        if *self.vpn_status.lock().unwrap_or_else(|e| e.into_inner()) != VpnStatus::Connected {
+            return None;
+        }
+        let ms = {
+            let ctx = self.session_context.lock();
+            ctx.unwrap_or_else(|e| e.into_inner()).contact.ping_ms?
+        };
+        let path = {
+            let path = self.config_path.lock();
+            path.unwrap_or_else(|e| e.into_inner()).clone()?
+        };
+        Some(SessionPing { path, ms })
+    }
+
+    /// FAB-R4 (re-fix) — STAMP `switch_authorized_generation` with the live
     /// `connection_generation` when a switch / save-and-reconnect is authorized (the
     /// `set_switch_or_reconnect_pending(pending:true)` raise).
     ///
@@ -429,7 +675,7 @@ impl AppState {
     ///
     /// Stamps on ANY `pending:true` (switch `is_switch==Some(true)` OR save-and-reconnect
     /// `is_switch==Some(false)`/`None`) — both share the teardown→connect-gap intent-
-    /// inversion class (Fable Defect 2). On the clear edge (`!pending`) it does NOTHING to
+    /// inversion class (Defect 2). On the clear edge (`!pending`) it does NOTHING to
     /// the stamp: the stamp must survive the FE's BL-01 `pending:false` clear so the next
     /// `vpn_connect` can still read it; it is consumed at the connect entry instead.
     pub fn stamp_switch_authorized_if_pending(&self, pending: bool) {
@@ -440,7 +686,51 @@ impl AppState {
         }
     }
 
-    /// FAB-R4 (Fable-5 re-fix) — CONSUME the switch stamp (read + reset to the sentinel in
+    /// CONN-DNS-04: notes that the connect of `connect_generation` takes over from a session that was
+    /// connected (a server change, a save-and-reconnect). Its user was protected a moment ago, which a
+    /// connect from scratch does not promise (D-10). Called before the switch stamp is consumed and
+    /// before the flag of the old session is cleared; the generation is the key, so nothing has to
+    /// take the note back.
+    pub fn note_takeover(&self, connect_generation: u64) {
+        if self.switch_authorized_generation.load(Ordering::SeqCst) == u64::MAX {
+            return;
+        }
+        let mut ctx = self
+            .session_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ctx.session_connected_once {
+            ctx.takeover_generation = Some(connect_generation);
+        }
+    }
+
+    /// What the restart on silent names does between the two cores of the connect `generation`.
+    fn before_the_restart_on_silent_names(&self, generation: u64) -> BeforeStart {
+        let ctx = self
+            .session_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ctx.takeover_generation == Some(generation) {
+            BeforeStart::Nothing
+        } else {
+            BeforeStart::WaitForNames
+        }
+    }
+
+    /// Did the first connect that is still running already restart its core because names were silent?
+    /// A later reconnect of the session keeps the generation, so the status tells the two apart.
+    fn connect_restarted_for_silent_names(&self, generation: u64) -> bool {
+        let status = *self.vpn_status.lock().unwrap_or_else(|e| e.into_inner());
+        let ledger = self
+            .session_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .silent_names_restart_ledger;
+        status == VpnStatus::Connecting
+            && crate::lifecycle::adapter_retries_used(ledger, generation) > 0
+    }
+
+    /// FAB-R4 (re-fix) — CONSUME the switch stamp (read + reset to the sentinel in
     /// one atomic swap) and decide whether `vpn_connect` must BAIL to a clean Disconnected
     /// because a genuine user disconnect landed during the switch.
     ///
@@ -479,7 +769,7 @@ struct VpnLogPayload {
 }
 
 /// PA-1 (Phase 17): the STABLE ASCII `action` code the `"internet-status"` event carries and
-/// the FE banner routing branches on. F10 (Fable-5 review): was a free `Option<String>` string
+/// the FE banner routing branches on. F10 (review): was a free `Option<String>` string
 /// literal on both ends, so a typo at an emit site (`Some("giveup")`) or a mistyped FE branch
 /// compiled clean, passed every test, then silently killed a banner at runtime (the value-drift
 /// half of Pitfall 2 the PA-1 spec — 16-PATTERN-AUDIT §MAJOR-3 — meant to close with `Option<enum>`).
@@ -554,6 +844,8 @@ pub struct ReconnectProgress {
     pub max: u32,
     /// `true` on a failover walk — see `set_vpn_status_reconnecting_attempt` for what it changes.
     pub failover: bool,
+    /// `true` when this attempt runs over HTTP/2 because HTTP/3 did not respond (D-07, D-08).
+    pub http2_retry: bool,
     /// DISPLAY NAME of the server this step is reaching for, on a failover walk. `None` on a plain
     /// reconnect (the server has not changed, so naming it says nothing) and whenever the name
     /// cannot be read from the config.
@@ -564,6 +856,9 @@ pub struct ReconnectProgress {
     /// такой-то конфиг». D-29: a display name only, never a host, a login, or a password — the same
     /// string the notification plate has always carried.
     pub server: Option<String>,
+    /// The seconds the app waits before the next attempt, when it does wait. The numbers above mean
+    /// nothing then.
+    pub pause_secs: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -592,11 +887,107 @@ pub struct VpnStatusPayload {
     // exactly the bytes it always did. A bool, never a name or a path (D-29).
     #[serde(skip_serializing_if = "Option::is_none")]
     failover: Option<bool>,
+    // Plan 36-10: this attempt runs over HTTP/2 because HTTP/3 did not respond (D-07, D-08). Present
+    // only on such an attempt, so every other event keeps its exact bytes. A bool, never a name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http2_retry: Option<bool>,
     // The server a failover step is reaching for, by DISPLAY NAME (28-UAT test 3). Present only on a
     // walk's `reconnecting` events, so an ordinary retry still emits exactly the bytes it always did.
     // D-29: a display name, never a host/login/secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<String>,
+    // The app waits this long before the next attempt, because the tunnel breaks every time soon
+    // after it connected. Present only on the event that starts such a wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pause_secs: Option<u64>,
+    // Phase 40 (K4): `Some(true)` only in the snapshot (`check_vpn_status_full`) while the Kill
+    // Switch block is held, so every live emit and every snapshot while not held keeps its exact
+    // bytes. A window that mounts during a hold restores it from here; the live edge is `vpn-held`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held: Option<bool>,
+}
+
+/// The event that carries the edge of the held flag (K4). One name, one writer: `set_held`.
+pub(crate) const VPN_HELD_EVENT: &str = "vpn-held";
+
+/// Payload of `VPN_HELD_EVENT`: the new value of the flag, nothing else (D-29).
+#[derive(Clone, Serialize)]
+pub(crate) struct VpnHeldPayload {
+    pub held: bool,
+}
+
+/// Does writing this status end a hold? A hold is a flag beside `Reconnecting`, so every status that
+/// is not a way of waiting ends it: a new connect, a disconnect and any `Error` (K4, D-14, A3). The
+/// two waiting statuses and `Connected` keep it: `Connected` because the recovery order is Connected
+/// first, then `set_held(false)` (S2), the others because the hold is still on.
+pub(crate) fn releases_hold(status: VpnStatus) -> bool {
+    matches!(
+        status,
+        VpnStatus::Connecting
+            | VpnStatus::Disconnecting
+            | VpnStatus::Disconnected
+            | VpnStatus::Error
+    )
+}
+
+/// While held the backend emits no reconnect progress (UI-SPEC S1): the hold waits on purpose, so
+/// «Попытка N из M» would be a counter about nothing.
+fn progress_while_held(
+    held: bool,
+    progress: Option<ReconnectProgress>,
+) -> Option<ReconnectProgress> {
+    if held {
+        None
+    } else {
+        progress
+    }
+}
+
+/// The wire string the tray speaks for a status (`tray::update_tray_icon`).
+fn status_wire(status: VpnStatus) -> &'static str {
+    match status {
+        VpnStatus::Connected => "connected",
+        VpnStatus::Connecting => "connecting",
+        VpnStatus::Disconnecting => "disconnecting",
+        VpnStatus::Error => "error",
+        VpnStatus::Recovering => "recovering",
+        VpnStatus::Reconnecting => "reconnecting",
+        VpnStatus::Disconnected => "disconnected",
+    }
+}
+
+/// The ONLY writer of `AppState.held` (K3, K4): stores the flag and, on a CHANGE only, emits
+/// `vpn-held` and refreshes the tray. Repeats do nothing, so a core that logs its block line twice
+/// raises one edge. The log line carries the value only (D-29). Called with no lock held.
+pub(crate) fn set_held(app: &tauri::AppHandle, held: bool) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let was_held = state.held.swap(held, Ordering::SeqCst);
+    if was_held == held {
+        return;
+    }
+    crate::logging::log_app("INFO", &format!("[hold] held={held}"));
+    app.emit(VPN_HELD_EVENT, VpnHeldPayload { held }).ok();
+    let status = *state.vpn_status.lock().unwrap_or_else(|e| e.into_inner());
+    crate::tray::update_tray_icon(app, status_wire(status));
+    // D-12 / S3: the user hears of a hold once when it starts and once when it ends by recovery.
+    // This is the only place either plate is fired, so a repeated call (no edge) is silent.
+    let restored_shown = match crate::notify::held_edge_plate(was_held, held, status) {
+        Some(crate::notify::HeldPlate::Held) => {
+            crate::notify::fire_connection_held_plate(app);
+            false
+        }
+        Some(crate::notify::HeldPlate::Restored) => {
+            crate::notify::fire_connection_restored_plate(app)
+        }
+        None => false,
+    };
+    // The hold plate stays until closed (owner, 2026-11-14): an end of the hold that showed no
+    // plate of its own takes it off the screen, so it never outlives the hold.
+    if was_held && !held && !restored_shown {
+        crate::notify::dismiss_held_plate(app);
+    }
 }
 
 /// The ONLY writer of VPN status and the ONLY emitter of the `"vpn-status"` event
@@ -690,6 +1081,25 @@ fn write_vpn_status_and_emit(
     error: Option<String>,
     progress: Option<ReconnectProgress>,
 ) {
+    // Phase 40 (D-14, K4, A3): this is the one function every status writer reaches (`set_vpn_status`,
+    // `set_vpn_status_inner` called directly by the connect-timeout watchdog, and
+    // `set_vpn_status_reconnecting_attempt`), so the hold ends HERE, before the new status is
+    // written or shown: a user disconnect (window, tray or plate), a connect to another server (its
+    // door writes `Connecting` first), the watchdog's `Error` and any other `Error`. No releasing
+    // write leaves `held` true, there is no R-05 exemption (40-19 keeps its hold by not writing
+    // `Error` at all), and the hold is never shown with another status. While it stays held the
+    // emit carries no progress counter. The guard's `set_held` refreshes the tray with the status
+    // that is still current; the `vpn-status` emit below refreshes it again with the new one.
+    let held_now = match app.try_state::<AppState>() {
+        Some(state) => {
+            if state.held.load(Ordering::SeqCst) && releases_hold(status) {
+                set_held(app, false);
+            }
+            state.held.load(Ordering::SeqCst)
+        }
+        None => false,
+    };
+    let progress = progress_while_held(held_now, progress);
     // WR-01: recover the poisoned guard so the canonical write ALWAYS lands
     // before we emit. The previous `if let Ok` silently dropped the write on a
     // poisoned mutex but still emitted, so every reader (check_vpn_status_full, tray,
@@ -707,8 +1117,12 @@ fn write_vpn_status_and_emit(
         *g = status;
         prev
     };
+    // The panel's connections go the way the VPN gives them.
+    if prev != status {
+        crate::ssh::vpn_change::note(status);
+    }
     // Persist the error detail alongside the status so a late-mounting window can
-    // restore BOTH via the snapshot (Codex MEDIUM). `error` is already the derived/
+    // restore BOTH via the snapshot. `error` is already the derived/
     // sanitized message every caller passes (D-29), so the stored copy is safe too.
     // Same poison-recovery pattern as the status write (WR-01) — the snapshot must
     // never disagree with what listeners were just told.
@@ -726,7 +1140,12 @@ fn write_vpn_status_and_emit(
             // Only ever present on a walk: an ordinary retry keeps emitting the exact bytes it
             // always did, so no existing consumer or snapshot test sees a new field.
             failover: progress.as_ref().and_then(|p| p.failover.then_some(true)),
+            http2_retry: progress
+                .as_ref()
+                .and_then(|p| p.http2_retry.then_some(true)),
+            pause_secs: progress.as_ref().and_then(|p| p.pause_secs),
             server: progress.and_then(|p| p.server),
+            held: None,
         },
     )
     .ok();
@@ -738,6 +1157,9 @@ fn write_vpn_status_and_emit(
     // prev == next snapshot or a transient landing fires nothing) and only shows the plate on a
     // real outcome transition. The snapshot path (check_vpn_status_full) does NOT route through
     // this writer, so it never reaches the decider (Pitfall 3).
+    // LC-01 / LC-03: a planned restart ends on its reconnect's Connected or Error edge. Callers hold
+    // no session or config lock here (maybe_fire takes both too).
+    crate::connectivity::settle_planned_restart_on_status(app, prev, status);
     crate::notify::maybe_fire(app, prev, status);
 }
 
@@ -756,6 +1178,9 @@ fn write_vpn_status_and_emit(
 ///
 /// On a walk every candidate gets exactly one attempt, so passing the retry index there produced
 /// «Попытка 1 из 1» over and over — the UAT complaint (2026-08-26).
+///
+/// `http2_retry` is `true` when the attempt runs over HTTP/2 because HTTP/3 did not respond; the
+/// label then says so (plan 36-02).
 pub fn set_vpn_status_reconnecting_attempt(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -763,6 +1188,7 @@ pub fn set_vpn_status_reconnecting_attempt(
     max: u32,
     failover: bool,
     server: Option<String>,
+    http2_retry: bool,
 ) {
     write_vpn_status_and_emit(
         app,
@@ -770,7 +1196,34 @@ pub fn set_vpn_status_reconnecting_attempt(
         &state.last_error,
         VpnStatus::Reconnecting,
         None,
-        Some(ReconnectProgress { attempt, max, failover, server }),
+        Some(ReconnectProgress {
+            attempt,
+            max,
+            failover,
+            http2_retry,
+            server,
+            pause_secs: None,
+        }),
+    );
+}
+
+/// The app waits this many seconds before the next attempt (`lifecycle::pause_before_reconnect`).
+/// The same single writer; the window says «Связь обрывается, пауза N с» in place of the counter.
+pub fn set_vpn_status_reconnect_pause(app: &tauri::AppHandle, state: &AppState, pause_secs: u64) {
+    write_vpn_status_and_emit(
+        app,
+        &state.vpn_status,
+        &state.last_error,
+        VpnStatus::Reconnecting,
+        None,
+        Some(ReconnectProgress {
+            attempt: 1,
+            max: crate::lifecycle::RECONNECT_MAX_ATTEMPTS,
+            failover: false,
+            http2_retry: false,
+            server: None,
+            pause_secs: Some(pause_secs),
+        }),
     );
 }
 
@@ -829,7 +1282,7 @@ pub(crate) fn sidecar_pid_dir(exe: Option<std::path::PathBuf>) -> Option<std::pa
 /// Path to the PID file used to track the sidecar process across restarts.
 ///
 /// Built on the per-edition `lifecycle::SIDECAR_PID_BASENAME` (`.sidecar-pro.pid`)
-/// instead of the formerly-shared `.sidecar.pid` (Gemini HIGH isolation, D-07):
+/// instead of the formerly-shared `.sidecar.pid` (isolation, D-07):
 /// Pro and Light must never read or stale-kill each other's sidecar PID when both
 /// are installed in the same directory.
 ///
@@ -954,28 +1407,41 @@ fn own_sidecar_path() -> Option<std::path::PathBuf> {
 #[cfg(windows)]
 fn query_process_image_path(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: FFI into documented Win32 APIs. We open the process for limited query
-    // only, read the image path into a stack buffer, and always close the handle.
+    // only and always close the handle.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
-            return None; // gone or no rights — the caller skips the kill
+            return None; // gone or no rights - the caller skips the kill
         }
-        // MAX_PATH-plus buffer; QueryFullProcessImageNameW updates `len` in place to
-        // the number of characters written (without the trailing NUL).
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        let path = image_path_of_handle(handle);
         CloseHandle(handle);
-        if ok == 0 || len == 0 {
-            return None;
-        }
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+        path
     }
+}
+
+/// Image path of the process behind an already opened handle (it needs at least
+/// PROCESS_QUERY_LIMITED_INFORMATION). Reading it from the handle that is later used for the
+/// action keeps identity and action on the same process even if the PID is recycled meanwhile.
+/// `None` on any failure.
+#[cfg(windows)]
+pub(crate) fn image_path_of_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    // MAX_PATH-plus buffer; QueryFullProcessImageNameW updates `len` in place to
+    // the number of characters written (without the trailing NUL).
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: the buffer and length outlive the call; the handle belongs to the caller.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+    };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 #[cfg(not(windows))]
@@ -987,7 +1453,7 @@ fn query_process_image_path(_pid: u32) -> Option<String> {
 /// Normalize a Windows path for identity comparison: strip the `\\?\` verbatim
 /// prefix (canonicalized paths carry it, Win32 query results do not) and lowercase
 /// (NTFS paths are case-insensitive). Pure — unit-tested below.
-fn normalize_win_path(p: &str) -> String {
+pub(crate) fn normalize_win_path(p: &str) -> String {
     p.strip_prefix(r"\\?\").unwrap_or(p).to_lowercase()
 }
 
@@ -1030,11 +1496,14 @@ fn stale_pid_kill_allowed(
 /// the OTHER edition's live sidecar passed both filters. The kill is now additionally
 /// gated on the candidate process's full executable PATH equaling THIS edition's own
 /// sidecar path (`stale_pid_kill_allowed`); any doubt skips the kill.
-pub fn kill_stale_sidecar() {
+///
+/// Says whether there was such a process to kill.
+pub fn kill_stale_sidecar() -> bool {
+    let mut killed = false;
     // 32-FIX-08: «no path» and «no file» mean the same thing here — there is no recorded pid to
     // sweep — so the absent path takes the same silent exit the absent file already took.
     let Some(pid_path) = sidecar_pid_path() else {
-        return;
+        return killed;
     };
     if let Ok(pid_str) = std::fs::read_to_string(&pid_path) {
         if let Ok(pid) = pid_str.trim().parse::<u32>() {
@@ -1057,6 +1526,7 @@ pub fn kill_stale_sidecar() {
                     .args(stale_kill_args(pid))
                     .creation_flags(crate::sidecar::CREATE_NO_WINDOW) // CREATE_NO_WINDOW
                     .output();
+                killed = true;
             } else {
                 // FIXED phrase, no executable path in the log (D-29). The stale PID
                 // file is removed below either way, so this one-shot entry never
@@ -1071,6 +1541,7 @@ pub fn kill_stale_sidecar() {
         }
         let _ = std::fs::remove_file(&pid_path);
     }
+    killed
 }
 
 /// Substring that identifies THIS client's OWN WinTUN adapter (T-21). The C++ sidecar
@@ -1082,12 +1553,10 @@ const OWN_ADAPTER_IDENTITY: &str = "trusttunnel";
 
 /// Pure, testable filter for the conflict list (T-21).
 ///
-/// `detect_conflicting_adapters` enumerates VPN/TUN adapters via PowerShell, but the
-/// raw enumeration ALSO returns this client's OWN WinTUN adapter — its `Name` is
-/// "TrustTunnel (<host>)", while its `InterfaceDescription` is the generic WinTUN
-/// driver string ("Wintun Userspace Tunnel"). The PowerShell `-notmatch 'TrustTunnel'`
-/// only checked the DESCRIPTION, so our own adapter (identified by NAME) slipped
-/// through and was reported as "active VPN adapters from other software: TrustTunnel
+/// An enumeration of VPN/TUN adapters ALSO returns this client's OWN WinTUN adapter — its
+/// name is "TrustTunnel (<host>)", while its description is the generic WinTUN driver
+/// string ("Wintun Userspace Tunnel"). A check of the DESCRIPTION alone let our own adapter
+/// through, and it was reported as "active VPN adapters from other software: TrustTunnel
 /// (vpn.example.com)" (UAT). This drops any entry whose name contains our own identity,
 /// while preserving genuine third-party adapters (NordVPN, WireGuard, OpenVPN/TAP,
 /// Amnezia, …) so a real conflict is still surfaced.
@@ -1136,11 +1605,10 @@ fn conflict_emit_warranted(conflicts: &[String]) -> bool {
     !conflicts.is_empty()
 }
 
-/// MINOR-2 (16-10, Fable review): pure MONITOR-path emit decision — a conflict banner
+/// MINOR-2 (16-10, review): pure MONITOR-path emit decision — a conflict banner
 /// is warranted mid-session ONLY when a real foreign adapter is present AND the session
-/// is still Connected. `detect_conflicting_adapters` shells out to PowerShell, so a scan
-/// spawned while Connected can resolve 1.5–3s LATER, by which time the user may have
-/// disconnected; emitting then paints a stale "second VPN" banner on a disconnected app.
+/// is still Connected. The scan runs on another thread, so the user may have disconnected
+/// when it ends; emitting then paints a stale "second VPN" banner on a disconnected app.
 /// Gating on a FRESH `Connected` read right before the emit closes that window. Pure so
 /// the (present, Connected)→emit / (present, Disconnected)→silent rule is unit-testable
 /// without OS enumeration or AppState. NOTE: this is the MONITOR gate only — the
@@ -1156,11 +1624,11 @@ fn monitor_conflict_emit_warranted(conflicts: &[String], status: VpnStatus) -> b
 /// `vpn-adapter-conflict` { adapters, message } that drives the FE banner.
 ///
 /// Used by BOTH the connect thread (one-shot at connect) and the connectivity
-/// monitor's honored adapter-change wake (mid-session re-scan) — so a second VPN
+/// monitor at a change of the adapters (mid-session re-scan) — so a second VPN
 /// that starts AFTER our connect raises the same named banner instead of a silent
 /// drop into «Восстановление» (owner UAT gap 6). This is READ-AND-EMIT ONLY: it
-/// never touches status / killswitch / routing / reconnect. `detect_conflicting_adapters`
-/// shells out to PowerShell, so callers on an async path MUST run this off-thread
+/// never touches status / killswitch / routing / reconnect. The scan asks Windows and
+/// blocks meanwhile, so callers on an async path MUST run this off-thread
 /// (see the monitor's `spawn_blocking`).
 pub(crate) fn emit_adapter_conflict_if_any(app: &tauri::AppHandle) {
     let conflicts = detect_conflicting_adapters();
@@ -1173,13 +1641,13 @@ pub(crate) fn emit_adapter_conflict_if_any(app: &tauri::AppHandle) {
     emit_conflict_events(app, &conflicts);
 }
 
-/// MINOR-2 (16-10, Fable review): the MONITOR-path variant. Same detect-and-emit as
+/// MINOR-2 (16-10, review): the MONITOR-path variant. Same detect-and-emit as
 /// `emit_adapter_conflict_if_any`, but re-reads the LIVE `vpn_status` (the D-01 single
 /// owner) immediately before emitting and SKIPS the emit unless the session is still
 /// `Connected`. The connect-thread one-shot must NOT use this (it runs during an active
 /// connect, before the status has settled to Connected); it keeps calling the ungated
 /// `emit_adapter_conflict_if_any`. See `monitor_conflict_emit_warranted` for why: the
-/// PowerShell scan can resolve 1.5–3s after the user disconnected → a fresh status read
+/// scan can end after the user disconnected → a fresh status read
 /// here prevents a stale post-disconnect banner. Reads the SAME AppState/vpn_status the
 /// monitor already owns; adds NO new lock and does not change timing.
 pub(crate) fn emit_adapter_conflict_if_any_monitored(app: &tauri::AppHandle) {
@@ -1219,10 +1687,14 @@ fn emit_conflict_events(app: &tauri::AppHandle, conflicts: &[String]) {
     if conflict_log_warranted_now(conflicts) {
         eprintln!("[vpn] {warn_msg}");
         crate::logging::log_app("WARN", &warn_msg);
-        app.emit("vpn-log", VpnLogPayload {
-            message: warn_msg.clone(),
-            level: "warn".into(),
-        }).ok();
+        app.emit(
+            "vpn-log",
+            VpnLogPayload {
+                message: warn_msg.clone(),
+                level: "warn".into(),
+            },
+        )
+        .ok();
     }
     // G-32-17: UNCONDITIONAL, and deliberately outside the dedup above. This is not a log
     // line — it is the UI's only source of truth for "is a foreign adapter present RIGHT
@@ -1230,10 +1702,14 @@ fn emit_conflict_events(app: &tauri::AppHandle, conflicts: &[String]) {
     // Deduplicating it would trade a noisy log for a stale banner: the FE would keep
     // showing (or stop showing) a warning that no longer matches the machine, which is a
     // worse defect than the flood this fix removes. Do NOT move this inside the `if`.
-    app.emit("vpn-adapter-conflict", AdapterConflictPayload {
-        adapters: conflicts.to_vec(),
-        message: warn_msg,
-    }).ok();
+    app.emit(
+        "vpn-adapter-conflict",
+        AdapterConflictPayload {
+            adapters: conflicts.to_vec(),
+            message: warn_msg,
+        },
+    )
+    .ok();
 }
 
 /// G-32-17: process-wide memory of the foreign-adapter SET last WRITTEN to the log
@@ -1339,15 +1815,20 @@ pub fn kill_sidecar_from_state(state: &AppState) {
 /// BEFORE calling this — the resulting intentional Terminated event must not clobber it
 /// (the Terminated arm keeps an already-set Error; see sidecar.rs).
 pub async fn teardown_session_sidecar(app: &tauri::AppHandle) {
-    let Some(state) = app.try_state::<AppState>() else { return; };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
     let child = match state.sidecar_child.lock() {
         Ok(mut g) => g.take(),
         Err(p) => p.into_inner().take(),
     };
+    let generation = state.connection_generation.load(Ordering::SeqCst);
     if let Some(child) = child {
         // Mark the child's own intent flag so its Terminated arm classifies this kill
         // as intentional (no reconnect-supervisor re-spawn from the teardown itself).
-        if let Ok(mut d) = child.disconnecting.lock() { *d = true; }
+        if let Ok(mut d) = child.disconnecting.lock() {
+            *d = true;
+        }
         crate::logging::log_app(
             "INFO",
             "[reconnect] terminal failure — releasing the session sidecar so the killswitch/adapter can't strand the machine (R3)",
@@ -1355,8 +1836,9 @@ pub async fn teardown_session_sidecar(app: &tauri::AppHandle) {
         sidecar::kill_sidecar(child).await.ok();
     }
     // FIX-A (RC-2): restore pre-VPN system DNS on terminal teardown too (mirror of
-    // vpn_disconnect) so a give-up never strands the resolver.
-    crate::dns_guard::restore_system_dns();
+    // vpn_disconnect) so a give-up never strands the resolver. On a task of its own: it may have to
+    // wait for a connect, and the caller still holds the guard that says a reconnect is running.
+    give_dns_back(app, generation);
     // AUDIT-2026-06-11 #12: clear the process-wide `disconnecting` intent now that the
     // teardown is complete. `child.disconnecting` IS `state.disconnecting` (the same Arc,
     // passed in by spawn_trusttunnel), so the `*d = true` above latched the PROCESS-WIDE
@@ -1372,6 +1854,35 @@ pub async fn teardown_session_sidecar(app: &tauri::AppHandle) {
         *d = false;
     };
 }
+
+/// [`restore_dns_after_teardown`] on a task of its own: a door that still holds the lock may ask for
+/// it. Also after a connect that never came up. Its snapshot would otherwise wait for the next
+/// disconnect and undo what the user has set in the meantime.
+pub(crate) fn give_dns_back(app: &tauri::AppHandle, generation: u64) {
+    tauri::async_runtime::spawn(restore_dns_after_teardown(app.clone(), generation));
+}
+
+/// Give the computer its own DNS back after a session that ended by itself, unless a newer session
+/// owns it. The user can press «Подключить» as soon as the error shows, while the old core still
+/// stops. That connect keeps the DNS baseline of the ended session, so it must not be taken away
+/// from it nor written over the settings of its tunnel: the lock lets one of the two finish first,
+/// and a session that moved on restores the DNS itself.
+async fn restore_dns_after_teardown(app: tauri::AppHandle, generation: u64) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let _flow_guard = Arc::clone(&state.lifecycle_flow).lock_owned().await;
+    if crate::lifecycle::is_current_generation(
+        generation,
+        state.connection_generation.load(Ordering::SeqCst),
+    ) {
+        crate::dns_guard::restore_system_dns();
+    }
+}
+
+/// LC-05: the longest the exit path waits for the app.log writer. The writer is idle almost always
+/// and answers at once; the bound only stops a stuck disk from delaying the exit noticeably.
+pub const EXIT_LOG_FLUSH_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// R4 (UAT build 65692c test 7 — quit hang): signal shutdown BEFORE killing the sidecar
 /// on app exit. Sets the `disconnecting` intent and bumps `connection_generation`, so
@@ -1389,7 +1900,7 @@ pub fn begin_shutdown(state: &AppState) {
     state.connection_generation.fetch_add(1, Ordering::SeqCst);
 }
 
-/// The connect-timeout watchdog's three-way decision (D-05, Codex HIGH).
+/// The connect-timeout watchdog's three-way decision (D-05).
 ///
 /// Pure, side-effect-free outcome so the abort logic can be unit-tested without a
 /// real sidecar (RESEARCH Wave 0 — "inject a clock"). The watchdog evaluates this
@@ -1407,7 +1918,7 @@ pub enum WatchdogDecision {
 /// Decide whether the connect-timeout watchdog should abort the session.
 ///
 /// Re-checks ALL THREE guards under the caller's locks before any side effect
-/// (Pitfall 5 + Codex HIGH):
+/// (Pitfall 5):
 /// - `is_connected`: the session reached `Connected` in time → never kill it.
 /// - `disconnecting`: a user-initiated Disconnect is in flight → never fight it (D-04).
 /// - generation match (`lifecycle::is_current_generation`): a manual reconnect /
@@ -1428,7 +1939,13 @@ pub enum WatchdogDecision {
 /// re-armed watchdog, so the window armed for the core that FAILED must not end the retried
 /// session — `Abort` requires that the child in the slot is still the one this watchdog was
 /// armed for.
+///
+/// Phase 40 (D-09, D-10, A2): `hold_core` is the first guard. A hold core waits for a dead server on
+/// purpose, with its Kill Switch block up, so the watchdog never kills it and never writes `Error`
+/// for it: only the crash path, 40-16's stuck monitor (under the one limiter) or a user release may
+/// end it. A first connect that never succeeded is not a hold core and ends exactly as before.
 pub fn decide_timeout_action(
+    hold_core: bool,
     is_connected: bool,
     disconnecting: bool,
     is_already_error: bool,
@@ -1438,7 +1955,8 @@ pub fn decide_timeout_action(
 ) -> WatchdogDecision {
     let still_owns_session =
         crate::lifecycle::is_current_generation(captured_generation, live_generation);
-    if !is_connected
+    if !hold_core
+        && !is_connected
         && !disconnecting
         && !is_already_error
         && still_owns_session
@@ -1448,6 +1966,20 @@ pub fn decide_timeout_action(
     } else {
         WatchdogDecision::NoOp
     }
+}
+
+/// Phase 40 (A2): is the live core the hold core? Read through the session context at the moment of
+/// the question, never captured when a watchdog was armed: a hold core can be started on a session
+/// whose watchdog is still pending.
+fn hold_core_is_live(app: &tauri::AppHandle) -> bool {
+    app.try_state::<AppState>().is_some_and(|state| {
+        state
+            .session_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .overrides
+            .hold_core
+    })
 }
 
 /// Is the child now in the slot still the core a connect-timeout watchdog was armed for?
@@ -1504,14 +2036,20 @@ async fn wait_for_connected(
         // no point polling for `Connected` on a session we no longer own.
         let disconnecting_now = *disconnecting.lock().unwrap_or_else(|e| e.into_inner());
         let live_gen = connection_generation.load(Ordering::SeqCst);
-        if disconnecting_now
-            || !crate::lifecycle::is_current_generation(captured_gen, live_gen)
-        {
+        if disconnecting_now || !crate::lifecycle::is_current_generation(captured_gen, live_gen) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
+
+/// Did the PC sleep during a wait of `CONNECT_TIMEOUT` that took `elapsed`? A wait that ends much
+/// later than it should was not running all the time.
+fn slept_through(elapsed: Duration) -> bool {
+    elapsed > crate::lifecycle::CONNECT_TIMEOUT + Duration::from_secs(10)
+}
+
+const CONNECT_TIMEOUT_REASON: &str = "connect-timeout";
 
 /// Spawn the connect-timeout watchdog for a freshly-started session (D-05, F1).
 ///
@@ -1520,14 +2058,16 @@ async fn wait_for_connected(
 /// an honest Error carrying the STABLE reason code `"connect-timeout"` (localized on
 /// the frontend). Lives at the COMMAND layer (not the sidecar stdout loop — D-05) and
 /// is GENERATION-GUARDED so a stale watchdog can never kill a session it no longer
-/// owns (Codex HIGH).
+/// owns.
 ///
 /// CR-03: factored out of `vpn_connect` so the tray connect path (`tray_vpn_connect`)
 /// can arm the SAME watchdog — previously only the command path was protected, so a
 /// tray-started session that never handshaked hung on "Connecting…" forever (D-05
 /// unmet for tray connects). Mirror of Light's `spawn_connect_timeout_watchdog`.
 pub fn spawn_connect_timeout_watchdog(app: &tauri::AppHandle, captured_gen: u64) {
-    let Some(state) = app.try_state::<AppState>() else { return; };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
     let app_wd = app.clone();
     let status_arc = Arc::clone(&state.vpn_status);
     let last_error_arc = Arc::clone(&state.last_error);
@@ -1548,24 +2088,32 @@ pub fn spawn_connect_timeout_watchdog(app: &tauri::AppHandle, captured_gen: u64)
         // Wait up to CONNECT_TIMEOUT for `Connected`. If `wait_for_connected`
         // resolves first, the connect succeeded (or the session was disconnected /
         // superseded — WR-04) → the guards below make this a no-op.
-        let timed_out = tokio::time::timeout(
-            crate::lifecycle::CONNECT_TIMEOUT,
-            wait_for_connected(
-                Arc::clone(&status_arc),
-                Arc::clone(&disc_arc),
-                Arc::clone(&gen_arc),
-                captured_gen,
-            ),
-        )
-        .await
-        .is_err();
+        let mut timed_out;
+        loop {
+            let began = std::time::Instant::now();
+            timed_out = tokio::time::timeout(
+                crate::lifecycle::CONNECT_TIMEOUT,
+                wait_for_connected(
+                    Arc::clone(&status_arc),
+                    Arc::clone(&disc_arc),
+                    Arc::clone(&gen_arc),
+                    captured_gen,
+                ),
+            )
+            .await
+            .is_err();
+            // The clock went on while the PC slept, the core did not: it gets a whole window.
+            if !(timed_out && slept_through(began.elapsed())) {
+                break;
+            }
+        }
 
         if !timed_out {
             return; // connected / disconnected / superseded within the window
         }
 
         // Deadline elapsed. Re-acquire the locks and re-check ALL guards under them
-        // (Pitfall 5 + Codex HIGH + 02-10 T-10-04) before any kill / status-write.
+        // (Pitfall 5 + 02-10 T-10-04) before any kill / status-write.
         let current_status = *status_arc.lock().unwrap_or_else(|e| e.into_inner());
         let is_connected = current_status == VpnStatus::Connected;
         // 02-10 (T-10-04): a SPECIFIC Error (auth / config / Wintun) may have landed
@@ -1582,7 +2130,10 @@ pub fn spawn_connect_timeout_watchdog(app: &tauri::AppHandle, captured_gen: u64)
             .as_ref()
             .map(|c| c.child.pid());
 
+        // D-09 / A2: read NOW, when the deadline passes, not when the watchdog was armed.
+        let hold_core = hold_core_is_live(&app_wd);
         let decision = decide_timeout_action(
+            hold_core,
             is_connected,
             disconnecting,
             is_already_error,
@@ -1591,19 +2142,42 @@ pub fn spawn_connect_timeout_watchdog(app: &tauri::AppHandle, captured_gen: u64)
             watchdog_owns_child(armed_pid, live_pid),
         );
         if decision == WatchdogDecision::NoOp {
-            return; // connected, user-disconnecting, or stale — leave it alone
+            if hold_core {
+                crate::logging::log_app(
+                    "INFO",
+                    "[hold] connect-timeout stands down for the hold core",
+                );
+            }
+            return; // connected, user-disconnecting, a hold core, or stale — leave it alone
+        }
+
+        // D-10 / E-01: the watchdog ends a session that never connected, so the table always says
+        // release here; it is asked so that this site answers through the same rule as the others.
+        if crate::kill_switch_hold::hold_decision(&crate::connectivity::live_hold_facts(
+            &app_wd,
+            crate::kill_switch_hold::GiveUpPath::ConnectTimeout,
+            false,
+            false,
+        )) == crate::kill_switch_hold::HoldDecision::Hold
+        {
+            return;
         }
 
         // FIXED lifecycle marker (no config text / no raw sidecar line — D-09/D-29).
         crate::logging::log_app("WARN", "connect-timeout fired (60s, no handshake)");
-        app_wd.emit("vpn-log", VpnLogPayload {
-            message: "connect-timeout fired (60s, no handshake)".into(),
-            level: "warn".into(),
-        }).ok();
+        app_wd
+            .emit(
+                "vpn-log",
+                VpnLogPayload {
+                    message: "connect-timeout fired (60s, no handshake)".into(),
+                    level: "warn".into(),
+                },
+            )
+            .ok();
 
         // Release the WinTUN adapter: kill the PID-scoped child we still own, then
         // sweep any stale saved-PID sidecar (Pitfall 3). Both are PID-scoped (never
-        // image-name, D-07) and per-edition (Gemini HIGH).
+        // image-name, D-07) and per-edition.
         //
         // WR-06: re-check `is_connected` one LAST time under the child lock,
         // immediately before the kill. The guard reads above are three separate lock
@@ -1619,11 +2193,24 @@ pub fn spawn_connect_timeout_watchdog(app: &tauri::AppHandle, captured_gen: u64)
             if connected_now {
                 return; // connected in the TOCTOU window — do NOT kill
             }
+            // D-09 / A2: a hold core may have been started since the decision above (the give-up
+            // start, a crash restart); it is never killed by this window.
+            if hold_core_is_live(&app_wd) {
+                crate::logging::log_app(
+                    "INFO",
+                    "[hold] connect-timeout stands down for the hold core",
+                );
+                return;
+            }
             // G-03.1-7: a retry may have stored a different core since the decision above.
             if !watchdog_owns_child(armed_pid, guard.as_ref().map(|c| c.child.pid())) {
                 return; // not the core this window was armed for — leave it to its own watchdog
             }
             if let Some(child) = guard.take() {
+                // Before the kill: whoever reads the end of the core asks for its reason at once.
+                if let Some(state) = app_wd.try_state::<AppState>() {
+                    record_failure_cause(&state, CONNECT_TIMEOUT_REASON);
+                }
                 child.child.kill().ok();
             }
         }
@@ -1640,9 +2227,237 @@ pub fn spawn_connect_timeout_watchdog(app: &tauri::AppHandle, captured_gen: u64)
             &status_arc,
             &last_error_arc,
             VpnStatus::Error,
-            Some("connect-timeout".to_string()),
+            Some(CONNECT_TIMEOUT_REASON.to_string()),
         );
     });
+}
+
+/// CORE-H3-02 — restart a core whose server answered its ping but whose session did not open
+/// within `lifecycle::HANDSHAKE_STALL_LIMIT`, on a first connect.
+///
+/// Armed by the sidecar reader at the core's first endpoint choice. A connect that hangs after that
+/// line otherwise waits for the 45 s cap, while connecting again works, so restarting at once turns
+/// the wait into seconds. Bounded per connect by
+/// `HANDSHAKE_STALL_MAX_RESTARTS` (the generation-keyed ledger); the last core keeps the ordinary
+/// timeouts, so a slow server still gets its full window.
+///
+/// The restart goes through `respawn_sidecar(.., None, ..)`, the door the adapter retry uses: the stuck
+/// core is stopped gracefully (its Kill Switch filters go with it), the pre-VPN DNS is restored,
+/// and the fresh core gets its own connect-timeout window. The contact record marks the stopped
+/// core BEFORE the restart, so its Terminated arm stands down instead of ending the session. No
+/// status is written while this runs: «Подключение...» holds. Ownership follows the adapter retry
+/// (`adapter_retry_may_respawn`) and is checked again after the restart before an Error is written.
+pub fn start_handshake_stall_watch(app: tauri::AppHandle, captured_generation: u64, core_pid: u32) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(crate::lifecycle::HANDSHAKE_STALL_LIMIT).await;
+        if claim_stuck_core(&app, captured_generation, core_pid, StuckCore::Handshake) {
+            respawn_stuck_core(&app, captured_generation, BeforeStart::Nothing).await;
+        }
+    });
+}
+
+/// Why a core is restarted inside a first connect.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StuckCore {
+    /// CORE-H3-02: the server answered, the session did not open.
+    Handshake,
+    /// CONN-DNS-03: traffic flows, no name is answered, AdGuard runs.
+    SilentNames,
+}
+
+/// What happens between the stop of the old core and the start of the next one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BeforeStart {
+    Nothing,
+    /// CONN-DNS-04: an AdGuard that is still starting gets the time to answer names again. Only inside
+    /// a first connect that takes over from no connected session: no core runs meanwhile, so nothing
+    /// is protected.
+    WaitForNames,
+}
+
+/// CONN-DNS-03: the gate found names silent next to AdGuard. Restarts the core once, through the
+/// same door and under the same rules as the stall watch; «Подключение...» holds. True when the
+/// restart is on its way: the gate must then emit nothing for the old core.
+pub(crate) fn restart_for_silent_names(
+    app: &tauri::AppHandle,
+    captured_generation: u64,
+    core_pid: u32,
+) -> bool {
+    if !claim_stuck_core(app, captured_generation, core_pid, StuckCore::SilentNames) {
+        return false;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let before_start = state.before_the_restart_on_silent_names(captured_generation);
+        respawn_stuck_core(&app, captured_generation, before_start).await;
+    });
+    true
+}
+
+/// `AppState::connect_restarted_for_silent_names`; the caller asks before it reports Connected.
+pub(crate) fn restarted_for_silent_names(app: &tauri::AppHandle, generation: u64) -> bool {
+    app.try_state::<AppState>()
+        .is_some_and(|state| state.connect_restarted_for_silent_names(generation))
+}
+
+/// Does this first connect still own the session?
+fn connect_may_respawn(state: &AppState, captured_generation: u64) -> bool {
+    let status = *state.vpn_status.lock().unwrap_or_else(|e| e.into_inner());
+    crate::lifecycle::adapter_retry_may_respawn(
+        captured_generation,
+        state.connection_generation.load(Ordering::SeqCst),
+        state.disconnecting.lock().map(|g| *g).unwrap_or(false),
+        state.user_disconnect_requested.load(Ordering::SeqCst),
+        status,
+    )
+}
+
+/// Decides whether the stuck core is restarted and, if so, spends the budget and marks the core.
+fn claim_stuck_core(
+    app: &tauri::AppHandle,
+    captured_generation: u64,
+    core_pid: u32,
+    why: StuckCore,
+) -> bool {
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    // Without a saved config there is nothing to restart from; the ordinary timeouts end the
+    // connect, so the stuck core is left alone.
+    if state
+        .config_path
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_none()
+    {
+        return false;
+    }
+    let slot_pid = state
+        .sidecar_child
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|c| c.child.pid());
+    let owns_session = connect_may_respawn(&state, captured_generation);
+    let mut ctx = state
+        .session_context
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // D-09 / A2: a hold core waits for a dead server on purpose. Its status already keeps
+    // this restart away (`Reconnecting`, not `Connecting`); the explicit check makes the
+    // rule independent of that.
+    if ctx.overrides.hold_core {
+        crate::logging::log_app(
+            "INFO",
+            "[hold] a restart inside the connect stands down for the hold core",
+        );
+        return false;
+    }
+    let core_is_newest = slot_pid == Some(core_pid) && ctx.contact.pid == Some(core_pid);
+    let decision = match why {
+        StuckCore::Handshake => crate::lifecycle::handshake_stall_restart(
+            owns_session,
+            core_is_newest,
+            ctx.contact.answered,
+            ctx.stall_restart_ledger,
+            captured_generation,
+        ),
+        StuckCore::SilentNames => crate::lifecycle::silent_names_restart(
+            owns_session,
+            core_is_newest,
+            ctx.silent_names_restart_ledger,
+            captured_generation,
+        ),
+    };
+    let Some(restart) = decision else {
+        return false;
+    };
+    // Both under the one lock that made the decision: the budget is spent and the core
+    // is marked before anything can stop it.
+    match why {
+        StuckCore::Handshake => ctx.stall_restart_ledger = (captured_generation, restart),
+        StuckCore::SilentNames => ctx.silent_names_restart_ledger = (captured_generation, restart),
+    }
+    ctx.contact.stall_restart = true;
+    drop(ctx);
+
+    let line = match why {
+        StuckCore::Handshake => format!(
+            "[vpn] the server answered but the session did not open within {} s — restarting the core, restart {restart} of {} (CORE-H3-02)",
+            crate::lifecycle::HANDSHAKE_STALL_LIMIT.as_secs(),
+            crate::lifecycle::HANDSHAKE_STALL_MAX_RESTARTS,
+        ),
+        StuckCore::SilentNames => format!(
+            "[vpn] traffic flows but no name is answered and AdGuard runs — restarting the core, restart {restart} of {} (CONN-DNS-03)",
+            crate::lifecycle::SILENT_NAMES_MAX_RESTARTS,
+        ),
+    };
+    crate::logging::log_app("INFO", &line);
+    true
+}
+
+/// Restarts the core `claim_stuck_core` marked, inside the same connect.
+async fn respawn_stuck_core(
+    app: &tauri::AppHandle,
+    captured_generation: u64,
+    before_start: BeforeStart,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Some(config_path) = state.config_path.lock().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+    let log_level = state
+        .log_level
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "info".to_string());
+    respawn_sidecar(
+        app,
+        &config_path,
+        &log_level,
+        captured_generation,
+        None,
+        crate::lifecycle::StepProtocol::Profile,
+        before_start,
+    )
+    .await;
+
+    let stored = state
+        .sidecar_child
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    if stored {
+        // The stopped core's window is bound to its pid and stands down
+        // (`watchdog_owns_child`); the fresh core gets its own.
+        spawn_connect_timeout_watchdog(app, captured_generation);
+    } else if connect_may_respawn(&state, captured_generation) {
+        // The restart could not be performed and nobody else moved the session: the stuck core
+        // is already stopped, so end «Подключение...» honestly instead of leaving it hanging.
+        let rules_unreadable = state
+            .last_error
+            .lock()
+            .map(|g| g.as_deref() == Some(crate::lifecycle::ROUTING_RULES_UNREADABLE_REASON))
+            .unwrap_or(false);
+        let reason = crate::lifecycle::adapter_restart_failure_reason(rules_unreadable);
+        crate::logging::log_app(
+            "WARN",
+            "[vpn] a restart inside the connect could not start the core — showing the error",
+        );
+        let config_name = crate::commands::manifest::current_display_name(&config_path);
+        let whom = config_name.as_deref().unwrap_or_default();
+        crate::sidecar::log_not_connected(&state, whom, reason);
+        if let Ok(mut g) = state.pending_error_config_name.lock() {
+            *g = config_name;
+        }
+        set_vpn_status(app, &state, VpnStatus::Error, Some(reason.to_string()));
+    }
 }
 
 /// AUDIT-2026-06-11 #19: the connect-path cancel predicate, pure and unit-testable.
@@ -1657,13 +2472,16 @@ pub fn spawn_connect_timeout_watchdog(app: &tauri::AppHandle, captured_gen: u64)
 /// Factored out so the OR of both flags is locked by tests — dropping the durable
 /// leg would silently reintroduce the "Cancel during spawn is overridden" bug.
 ///
-/// F-6 (Fable-5): pub(crate) so `tray_vpn_connect` can run the same post-spawn cancel re-check
+/// F-6: pub(crate) so `tray_vpn_connect` can run the same post-spawn cancel re-check
 /// (#19) the window `vpn_connect` does — the tray path lacked it and could store a zombie sidecar.
-pub(crate) fn connect_cancelled(transient_disconnecting: bool, durable_disconnect_requested: bool) -> bool {
+pub(crate) fn connect_cancelled(
+    transient_disconnecting: bool,
+    durable_disconnect_requested: bool,
+) -> bool {
     transient_disconnecting || durable_disconnect_requested
 }
 
-/// F-4 (Fable-5 review): does this `vpn_disconnect` represent a REAL teardown that should emit the
+/// F-4 (review): does this `vpn_disconnect` represent a REAL teardown that should emit the
 /// Disconnecting/Disconnected wire statuses?
 ///
 /// A real teardown had a live child OR the session was in an active/in-flight state. A NO-OP
@@ -1673,7 +2491,7 @@ pub(crate) fn connect_cancelled(transient_disconnecting: bool, durable_disconnec
 /// Disconnecting rewrite `prev`, bypassing the notify decider's `prev == Error` acknowledge-
 /// suppression. Pure so the gate is unit-tested; mirrors the tray twin's inline `had_child || active`.
 ///
-/// R2-1 (Fable-5 re-review): `Disconnecting` IS in the active set. A `status_before == Disconnecting`
+/// R2-1 (re-review): `Disconnecting` IS in the active set. A `status_before == Disconnecting`
 /// means a REAL teardown is already in flight (only a real teardown ever writes Disconnecting — the
 /// no-op wizard case starts from Disconnected/Error, never Disconnecting), so this disconnect must be
 /// allowed to write the settling Disconnected — else a superseded tray/window disconnect (whose own
@@ -1698,7 +2516,7 @@ fn disconnect_emits_wire_status(had_child: bool, status_before: VpnStatus) -> bo
 /// live `AppHandle`/`AppState`: an outside/traversal path → Err (rejected before any spawn), an
 /// in-data-dir path → Ok(canonical).
 ///
-/// F16 (Fable-5 review): returns the CANONICAL path the confinement was decided against, and the
+/// F16 (review): returns the CANONICAL path the confinement was decided against, and the
 /// callers spawn THAT exact path — closing the check-then-use (TOCTOU) window where the guard
 /// canonicalized the string, discarded the result, and the spawn re-canonicalized the raw string
 /// (two resolutions of the same string that a race could point at different targets). Reuses the
@@ -1717,20 +2535,17 @@ fn vpn_connect_path_guard(config_path: &str) -> Result<std::path::PathBuf, Strin
 /// dropped again the next time someone edits that arm, and it lets the D-29 property («no
 /// credential reaches the log channel») be asserted directly instead of by reading the arm.
 ///
-/// The line carries BOTH sides of the comparison the guard made — the path it refused and the
-/// root it compared against — because either alone leaves the reader guessing which of the two
-/// moved. It also carries the guard's own English sentence: that string distinguishes
-/// «outside the root» from «could not be resolved at all», and the log is the only channel
-/// allowed to see it (D-09: what crosses IPC is the reason CODE, never this).
+/// The line carries the guard's own English sentence: that string distinguishes «outside the root»
+/// from «could not be resolved at all», and the log is the only channel allowed to see it (D-09:
+/// what crosses IPC is the reason CODE, never this).
 ///
-/// D-29: the argument is a FILE PATH, never config contents — the password lives inside the
-/// `.toml`, which nothing here opens. `vpn_connect` already logs the same path one line into
-/// its body, so this adds no new class of value to the log.
-fn connect_refusal_log_line(config_path: &str, guard_error: &str) -> String {
+/// D-29: neither the refused path nor the data root is in it. The one holds the name the user gave
+/// the profile, both hold the account name. What the root is resolved from is told instead; the
+/// window door and the tray write the same line.
+pub(crate) fn connect_refusal_log_line(door: &str, guard_error: &str) -> String {
     format!(
-        "[vpn] connect REFUSED by the path guard (CA-2): config={config_path} \
-         is outside the data root {} — {guard_error}",
-        crate::ssh::user_data_dir().to_string_lossy()
+        "[{door}] connect REFUSED by the path guard (CA-2): {guard_error} (data root from {:?})",
+        crate::ssh::user_data_dir_with_origin().1
     )
 }
 
@@ -1742,8 +2557,17 @@ pub async fn vpn_connect(
     config_path: String,
     log_level: String,
 ) -> Result<ConnectOutcome, String> {
-    eprintln!("[vpn_connect] Called with config_path={config_path}, log_level={log_level}");
-    crate::logging::log_app("INFO", &format!("VPN connect: config={config_path}, log_level={log_level}"));
+    // D-29: the line records THAT a connect was requested, at which level and to which server (the
+    // display name is the D-07 exception); a config path never enters app.log or the console.
+    eprintln!("[vpn_connect] Called, log_level={log_level}");
+    let target = crate::drop_journal::connect_target(&config_path);
+    crate::logging::log_app(
+        "INFO",
+        &format!("VPN connect: requested, log_level={log_level}, server: {target}"),
+    );
+    // E-12: the session identity of this connect, in the spelling the app stores (`state.config_path`),
+    // taken before the path guard below replaces `config_path` with its canonical form.
+    let requested_path_key = crate::lifecycle::canonical_path_key(&config_path);
 
     // 3.3 R-SERIAL (F13/F14): serialize the whole vpn_connect body against vpn_disconnect + the tray
     // twins. A connect issued while a teardown is still in flight now WAITS for the confirmed teardown
@@ -1752,8 +2576,10 @@ pub async fn vpn_connect(
     // / still-releasing WinTUN adapter (F13). Held across the whole body; dropped on return (the
     // sidecar's own reader task + watchdog outlive this and are NOT gated — they are generation-
     // guarded). Clone so the guard borrows a local Arc for the fn scope.
+    let mut clock = crate::connect_prep::PrepClock::start();
     let flow = Arc::clone(&state.lifecycle_flow);
     let _flow_guard = flow.lock().await;
+    clock.lap("earlier command");
 
     // Write system diagnostics snapshot (if logging enabled) — in a BACKGROUND thread so
     // it never blocks the connect path. It shells out to PowerShell (~1s startup), which
@@ -1792,7 +2618,7 @@ pub async fn vpn_connect(
     // Some AND the status is an ACTIVE one (a real session owns the adapter). Otherwise
     // the handle is stale (status Disconnected/Error) → take + kill it and proceed, so
     // the user recovers without restarting the app. Gating on the status (not just
-    // presence) is the liveness check Codex flagged — a bare presence check is unsafe.
+    // presence) is the liveness check flagged in review — a bare presence check is unsafe.
     // Phase 19 UAT (G-19-2): the connection-generation bump moved HERE — into the R8 block,
     // AFTER the refuse-if-active decision but BEFORE any stale sidecar is killed and BEFORE the
     // first `.await` below. The bump used to sit just before the sidecar spawn (after the preflight
@@ -1872,21 +2698,72 @@ pub async fn vpn_connect(
 
     // Kill any stale sidecar processes that might hold the WinTUN adapter
     kill_stale_sidecar();
+    clock.lap("stale core");
+    // Runs beside the steps below; its verdict is recorded before the spawn.
+    let preflight = crate::connect_prep::Preflight::start();
 
     // Warn about conflicting VPN adapters (non-blocking — runs in background).
     // 16-08 (gap 6): the emit is now the shared emit_adapter_conflict_if_any, used
     // by BOTH this connect-thread one-shot and the monitor's mid-session re-scan, so
     // the event shape is single-sourced. Detached thread + app.clone() shape kept so
-    // detection (a PowerShell shell-out) stays off the hot connect path.
+    // detection stays off the hot connect path.
     let app_bg = app.clone();
     std::thread::spawn(move || {
         emit_adapter_conflict_if_any(&app_bg);
     });
 
-    app.emit("vpn-log", VpnLogPayload {
-        message: "Spawning trusttunnel_client process...".into(),
-        level: "info".into(),
-    }).ok();
+    app.emit(
+        "vpn-log",
+        VpnLogPayload {
+            message: "Spawning trusttunnel_client process...".into(),
+            level: "info".into(),
+        },
+    )
+    .ok();
+
+    // FAB-R4 (review of Phase 14) — DECOUPLE-STAMP-FROM-BOOL re-fix: a genuine
+    // tray/manual «Отключить» that lands DURING a config switch / save-and-reconnect (in
+    // the teardown→connect gap) must WIN over the blind intent-clear — otherwise
+    // `vpn_connect(B)` spawns B and the app ends CONNECTED against an explicit Disconnect
+    // (inverting «ручной Отключить побеждает»). We tell the teardown's OWN single
+    // disconnect (expected — it legitimately set the durable intent) from an EXTRA
+    // disconnect by comparing the LIVE generation (read BEFORE this connect's own bump
+    // below, so it reflects every teardown/disconnect that has landed) against the
+    // generation STAMPED when the switch/save-and-reconnect was authorized (any
+    // `set_switch_or_reconnect_pending(pending:true)`). The teardown's own bump advances
+    // the live generation to exactly `stamped + 1`; a live generation PAST that means a
+    // genuine tray disconnect bumped in between → bail to a clean Disconnected WITHOUT
+    // clearing the durable intent or spawning B.
+    //
+    // CONSUME-ONCE: `consume_switch_stamp_and_should_bail` reads the stamp and IMMEDIATELY
+    // resets it to the sentinel (single atomic swap), so the stamp can influence at most
+    // THIS single connect and can never leak into a later unrelated connect (which would
+    // false-bail it). This is the seam the ORIGINAL wiring missed — it keyed the guard on
+    // the transient `switch_or_reconnect_pending` bool, which the FE clears (BL-01) BEFORE
+    // this connect runs, so the guard was DEAD (review-verified). The decision is now keyed
+    // purely on the STAMP presence via `lifecycle::switch_disconnect_wins`. A plain manual
+    // connect (no stamp, sentinel `u64::MAX` → `None`) and the reconnect supervisor path
+    // (never stamps) NEVER bail here. The seam is shared with the integration test so the
+    // stamp-alive-and-consulted behaviour is pinned against the real AppState atomics.
+    //
+    // Above every refusal below: a refused connect that kept its stamp made the next, plain connect
+    // look like a cancelled switch, and that one ended in «Disconnected» without a word.
+    state.note_takeover(connect_generation);
+    if state.consume_switch_stamp_and_should_bail(live_generation) {
+        crate::logging::log_app(
+            "INFO",
+            "[vpn] genuine user-disconnect landed during a config switch — bailing to Disconnected, NOT spawning B (FAB-R4)",
+        );
+        // The stamp was already consumed (swapped to sentinel) above, so it can never
+        // leak into the next connect's decision (the switch is over — the user
+        // disconnected instead).
+        // Do NOT clear `user_disconnect_requested`: the user's Disconnect stands.
+        // Write a clean Disconnected through the single mutator (D-01).
+        set_vpn_status(&app, &state, VpnStatus::Disconnected, None);
+        // 3.5 F-VERDICT (F11): report the NO-SPAWN supersede so the FE releases the switch lock
+        // immediately (no 15s park, no revert, no phantom «остались на A» notice).
+        return Ok(ConnectOutcome::superseded());
+    }
 
     // CA-2 (Phase 17): confine the path to the portable data dir BEFORE spawning
     // (defense-in-depth, SAFETY-01 / ASVS V12). Canonicalization expands symlinks/`..` but
@@ -1895,7 +2772,7 @@ pub async fn vpn_connect(
     // out-of-dir path up front, mirroring ping.rs:349 / manifest.rs. R7: «Подключение» was
     // emitted above, so a failure here must move the status off the yellow tray icon → Error.
     //
-    // F16 (Fable-5 review): the guard now RETURNS the canonical path it validated, and we spawn
+    // F16 (review): the guard now RETURNS the canonical path it validated, and we spawn
     // THAT exact path — the old code validated the raw string, discarded the guard's canonical
     // result, then re-canonicalized the raw string (a check-then-use / TOCTOU window). One
     // resolution, used for both the confinement decision and the spawn.
@@ -1915,7 +2792,7 @@ pub async fn vpn_connect(
         // carrying a CODE, and return that same code so the IPC-rejection channel (which the
         // frontend localizes through the same boundary map) says the same thing as the snackbar.
         Err(e) => {
-            crate::logging::log_app("ERROR", &connect_refusal_log_line(&config_path, &e));
+            crate::logging::log_app("ERROR", &connect_refusal_log_line("vpn", &e));
             let reason = crate::lifecycle::CONFIG_OUTSIDE_DATA_DIR_REASON;
             set_vpn_status(&app, &state, VpnStatus::Error, Some(reason.to_string()));
             return Err(reason.to_string());
@@ -1948,45 +2825,6 @@ pub async fn vpn_connect(
             return Err(reason.to_string());
         }
     };
-    // FAB-R4 (Fable-5 review of Phase 14) — DECOUPLE-STAMP-FROM-BOOL re-fix: a genuine
-    // tray/manual «Отключить» that lands DURING a config switch / save-and-reconnect (in
-    // the teardown→connect gap) must WIN over the blind intent-clear — otherwise
-    // `vpn_connect(B)` spawns B and the app ends CONNECTED against an explicit Disconnect
-    // (inverting «ручной Отключить побеждает»). We tell the teardown's OWN single
-    // disconnect (expected — it legitimately set the durable intent) from an EXTRA
-    // disconnect by comparing the LIVE generation (read BEFORE this connect's own bump
-    // below, so it reflects every teardown/disconnect that has landed) against the
-    // generation STAMPED when the switch/save-and-reconnect was authorized (any
-    // `set_switch_or_reconnect_pending(pending:true)`). The teardown's own bump advances
-    // the live generation to exactly `stamped + 1`; a live generation PAST that means a
-    // genuine tray disconnect bumped in between → bail to a clean Disconnected WITHOUT
-    // clearing the durable intent or spawning B.
-    //
-    // CONSUME-ONCE: `consume_switch_stamp_and_should_bail` reads the stamp and IMMEDIATELY
-    // resets it to the sentinel (single atomic swap), so the stamp can influence at most
-    // THIS single connect and can never leak into a later unrelated connect (which would
-    // false-bail it). This is the seam the ORIGINAL wiring missed — it keyed the guard on
-    // the transient `switch_or_reconnect_pending` bool, which the FE clears (BL-01) BEFORE
-    // this connect runs, so the guard was DEAD (Fable-verified). The decision is now keyed
-    // purely on the STAMP presence via `lifecycle::switch_disconnect_wins`. A plain manual
-    // connect (no stamp, sentinel `u64::MAX` → `None`) and the reconnect supervisor path
-    // (never stamps) NEVER bail here. The seam is shared with the integration test so the
-    // stamp-alive-and-consulted behaviour is pinned against the real AppState atomics.
-    if state.consume_switch_stamp_and_should_bail(live_generation) {
-        crate::logging::log_app(
-            "INFO",
-            "[vpn] genuine user-disconnect landed during a config switch — bailing to Disconnected, NOT spawning B (FAB-R4)",
-        );
-        // The stamp was already consumed (swapped to sentinel) above, so it can never
-        // leak into the next connect's decision (the switch is over — the user
-        // disconnected instead).
-        // Do NOT clear `user_disconnect_requested`: the user's Disconnect stands.
-        // Write a clean Disconnected through the single mutator (D-01).
-        set_vpn_status(&app, &state, VpnStatus::Disconnected, None);
-        // 3.5 F-VERDICT (F11): report the NO-SPAWN supersede so the FE releases the switch lock
-        // immediately (no 15s park, no revert, no phantom «остались на A» notice).
-        return Ok(ConnectOutcome::superseded());
-    }
 
     // Item 13: the reporting variant, so a geo entry that could not be resolved reaches the user
     // on the same `vpn-log` channel this block already warns on — instead of an `eprintln!` that
@@ -1998,32 +2836,79 @@ pub async fn vpn_connect(
         Some(&app),
         &state.connection_generation,
         connect_generation,
-    ).await {
+    )
+    .await
+    {
         Ok(true) => {}
         Ok(false) => {
             set_vpn_status(&app, &state, VpnStatus::Disconnected, None);
             return Ok(ConnectOutcome::superseded());
         }
         Err(e) => {
-            crate::logging::log_app("ERROR", &format!("[vpn_connect] routing policy preparation failed: {}", e.detail));
+            crate::logging::log_app(
+                "ERROR",
+                &format!(
+                    "[vpn_connect] routing policy preparation failed: {}",
+                    e.detail
+                ),
+            );
             set_vpn_status(&app, &state, VpnStatus::Error, Some(e.reason.to_string()));
             return Err(e.reason.to_string());
         }
     }
+    clock.lap("rules");
 
-    // Egress guard (net_egress.rs): if the core's own interface picker would choose a foreign
-    // virtual adapter (Radmin VPN & co) instead of the interface that actually reaches the server,
-    // spawn an override COPY that pins `bound_if` (and, when suspect, in-tunnel DNS). `None` on a
-    // healthy machine → the real config is spawned unchanged. The real config is never modified.
-    let egress_override = crate::net_egress::override_for_connect(&config_path)
-        .map(|p| p.to_string_lossy().into_owned());
+    // One override seam (session_override.rs, E-11): the egress guard (net_egress.rs) pins
+    // `bound_if` (and in-tunnel DNS) when the core's own interface picker would choose a foreign
+    // virtual adapter (Radmin VPN & co), and the session edits ride the SAME copy. A healthy
+    // machine with no session edit spawns the real config unchanged; the real config is never
+    // modified. `Err` means a required edit could not be made: do not spawn the real profile.
+    //
+    // E-12 / D-09 / D-11: a manual connect starts from the profile's own settings. The overrides of
+    // an earlier session are dropped here, BEFORE this spawn is prepared, so a forced Kill Switch or
+    // an HTTP/2 pin from a failover walk (which may still be running when the user connects, FAIL-08)
+    // can never leak into the user's own connect. Only the connect of a save-and-reconnect of the
+    // same server takes them over.
+    let saved_profile = crate::session_override::read_profile_values(&config_path);
+    let session_overrides =
+        state.overrides_for_manual_connect(&requested_path_key, saved_profile.as_ref());
+    // D-07: an open drop ends here as «you connected by hand», not at the next disconnect.
+    state.end_open_drop_for_manual_connect(Some(&app));
+    // LC-01: a connect of another server ends a planned restart of the session it replaces.
+    state.end_planned_restart_for_connect(&requested_path_key, Some(&app));
+    // A window connect shows the DNS dialog itself, so its plate never carries the DNS note.
+    state
+        .session_context
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .windowless_connect = false;
+    let mut prepared = match crate::session_override::prepare_spawn_config(
+        &config_path,
+        &session_overrides,
+        crate::lifecycle::StepProtocol::Profile,
+    ) {
+        Ok(p) => p,
+        Err(code) => {
+            crate::logging::log_app(
+                "ERROR",
+                &format!("[vpn_connect] spawn config refused: {code}"),
+            );
+            set_vpn_status(&app, &state, VpnStatus::Error, Some(code.to_string()));
+            return Err(code.to_string());
+        }
+    };
+    clock.lap("settings copy");
 
     // Reset flags for new connection
-    if let Ok(mut d) = state.disconnecting.lock() { *d = false; }
+    if let Ok(mut d) = state.disconnecting.lock() {
+        *d = false;
+    }
     // T-31: a fresh connect clears the durable user-disconnect intent so a prior
     // Disconnect can never suppress THIS new session's reconnects. Pairs with the
     // store(true) in vpn_disconnect — the only two writers of this flag.
-    state.user_disconnect_requested.store(false, Ordering::SeqCst);
+    state
+        .user_disconnect_requested
+        .store(false, Ordering::SeqCst);
     // FAB-R4: the stamp was already consumed (swapped to the sentinel) at the read above,
     // so nothing further to reset here — a later plain manual connect always reads None.
 
@@ -2039,20 +2924,17 @@ pub async fn vpn_connect(
     // unreachable" or no reason, never a cause the server answered with), and emits a
     // DEV-gated fixed-phrase marker. It NEVER returns early / blocks the spawn. The tray
     // door (`tray_vpn_connect`) measures and records the same flag for its own attempts.
-    let preflight_offline = !crate::connectivity::check_adapter_online().await;
-    state.last_preflight_offline.store(preflight_offline, Ordering::SeqCst);
-    if preflight_offline {
-        // FIXED phrase (no config / server text — D-09/D-29), DEV-gated so the
-        // verbose marker never ships. We CONTINUE to spawn regardless (cross-AI).
-        sidecar::emit_preflight_offline_marker(&app);
-    }
+    // Asked since the first step above; an answer that is still missing here is waited for at
+    // most a second after its start and is recorded later, beside the running core.
+    preflight.record(&app, &state, connect_generation).await;
+    clock.lap("own network");
 
     // Phase 19 UAT (G-19-2): the connection-generation bump moved UP into the R8 block
     // above — BEFORE any stale-sidecar kill and the first `.await` — so a superseded
     // child's late Terminated is suppressed by F12 (see the long note there).
     // `connect_generation` (post-bump) was captured there for the connect-timeout
     // watchdog spawned below, and `live_generation` (pre-bump) fed the FAB-R4 guard
-    // above; nothing to bump here anymore. (Codex HIGH stale-actor guard: a later manual
+    // above; nothing to bump here anymore. (stale-actor guard: a later manual
     // reconnect / disconnect bumps the generation again and neutralizes this watchdog.)
 
     // Check if user cancelled during routing rules resolution / the awaited pre-flight.
@@ -2075,12 +2957,8 @@ pub async fn vpn_connect(
     let child_arc = Arc::clone(&state.sidecar_child);
     let disc_arc = Arc::clone(&state.disconnecting);
 
-    // Always use at least "info" for sidecar — "Successfully connected to endpoint"
-    // is an INFO message; suppressing it breaks connection status detection.
-    let sidecar_log_level = match log_level.as_str() {
-        "error" | "warn" => "info",
-        other => other,
-    };
+    // 37.1 E-03: the core's level is decided inside `spawn_trusttunnel` (`sidecar::core_level`),
+    // never here, so this door cannot forget the stored verbose setting.
 
     // FIX-A (RC-2): snapshot the pre-VPN system DNS ONCE before the tunnel comes up, so we
     // can restore it on teardown even though the C++ sidecar is hard-killed and never
@@ -2088,42 +2966,64 @@ pub async fn vpn_connect(
     // entries so resolution is clean across the transition.
     crate::dns_guard::snapshot_system_dns();
     crate::dns_guard::flush_dns_cache();
+    clock.lap("dns");
+    crate::logging::log_app("INFO", &clock.line());
 
-    // Spawn the egress-guard override copy when present, else the real config (unmodified).
-    let spawn_config_path = egress_override.as_deref().unwrap_or(config_path.as_str());
-    let child = sidecar::spawn_trusttunnel(&app, spawn_config_path, sidecar_log_level, child_arc, disc_arc, connect_generation)
-        .await
-        .map_err(|e| {
+    // Spawn the override copy when present, else the real config (unmodified).
+    let spawned = sidecar::spawn_trusttunnel(
+        &app,
+        &prepared.spawn_path,
+        &log_level,
+        child_arc,
+        disc_arc,
+        connect_generation,
+    )
+    .await
+    .map_err(|e| e.to_string());
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            // Cancelled or replaced while the core was being started: the user's own wish and no
+            // failure. As an error it made the window connect back to the old server when a switch
+            // was cancelled in the tray.
             if !crate::lifecycle::respawn_may_store(
                 connect_generation,
                 state.connection_generation.load(Ordering::SeqCst),
                 state.user_disconnect_requested.load(Ordering::SeqCst),
             ) {
-                return "connect-superseded".to_string();
-            }
-            if e.to_string() == crate::lifecycle::CORE_VERSION_MISMATCH_REASON {
-                let reason = crate::lifecycle::CORE_VERSION_MISMATCH_REASON;
-                if crate::lifecycle::respawn_may_store(
-                    connect_generation,
-                    state.connection_generation.load(Ordering::SeqCst),
+                // After a cancel nobody else writes the status; a newer connect owns it.
+                if connect_cancelled(
+                    state.disconnecting.lock().map(|g| *g).unwrap_or(false),
                     state.user_disconnect_requested.load(Ordering::SeqCst),
                 ) {
-                    set_vpn_status(&app, &state, VpnStatus::Error, Some(reason.to_string()));
+                    set_vpn_status(&app, &state, VpnStatus::Disconnected, None);
                 }
-                return reason.to_string();
+                return Ok(ConnectOutcome::superseded());
+            }
+            give_dns_back(&app, connect_generation);
+            if e == crate::lifecycle::CORE_VERSION_MISMATCH_REASON {
+                set_vpn_status(&app, &state, VpnStatus::Error, Some(e.clone()));
+                return Err(e);
             }
             let msg = format!("Failed to start sidecar: {e}");
             eprintln!("[vpn_connect] {msg}");
             crate::logging::log_app("ERROR", &msg);
-            app.emit("vpn-log", VpnLogPayload {
-                message: msg.clone(),
-                level: "error".into(),
-            }).ok();
+            app.emit(
+                "vpn-log",
+                VpnLogPayload {
+                    message: msg.clone(),
+                    level: "error".into(),
+                },
+            )
+            .ok();
             // R7: move the status off the yellow «Подключение» the early emit set, so the
             // tray doesn't stay yellow after a spawn failure.
             set_vpn_status(&app, &state, VpnStatus::Error, None);
-            msg
-        })?;
+            return Err(msg);
+        }
+    };
+    // The copy now lives exactly as long as this core: it is deleted when the child is dropped.
+    child.override_copy = prepared.copy.take();
 
     // AUDIT-2026-06-11 #19: post-spawn cancel re-check — the mirror of respawn_sidecar's
     // T-10-05 guard, which the first-connect path never received. `spawn_trusttunnel` is
@@ -2149,7 +3049,9 @@ pub async fn vpn_connect(
         // end of vpn_disconnect), so without re-raising it the arm would classify
         // this never-connected non-zero exit as a failure and write
         // Error("sidecar-exit") over the user's clean Disconnected.
-        if let Ok(mut d) = child.disconnecting.lock() { *d = true; }
+        if let Ok(mut d) = child.disconnecting.lock() {
+            *d = true;
+        }
         // Graceful-then-hard kill (same teardown as everywhere else) so the fresh
         // sidecar can drop any WFP/route state it already installed.
         sidecar::kill_sidecar(child).await.ok();
@@ -2160,7 +3062,9 @@ pub async fn vpn_connect(
         // WR-01-style reset: the Terminated arm read `was_intentional` during the
         // kill_sidecar await above, so clearing now cannot race it into a spurious
         // reconnect — and a stale `true` at rest is the known landmine.
-        if let Ok(mut d) = state.disconnecting.lock() { *d = false; }
+        if let Ok(mut d) = state.disconnecting.lock() {
+            *d = false;
+        }
         // 3.5 F-VERDICT (F11): B spawned then was killed by the cancel — no live session resulted, so
         // report the supersede (spawned:false) so the FE does not treat this as a live connect.
         return Ok(ConnectOutcome::superseded());
@@ -2169,12 +3073,22 @@ pub async fn vpn_connect(
     // Save PID for stale-process cleanup after crashes
     save_sidecar_pid(child.child.pid());
 
-    eprintln!("[vpn_connect] Sidecar spawned OK (PID {}), storing child handle", child.child.pid());
-    crate::logging::log_app("INFO", &format!("Sidecar spawned OK (PID {})", child.child.pid()));
-    app.emit("vpn-log", VpnLogPayload {
-        message: "Sidecar process started successfully".into(),
-        level: "info".into(),
-    }).ok();
+    eprintln!(
+        "[vpn_connect] Sidecar spawned OK (PID {}), storing child handle",
+        child.child.pid()
+    );
+    crate::logging::log_app(
+        "INFO",
+        &format!("Sidecar spawned OK (PID {})", child.child.pid()),
+    );
+    app.emit(
+        "vpn-log",
+        VpnLogPayload {
+            message: "Sidecar process started successfully".into(),
+            level: "info".into(),
+        },
+    )
+    .ok();
 
     // Re-acquire lock to store child
     {
@@ -2184,11 +3098,17 @@ pub async fn vpn_connect(
             .map_err(|e| format!("Lock error: {e}"))?;
         *guard = Some(child);
     }
+    // What this session was started with (after the overrides), for the next drop (E-11).
+    // LC-01: a spawn inside a planned restart is its reconnect.
+    if let Ok(mut ctx) = state.session_context.lock() {
+        crate::session_override::record_spawn(&mut ctx, prepared.facts.take());
+        crate::session_override::note_planned_respawn(&mut ctx, std::time::Instant::now());
+    }
 
     // Status is ALREADY «Подключение» — emitted at the top of this fn for an immediate
     // tray sync (R7) — and stays there until the sidecar detects "Successfully connected
     // to endpoint" and flips it to Connected. No re-emit here: it would be a redundant
-    // duplicate `vpn-status` event (Codex dedup note).
+    // duplicate `vpn-status` event.
 
     // ── Connect-timeout watchdog (D-05, F1) ────────────────────────────────
     //
@@ -2196,11 +3116,24 @@ pub async fn vpn_connect(
     // path arms the SAME watchdog. It races CONNECT_TIMEOUT (60s) against the
     // `Connected` signal, lives at the COMMAND layer (not the sidecar stdout loop —
     // D-05), and is generation-guarded so a stale watchdog can never kill a session
-    // it no longer owns (Codex HIGH).
+    // it no longer owns.
     spawn_connect_timeout_watchdog(&app, connect_generation);
 
     // 3.5 F-VERDICT (F11): a real sidecar was spawned + stored for this connect.
     Ok(ConnectOutcome::spawned())
+}
+
+/// 37.2-10 (research Q4): the one line that times the app's work between the old core's exit and
+/// the new core's spawn, so the next drop report shows where the seconds went. Milliseconds only.
+pub(crate) fn respawn_prep_line(kill_ms: u64, sweep_ms: u64, dns_ms: u64, rules_ms: u64) -> String {
+    format!(
+        "[vpn] respawn prep: kill {kill_ms} ms, sweep {sweep_ms} ms, dns restore+snapshot+flush {dns_ms} ms, rules {rules_ms} ms"
+    )
+}
+
+/// Whole milliseconds since `started`, saturating (for `respawn_prep_line`).
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Reconnect-safe respawn of the sidecar for the Plan 04 supervisor (STATUS-05).
@@ -2225,9 +3158,9 @@ pub async fn vpn_connect(
 /// captured at the drop; bumping here would make the supervisor's own next
 /// generation re-check fail and abort itself. A genuine user reconnect goes through
 /// `vpn_connect` (which bumps) and that is exactly what neutralizes a stale
-/// supervisor (Codex HIGH).
+/// supervisor.
 ///
-/// FAB-R1 (Fable-5 review of Phase 14): `captured_generation` is the generation the
+/// FAB-R1 (review of Phase 14): `captured_generation` is the generation the
 /// supervisor captured at the drop. `spawn_trusttunnel` is async, and during that
 /// `.await` a config switch's `vpn_connect(B)` can BUMP the generation and — because
 /// the child slot is momentarily empty mid-attempt — sail past R8 and spawn its OWN
@@ -2249,12 +3182,22 @@ pub async fn vpn_connect(
 /// reconnect supervisor passes `Some(Reconnecting)` (a re-establish, byte-identical to before).
 /// The adapter retry of a FIRST connect passes `None`: the session already shows «Подключение...»
 /// and must keep it, not be relabelled «Переподключение» by a restart the person never sees.
+///
+/// E-11 / E-12: the core is spawned through the session override seam from the session's own
+/// overrides (read here, never reset here — only a user action ends them) and the step's
+/// `protocol`; the facts of what was spawned are recorded once the child is stored.
+///
+/// CONN-DNS-04: `before_start` is a pause between the two cores. It comes after the DNS of the PC is
+/// put back, because each change of it makes AdGuard begin again, and nothing touches the DNS between
+/// the pause and the new core.
 pub async fn respawn_sidecar(
     app: &tauri::AppHandle,
     config_path: &str,
     log_level: &str,
     captured_generation: u64,
     after_spawn_status: Option<VpnStatus>,
+    protocol: crate::lifecycle::StepProtocol,
+    before_start: BeforeStart,
 ) {
     let state = match app.try_state::<AppState>() {
         Some(s) => s,
@@ -2293,7 +3236,9 @@ pub async fn respawn_sidecar(
     //
     //      `vpn_disconnect` runs all three, which is exactly why the manual route never failed.
     //      Doing the same here costs one bounded graceful wait on the first candidate — as long as
-    //      the core needs for its own cleanup after the Ctrl+C (G-03.1-10), at most 5s for a stuck core.
+    //      the core needs for its own cleanup after the Ctrl+C (G-03.1-10), at most 5s for a stuck
+    //      core, and before that as long as a hotspot on its tunnel needs to go off, at most 10s.
+    let kill_started = std::time::Instant::now();
     {
         let prior = state.sidecar_child.lock().ok().and_then(|mut g| g.take());
         if let Some(child) = prior {
@@ -2302,10 +3247,20 @@ pub async fn respawn_sidecar(
             // already defers to a live supervisor (`reconnect_in_progress`), and latching it here
             // would trip this function's own WR-05 intent re-check below and bail the respawn.
             crate::sidecar::kill_sidecar(child).await.ok();
+            // D-12: from here no core holds Kill Switch filters until the next core installs its
+            // own. The next core's listener line reports the elapsed time as the protection gap.
+            state
+                .session_context
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_core_exit_at = Some(std::time::Instant::now());
         }
     }
+    let kill_ms = elapsed_ms(kill_started);
     // Sweep any stale saved-PID sidecar (per-edition, never image-name — D-07).
+    let sweep_started = std::time::Instant::now();
     kill_stale_sidecar();
+    let sweep_ms = elapsed_ms(sweep_started);
 
     // Put the machine back on its PRE-VPN DNS before anything tries to resolve the next
     // candidate. Order matters and is not arbitrary:
@@ -2315,22 +3270,47 @@ pub async fn respawn_sidecar(
     //              exists-guard makes this a no-op when the restore failed and kept the old file,
     //              so a failed restore can never be overwritten with tunnel-resolver state;
     //   flush   — drop anything the OS cached through the tunnel that just died.
-    crate::dns_guard::restore_system_dns();
-    crate::dns_guard::snapshot_system_dns();
-    crate::dns_guard::flush_dns_cache();
+    // 37.2-10: on a blocking thread, in exactly this order. As a rule nothing has changed and it
+    // takes milliseconds; otherwise ONE PowerShell script does the three steps, so four process
+    // starts no longer stall the async runtime (and the log writer behind it) for the seconds the
+    // 15:13 drop spent here.
+    let dns_started = std::time::Instant::now();
+    if tokio::task::spawn_blocking(crate::dns_guard::restore_snapshot_flush)
+        .await
+        .is_err()
+    {
+        crate::logging::log_app("WARN", "[reconnect] the DNS prep task did not finish");
+    }
+    let dns_ms = elapsed_ms(dns_started);
+
+    if before_start == BeforeStart::WaitForNames {
+        let owns = || connect_may_respawn(&state, captured_generation);
+        crate::adguard::wait_until_names_are_back(app, owns).await;
+        if !owns() {
+            crate::logging::log_app(
+                "INFO",
+                "[vpn] the connect was cancelled or replaced between two cores — starting none",
+            );
+            return;
+        }
+    }
+    let rules_started = std::time::Instant::now();
 
     // 3. CA-2: confine the config path to the portable data dir BEFORE respawn (same guard
     //    as vpn_connect — canonicalize alone does not confine WHERE the path points). This
     //    path is the app's own saved config, but the guard is cheap defense-in-depth so both
     //    spawn doors reject an out-of-dir path identically.
     //
-    //    F16 (Fable-5 review): spawn the CANONICAL path the guard returned instead of
+    //    F16 (review): spawn the CANONICAL path the guard returned instead of
     //    re-canonicalizing the raw string a second time (closes the check-then-use / TOCTOU
     //    window — mirrors the vpn_connect fix so both spawn doors resolve the path exactly once).
     let config_path = match vpn_connect_path_guard(config_path) {
         Ok(canonical) => canonical.to_string_lossy().to_string(),
         Err(e) => {
-            crate::logging::log_app("WARN", &format!("[reconnect] config path outside data dir: {e}"));
+            crate::logging::log_app(
+                "WARN",
+                &format!("[reconnect] config path outside data dir: {e}"),
+            );
             return;
         }
     };
@@ -2364,28 +3344,60 @@ pub async fn respawn_sidecar(
             }
         };
         match routing_rules::prepare_and_apply_for_connect(
-                &config_path,
-                &rules,
-                geodata_state.inner(),
-                Some(app),
-                &state.connection_generation,
-                captured_generation,
-            ).await {
+            &config_path,
+            &rules,
+            geodata_state.inner(),
+            Some(app),
+            &state.connection_generation,
+            captured_generation,
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => return,
             Err(e) => {
-                crate::logging::log_app("WARN", &format!("[reconnect] routing rules resolve failed: {}", e.detail));
+                crate::logging::log_app(
+                    "WARN",
+                    &format!("[reconnect] routing rules resolve failed: {}", e.detail),
+                );
                 record_failure_cause(&state, e.reason);
                 return;
             }
         }
     }
 
-    // Egress guard: recompute on every supervised respawn, so a roaming machine (Wi-Fi → cable,
-    // adapter enabled/disabled) is re-evaluated at reconnect granularity rather than being stuck
-    // with the index chosen at the first connect.
-    let egress_override = crate::net_egress::override_for_connect(&config_path)
-        .map(|p| p.to_string_lossy().into_owned());
+    // One override seam (E-11): the egress guard is recomputed on every supervised respawn, so a
+    // roaming machine (Wi-Fi → cable, adapter enabled/disabled) is re-evaluated at reconnect
+    // granularity, and the session's overrides plus the step's protocol ride the SAME copy, made
+    // from the profile as saved right now (E-12: a save-and-reconnect rebuilds it). A snapshot of
+    // the overrides is enough: a concurrent manual connect resets the stored ones and bumps the
+    // generation, which makes this respawn stale. `Err` means a required edit could not be made:
+    // do not spawn the real profile instead (FAIL-08), record the stable code like the D-02 bail.
+    let overrides_snapshot = state
+        .session_context
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .overrides
+        .clone();
+    let mut prepared = match crate::session_override::prepare_spawn_config(
+        &config_path,
+        &overrides_snapshot,
+        protocol,
+    ) {
+        Ok(p) => p,
+        Err(code) => {
+            crate::logging::log_app("WARN", &format!("[reconnect] spawn config refused: {code}"));
+            // The seam's own code: a missing password (D-06) must not be told as a failed
+            // protection edit, the walk and the screens name the two differently.
+            record_failure_cause(&state, code);
+            return;
+        }
+    };
+    // Read where the adapter is chosen: stopping the old core took seconds, and a network that came
+    // back in between would be missing.
+    let ways_out = overrides_snapshot
+        .hold_core
+        .then(crate::net_egress::WaysOut::now);
 
     // 5. Reset disconnecting + spawn the job-armed sidecar (Plan 03).
     //
@@ -2396,7 +3408,7 @@ pub async fn respawn_sidecar(
     // clear the `disconnecting` flag the user just set and spawn a sidecar they did
     // not want. If a disconnect is observed now, bail WITHOUT clearing the flag — the
     // next loop iteration's generation/intent guard then aborts the supervisor.
-    // WR-05 + Codex BLOCKER (UAT 65692c): check the disconnect intent and clear it under
+    // WR-05 (UAT 65692c): check the disconnect intent and clear it under
     // ONE lock acquisition. The old code took the lock to CHECK `*d`, released it, then
     // re-took it to WRITE `*d = false` — a user vpn_disconnect / quit that set
     // `disconnecting = true` in that gap was immediately overwritten back to `false`, so
@@ -2430,18 +3442,17 @@ pub async fn respawn_sidecar(
         }
         *d = false;
     }
-    let sidecar_log_level = match log_level {
-        "error" | "warn" => "info",
-        other => other,
-    };
+    crate::logging::log_app(
+        "INFO",
+        &respawn_prep_line(kill_ms, sweep_ms, dns_ms, elapsed_ms(rules_started)),
+    );
     let child_arc = Arc::clone(&state.sidecar_child);
     let disc_arc = Arc::clone(&state.disconnecting);
-    // Spawn the egress-guard override copy when present, else the real config (unmodified).
-    let spawn_config_path = egress_override.as_deref().unwrap_or(&config_path);
-    let child = match sidecar::spawn_trusttunnel(
+    // Spawn the override copy when present, else the real config (unmodified).
+    let mut child = match sidecar::spawn_trusttunnel(
         app,
-        spawn_config_path,
-        sidecar_log_level,
+        &prepared.spawn_path,
+        log_level,
         child_arc,
         disc_arc,
         captured_generation,
@@ -2468,13 +3479,15 @@ pub async fn respawn_sidecar(
             return;
         }
     };
+    // The copy now lives exactly as long as this core, whichever branch below drops the child.
+    child.override_copy = prepared.copy.take();
     // 02-10 (Tier-3, T-10-05): re-check intent AFTER the spawn `.await`, BEFORE storing
     // the child. WR-05 above closes the PRE-spawn window, but spawn_trusttunnel is async
     // — a user can press Disconnect WHILE the spawn is in flight. Without this post-await
     // re-check, we would store `Some(child)` for a sidecar the user no longer wants:
     // vpn_disconnect already ran and took `None` (the child wasn't stored yet), so its
     // kill is a no-op, and the freshly-spawned sidecar stays ALIVE behind a UI that says
-    // "disconnected" (a zombie tunnel — Gemini's deeper post-await window). If a
+    // "disconnected" (a zombie tunnel — the deeper post-await window). If a
     // disconnect arrived, kill the fresh child and RETURN without storing it.
     if state.disconnecting.lock().map(|g| *g).unwrap_or(false) {
         crate::logging::log_app(
@@ -2486,7 +3499,7 @@ pub async fn respawn_sidecar(
         return;
     }
 
-    // FAB-R1 (Fable-5 review of Phase 14): the T-10-05 re-check above only reads the
+    // FAB-R1 (review of Phase 14): the T-10-05 re-check above only reads the
     // TRANSIENT `disconnecting` flag — it does NOT catch a config switch's
     // `vpn_connect(B)` that BUMPED `connection_generation` and spawned its own B
     // sidecar during THIS respawn's `spawn_trusttunnel` await (a switch is not a
@@ -2518,6 +3531,22 @@ pub async fn respawn_sidecar(
         if let Ok(mut guard) = state.sidecar_child.lock() {
             *guard = Some(child);
         }
+    }
+    // The session now knows what it was started with (after the overrides), so the next drop can
+    // tell the lost session's Kill Switch, protocol and local-network value. Recorded only for a
+    // child that was stored: a stale respawn killed above never reaches this line. The pending spawn
+    // notes (Kill Switch kept, HTTP/2 step) are refreshed from the same facts and the step this
+    // spawn ran, so they describe the spawn that is live (D-11, G-36-2).
+    // LC-01: a spawn inside a planned restart is its reconnect.
+    if let Ok(mut ctx) = state.session_context.lock() {
+        crate::session_override::record_spawn_note(&mut ctx, prepared.facts.as_ref(), protocol);
+        crate::session_override::record_spawn(&mut ctx, prepared.facts.take());
+        crate::session_override::note_planned_respawn(&mut ctx, std::time::Instant::now());
+        // The adapter a hold core really sits on: whether it is left behind is asked about this one.
+        if let Some(ways_out) = ways_out {
+            ctx.hold_core_ways_out = ways_out;
+        }
+        ctx.hold_core_ways_out.bind(prepared.bound_if);
     }
 
     // CR-01: the backend's own active-config pointer follows the child we just STORED.
@@ -2627,12 +3656,9 @@ pub fn start_adapter_retry(
             if let Ok(mut g) = state.pending_error_config_name.lock() {
                 *g = Some(config_name.clone());
             }
-            set_vpn_status(
-                &app,
-                &state,
-                VpnStatus::Error,
-                Some(crate::lifecycle::ADAPTER_CREATION_FAILED_REASON.to_string()),
-            );
+            let reason = crate::lifecycle::ADAPTER_CREATION_FAILED_REASON;
+            crate::sidecar::log_not_connected(&state, &config_name, reason);
+            set_vpn_status(&app, &state, VpnStatus::Error, Some(reason.to_string()));
             return;
         };
 
@@ -2640,7 +3666,16 @@ pub fn start_adapter_retry(
             "INFO",
             &format!("[vpn] restarting the core after the WinTUN adapter failure, retry {attempt} (G-03.1-7)"),
         );
-        respawn_sidecar(&app, &config_path, &log_level, captured_generation, None).await;
+        respawn_sidecar(
+            &app,
+            &config_path,
+            &log_level,
+            captured_generation,
+            None,
+            crate::lifecycle::StepProtocol::Profile,
+            BeforeStart::Nothing,
+        )
+        .await;
 
         let stored = state
             .sidecar_child
@@ -2669,6 +3704,7 @@ pub fn start_adapter_retry(
             if let Ok(mut g) = state.pending_error_config_name.lock() {
                 *g = Some(config_name.clone());
             }
+            crate::sidecar::log_not_connected(&state, &config_name, reason);
             set_vpn_status(&app, &state, VpnStatus::Error, Some(reason.to_string()));
         }
     });
@@ -2681,7 +3717,9 @@ pub async fn vpn_disconnect(
 ) -> Result<(), String> {
     // Always set disconnecting flag first — even if sidecar hasn't spawned yet.
     // This prevents vpn_connect from spawning a sidecar after cancel.
-    if let Ok(mut d) = state.disconnecting.lock() { *d = true; }
+    if let Ok(mut d) = state.disconnecting.lock() {
+        *d = true;
+    }
 
     // T-31: also raise the DURABLE user-disconnect intent. Unlike `disconnecting`
     // (cleared at the end of this fn — WR-01), this stays set until the next
@@ -2690,11 +3728,19 @@ pub async fn vpn_disconnect(
     // an in-flight respawn to a clean Disconnected instead of letting it flip the
     // session back to Connected (the double-press UAT bug). Set BEFORE the generation
     // bump so the supervisor can never observe the bump without also seeing the intent.
-    state.user_disconnect_requested.store(true, Ordering::SeqCst);
+    state
+        .user_disconnect_requested
+        .store(true, Ordering::SeqCst);
+
+    // E-12: a user disconnect ends the session's overrides, except the disconnect leg of a
+    // save-and-reconnect of the same server (the FE raised `set_switch_or_reconnect_pending(true,
+    // false)` first), which hands them to the connect that follows. Applied in the sync preamble so
+    // a failover walk that is still running cannot spawn one more core with them.
+    state.end_session_by_user(true, EndedBy::Disconnect, Some(&app));
 
     // Bump the connection generation so any in-flight connect-timeout watchdog from
     // the session being torn down sees a generation mismatch and neutralizes itself
-    // (Codex HIGH stale-actor guard) — a user disconnect must never be fought, and
+    // (stale-actor guard) — a user disconnect must never be fought, and
     // the watchdog must never kill the next session a fast reconnect may start.
     state.connection_generation.fetch_add(1, Ordering::SeqCst);
 
@@ -2707,7 +3753,7 @@ pub async fn vpn_disconnect(
     let flow = Arc::clone(&state.lifecycle_flow);
     let _flow_guard = flow.lock().await;
 
-    // 3.4 R-DCT + F-4 (Fable-5 review): take the child and snapshot the pre-teardown status FIRST,
+    // 3.4 R-DCT + F-4 (review): take the child and snapshot the pre-teardown status FIRST,
     // so the Disconnecting/Disconnected wire writes fire ONLY for a REAL teardown. A NO-OP disconnect
     // — e.g. the wizard uninstall/start-over invoking vpn_disconnect with the VPN already off — must
     // not flash a phantom «Отключение»/«Отключено» plate + snackbar, and must not let an interposed
@@ -2749,7 +3795,9 @@ pub async fn vpn_disconnect(
     // the same always-cleanup principle the tray disconnect path already follows.
     let mut kill_error: Option<String> = None;
     if let Some(child) = child {
-        if let Ok(mut d) = child.disconnecting.lock() { *d = true; }
+        if let Ok(mut d) = child.disconnecting.lock() {
+            *d = true;
+        }
         // WR-06: kill_sidecar can take seconds (force taskkill). The tray icon is
         // driven only by vpn-status events and none fires until the kill returns,
         // so without this the tray icon stays on the previous (e.g. "connected")
@@ -2779,7 +3827,7 @@ pub async fn vpn_disconnect(
 
     // FIX-A (RC-2): restore the pre-VPN system DNS (+flush). The hard-killed C++ sidecar
     // never restores it, so without this the system stays on the dead tunnel resolver and
-    // Claude Code keeps returning 403 until a CC restart. ALWAYS runs (#20).
+    // long-lived HTTPS clients keep returning 403 until they restart. ALWAYS runs (#20).
     crate::dns_guard::restore_system_dns();
 
     if let Some(err) = kill_error {
@@ -2801,11 +3849,13 @@ pub async fn vpn_disconnect(
         // (declare_offline_and_handoff / run_recovery_flow read it as "user is
         // disconnecting"). The Terminated arm's `was_intentional` read happened
         // DURING kill_sidecar above, so clearing here cannot race it.
-        if let Ok(mut d) = state.disconnecting.lock() { *d = false; }
+        if let Ok(mut d) = state.disconnecting.lock() {
+            *d = false;
+        }
         return Err(err);
     }
 
-    // F-4 (Fable-5): gate the final settled Disconnected the same way — a no-op disconnect writes no
+    // F-4: gate the final settled Disconnected the same way — a no-op disconnect writes no
     // wire status at all (a kill failure is only reachable when had_child, so the Error path above is
     // always a real teardown and stays unconditional).
     if is_real_teardown {
@@ -2822,31 +3872,33 @@ pub async fn vpn_disconnect(
     // cannot race the Terminated arm into a spurious reconnect. Without this reset
     // the flag would outlive the operation and any FUTURE reader of `disconnecting`
     // on an at-rest session would see a stale `true` (latent landmine).
-    if let Ok(mut d) = state.disconnecting.lock() { *d = false; }
+    if let Ok(mut d) = state.disconnecting.lock() {
+        *d = false;
+    }
 
     Ok(())
 }
 
 #[tauri::command]
-pub async fn test_sidecar(
-    app: tauri::AppHandle,
-) -> Result<String, String> {
+pub async fn test_sidecar(app: tauri::AppHandle) -> Result<String, String> {
     eprintln!("[test_sidecar] Spawning sidecar with -v flag...");
-    let result = sidecar::spawn_with_args(&app, &["-v"])
-        .await
-        .map_err(|e| {
-            let msg = format!("Failed to run sidecar: {e}");
-            eprintln!("[test_sidecar] {msg}");
-            msg
-        })?;
-    eprintln!("[test_sidecar] Got response: {result}");
+    let result = sidecar::spawn_with_args(&app, &["-v"]).await.map_err(|e| {
+        let msg = format!("Failed to run sidecar: {e}");
+        eprintln!("[test_sidecar] {msg}");
+        msg
+    })?;
+    // SR-01: core output reaches the console and the Logs panel only through `sanitize`.
+    eprintln!(
+        "[test_sidecar] Got response: {}",
+        crate::logging::sanitize(&result)
+    );
 
     // Emit each line as a vpn-log event so it shows in the LogPanel
     for line in result.lines() {
         app.emit(
             "vpn-log",
             VpnLogPayload {
-                message: line.to_string(),
+                message: crate::logging::sanitize(line),
                 level: "info".to_string(),
             },
         )
@@ -2856,8 +3908,8 @@ pub async fn test_sidecar(
     Ok(result)
 }
 
-/// Snapshot command that returns BOTH the status AND its error detail (Codex
-/// MEDIUM — late-mount loses the error reason). This is the SOLE status snapshot
+/// Snapshot command that returns BOTH the status AND its error detail
+/// (late-mount loses the error reason). This is the SOLE status snapshot
 /// command: PA-4 (Phase 17) removed the parallel plain-`String` `check_vpn_status`
 /// (dead on this surface — the only FE caller reads this `{status, error}` snapshot
 /// via `check_vpn_status_full`), so there is no second status-mapping match to drift.
@@ -2879,17 +3931,25 @@ pub fn check_vpn_status_full(state: tauri::State<'_, AppState>) -> VpnStatusPayl
         .lock()
         .map(|g| *g)
         .unwrap_or(VpnStatus::Disconnected);
-    let error = state
-        .last_error
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or(None);
+    let error = state.last_error.lock().map(|g| g.clone()).unwrap_or(None);
     // The snapshot never carries a live progress counter — `attempt`/`max`/`failover` are a
     // transient signal on the live event, not persisted state (a window that mounts mid-reconnect
     // reads the status + reason from here and starts its counter at the next live attempt event).
     // All `None` → the snapshot serializes to the byte-identical `{status, error}` shape (the
     // skip_serializing_if drops them).
-    VpnStatusPayload { status, error, attempt: None, max: None, failover: None, server: None }
+    VpnStatusPayload {
+        status,
+        error,
+        attempt: None,
+        max: None,
+        failover: None,
+        http2_retry: None,
+        pause_secs: None,
+        server: None,
+        // K4: the hold is session state the window cannot derive from the status, so a window that
+        // mounts during it reads it here.
+        held: state.held.load(Ordering::SeqCst).then_some(true),
+    }
 }
 
 /// Clear a VPN error from ALL windows (02-09, UAT Gap #3).
@@ -2935,7 +3995,9 @@ pub fn clear_vpn_error(app: tauri::AppHandle, state: tauri::State<'_, AppState>)
 /// status write; a fire either sees the pre- or post-toggle value, both consistent.
 #[tauri::command]
 pub fn set_notifications_enabled(enabled: bool, state: tauri::State<'_, AppState>) {
-    state.notifications_enabled.store(enabled, Ordering::Relaxed);
+    state
+        .notifications_enabled
+        .store(enabled, Ordering::Relaxed);
 }
 
 /// Phase 13 (Pitfall 2 / §B) — set the pending connect ORIGIN the next `Connected` consumes.
@@ -2959,27 +4021,19 @@ pub fn set_pending_connect_origin(
     *g = origin;
 }
 
-/// Phase 13 (13-08b) — set the pending connect-time PING (ms) the next `Connected` consumes for
-/// the plate's detail block.
-///
-/// FOLLOW-UP fix: the plate used to ping the ACTIVE endpoint fresh at connect time, but a direct
-/// TCP connect to the active/connected endpoint reads Unreachable while the tunnel is up (BY DESIGN
-/// — see `pending_connect_ping`'s doc on AppState). So the FE pushes the config's RELIABLE
-/// reachability ping — measured JUST BEFORE connecting, while it was still inactive, from the
-/// `usePerConfigPing` map — via THIS command right before each connect (at the SAME sites that set
-/// `set_pending_connect_origin`). `notify::maybe_fire` reads AND consumes it on the terminal
-/// `Connected` edge (exactly like the origin) as the plate's `ping_ms`. `None` → the plate renders
-/// «—» (honest no-data — e.g. a launch auto-connect before any probe, or an unreachable config).
-/// This carries ONLY a numeric ms (no config content / no password — D-29) and writes no log line.
-/// Poison-recovering the lock (`into_inner`) mirrors `set_pending_connect_origin` so a prior panic
-/// on a holder can never wedge the setter.
+/// The ping of the connected server and the profile it belongs to.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SessionPing {
+    path: String,
+    ms: u32,
+}
+
+/// The round trip the core measured to its server at this connect, for the card of that server. The
+/// notification shows the same number (`notify::maybe_fire`). The window cannot measure it: its probe
+/// would go through the tunnel. Nothing while the VPN is not connected.
 #[tauri::command]
-pub fn set_pending_connect_ping(ms: Option<u32>, state: tauri::State<'_, AppState>) {
-    let mut g = state
-        .pending_connect_ping
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *g = ms;
+pub fn session_ping(state: tauri::State<'_, AppState>) -> Option<SessionPing> {
+    state.session_ping()
 }
 
 /// Phase 13 (BL-01/WR-01) — mark whether a compound switch/reconnect TEARDOWN is in flight.
@@ -2997,7 +4051,7 @@ pub fn set_pending_connect_ping(ms: Option<u32>, state: tauri::State<'_, AppStat
 /// Phase 13 (13-10 / §A): on `pending == true` this ALSO fires a TRANSIENT START plate so the owner
 /// SEES a deliberate switch / manual reconnect in progress (the terminal outcome plate then REPLACES
 /// it via the latest-wins staging — D-03). The start kind is picked by the pure
-/// `notify::start_plate_wire_key` from the FE-threaded `is_switch` hint (Fable-A review #6: a SERVER
+/// `notify::start_plate_wire_key` from the FE-threaded `is_switch` hint (review #6: a SERVER
 /// SWITCH — manual or auto — fires the NEUTRAL `switching` kind; a same-server save-and-reconnect
 /// fires the existing `reconnecting`; the hint exists because BOTH manual flows carry origin=Manual)
 /// with the 13-10 pending-ORIGIN mapping as the hintless fallback. The fire is gated by the master
@@ -3031,7 +4085,7 @@ pub fn set_switch_or_reconnect_pending(
         crate::notify::fire_start_plate(&app, wire_key);
     }
 
-    // FAB-R4 (Fable-5 review of Phase 14) — DECOUPLE-STAMP-FROM-BOOL re-fix:
+    // FAB-R4 (review of Phase 14) — DECOUPLE-STAMP-FROM-BOOL re-fix:
     //
     // STAMP the live connection generation at the moment a switch / save-and-reconnect
     // is authorized (the `pending:true` raise, BEFORE the teardown-disconnect).
@@ -3043,14 +4097,14 @@ pub fn set_switch_or_reconnect_pending(
     // The ORIGINAL wiring had two bugs the re-fix corrects:
     //   1. It stamped ONLY on `is_switch == Some(true)`. But `handleReconnect`
     //      (save-and-reconnect, `is_switch == Some(false)`) has the SAME
-    //      teardown→connect-gap intent-inversion class (Fable Defect 2): its teardown sets
+    //      teardown→connect-gap intent-inversion class (Defect 2): its teardown sets
     //      the durable intent and its `vpn_connect` blindly cleared it. So we now stamp on
     //      ANY `pending:true` (switch OR save-and-reconnect). The reconnect SUPERVISOR path
     //      never calls this command, so it never stamps — its ownership is the generation
     //      guard in the loop.
     //   2. The clear-edge (`!pending`) RESET the stamp to the sentinel. That clear is the
     //      BL-01 plate-suppression clear the FE sends BEFORE `vpn_connect(B)` — so it wiped
-    //      the stamp before the guard could ever read it (the dead-guard defect Fable
+    //      the stamp before the guard could ever read it (the dead-guard defect the review
     //      verified). We now leave the stamp ALIVE across the clear (only the BL-01 bool is
     //      dropped below); the stamp is instead CONSUMED (reset to the sentinel) by the
     //      connect entry point that reads it (`vpn_connect` / `tray_vpn_connect`), so it can
@@ -3062,6 +4116,8 @@ pub fn set_switch_or_reconnect_pending(
     // clear so `vpn_connect(B)` can still read it. The stamp is consumed at the connect
     // entry points instead (see `vpn_connect` / `tray_vpn_connect`).
     state.stamp_switch_authorized_if_pending(pending);
+    // E-12: remember a save-and-reconnect of the same server for the disconnect that follows.
+    state.record_reconnect_same_server(pending, is_switch);
 
     state
         .switch_or_reconnect_pending
@@ -3075,7 +4131,9 @@ pub fn set_switch_or_reconnect_pending(
 /// command: `vpn_connect`/`vpn_disconnect` signatures are untouched.
 #[tauri::command]
 pub fn set_seamless_switch_active(active: bool, state: tauri::State<'_, AppState>) {
-    state.seamless_switch_active.store(active, Ordering::Relaxed);
+    state
+        .seamless_switch_active
+        .store(active, Ordering::Relaxed);
 }
 
 /// Part B (cancel notification) — mirror the FE's user-CANCEL intent into AppState so
@@ -3150,13 +4208,44 @@ fn normalize_plate_language(language: &str) -> String {
 /// Poison-recovering the lock (`into_inner`) mirrors `set_plate_theme`.
 #[tauri::command]
 pub fn set_plate_language(language: String, state: tauri::State<'_, AppState>) {
-    let mut g = state.plate_language.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = state
+        .plate_language
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *g = normalize_plate_language(&language);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The doc comment of the item right before `marker` in this file: its `///` lines, joined.
+    fn doc_before(marker: &str) -> String {
+        let source = include_str!("vpn.rs").replace("\r\n", "\n");
+        let head = source.split(marker).next().expect("marker present");
+        let mut doc: Vec<&str> = head
+            .lines()
+            .rev()
+            .take_while(|line| line.trim_start().starts_with("///"))
+            .collect();
+        doc.reverse();
+        doc.join("\n")
+    }
+
+    #[test]
+    fn begin_shutdown_and_the_exit_flush_limit_keep_their_own_doc_comments() {
+        // R2-06: the constant once sat between the R4 doc block and `begin_shutdown`, so rustdoc
+        // and hover showed the quit-hang explanation on the constant and none on the function.
+        let shutdown = doc_before("\npub fn begin_shutdown(");
+        assert!(
+            shutdown.contains("R4 (UAT build 65692c test 7"),
+            "{shutdown}"
+        );
+        assert!(!shutdown.contains("LC-05"), "{shutdown}");
+        let limit = doc_before("\npub const EXIT_LOG_FLUSH_LIMIT");
+        assert!(limit.contains("LC-05"), "{limit}");
+        assert!(!limit.contains("R4"), "{limit}");
+    }
 
     /// **The pid file follows the BINARIES, not the user's data.** (Phase 32, D-05.)
     ///
@@ -3280,21 +4369,42 @@ mod tests {
     fn vpn_status_serializes_to_existing_wire_strings() {
         // Each variant must serialize to the exact lowercase string the frontend
         // already expects (D-03 — preserve the current visible vocabulary).
-        assert_eq!(serde_json::to_string(&VpnStatus::Connecting).unwrap(), "\"connecting\"");
-        assert_eq!(serde_json::to_string(&VpnStatus::Connected).unwrap(), "\"connected\"");
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Connecting).unwrap(),
+            "\"connecting\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Connected).unwrap(),
+            "\"connected\""
+        );
         // 3.4 R-DCT: the teardown-in-progress wire string the FE/tray already speak — locked here so
         // a future rename can never drift the cross-process «disconnecting» token.
-        assert_eq!(serde_json::to_string(&VpnStatus::Disconnecting).unwrap(), "\"disconnecting\"");
-        assert_eq!(serde_json::to_string(&VpnStatus::Disconnected).unwrap(), "\"disconnected\"");
-        assert_eq!(serde_json::to_string(&VpnStatus::Error).unwrap(), "\"error\"");
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Disconnecting).unwrap(),
+            "\"disconnecting\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Disconnected).unwrap(),
+            "\"disconnected\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Error).unwrap(),
+            "\"error\""
+        );
         // 02-20 status-UX split: the former single "recovering" string is now TWO
         // distinct wire strings the frontend, tray and snapshots all speak —
         // `Recovering` → "recovering" (local-net wait, «Восстановление») and
         // `Reconnecting` → "reconnecting" (tunnel re-establish, «Переподключение»).
         // Locking BOTH here so a future rename can never silently drift the
         // cross-process consumers or re-collapse the two states onto one token (T-08-01).
-        assert_eq!(serde_json::to_string(&VpnStatus::Recovering).unwrap(), "\"recovering\"");
-        assert_eq!(serde_json::to_string(&VpnStatus::Reconnecting).unwrap(), "\"reconnecting\"");
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Recovering).unwrap(),
+            "\"recovering\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Reconnecting).unwrap(),
+            "\"reconnecting\""
+        );
     }
 
     #[test]
@@ -3302,7 +4412,10 @@ mod tests {
         // 3.5 F-VERDICT: the FE reads `spawned` (+ the optional `reason` token) to tell a real spawn
         // from a NO-SPAWN supersede. Lock the wire shape — a spawn omits `reason`
         // (skip_serializing_if), a supersede carries the stable token.
-        assert_eq!(serde_json::to_string(&ConnectOutcome::spawned()).unwrap(), "{\"spawned\":true}");
+        assert_eq!(
+            serde_json::to_string(&ConnectOutcome::spawned()).unwrap(),
+            "{\"spawned\":true}"
+        );
         assert_eq!(
             serde_json::to_string(&ConnectOutcome::superseded()).unwrap(),
             "{\"spawned\":false,\"reason\":\"superseded-by-disconnect\"}"
@@ -3322,7 +4435,10 @@ mod tests {
             attempt: None,
             max: None,
             failover: None,
+            http2_retry: None,
+            pause_secs: None,
             server: None,
+            held: None,
         };
         assert_eq!(
             serde_json::to_string(&payload).unwrap(),
@@ -3345,11 +4461,22 @@ mod tests {
             attempt: Some(2),
             max: Some(3),
             failover: None,
+            http2_retry: None,
+            pause_secs: None,
             server: None,
+            held: None,
         };
         assert_eq!(
             serde_json::to_string(&payload).unwrap(),
             "{\"status\":\"reconnecting\",\"error\":null,\"attempt\":2,\"max\":3}"
+        );
+        let pause = VpnStatusPayload {
+            pause_secs: Some(30),
+            ..payload
+        };
+        assert_eq!(
+            serde_json::to_string(&pause).unwrap(),
+            "{\"status\":\"reconnecting\",\"error\":null,\"attempt\":2,\"max\":3,\"pause_secs\":30}"
         );
     }
 
@@ -3366,7 +4493,10 @@ mod tests {
             attempt: Some(2),
             max: Some(4),
             failover: Some(true),
+            http2_retry: None,
+            pause_secs: None,
             server: None,
+            held: None,
         };
         assert_eq!(
             serde_json::to_string(&payload).unwrap(),
@@ -3381,7 +4511,10 @@ mod tests {
             attempt: Some(2),
             max: Some(4),
             failover: Some(true),
+            http2_retry: None,
+            pause_secs: None,
             server: Some("NL Hip Hosting".to_string()),
+            held: None,
         };
         assert_eq!(
             serde_json::to_string(&named).unwrap(),
@@ -3390,8 +4523,36 @@ mod tests {
     }
 
     #[test]
+    fn http2_retry_rides_the_wire_only_on_an_http2_attempt() {
+        // Plan 36-10: the label of an HTTP/2 attempt reads `http2_retry: true`. Every other event
+        // omits the key, so each snapshot above stays byte-identical.
+        let http2 = VpnStatusPayload {
+            status: VpnStatus::Reconnecting,
+            error: None,
+            attempt: Some(1),
+            max: Some(1),
+            failover: Some(true),
+            http2_retry: Some(true),
+            pause_secs: None,
+            server: None,
+            held: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&http2).unwrap(),
+            "{\"status\":\"reconnecting\",\"error\":null,\"attempt\":1,\"max\":1,\"failover\":true,\"http2_retry\":true}"
+        );
+        let plain = VpnStatusPayload {
+            http2_retry: None,
+            pause_secs: None,
+            ..http2
+        };
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("http2_retry"), "{json}");
+    }
+
+    #[test]
     fn snapshot_payload_carries_status_and_error_with_event_shape() {
-        // Codex MEDIUM — the late-mount snapshot must expose BOTH status and error,
+        // the late-mount snapshot must expose BOTH status and error,
         // using the EXACT {status, error} wire shape of the "vpn-status" event (D-05),
         // so a window mounting after an error can restore the reason the same way a
         // live event would. Locking the bytes here mirrors the event round-trip test.
@@ -3401,7 +4562,10 @@ mod tests {
             attempt: None,
             max: None,
             failover: None,
+            http2_retry: None,
+            pause_secs: None,
             server: None,
+            held: None,
         };
         assert_eq!(
             serde_json::to_string(&payload).unwrap(),
@@ -3414,7 +4578,10 @@ mod tests {
             attempt: None,
             max: None,
             failover: None,
+            http2_retry: None,
+            pause_secs: None,
             server: None,
+            held: None,
         };
         assert_eq!(
             serde_json::to_string(&clean).unwrap(),
@@ -3431,8 +4598,14 @@ mod tests {
         // late-mounting window, the tray webview and lib.rs `listen_any` all read;
         // locking it here proves the snapshot can never re-merge them or revert to the
         // disconnected collapse that hid an active recovery/reconnect (T-08-01 / T-08-02).
-        assert_eq!(serde_json::to_string(&VpnStatus::Recovering).unwrap(), "\"recovering\"");
-        assert_eq!(serde_json::to_string(&VpnStatus::Reconnecting).unwrap(), "\"reconnecting\"");
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Recovering).unwrap(),
+            "\"recovering\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VpnStatus::Reconnecting).unwrap(),
+            "\"reconnecting\""
+        );
         assert_ne!(
             serde_json::to_string(&VpnStatus::Recovering).unwrap(),
             serde_json::to_string(&VpnStatus::Reconnecting).unwrap(),
@@ -3453,7 +4626,10 @@ mod tests {
             attempt: None,
             max: None,
             failover: None,
+            http2_retry: None,
+            pause_secs: None,
             server: None,
+            held: None,
         };
         assert_eq!(
             serde_json::to_string(&recovering).unwrap(),
@@ -3465,7 +4641,10 @@ mod tests {
             attempt: None,
             max: None,
             failover: None,
+            http2_retry: None,
+            pause_secs: None,
             server: None,
+            held: None,
         };
         assert_eq!(
             serde_json::to_string(&reconnecting).unwrap(),
@@ -3488,12 +4667,8 @@ mod tests {
         let live = 5; // generation unchanged → still owns the session
         assert_eq!(
             decide_timeout_action(
-                /*is_connected=*/ false,
-                /*disconnecting=*/ false,
-                /*is_already_error=*/ false,
-                captured,
-                live,
-                /*owns_child=*/ true,
+                false, /*is_connected=*/ false, /*disconnecting=*/ false,
+                /*is_already_error=*/ false, captured, live, /*owns_child=*/ true,
             ),
             WatchdogDecision::Abort,
         );
@@ -3504,12 +4679,8 @@ mod tests {
         // Reached `Connected` before the deadline → never kill, never Error.
         assert_eq!(
             decide_timeout_action(
-                /*is_connected=*/ true,
-                /*disconnecting=*/ false,
-                /*is_already_error=*/ false,
-                5,
-                5,
-                /*owns_child=*/ true,
+                false, /*is_connected=*/ true, /*disconnecting=*/ false,
+                /*is_already_error=*/ false, 5, 5, /*owns_child=*/ true,
             ),
             WatchdogDecision::NoOp,
         );
@@ -3522,12 +4693,8 @@ mod tests {
         // still matches, `disconnecting == true` forces NoOp.
         assert_eq!(
             decide_timeout_action(
-                /*is_connected=*/ false,
-                /*disconnecting=*/ true,
-                /*is_already_error=*/ false,
-                5,
-                5,
-                /*owns_child=*/ true,
+                false, /*is_connected=*/ false, /*disconnecting=*/ true,
+                /*is_already_error=*/ false, 5, 5, /*owns_child=*/ true,
             ),
             WatchdogDecision::NoOp,
         );
@@ -3541,12 +4708,8 @@ mod tests {
         // NOT overwrite that specific Error with the generic connect-timeout → NoOp.
         assert_eq!(
             decide_timeout_action(
-                /*is_connected=*/ false,
-                /*disconnecting=*/ false,
-                /*is_already_error=*/ true,
-                5,
-                5,
-                /*owns_child=*/ true,
+                false, /*is_connected=*/ false, /*disconnecting=*/ false,
+                /*is_already_error=*/ true, 5, 5, /*owns_child=*/ true,
             ),
             WatchdogDecision::NoOp,
         );
@@ -3554,16 +4717,13 @@ mod tests {
 
     #[test]
     fn watchdog_no_op_when_generation_advanced() {
-        // Codex HIGH: a manual reconnect / disconnect bumped the live generation
+        // a manual reconnect / disconnect bumped the live generation
         // past the captured one → this watchdog is stale and must NOT act, even
         // though the session is not `Connected` and nobody is disconnecting.
         assert_eq!(
             decide_timeout_action(
-                /*is_connected=*/ false,
-                /*disconnecting=*/ false,
-                /*is_already_error=*/ false,
-                /*captured=*/ 5,
-                /*live=*/ 6,
+                false, /*is_connected=*/ false, /*disconnecting=*/ false,
+                /*is_already_error=*/ false, /*captured=*/ 5, /*live=*/ 6,
                 /*owns_child=*/ true,
             ),
             WatchdogDecision::NoOp,
@@ -3598,6 +4758,7 @@ mod tests {
                     for (captured, live) in [(5u64, 5u64), (5, 6)] {
                         assert_eq!(
                             decide_timeout_action(
+                                false,
                                 is_connected,
                                 disconnecting,
                                 is_already_error,
@@ -3623,14 +4784,18 @@ mod tests {
         // behavior) must NOT reappear.
         let args = stale_kill_args(4321);
         assert!(
-            args.iter().any(|a| a == &format!("IMAGENAME eq {SIDECAR_IMAGE_NAME}")),
+            args.iter()
+                .any(|a| a == &format!("IMAGENAME eq {SIDECAR_IMAGE_NAME}")),
             "must filter on the sidecar image name so a recycled PID on another image is a no-op",
         );
         assert!(
             args.iter().any(|a| a == "PID eq 4321"),
             "must still scope to the exact saved PID",
         );
-        assert!(args.iter().any(|a| a == "/F"), "force flag still present for our own crashed sidecar");
+        assert!(
+            args.iter().any(|a| a == "/F"),
+            "force flag still present for our own crashed sidecar"
+        );
         // Regression guard: the blind raw `/PID <pid>` pair must be gone.
         assert!(
             !args.windows(2).any(|w| w[0] == "/PID"),
@@ -3713,6 +4878,34 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_that_ends_late_was_slept_through() {
+        let limit = crate::lifecycle::CONNECT_TIMEOUT;
+        assert!(!slept_through(limit));
+        assert!(!slept_through(limit + Duration::from_secs(5)));
+        assert!(slept_through(limit + Duration::from_secs(600)));
+    }
+
+    /// A cancel in the tray during a server switch used to come back as an error, and the window
+    /// then connected to the old server again.
+    #[test]
+    fn a_connect_that_was_replaced_while_the_core_started_is_no_error() {
+        let body = d02_function_body(include_str!("./vpn.rs"), "vpn_connect")
+            .expect("guard must locate its subject");
+        let refused = &body[body
+            .find("let mut child = match spawned {")
+            .expect("the spawn")..];
+        let refused = &refused[..refused
+            .find("child.override_copy")
+            .expect("the end of the refusal")];
+        let ours = refused.find("respawn_may_store(").expect("the check");
+        let superseded = refused
+            .find("return Ok(ConnectOutcome::superseded());")
+            .expect("the answer");
+        let error = refused.find("VpnStatus::Error").expect("the real errors");
+        assert!(ours < superseded && superseded < error);
+    }
+
+    #[test]
     fn connect_not_cancelled_when_no_intent_flag_set() {
         assert!(!connect_cancelled(false, false));
         // Both set (mid-disconnect) is trivially cancelled too.
@@ -3733,11 +4926,17 @@ mod tests {
         // R2-1: `Disconnecting` is ACTIVE — a teardown already in flight (a superseded tray/window
         // disconnect) must be allowed to write the settling Disconnected, else the wire strands on
         // «Отключение». Only a REAL teardown ever writes Disconnecting, so this never fires on a no-op.
-        assert!(disconnect_emits_wire_status(false, VpnStatus::Disconnecting));
+        assert!(disconnect_emits_wire_status(
+            false,
+            VpnStatus::Disconnecting
+        ));
         // F-4: the NO-OP disconnect — no child AND already SETTLED (Disconnected/Error) — emits
         // NOTHING, so the wizard uninstall/start-over (vpn_disconnect with the VPN off) does not flash
         // a phantom «Отключено», and an Error-acknowledge is not rewritten into a fired plate.
-        assert!(!disconnect_emits_wire_status(false, VpnStatus::Disconnected));
+        assert!(!disconnect_emits_wire_status(
+            false,
+            VpnStatus::Disconnected
+        ));
         assert!(!disconnect_emits_wire_status(false, VpnStatus::Error));
     }
 
@@ -3751,7 +4950,9 @@ mod tests {
         let reason = "disconnect-failed";
         assert!(reason.is_ascii(), "reason code must be ASCII");
         assert!(
-            !reason.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+            !reason
+                .chars()
+                .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
             "reason code must contain NO Cyrillic",
         );
         assert_eq!(reason, "disconnect-failed");
@@ -3766,7 +4967,9 @@ mod tests {
         let reason = "connect-timeout";
         assert!(reason.is_ascii(), "reason code must be ASCII");
         assert!(
-            !reason.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+            !reason
+                .chars()
+                .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
             "reason code must contain NO Cyrillic",
         );
         assert_eq!(reason, "connect-timeout");
@@ -3801,7 +5004,10 @@ mod tests {
             "AmneziaWG".to_string(),
         ];
         let filtered = filter_out_own_adapter(raw.clone());
-        assert_eq!(filtered, raw, "no genuine third-party adapter must be over-filtered");
+        assert_eq!(
+            filtered, raw,
+            "no genuine third-party adapter must be over-filtered"
+        );
     }
 
     // ── 16-08 (gap 6): mid-session re-scan emit decision ──────────────────────
@@ -3865,7 +5071,7 @@ mod tests {
         );
     }
 
-    // ── MINOR-2 (16-10, Fable review): monitor-path emit is status-gated ───────
+    // ── MINOR-2 (16-10, review): monitor-path emit is status-gated ───────
     #[test]
     fn monitor_conflict_emit_gated_on_fresh_connected_status() {
         let foreign = vec!["WireGuard Tunnel".to_string()];
@@ -3939,7 +5145,10 @@ mod tests {
             // enumeration order, which is not contractual: the same two adapters can come
             // back in either order between scans. Compared as a set, so this is one line.
             let mut seen = None;
-            assert!(conflict_log_warranted(&mut seen, &names(&["Radmin VPN", "WireGuard Tunnel"])));
+            assert!(conflict_log_warranted(
+                &mut seen,
+                &names(&["Radmin VPN", "WireGuard Tunnel"])
+            ));
             assert!(
                 !conflict_log_warranted(&mut seen, &names(&["WireGuard Tunnel", "Radmin VPN"])),
                 "same two names in the other order => same set => no second line",
@@ -3976,7 +5185,10 @@ mod tests {
             // The other half of the swallow direction: the set shrinking is also news, and
             // the shorter set must not be mistaken for "nothing changed".
             let mut seen = None;
-            assert!(conflict_log_warranted(&mut seen, &names(&["Radmin VPN", "WireGuard Tunnel"])));
+            assert!(conflict_log_warranted(
+                &mut seen,
+                &names(&["Radmin VPN", "WireGuard Tunnel"])
+            ));
             assert!(
                 conflict_log_warranted(&mut seen, &names(&["WireGuard Tunnel"])),
                 "an adapter leaving the set must be written",
@@ -4056,7 +5268,11 @@ mod tests {
         assert_eq!(normalize_plate_theme("system"), "dark");
         assert_eq!(normalize_plate_theme(""), "dark");
         assert_eq!(normalize_plate_theme("<script>"), "dark");
-        assert_eq!(normalize_plate_theme("DARK"), "dark", "case-sensitive: only exact 'light' passes");
+        assert_eq!(
+            normalize_plate_theme("DARK"),
+            "dark",
+            "case-sensitive: only exact 'light' passes"
+        );
     }
 
     #[test]
@@ -4071,10 +5287,14 @@ mod tests {
         assert_eq!(normalize_plate_language("de"), "ru");
         assert_eq!(normalize_plate_language(""), "ru");
         assert_eq!(normalize_plate_language("<script>"), "ru");
-        assert_eq!(normalize_plate_language("EN"), "ru", "case-sensitive: only exact 'en' passes");
+        assert_eq!(
+            normalize_plate_language("EN"),
+            "ru",
+            "case-sensitive: only exact 'en' passes"
+        );
     }
 
-    // ── FAB-R4 (Fable-5 review of Phase 14): switch-authorized-generation stamp ──
+    // ── FAB-R4 (review of Phase 14): switch-authorized-generation stamp ──
     // vpn_connect reads `switch_authorized_generation` and maps the u64::MAX sentinel
     // to `None` before feeding `lifecycle::switch_disconnect_wins`. Lock that exact
     // sentinel→Option mapping + the end-to-end decision matrix the way vpn_connect
@@ -4085,7 +5305,11 @@ mod tests {
     /// Mirror of the sentinel→Option mapping vpn_connect performs on the raw
     /// `switch_authorized_generation` load.
     fn switch_stamp_from_raw(raw: u64) -> Option<u64> {
-        if raw == u64::MAX { None } else { Some(raw) }
+        if raw == u64::MAX {
+            None
+        } else {
+            Some(raw)
+        }
     }
 
     #[test]
@@ -4145,7 +5369,7 @@ mod tests {
     /// no live Tauri handle — enough to exercise the FAB-R4 stamp/consume seams against
     /// the real atomics. Only the fields the seams touch matter; the rest mirror the
     /// production defaults so the struct is a faithful stand-in.
-    fn test_app_state() -> AppState {
+    pub(super) fn test_app_state() -> AppState {
         AppState {
             sidecar_child: Arc::new(Mutex::new(None)),
             disconnecting: Arc::new(Mutex::new(false)),
@@ -4159,15 +5383,16 @@ mod tests {
             benchmark_cancel_tx: Arc::new(tokio::sync::Mutex::new(None)),
             lifecycle_flow: Arc::new(tokio::sync::Mutex::new(())),
             mtproto_install_cancel: Arc::new(AtomicBool::new(false)),
-            update_sidecar_cancel: Arc::new(AtomicBool::new(false)),
+            camouflage_cancel: Arc::new(AtomicBool::new(false)),
+            relay_cancel: Arc::new(AtomicBool::new(false)),
             connection_generation: Arc::new(AtomicU64::new(0)),
-            reconnect_in_progress: Arc::new(AtomicBool::new(false)),
+            reconnect_in_progress: Arc::default(),
             last_preflight_offline: Arc::new(AtomicBool::new(false)),
             user_disconnect_requested: Arc::new(AtomicBool::new(false)),
+            held: Arc::new(AtomicBool::new(false)),
             adapter_retry_ledger: Arc::new(Mutex::new((0, 0))),
             notifications_enabled: Arc::new(AtomicBool::new(true)),
             pending_connect_origin: Arc::new(Mutex::new(crate::notify::ConnectOrigin::Manual)),
-            pending_connect_ping: Arc::new(Mutex::new(None)),
             switch_or_reconnect_pending: Arc::new(AtomicBool::new(false)),
             seamless_switch_active: Arc::new(AtomicBool::new(false)),
             // Part B (cancel notification): the FE-raised user-cancel intent. Starts false.
@@ -4177,7 +5402,816 @@ mod tests {
             pending_plate: Arc::new(Mutex::new(None)),
             plate_theme: Arc::new(Mutex::new("dark".to_string())),
             plate_language: Arc::new(Mutex::new("ru".to_string())),
+            session_context: Arc::new(Mutex::new(
+                crate::session_override::SessionContext::default(),
+            )),
+            reconnect_same_server_pending: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[test]
+    fn the_ping_of_the_session_is_told_with_its_profile_and_only_while_connected() {
+        let state = test_app_state();
+        state.commit_live_config_path("C:\\cfg\\A.toml");
+        *state.vpn_status.lock().unwrap() = VpnStatus::Connected;
+        assert_eq!(state.session_ping(), None, "the core has said nothing yet");
+        state.session_context.lock().unwrap().contact.ping_ms = Some(86);
+        let ping = state.session_ping().expect("the ping");
+        assert_eq!(
+            serde_json::to_value(&ping).unwrap(),
+            serde_json::json!({ "path": "C:\\cfg\\A.toml", "ms": 86 })
+        );
+        // The next connect names its server before its core has pinged it.
+        *state.vpn_status.lock().unwrap() = VpnStatus::Connecting;
+        state.commit_live_config_path("C:\\cfg\\B.toml");
+        assert_eq!(state.session_ping(), None);
+    }
+
+    // ── E-12: session overrides across the user's own actions, on the real AppState ──
+
+    fn forced_session(state: &AppState, path: &str) {
+        *state.config_path.lock().unwrap() = Some(path.to_string());
+        let mut ctx = state.session_context.lock().unwrap();
+        ctx.overrides = crate::session_override::SessionOverrides {
+            force_killswitch: true,
+            lan_allowed: Some(false),
+            http2_for: Some(crate::lifecycle::canonical_path_key(path)),
+            ..Default::default()
+        };
+        crate::session_override::record_spawn(&mut ctx, None);
+    }
+
+    fn overrides_of(state: &AppState) -> crate::session_override::SessionOverrides {
+        state.session_context.lock().unwrap().overrides.clone()
+    }
+
+    #[test]
+    fn only_a_save_and_reconnect_raise_sets_the_same_server_bit_and_the_clear_leg_leaves_it() {
+        let state = test_app_state();
+        state.record_reconnect_same_server(true, Some(true));
+        assert!(
+            !state.reconnect_same_server_pending.load(Ordering::SeqCst),
+            "a switch is not a same-server reconnect"
+        );
+        state.record_reconnect_same_server(true, None);
+        assert!(
+            !state.reconnect_same_server_pending.load(Ordering::SeqCst),
+            "no hint is not a same-server reconnect"
+        );
+        state.record_reconnect_same_server(true, Some(false));
+        assert!(state.reconnect_same_server_pending.load(Ordering::SeqCst));
+        // The frontend clears the pending flag BEFORE vpn_connect; the bit must survive that leg.
+        state.record_reconnect_same_server(false, Some(false));
+        assert!(state.reconnect_same_server_pending.load(Ordering::SeqCst));
+        // A later raise for a switch replaces it.
+        state.record_reconnect_same_server(true, Some(true));
+        assert!(!state.reconnect_same_server_pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_save_and_reconnect_keeps_the_overrides_for_the_same_server_and_rebuilds_nothing_else() {
+        let state = test_app_state();
+        forced_session(&state, "C:\\cfg\\A.toml");
+        let before = overrides_of(&state);
+        state.record_reconnect_same_server(true, Some(false));
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let carried = overrides_of(&state);
+        assert!(carried.carry_for_reconnect);
+        assert!(carried.force_killswitch);
+        assert_eq!(carried.http2_for, before.http2_for);
+        assert!(
+            !state.reconnect_same_server_pending.load(Ordering::SeqCst),
+            "the disconnect consumes the bit"
+        );
+        // The connect that follows, to the same server, takes them once.
+        let taken = state.overrides_for_manual_connect(
+            &crate::lifecycle::canonical_path_key("c:/cfg/a.toml"),
+            None,
+        );
+        assert!(taken.force_killswitch && !taken.carry_for_reconnect);
+        // A second manual connect has nothing to take over any more, and it forgets how the last runs
+        // ended: the user wants it now.
+        {
+            let mut ctx = state.session_context.lock().unwrap();
+            let now = std::time::Instant::now();
+            crate::session_override::note_session_connected(&mut ctx, now);
+            crate::session_override::note_run_lost(&mut ctx, "a", true, Some(0), now);
+            assert!(ctx.useless_runs.is_some());
+        }
+        let again = state.overrides_for_manual_connect(
+            &crate::lifecycle::canonical_path_key("c:/cfg/a.toml"),
+            None,
+        );
+        assert_eq!(again, crate::session_override::SessionOverrides::default());
+        assert_eq!(state.session_context.lock().unwrap().useless_runs, None);
+    }
+
+    #[test]
+    fn saving_the_landed_server_drops_the_lost_servers_lan_value_but_keeps_the_forced_kill_switch()
+    {
+        // G-36-4: a failover walk left the lost server's LAN value on the landed server's session;
+        // the landed profile runs Kill Switch itself with the switch off, and its save must win.
+        let state = test_app_state();
+        let path = "C:\\cfg\\A.toml";
+        *state.config_path.lock().unwrap() = Some(path.to_string());
+        {
+            let mut ctx = state.session_context.lock().unwrap();
+            ctx.overrides = crate::session_override::SessionOverrides {
+                force_killswitch: true,
+                lan_allowed: Some(true),
+                ..Default::default()
+            };
+            let doc: toml_edit::DocumentMut =
+                "killswitch_enabled = true\n[endpoint]\nupstream_protocol = \"http3\"\n"
+                    .parse()
+                    .unwrap();
+            let facts = crate::session_override::read_session_facts(&doc);
+            assert_eq!(
+                facts.profile,
+                crate::session_override::ProfileValues {
+                    killswitch: true,
+                    lan_allowed: false,
+                    protocol: crate::session_override::ProfileProtocol::Http3,
+                }
+            );
+            crate::session_override::record_spawn(&mut ctx, Some(facts));
+        }
+        state.record_reconnect_same_server(true, Some(false));
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let saved = crate::session_override::ProfileValues {
+            killswitch: true,
+            lan_allowed: false,
+            protocol: crate::session_override::ProfileProtocol::Http3,
+        };
+        let taken = state.overrides_for_manual_connect(
+            &crate::lifecycle::canonical_path_key(path),
+            Some(&saved),
+        );
+        assert_eq!(
+            taken.lan_allowed, None,
+            "the saved profile's own LAN ranges apply"
+        );
+        assert!(taken.force_killswitch);
+        assert!(
+            taken.carried_profile.is_none(),
+            "the baseline is spent with the carry"
+        );
+    }
+
+    #[test]
+    fn a_kill_switch_the_user_changed_in_the_saved_profile_wins_over_the_carried_force() {
+        // G-36-4 / E-12: the walk kept Kill Switch on over a profile that has it off. A save that
+        // leaves the Kill Switch alone keeps the force; a save that turns it on or off drops it.
+        let pv = |killswitch: bool| crate::session_override::ProfileValues {
+            killswitch,
+            lan_allowed: false,
+            protocol: crate::session_override::ProfileProtocol::Http3,
+        };
+        let path = "c:/cfg/a.toml";
+        let key = crate::lifecycle::canonical_path_key(path);
+        for (saved_killswitch, forced_after) in [(false, true), (true, false)] {
+            let state = test_app_state();
+            forced_session(&state, path);
+            {
+                let mut ctx = state.session_context.lock().unwrap();
+                let doc: toml_edit::DocumentMut = "killswitch_enabled = false".parse().unwrap();
+                crate::session_override::record_spawn(
+                    &mut ctx,
+                    Some(crate::session_override::read_session_facts(&doc)),
+                );
+            }
+            state.record_reconnect_same_server(true, Some(false));
+            state.end_session_by_user(true, EndedBy::Disconnect, None);
+            let baseline = overrides_of(&state)
+                .carried_profile
+                .expect("the ended session's values travel with the carry");
+            assert!(!baseline.killswitch);
+            let taken = state.overrides_for_manual_connect(&key, Some(&pv(saved_killswitch)));
+            assert_eq!(
+                taken.force_killswitch, forced_after,
+                "saved Kill Switch {saved_killswitch}"
+            );
+            assert_eq!(
+                overrides_of(&state),
+                taken,
+                "the stored overrides are the ones returned"
+            );
+        }
+    }
+
+    #[test]
+    fn a_switch_a_plain_disconnect_and_the_tray_disconnect_all_start_the_next_connect_clean() {
+        // Switch: the carried overrides belong to another server.
+        let state = test_app_state();
+        forced_session(&state, "C:\\cfg\\A.toml");
+        state.record_reconnect_same_server(true, Some(false));
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let switched = state.overrides_for_manual_connect(
+            &crate::lifecycle::canonical_path_key("C:\\cfg\\B.toml"),
+            None,
+        );
+        assert_eq!(
+            switched,
+            crate::session_override::SessionOverrides::default()
+        );
+
+        // Plain window disconnect (no raise): nothing is carried.
+        let state = test_app_state();
+        forced_session(&state, "C:\\cfg\\A.toml");
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        assert_eq!(
+            overrides_of(&state),
+            crate::session_override::SessionOverrides::default()
+        );
+
+        // Tray disconnect: never carries, even with a leftover raise, and consumes the raise.
+        let state = test_app_state();
+        forced_session(&state, "C:\\cfg\\A.toml");
+        state.record_reconnect_same_server(true, Some(false));
+        state.end_session_by_user(false, EndedBy::Disconnect, None);
+        assert_eq!(
+            overrides_of(&state),
+            crate::session_override::SessionOverrides::default()
+        );
+        assert!(!state.reconnect_same_server_pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_user_disconnect_drops_the_facts_of_the_ended_session() {
+        let state = test_app_state();
+        forced_session(&state, "C:\\cfg\\A.toml");
+        {
+            let mut ctx = state.session_context.lock().unwrap();
+            ctx.facts = Some(crate::session_override::read_session_facts(
+                &"killswitch_enabled = true".parse().unwrap(),
+            ));
+        }
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        assert!(state.session_context.lock().unwrap().facts.is_none());
+    }
+
+    #[test]
+    fn a_manual_connect_clears_a_leftover_same_server_raise() {
+        // The frontend raised the bit but its disconnect never ran: the connect entry point
+        // spends it, so a later unrelated disconnect cannot carry anything.
+        let state = test_app_state();
+        state.record_reconnect_same_server(true, Some(false));
+        let _ = state.overrides_for_manual_connect("c:/cfg/a.toml", None);
+        assert!(!state.reconnect_same_server_pending.load(Ordering::SeqCst));
+    }
+
+    fn walk_in_flight(state: &AppState) {
+        let mut ctx = state.session_context.lock().unwrap();
+        ctx.notify_hold = true;
+        ctx.pending_notes = vec![crate::notify::PlateNote::KillswitchKept];
+    }
+
+    #[test]
+    fn a_user_disconnect_during_a_walk_drops_the_hold_and_the_notes() {
+        let state = test_app_state();
+        walk_in_flight(&state);
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let ctx = state.session_context.lock().unwrap();
+        assert!(!ctx.notify_hold, "the user's plates are never held");
+        assert!(ctx.pending_notes.is_empty());
+    }
+
+    #[test]
+    fn a_manual_connect_during_a_walk_drops_the_hold_and_the_notes() {
+        let state = test_app_state();
+        walk_in_flight(&state);
+        let _ = state.overrides_for_manual_connect("c:/cfg/a.toml", None);
+        let ctx = state.session_context.lock().unwrap();
+        assert!(!ctx.notify_hold, "the user's connect gets its own plates");
+        assert!(ctx.pending_notes.is_empty());
+    }
+
+    fn exhausted_report(state: &AppState) {
+        state.session_context.lock().unwrap().walk_report =
+            Some(crate::session_override::WalkReport {
+                origin_path: "c:/cfg/a.toml".into(),
+                exhausted: true,
+                ..Default::default()
+            });
+    }
+
+    #[test]
+    fn a_manual_connect_clears_the_walk_report_of_the_older_session() {
+        let state = test_app_state();
+        exhausted_report(&state);
+        let _ = state.overrides_for_manual_connect("c:/cfg/a.toml", None);
+        assert!(
+            state.session_context.lock().unwrap().walk_report.is_none(),
+            "a new session never shows the report of an older one"
+        );
+    }
+
+    #[test]
+    fn a_user_disconnect_clears_the_walk_report() {
+        for allow_carry in [true, false] {
+            let state = test_app_state();
+            exhausted_report(&state);
+            state.end_session_by_user(allow_carry, EndedBy::Disconnect, None);
+            assert!(state.session_context.lock().unwrap().walk_report.is_none());
+        }
+    }
+
+    /// 37.1-11 D-07: an open draft with a server id no other test uses, so the journal line of this
+    /// test can be told from the lines other tests write into the shared sandbox journal.
+    fn open_draft_for(state: &AppState, server_id: &str) {
+        let mut ctx = state.session_context.lock().unwrap();
+        let draft = crate::drop_journal::DropDraft::open(
+            Some(server_id.to_string()),
+            Some(crate::drop_journal::ProtocolInUse::Http3),
+            Some(120),
+            crate::drop_journal::DropCause::TunnelLost,
+        );
+        assert!(crate::session_override::open_drop(&mut ctx, draft));
+        ctx.session_connected_at = Some(std::time::Instant::now());
+    }
+
+    fn journal_lines_for(server_id: &str) -> Vec<crate::drop_journal::DropEntry> {
+        crate::drop_journal::recent_resolved_at(
+            &crate::drop_journal::drops_path(),
+            5000,
+            &[server_id.to_string()],
+        )
+        .into_iter()
+        .filter(|entry| entry.server_id.as_deref() == Some(server_id))
+        .collect()
+    }
+
+    #[test]
+    fn an_exit_records_the_open_drop_and_the_session_end_line() {
+        let state = test_app_state();
+        let id = format!("exit-drop-{}", uuid::Uuid::new_v4().simple());
+        open_draft_for(&state, &id);
+        state.end_session_on_exit(None);
+        let lines = journal_lines_for(&id);
+        assert_eq!(lines.len(), 1, "the drop the user quit over is recorded");
+        assert_eq!(
+            lines[0].action,
+            crate::drop_journal::DropAction::UserDisconnected
+        );
+        state.end_session_on_exit(None);
+        assert_eq!(
+            journal_lines_for(&id).len(),
+            1,
+            "a second exit call adds nothing"
+        );
+
+        let plain = test_app_state();
+        plain.session_context.lock().unwrap().session_connected_at =
+            Some(std::time::Instant::now());
+        let mut capture = crate::logging::AppLogCapture::install();
+        let started = std::time::Instant::now();
+        plain.end_session_on_exit(None);
+        let waited = started.elapsed();
+        let logged = capture.lines();
+        drop(capture);
+        assert_eq!(session_end_lines(&logged).len(), 1, "{logged:?}");
+        assert!(
+            waited < EXIT_LOG_FLUSH_LIMIT + std::time::Duration::from_millis(400),
+            "the exit is bounded: {waited:?}"
+        );
+    }
+
+    /// LC-05: both exit paths record the session before the core is killed.
+    #[test]
+    fn both_exit_paths_end_the_session_before_the_core_is_killed() {
+        let compact =
+            |src: &str| -> String { src.replace("\r\n", "\n").split_whitespace().collect() };
+        let lib = compact(include_str!("../lib.rs"));
+        let exit = &lib[lib
+            .find("ifletRunEvent::Exit=event{")
+            .expect("the exit arm")..];
+        let quit = compact(include_str!("../unsaved_exit.rs"));
+        let quit = &quit[quit.find("pubfnquit_now(").expect("quit_now")..];
+        for (name, body) in [("RunEvent::Exit", exit), ("quit_now", quit)] {
+            let shutdown = body.find("begin_shutdown(").expect(name);
+            let end = body
+                .find("end_session_on_exit(Some(app))")
+                .unwrap_or_else(|| panic!("{name} ends the session"));
+            let kill = body.find("kill_sidecar_from_state(").expect(name);
+            assert!(
+                shutdown < end && end < kill,
+                "{name}: shutdown, session end, kill"
+            );
+        }
+    }
+
+    /// A planned restart of `server_id`'s session, announced while connected.
+    fn planned_for(state: &AppState, server_id: &str) {
+        let now = std::time::Instant::now();
+        let mut ctx = state.session_context.lock().unwrap();
+        crate::session_override::begin_planned_restart(
+            &mut ctx,
+            crate::session_override::PlannedRestart::new(
+                crate::lifecycle::canonical_path_key("c:/cfg/a.toml"),
+                crate::drop_journal::DropDraft::open_at(
+                    Some(server_id.to_string()),
+                    Some(crate::drop_journal::ProtocolInUse::Http3),
+                    Some(60),
+                    crate::drop_journal::DropCause::ClientVerbose,
+                    now,
+                    now,
+                ),
+                true,
+                now,
+            ),
+        );
+        ctx.session_connected_at = Some(now);
+    }
+
+    #[test]
+    fn the_planned_reconnects_own_disconnect_keeps_the_restart_and_writes_nothing() {
+        let state = test_app_state();
+        let id = format!("planned-carry-{}", uuid::Uuid::new_v4().simple());
+        planned_for(&state, &id);
+        state.record_reconnect_same_server(true, Some(false));
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        assert!(
+            journal_lines_for(&id).is_empty(),
+            "nothing is written before it ends"
+        );
+        assert!(crate::session_override::in_planned_restart(
+            &state.session_context.lock().unwrap(),
+            std::time::Instant::now()
+        ));
+    }
+
+    #[test]
+    fn a_user_disconnect_during_a_planned_restart_ends_it_with_what_happened() {
+        let state = test_app_state();
+        let id = format!("planned-user-{}", uuid::Uuid::new_v4().simple());
+        planned_for(&state, &id);
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let lines = journal_lines_for(&id);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].kind, crate::drop_journal::DropKind::PlannedRestart);
+        assert_eq!(
+            lines[0].action,
+            crate::drop_journal::DropAction::UserDisconnected
+        );
+        assert!(!crate::session_override::in_planned_restart(
+            &state.session_context.lock().unwrap(),
+            std::time::Instant::now()
+        ));
+    }
+
+    #[test]
+    fn a_connect_of_another_server_ends_the_planned_restart_as_connected_by_hand() {
+        let state = test_app_state();
+        let id = format!("planned-switch-{}", uuid::Uuid::new_v4().simple());
+        planned_for(&state, &id);
+        state.end_planned_restart_for_connect(
+            &crate::lifecycle::canonical_path_key("c:/cfg/a.toml"),
+            None,
+        );
+        assert!(
+            journal_lines_for(&id).is_empty(),
+            "the same server is the reconnect"
+        );
+        state.end_planned_restart_for_connect(
+            &crate::lifecycle::canonical_path_key("c:/cfg/b.toml"),
+            None,
+        );
+        let lines = journal_lines_for(&id);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].action,
+            crate::drop_journal::DropAction::UserConnected
+        );
+    }
+
+    /// LC-01 wiring: every door that ends or begins the planned reconnect reaches the window.
+    #[test]
+    fn every_door_of_a_planned_restart_reaches_the_window() {
+        let compact =
+            |src: &str| -> String { src.replace("\r\n", "\n").split_whitespace().collect() };
+        let vpn = compact(include_str!("./vpn.rs"));
+        let production = &vpn[..vpn.find("#[cfg(test)]modtests{").expect("the tests")];
+        assert!(production.contains(
+            "crate::connectivity::settle_planned_restart_on_status(app,prev,status);crate::notify::maybe_fire(app,prev,status);"
+        ));
+        assert!(production
+            .contains("state.end_planned_restart_for_connect(&requested_path_key,Some(&app));"));
+        assert_eq!(
+            production
+                .matches("crate::session_override::record_spawn(&mutctx,prepared.facts.take());")
+                .count(),
+            production
+                .matches("crate::session_override::record_spawn(&mutctx,prepared.facts.take());crate::session_override::note_planned_respawn(")
+                .count(),
+            "every spawn record marks the planned reconnect"
+        );
+        assert!(
+            production.contains("planned_end_on_user_disconnect(&mutctx,allow_carry&&same_server,")
+        );
+        let tray = compact(include_str!("../tray.rs"));
+        assert!(tray.contains("state.end_planned_restart_for_connect("));
+        assert!(tray.contains(
+            "crate::session_override::record_spawn(&mutctx,prepared.facts.take());crate::session_override::note_planned_respawn("
+        ));
+    }
+
+    #[test]
+    fn a_user_disconnect_with_an_open_draft_records_one_entry_without_an_app_handle() {
+        for allow_carry in [true, false] {
+            let state = test_app_state();
+            let id = format!("user-disc-{}", uuid::Uuid::new_v4().simple());
+            open_draft_for(&state, &id);
+            state.end_session_by_user(allow_carry, EndedBy::Disconnect, None);
+            let lines = journal_lines_for(&id);
+            assert_eq!(lines.len(), 1, "one summary for the drop the user ended");
+            assert_eq!(
+                lines[0].action,
+                crate::drop_journal::DropAction::UserDisconnected
+            );
+            assert_eq!(lines[0].landed_server_id, None);
+            // A second disconnect finds nothing to close.
+            state.end_session_by_user(allow_carry, EndedBy::Disconnect, None);
+            assert_eq!(journal_lines_for(&id).len(), 1, "a draft is recorded once");
+        }
+    }
+
+    fn session_end_lines(lines: &[String]) -> Vec<&String> {
+        lines
+            .iter()
+            .filter(|line| line.contains("ended manually"))
+            .collect()
+    }
+
+    #[test]
+    fn a_user_disconnect_without_a_draft_records_no_drop_and_forgets_the_session_start() {
+        let state = test_app_state();
+        let before = crate::drop_journal::recent_at(&crate::drop_journal::drops_path(), 5000).len();
+        state.session_context.lock().unwrap().session_connected_at =
+            Some(std::time::Instant::now());
+        let mut capture = crate::logging::AppLogCapture::install();
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let lines = capture.lines();
+        drop(capture);
+        // D-07: one short app.log line says how the session ended; it is not a drop.
+        assert_eq!(session_end_lines(&lines).len(), 1, "{lines:?}");
+        let after = crate::drop_journal::recent_at(&crate::drop_journal::drops_path(), 5000).len();
+        assert!(after >= before, "no entry is removed");
+        let ctx = state.session_context.lock().unwrap();
+        assert!(ctx.drop_draft.is_none());
+        assert!(
+            ctx.session_connected_at.is_none(),
+            "the ended session's start does not leak into the next one"
+        );
+    }
+
+    #[test]
+    fn a_user_disconnect_with_an_open_draft_writes_the_summary_and_no_session_end_line() {
+        let state = test_app_state();
+        let id = format!("user-disc-line-{}", uuid::Uuid::new_v4().simple());
+        open_draft_for(&state, &id);
+        let mut capture = crate::logging::AppLogCapture::install();
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let lines = capture.lines();
+        drop(capture);
+        assert!(session_end_lines(&lines).is_empty(), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("you disconnected")),
+            "{lines:?}"
+        );
+        assert_eq!(journal_lines_for(&id).len(), 1);
+    }
+
+    #[test]
+    fn a_session_that_never_connected_or_already_ended_writes_no_session_end_line() {
+        let state = test_app_state();
+        let mut capture = crate::logging::AppLogCapture::install();
+        // A connect cancelled before it ever connected.
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        // A session a give-up already closed: the stamp is gone, the later press finds nothing.
+        state.session_context.lock().unwrap().session_connected_at =
+            Some(std::time::Instant::now());
+        crate::session_override::note_session_ended(&mut state.session_context.lock().unwrap());
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let lines = capture.lines();
+        drop(capture);
+        assert!(session_end_lines(&lines).is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn the_session_end_is_decided_before_the_facts_go_and_written_after_the_lock() {
+        let src = include_str!("./vpn.rs").replace("\r\n", "\n");
+        let head = format!("{} {}(", "pub fn", "end_session_by_user");
+        let from_head = src
+            .split(head.as_str())
+            .nth(1)
+            .expect("end_session_by_user exists");
+        let body = &from_head[..from_head.find("\n    }\n").unwrap_or(from_head.len())];
+        let due = body
+            .find("session_end_due(")
+            .expect("the session end is checked");
+        let spawn = body
+            .find("record_spawn(&mut ctx, None)")
+            .expect("the facts are cleared");
+        let take = body
+            .find("take_drop(&mut ctx)")
+            .expect("the draft is taken");
+        assert!(
+            due < spawn && due < take,
+            "the check reads the facts before they are cleared"
+        );
+        let released = body.find("\n        };\n").expect("the lock block ends");
+        let write = body.find("log_session_end(").expect("the line is written");
+        assert!(
+            released < write,
+            "the line is written after the session lock is released"
+        );
+    }
+
+    #[test]
+    fn every_door_names_who_ended_the_session_and_a_save_and_reconnect_reads_as_a_reconnect() {
+        // D-21: the reason is chosen by the caller; the save-and-reconnect flag turns a
+        // disconnect into a reconnect inside end_session_by_user.
+        let src = include_str!("./vpn.rs").replace(
+            "
+", "
+",
+        );
+        let tray = include_str!("../tray.rs").replace(
+            "
+", "
+",
+        );
+        let head = format!("{} {}(", "pub fn", "end_session_by_user");
+        let from_head = src
+            .split(head.as_str())
+            .nth(1)
+            .expect("the function exists");
+        let signature = &from_head[..from_head.find(')').unwrap_or(from_head.len())];
+        assert!(signature.contains("ended_by: EndedBy"), "{signature}");
+        let body = &from_head[..from_head
+            .find(
+                "
+    }
+",
+            )
+            .unwrap_or(from_head.len())];
+        assert!(
+            body.contains("EndedBy::Reconnect"),
+            "same_server turns it into a reconnect"
+        );
+        assert!(body.contains("log_session_end("), "{body}");
+        let on_exit = src
+            .split(format!("{} {}(", "pub fn", "end_session_on_exit").as_str())
+            .nth(1)
+            .expect("end_session_on_exit exists");
+        let on_exit = &on_exit[..on_exit
+            .find(
+                "
+    }
+",
+            )
+            .unwrap_or(on_exit.len())];
+        assert!(on_exit.contains("EndedBy::AppExit"), "{on_exit}");
+        let window = session_door_body(&src, "pub async ", "vpn_disconnect");
+        assert!(window.contains("EndedBy::Disconnect"), "{window}");
+        let from_tray = session_door_body(&tray, "pub ", "tray_vpn_disconnect");
+        assert!(from_tray.contains("EndedBy::Disconnect"), "{from_tray}");
+    }
+
+    #[test]
+    fn a_session_the_user_ends_says_who_ended_it_for_each_door() {
+        let cases = [
+            (false, EndedBy::Disconnect, "ended manually (disconnect)"),
+            (
+                true,
+                EndedBy::Disconnect,
+                "ended manually (reconnect with new settings)",
+            ),
+            (false, EndedBy::AppExit, "ended manually (app exit)"),
+        ];
+        for (same_server, by, phrase) in cases {
+            let state = test_app_state();
+            state.session_context.lock().unwrap().session_connected_at =
+                Some(std::time::Instant::now());
+            state
+                .reconnect_same_server_pending
+                .store(same_server, Ordering::SeqCst);
+            let mut capture = crate::logging::AppLogCapture::install();
+            state.end_session_by_user(true, by, None);
+            let lines = capture.lines();
+            drop(capture);
+            let mine = session_end_lines(&lines);
+            assert_eq!(mine.len(), 1, "{lines:?}");
+            assert!(mine[0].contains(phrase), "{}: {phrase}", mine[0]);
+        }
+    }
+
+    #[test]
+    fn a_manual_connect_with_an_open_draft_closes_it_as_connected_by_hand_and_the_later_disconnect_adds_only_the_plain_line(
+    ) {
+        let state = test_app_state();
+        let id = format!("manual-conn-{}", uuid::Uuid::new_v4().simple());
+        open_draft_for(&state, &id);
+
+        // The user connects by hand while the drop is still open.
+        state.end_open_drop_for_manual_connect(None);
+        let lines = journal_lines_for(&id);
+        assert_eq!(
+            lines.len(),
+            1,
+            "the drop is summarised once, at the connect"
+        );
+        assert_eq!(
+            lines[0].action,
+            crate::drop_journal::DropAction::UserConnected
+        );
+        assert_eq!(lines[0].landed_server_id, None);
+        {
+            let ctx = state.session_context.lock().unwrap();
+            assert!(ctx.drop_draft.is_none() && ctx.self_recovery_pid.is_none());
+            assert!(
+                ctx.session_connected_at.is_none(),
+                "the old session's start does not leak into the new one"
+            );
+        }
+
+        // The new session connects, then the user ends it: one plain line, no second summary.
+        crate::session_override::note_session_connected(
+            &mut state.session_context.lock().unwrap(),
+            std::time::Instant::now(),
+        );
+        let mut capture = crate::logging::AppLogCapture::install();
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        let log = capture.lines();
+        drop(capture);
+        assert_eq!(session_end_lines(&log).len(), 1, "{log:?}");
+        assert!(
+            !log.iter().any(|line| line.contains("you disconnected")),
+            "{log:?}"
+        );
+        assert_eq!(
+            journal_lines_for(&id).len(),
+            1,
+            "one interruption, one summary"
+        );
+    }
+
+    #[test]
+    fn a_manual_connect_without_a_draft_writes_no_summary_and_forgets_the_old_session_start() {
+        let state = test_app_state();
+        state.session_context.lock().unwrap().session_connected_at =
+            Some(std::time::Instant::now());
+        let mut capture = crate::logging::AppLogCapture::install();
+        state.end_open_drop_for_manual_connect(None);
+        let log = capture.lines();
+        drop(capture);
+        assert!(session_end_lines(&log).is_empty(), "{log:?}");
+        assert!(state
+            .session_context
+            .lock()
+            .unwrap()
+            .session_connected_at
+            .is_none());
+    }
+
+    #[test]
+    fn both_connect_doors_close_an_open_drop_right_after_they_take_the_overrides() {
+        let vpn = include_str!("./vpn.rs").replace("\r\n", "\n");
+        let tray = include_str!("../tray.rs").replace("\r\n", "\n");
+        let window = session_door_body(&vpn, "pub async ", "vpn_connect");
+        let from_tray = session_door_body(&tray, "pub ", "tray_vpn_connect");
+        for (name, body) in [("vpn_connect", &window), ("tray_vpn_connect", &from_tray)] {
+            let overrides = body
+                .find("overrides_for_manual_connect(")
+                .unwrap_or_else(|| panic!("{name} takes the overrides"));
+            let close = body
+                .find("end_open_drop_for_manual_connect(Some(&app))")
+                .unwrap_or_else(|| panic!("{name} closes the open drop"));
+            assert!(
+                overrides < close,
+                "{name}: the drop closes after the overrides are taken"
+            );
+        }
+    }
+
+    #[test]
+    fn both_disconnect_doors_hand_the_app_handle_to_the_session_end() {
+        let vpn = include_str!("./vpn.rs").replace("\r\n", "\n");
+        let tray = include_str!("../tray.rs").replace("\r\n", "\n");
+        let window = session_door_body(&vpn, "pub async ", "vpn_disconnect");
+        let from_tray = session_door_body(&tray, "pub ", "tray_vpn_disconnect");
+        // Whitespace is dropped so a rustfmt line break does not matter.
+        let squash = |text: &str| text.split_whitespace().collect::<String>();
+        assert!(
+            squash(&window).contains("end_session_by_user(true,EndedBy::Disconnect,Some(&app))"),
+            "{window}"
+        );
+        assert!(
+            squash(&from_tray).contains(
+                "end_session_by_user(false,crate::drop_journal::EndedBy::Disconnect,Some(&app))"
+            ),
+            "{from_tray}"
+        );
     }
 
     #[tokio::test]
@@ -4214,13 +6248,17 @@ mod tests {
         state.stamp_switch_authorized_if_pending(true);
 
         // 2. The teardown `vpn_disconnect(A)` sets the durable intent + bumps generation.
-        state.user_disconnect_requested.store(true, Ordering::SeqCst);
+        state
+            .user_disconnect_requested
+            .store(true, Ordering::SeqCst);
         state.connection_generation.fetch_add(1, Ordering::SeqCst);
 
         // 3. A GENUINE tray «Отключить» in the teardown→connect gap: another
         //    vpn_disconnect → durable intent (already set) + an EXTRA generation bump.
         if extra_disconnect {
-            state.user_disconnect_requested.store(true, Ordering::SeqCst);
+            state
+                .user_disconnect_requested
+                .store(true, Ordering::SeqCst);
             state.connection_generation.fetch_add(1, Ordering::SeqCst);
         }
 
@@ -4229,10 +6267,14 @@ mod tests {
         //    must LEAVE THE STAMP ALIVE (the whole point — the old code reset it here and
         //    the guard went dead).
         state.stamp_switch_authorized_if_pending(false);
-        state.switch_or_reconnect_pending.store(false, Ordering::Relaxed);
+        state
+            .switch_or_reconnect_pending
+            .store(false, Ordering::Relaxed);
 
         // 5. `vpn_connect(B)` reaches its guard: consume-and-decide against the real atomics.
-        state.consume_switch_stamp_and_should_bail(state.connection_generation.load(Ordering::SeqCst))
+        state.consume_switch_stamp_and_should_bail(
+            state.connection_generation.load(Ordering::SeqCst),
+        )
     }
 
     // ── CR-01 (Phase 28 review): the backend's own active-config pointer follows the walk ──
@@ -4274,9 +6316,17 @@ mod tests {
         let captured = state.connection_generation.load(Ordering::SeqCst);
 
         // Candidate 0 (the origin) is retried first — a no-op rewrite of the same value.
-        assert!(drive_respawn_pointer_commit(&state, captured, "C:\\cfg\\A.toml"));
+        assert!(drive_respawn_pointer_commit(
+            &state,
+            captured,
+            "C:\\cfg\\A.toml"
+        ));
         // Candidate 2 wins.
-        assert!(drive_respawn_pointer_commit(&state, captured, "C:\\cfg\\C.toml"));
+        assert!(drive_respawn_pointer_commit(
+            &state,
+            captured,
+            "C:\\cfg\\C.toml"
+        ));
 
         assert_eq!(
             state.config_path.lock().unwrap().as_deref(),
@@ -4297,7 +6347,11 @@ mod tests {
         // A concurrent vpn_connect(B) bumped the generation mid-respawn.
         state.connection_generation.fetch_add(1, Ordering::SeqCst);
 
-        assert!(!drive_respawn_pointer_commit(&state, captured, "C:\\cfg\\A.toml"));
+        assert!(!drive_respawn_pointer_commit(
+            &state,
+            captured,
+            "C:\\cfg\\A.toml"
+        ));
         assert_eq!(
             state.config_path.lock().unwrap().as_deref(),
             Some("C:\\cfg\\B.toml"),
@@ -4311,9 +6365,15 @@ mod tests {
         let state = test_app_state();
         *state.config_path.lock().unwrap() = Some("C:\\cfg\\A.toml".to_string());
         let captured = state.connection_generation.load(Ordering::SeqCst);
-        state.user_disconnect_requested.store(true, Ordering::SeqCst);
+        state
+            .user_disconnect_requested
+            .store(true, Ordering::SeqCst);
 
-        assert!(!drive_respawn_pointer_commit(&state, captured, "C:\\cfg\\C.toml"));
+        assert!(!drive_respawn_pointer_commit(
+            &state,
+            captured,
+            "C:\\cfg\\C.toml"
+        ));
         assert_eq!(
             state.config_path.lock().unwrap().as_deref(),
             Some("C:\\cfg\\A.toml"),
@@ -4328,7 +6388,9 @@ mod tests {
         // (step 4) and is consulted at the connect guard (step 5). Before the re-fix this
         // returned false (dead guard) because pending:false reset the stamp.
         let state = test_app_state();
-        let would_bail = drive_switch_up_to_connect_guard(&state, /*is_switch=*/ true, /*extra=*/ true);
+        let would_bail = drive_switch_up_to_connect_guard(
+            &state, /*is_switch=*/ true, /*extra=*/ true,
+        );
         assert!(
             would_bail,
             "genuine tray disconnect mid-switch MUST bail at vpn_connect (the live-guard behaviour)",
@@ -4336,7 +6398,10 @@ mod tests {
         // The durable intent is NOT cleared by the guard — the user's Disconnect stands.
         assert!(state.user_disconnect_requested.load(Ordering::SeqCst));
         // The stamp was consumed (swapped to the sentinel) so it cannot leak forward.
-        assert_eq!(state.switch_authorized_generation.load(Ordering::SeqCst), u64::MAX);
+        assert_eq!(
+            state.switch_authorized_generation.load(Ordering::SeqCst),
+            u64::MAX
+        );
     }
 
     #[test]
@@ -4345,9 +6410,11 @@ mod tests {
         // must STILL be present (not the sentinel) at the moment vpn_connect reads it.
         let state = test_app_state();
         state.stamp_switch_authorized_if_pending(true); // switch authorized at gen 0 → stamp 0
-        state.user_disconnect_requested.store(true, Ordering::SeqCst);
+        state
+            .user_disconnect_requested
+            .store(true, Ordering::SeqCst);
         state.connection_generation.fetch_add(1, Ordering::SeqCst); // teardown bump → 1
-        // FE clear (BL-01). Post-fix this must NOT wipe the stamp.
+                                                                    // FE clear (BL-01). Post-fix this must NOT wipe the stamp.
         state.stamp_switch_authorized_if_pending(false);
         assert_eq!(
             state.switch_authorized_generation.load(Ordering::SeqCst),
@@ -4361,17 +6428,24 @@ mod tests {
         // A NORMAL switch (no intervening disconnect): own teardown = +1, so
         // live == stamped + 1 → vpn_connect must NOT bail (B connects).
         let state = test_app_state();
-        let would_bail = drive_switch_up_to_connect_guard(&state, /*is_switch=*/ true, /*extra=*/ false);
+        let would_bail = drive_switch_up_to_connect_guard(
+            &state, /*is_switch=*/ true, /*extra=*/ false,
+        );
         assert!(!would_bail, "a normal switch must complete — no false bail");
     }
 
     #[test]
     fn fab_r4_integration_normal_save_and_reconnect_completes_no_false_bail() {
         // Save-and-reconnect (handleReconnect, is_switch:false) has the SAME own-teardown
-        // arithmetic and now ALSO stamps (Fable Defect 2) → own teardown = +1 → complete.
+        // arithmetic and now ALSO stamps (Defect 2) → own teardown = +1 → complete.
         let state = test_app_state();
-        let would_bail = drive_switch_up_to_connect_guard(&state, /*is_switch=*/ false, /*extra=*/ false);
-        assert!(!would_bail, "a normal save-and-reconnect must complete — no false bail");
+        let would_bail = drive_switch_up_to_connect_guard(
+            &state, /*is_switch=*/ false, /*extra=*/ false,
+        );
+        assert!(
+            !would_bail,
+            "a normal save-and-reconnect must complete — no false bail"
+        );
     }
 
     #[test]
@@ -4379,8 +6453,13 @@ mod tests {
         // The intent-inversion class also covers save-and-reconnect: a genuine tray
         // «Отключить» in its teardown→connect gap must win too.
         let state = test_app_state();
-        let would_bail = drive_switch_up_to_connect_guard(&state, /*is_switch=*/ false, /*extra=*/ true);
-        assert!(would_bail, "genuine disconnect mid-save-and-reconnect MUST bail (Fable Defect 2)");
+        let would_bail = drive_switch_up_to_connect_guard(
+            &state, /*is_switch=*/ false, /*extra=*/ true,
+        );
+        assert!(
+            would_bail,
+            "genuine disconnect mid-save-and-reconnect MUST bail (Defect 2)"
+        );
     }
 
     #[test]
@@ -4392,20 +6471,31 @@ mod tests {
         // the aborted teardown's own single bump gives live == stamped + 1.
         let state = test_app_state();
         state.stamp_switch_authorized_if_pending(true); // switch authorized at gen 0 → stamp 0
-        // Aborted teardown: vpn_disconnect set the durable intent + bumped once, THEN
-        // rejected (kill failed) — so no vpn_connect(B) ran to consume the stamp.
-        state.user_disconnect_requested.store(true, Ordering::SeqCst);
+                                                        // Aborted teardown: vpn_disconnect set the durable intent + bumped once, THEN
+                                                        // rejected (kill failed) — so no vpn_connect(B) ran to consume the stamp.
+        state
+            .user_disconnect_requested
+            .store(true, Ordering::SeqCst);
         state.connection_generation.fetch_add(1, Ordering::SeqCst); // → 1
-        state.switch_or_reconnect_pending.store(false, Ordering::Relaxed); // FE abort clear
-        // Now a plain manual connect reaches the guard: live (1) == stamped (0) + 1 →
-        // must NOT bail. The connect then consumes the (now-harmless) stamp.
+        state
+            .switch_or_reconnect_pending
+            .store(false, Ordering::Relaxed); // FE abort clear
+                                              // Now a plain manual connect reaches the guard: live (1) == stamped (0) + 1 →
+                                              // must NOT bail. The connect then consumes the (now-harmless) stamp.
         assert!(
-            !state.consume_switch_stamp_and_should_bail(state.connection_generation.load(Ordering::SeqCst)),
+            !state.consume_switch_stamp_and_should_bail(
+                state.connection_generation.load(Ordering::SeqCst)
+            ),
             "a plain manual connect after an aborted switch must NOT be falsely bailed",
         );
         // Stamp consumed → a subsequent connect sees the sentinel and never bails.
-        assert_eq!(state.switch_authorized_generation.load(Ordering::SeqCst), u64::MAX);
-        assert!(!state.consume_switch_stamp_and_should_bail(state.connection_generation.load(Ordering::SeqCst)));
+        assert_eq!(
+            state.switch_authorized_generation.load(Ordering::SeqCst),
+            u64::MAX
+        );
+        assert!(!state.consume_switch_stamp_and_should_bail(
+            state.connection_generation.load(Ordering::SeqCst)
+        ));
     }
 
     #[test]
@@ -4414,10 +6504,14 @@ mod tests {
         // even after a manual disconnect that set the durable intent + advanced the
         // generation — must NEVER bail here (the user is deliberately reconnecting).
         let state = test_app_state();
-        state.user_disconnect_requested.store(true, Ordering::SeqCst);
+        state
+            .user_disconnect_requested
+            .store(true, Ordering::SeqCst);
         state.connection_generation.fetch_add(1, Ordering::SeqCst);
         assert!(
-            !state.consume_switch_stamp_and_should_bail(state.connection_generation.load(Ordering::SeqCst)),
+            !state.consume_switch_stamp_and_should_bail(
+                state.connection_generation.load(Ordering::SeqCst)
+            ),
             "a plain manual connect with no stamp must never bail",
         );
     }
@@ -4431,8 +6525,10 @@ mod tests {
         // a fresh user connect — it only clears it, exactly like the code does.)
         let state = test_app_state();
         state.stamp_switch_authorized_if_pending(true); // leftover stamp from an aborted switch
-        // The tray connect's reset (mirrors tray.rs `swap(u64::MAX, SeqCst)`).
-        let prior = state.switch_authorized_generation.swap(u64::MAX, Ordering::SeqCst);
+                                                        // The tray connect's reset (mirrors tray.rs `swap(u64::MAX, SeqCst)`).
+        let prior = state
+            .switch_authorized_generation
+            .swap(u64::MAX, Ordering::SeqCst);
         assert_ne!(prior, u64::MAX, "there was a live leftover stamp to clear");
         assert_eq!(
             state.switch_authorized_generation.load(Ordering::SeqCst),
@@ -4440,7 +6536,9 @@ mod tests {
             "tray connect must reset the stamp so it cannot leak into a later vpn_connect",
         );
         // A subsequent vpn_connect now reads the sentinel → never bails.
-        assert!(!state.consume_switch_stamp_and_should_bail(state.connection_generation.load(Ordering::SeqCst)));
+        assert!(!state.consume_switch_stamp_and_should_bail(
+            state.connection_generation.load(Ordering::SeqCst)
+        ));
     }
 
     #[test]
@@ -4454,7 +6552,9 @@ mod tests {
         // return). Passing the pre-bump 1 must NOT bail; a fresh load of 2 WOULD have (2 > 0+1).
         let state = test_app_state();
         state.stamp_switch_authorized_if_pending(true); // stamp 0
-        state.user_disconnect_requested.store(true, Ordering::SeqCst);
+        state
+            .user_disconnect_requested
+            .store(true, Ordering::SeqCst);
         state.connection_generation.fetch_add(1, Ordering::SeqCst); // teardown → 1
         let live_pre_bump = state.connection_generation.load(Ordering::SeqCst); // 1
         state.connection_generation.fetch_add(1, Ordering::SeqCst); // connect's own early bump → 2
@@ -4473,7 +6573,9 @@ mod tests {
         // still bail (2 > stamped 0 + 1). The early bump does not mask a real disconnect.
         let state = test_app_state();
         state.stamp_switch_authorized_if_pending(true); // stamp 0
-        state.user_disconnect_requested.store(true, Ordering::SeqCst);
+        state
+            .user_disconnect_requested
+            .store(true, Ordering::SeqCst);
         state.connection_generation.fetch_add(1, Ordering::SeqCst); // teardown → 1
         state.connection_generation.fetch_add(1, Ordering::SeqCst); // genuine extra disconnect → 2
         let live_pre_bump = state.connection_generation.load(Ordering::SeqCst); // 2
@@ -4498,7 +6600,7 @@ mod tests {
     /// listener parses (`online`/`action`/`reason`; `adapters`/`message`). Mirrors the
     /// existing `vpn_status_payload_is_byte_identical_to_today` round-trip.
     ///
-    /// F10 (Fable-5 review): `action`/`reason` are now closed enums, so this test asserts the
+    /// F10 (review): `action`/`reason` are now closed enums, so this test asserts the
     /// exact wire string of EACH REAL variant (not made-up values) — the FE literal union in
     /// `shared/ipc/events.ts` mirrors these same codes. A serde-rename typo on either enum
     /// (breaking byte-identity with the FE) fails HERE.
@@ -4599,7 +6701,7 @@ mod tests {
     }
 
     /// 30.1 regression defect 1, part 1 — **THE REFUSAL LEAVES A LOG LINE, AND THAT LINE SAYS
-    /// WHICH TWO PATHS DISAGREED.**
+    /// WHY.**
     ///
     /// The incident: six connects refused in six seconds and the log held one
     /// `VPN connect: config=…` line per attempt and NOTHING after it. The refusal — the single
@@ -4607,30 +6709,28 @@ mod tests {
     /// A guard that refuses silently is indistinguishable from a guard that never ran.
     ///
     /// Asserted against the LINE, not against the arm that writes it, because the line is the
-    /// artifact a reader gets: it must name the offending path AND the root it was compared
-    /// against (either alone leaves the reader unable to say which of the two moved) and it
-    /// must carry the guard's own sentence so «outside the root» and «could not resolve» stay
-    /// distinguishable in the log after both collapse into one reason code on the wire.
+    /// artifact a reader gets: it must carry the guard's own sentence so «outside the root» and
+    /// «could not resolve» stay distinguishable in the log after both collapse into one reason
+    /// code on the wire, and neither of the two paths (D-29).
     ///
     /// D-29 is asserted directly: a password handed to this function must not appear in the
     /// line. It cannot today — the argument is a path — and this pins that it stays true.
     #[test]
-    fn the_refused_connect_logs_the_path_and_the_root_it_was_compared_against() {
+    fn the_refused_connect_logs_the_reason_and_no_path() {
         let root = crate::ssh::user_data_dir();
         let offender = "C:/Windows/System32/evil.toml";
         let guard_error = vpn_connect_path_guard(offender)
             .expect_err("the fixture must actually be refused, or this test proves nothing");
 
-        let line = connect_refusal_log_line(offender, &guard_error);
+        let line = connect_refusal_log_line("vpn", &guard_error);
 
         assert!(
-            line.contains(offender),
-            "the log line must name the path that was refused — got: {line}"
+            !line.contains(offender) && !line.contains("evil"),
+            "the refused path holds the name the user gave the profile — got: {line}"
         );
         assert!(
-            line.contains(root.to_string_lossy().as_ref()),
-            "the log line must name the data root the path was compared against; without it the \
-             reader cannot tell whether the config moved or the root did — got: {line}"
+            !line.contains(root.to_string_lossy().as_ref()),
+            "the data root holds the account name — got: {line}"
         );
         assert!(
             line.contains(&guard_error),
@@ -4661,14 +6761,38 @@ mod tests {
         )
         .expect("the fixture must be writable");
         let outside_str = outside.to_string_lossy().to_string();
-        let refusal = vpn_connect_path_guard(&outside_str)
-            .expect_err("a config in the temp root is outside the data sandbox and must be refused");
-        let with_secret = connect_refusal_log_line(&outside_str, &refusal);
+        let refusal = vpn_connect_path_guard(&outside_str).expect_err(
+            "a config in the temp root is outside the data sandbox and must be refused",
+        );
+        let with_secret = connect_refusal_log_line("vpn", &refusal);
         let _ = std::fs::remove_file(&outside);
         assert!(
             !with_secret.contains("SECRET-D29-MUST-NOT-LEAK"),
             "the refusal log line must not carry the refused config's contents — the password \
              lives in that file and the log channel must never see it (D-29)"
+        );
+    }
+
+    /// D-29 (Phase 36 review P-2): the connect line of the window door names no profile path.
+    #[test]
+    fn the_connect_line_in_app_log_carries_no_config_path() {
+        let body = d02_function_body(include_str!("./vpn.rs"), "vpn_connect")
+            .expect("guard must locate its subject");
+        let line_at = body
+            .find("\"VPN connect: ")
+            .expect("the connect line exists");
+        let line = &body[line_at..line_at + body[line_at..].find(';').expect("the call ends")];
+        assert!(
+            !line.contains("config_path"),
+            "app.log must not carry a path: {line}"
+        );
+        let console_at = body
+            .find("eprintln!(\"[vpn_connect]")
+            .expect("the console line exists");
+        let console = &body[console_at..console_at + body[console_at..].find(';').unwrap()];
+        assert!(
+            !console.contains("config_path"),
+            "the console line must not carry a path: {console}"
         );
     }
 
@@ -4697,7 +6821,7 @@ mod tests {
              is no longer evidence of anything"
         );
         assert!(
-            body.contains("connect_refusal_log_line(&config_path, &e)"),
+            body.contains("connect_refusal_log_line(\"vpn\", &e)"),
             "the path-guard refusal no longer writes its log line — six real failures on the \
              a real machine left NOTHING in the log, which is how this defect survived to a \
              shipped build"
@@ -4741,7 +6865,7 @@ mod tests {
         );
     }
 
-    /// F16 (Fable-5 review) — the guard returns the CANONICAL path the caller then spawns, so
+    /// F16 (review) — the guard returns the CANONICAL path the caller then spawns, so
     /// the confinement check and the spawn resolve the string exactly ONCE (no check-then-use /
     /// TOCTOU window). Assert the Ok value is the canonical, confined path a spawn would use: it
     /// is absolute, lives under the canonical data dir, and keeps the requested file name.
@@ -4845,7 +6969,13 @@ mod tests {
     /// mid-line `//` could HIDE code from the rules that follow.
     fn d02_strip_line_comments(body: &str) -> String {
         body.lines()
-            .map(|l| if l.trim_start().starts_with("//") { "" } else { l })
+            .map(|l| {
+                if l.trim_start().starts_with("//") {
+                    ""
+                } else {
+                    l
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -4899,7 +7029,11 @@ mod tests {
         let sources = [
             ("vpn.rs", include_str!("./vpn.rs"), 0usize),
             ("tray.rs", include_str!("../tray.rs"), 0),
-            ("geodata_scheduler.rs", include_str!("../geodata_scheduler.rs"), 1),
+            (
+                "geodata_scheduler.rs",
+                include_str!("../geodata_scheduler.rs"),
+                1,
+            ),
         ];
         // Built at runtime so this test's own text is not the thing it finds.
         let swallow = format!("load_routing_rules(){}", ".unwrap_or_default()");
@@ -4938,9 +7072,388 @@ mod tests {
         );
     }
 
+    /// The production body of one top-level function (whole-line comments dropped), measured from
+    /// its column-zero signature to the first `}` in column zero. `header` is `pub async ` or
+    /// `pub `. The needle is built at runtime so this test's own text is never the match, and a
+    /// renamed or duplicated function fails loudly instead of passing unmeasured.
+    fn session_door_body(source: &str, header: &str, name: &str) -> String {
+        let production =
+            d02_strip_line_comments(source.split("\n#[cfg(test)]").next().unwrap_or(source));
+        let needle = format!("\n{header}fn {name}(");
+        let hits = production.matches(needle.as_str()).count();
+        assert_eq!(
+            hits, 1,
+            "cannot measure `{name}`: {hits} definitions, expected exactly 1. This is a FAILURE, \
+             not a pass.",
+        );
+        let after = production.split(needle.as_str()).nth(1).unwrap_or("");
+        let end = after.find("\n}\n").unwrap_or(after.len());
+        after[..end].to_string()
+    }
+
+    // ── 37.2-10 research Q4: the respawn prep is timed and its DNS steps run once ──
+
+    #[test]
+    fn the_respawn_prep_line_names_every_stage_in_milliseconds() {
+        assert_eq!(
+            respawn_prep_line(5100, 40, 900, 300),
+            "[vpn] respawn prep: kill 5100 ms, sweep 40 ms, dns restore+snapshot+flush 900 ms, rules 300 ms"
+        );
+    }
+
+    #[test]
+    fn the_respawn_runs_its_dns_steps_in_one_blocking_script_and_logs_the_prep() {
+        let body = session_door_body(include_str!("./vpn.rs"), "pub async ", "respawn_sidecar");
+        assert!(
+            body.contains("spawn_blocking(crate::dns_guard::restore_snapshot_flush)"),
+            "the DNS steps run on a blocking thread"
+        );
+        for old in [
+            "dns_guard::restore_system_dns",
+            "dns_guard::snapshot_system_dns",
+            "dns_guard::flush_dns_cache",
+        ] {
+            assert!(
+                !body.contains(old),
+                "respawn_sidecar still calls {old} separately"
+            );
+        }
+        let kill = body.find("kill_sidecar(child).await").expect("prior kill");
+        let sweep = body.find("kill_stale_sidecar()").expect("sweep");
+        let dns = body.find("restore_snapshot_flush").expect("dns step");
+        let line = body.find("respawn_prep_line(").expect("the prep line");
+        let spawn = body.find("sidecar::spawn_trusttunnel(").expect("spawn");
+        assert!(kill < sweep && sweep < dns && dns < line && line < spawn);
+        // The other callers of the three single functions are unchanged.
+        let source = include_str!("./vpn.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        assert_eq!(
+            production
+                .matches("dns_guard::restore_system_dns()")
+                .count(),
+            2
+        );
+        assert_eq!(
+            production
+                .matches("dns_guard::snapshot_system_dns()")
+                .count(),
+            1
+        );
+        assert_eq!(
+            production.matches("dns_guard::flush_dns_cache()").count(),
+            1
+        );
+    }
+
+    /// A connect that never came up has taken a snapshot too, and nobody disconnects after it.
+    #[test]
+    fn every_door_that_fails_before_the_connection_gives_the_dns_back() {
+        let call = ["give_dns_", "back("].concat();
+        let calls = |body: &str| body.matches(call.as_str()).count();
+        let window = session_door_body(include_str!("./vpn.rs"), "pub async ", "vpn_connect");
+        assert_eq!(calls(&window), 1, "a core that does not start");
+        let tray = session_door_body(include_str!("../tray.rs"), "pub ", "tray_vpn_connect");
+        assert_eq!(
+            calls(&tray),
+            2,
+            "a refused profile, a core that does not start"
+        );
+        let sidecar = include_str!("../sidecar.rs");
+        let production = sidecar.split("\n#[cfg(test)]").next().unwrap_or(sidecar);
+        assert_eq!(
+            calls(production),
+            2,
+            "a core that ends unconnected, an adapter that cannot be made"
+        );
+    }
+
+    #[test]
+    fn the_user_doors_report_the_seams_code_as_the_status_reason() {
+        // D-06: a connect with no password on this computer ends as `profile-password-missing`,
+        // the same way `session-override-failed` reaches the status event: the door passes the
+        // seam's code through and invents no reason of its own.
+        let status = format!(
+            "{}(&app, &state, VpnStatus::Error, Some(code.to_string()))",
+            "set_vpn_status"
+        );
+        let window = session_door_body(include_str!("./vpn.rs"), "pub async ", "vpn_connect");
+        let tray = session_door_body(include_str!("../tray.rs"), "pub ", "tray_vpn_connect");
+        for (label, body) in [("vpn_connect", &window), ("tray_vpn_connect", &tray)] {
+            let prepare = body
+                .find("prepare_spawn_config(")
+                .unwrap_or_else(|| panic!("`{label}` prepares through the seam"));
+            let after = &body[prepare..];
+            assert!(
+                after.contains(status.as_str()),
+                "`{label}` must report the seam's code as the status reason"
+            );
+        }
+        assert_eq!(
+            crate::session_override::PROFILE_PASSWORD_MISSING,
+            "profile-password-missing"
+        );
+    }
+
+    #[test]
+    fn the_reconnect_door_spawns_through_the_seam_and_records_the_session() {
+        // E-11: `respawn_sidecar` needs a live AppHandle, so its wiring is pinned by reading the
+        // source. The copy is built from the session's overrides, the facts of what was spawned
+        // are recorded, and the session's identity stays the REAL requested path.
+        let body = session_door_body(include_str!("./vpn.rs"), "pub async ", "respawn_sidecar");
+        let prepare = format!("{}(", "prepare_spawn_config");
+        assert!(
+            body.contains(prepare.as_str()),
+            "the reconnect door must build its spawn config through the seam"
+        );
+        assert!(
+            body.contains("session_context"),
+            "the reconnect door must read and record the session context"
+        );
+        assert!(
+            body.contains("record_spawn("),
+            "the reconnect door must record the facts of what it spawned"
+        );
+        assert!(
+            body.contains("override_copy"),
+            "the copy must be handed to the child that reads it"
+        );
+        assert!(
+            body.contains("record_failure_cause(&state, code)"),
+            "a spawn config that cannot be made must stop the respawn with the seam's stable code",
+        );
+        assert!(
+            body.contains("commit_live_config_path(&requested_config_path)"),
+            "the session identity is the real requested path, never the copy",
+        );
+        for forbidden in [
+            "commit_live_config_path(&spawn",
+            "commit_live_config_path(&prepared",
+            "commit_live_config_path(spawn",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "the copy path must never become the session's config path: {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_window_connect_records_the_facts_of_what_it_spawned() {
+        let body = session_door_body(include_str!("./vpn.rs"), "pub async ", "vpn_connect");
+        assert!(
+            body.contains("record_spawn("),
+            "the window connect must record the facts of what it spawned"
+        );
+        assert!(body.contains("session_context"));
+    }
+
+    #[test]
+    fn neither_window_door_computes_a_core_level_of_its_own() {
+        // E-03: one seam, so a fourth door can never forget the verbose setting. `spawn_trusttunnel`
+        // maps the level (`sidecar::core_level`); a door hands over the level it was asked for.
+        // The needles are built with concat! so this test never spells what it forbids.
+        let local_binding = concat!("let sidecar", "_log_level");
+        let old_mapping = concat!("\"error\" | ", "\"warn\" =>");
+        for (name, requested) in [
+            ("vpn_connect", "&log_level,"),
+            ("respawn_sidecar", "log_level,"),
+        ] {
+            let body = session_door_body(include_str!("./vpn.rs"), "pub async ", name);
+            assert!(
+                !body.contains(local_binding),
+                "{name} must not bind a level of its own (E-03)"
+            );
+            assert!(
+                !body.contains(old_mapping),
+                "{name} must not map the level itself (E-03)"
+            );
+            let spawn_at = body.find("spawn_trusttunnel(").expect("the door spawns");
+            let call = &body[spawn_at..];
+            let call = &call[..call.find(')').expect("the spawn call closes")];
+            assert!(
+                call.contains(requested),
+                "{name} must pass the requested level straight to the spawn: {call}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reconnect_door_refreshes_the_kill_switch_note_of_the_spawn_it_made() {
+        // D-11: a failed forced candidate followed by a profile that has Kill Switch on must not
+        // leave the old note behind, so the door replaces it from the facts of each spawn.
+        let body = session_door_body(include_str!("./vpn.rs"), "pub async ", "respawn_sidecar");
+        assert!(
+            body.contains("record_spawn_note("),
+            "the reconnect door must refresh the pending Kill Switch note after each spawn"
+        );
+        // G-36-2: the HTTP/2 note is earned by the step this spawn ran, so the door passes it on.
+        let call = format!(
+            "{}{}",
+            "record_spawn_note(&mut ctx, prepared.facts.as_ref()", ", protocol)"
+        );
+        assert!(
+            body.contains(call.as_str()),
+            "the reconnect door must pass the step protocol to the spawn note"
+        );
+    }
+
+    #[test]
+    fn the_reconnect_door_stamps_the_prior_core_exit_and_the_comment_owns_the_gap() {
+        // D-12: the stamp sits right after the prior core's kill, so the listener line of the next
+        // core can report the protection gap. The walk's doc comment must say the gap exists.
+        let body = session_door_body(include_str!("./vpn.rs"), "pub async ", "respawn_sidecar");
+        let kill = body
+            .find("kill_sidecar(child).await")
+            .expect("the reconnect door kills the prior core");
+        let stamp = body
+            .find("last_core_exit_at = Some(")
+            .expect("the reconnect door must stamp the prior core's exit");
+        assert!(
+            stamp > kill,
+            "the stamp is taken after the prior core is gone"
+        );
+
+        let walk = include_str!("../connectivity.rs");
+        assert!(
+            walk.contains("protection gap"),
+            "the walk's doc comment must state that a protection gap exists on every restart"
+        );
+        let false_claim = format!("which is the leak D-{}", "06 exists");
+        assert!(
+            !walk.contains(false_claim.as_str()),
+            "the walk's doc comment must not claim the Kill Switch stays up between candidates"
+        );
+    }
+
+    #[test]
+    fn the_adapter_retry_passes_the_profile_protocol_through_the_reconnect_door() {
+        let body = squash_code(&adapter_retry_body());
+        assert!(
+            body.contains("StepProtocol::Profile,BeforeStart::Nothing)"),
+            "the adapter retry restarts the same session with the profile's own protocol",
+        );
+    }
+
+    #[test]
+    fn every_user_door_touches_the_session_context_and_the_background_actors_never_reset_it() {
+        // E-12: the four user-facing doors decide what the session keeps; the reconnect door and
+        // the adapter retry only READ it, so overrides survive the app's own reconnects.
+        let vpn = include_str!("./vpn.rs");
+        let tray = include_str!("../tray.rs");
+        let connect = session_door_body(vpn, "pub async ", "vpn_connect");
+        let disconnect = session_door_body(vpn, "pub async ", "vpn_disconnect");
+        let tray_connect = session_door_body(tray, "pub ", "tray_vpn_connect");
+        let tray_disconnect = session_door_body(tray, "pub ", "tray_vpn_disconnect");
+        // The doors reach the session context through the `AppState` helpers that apply the pure
+        // rules of `session_override.rs`; the helpers' bodies are covered by their own tests.
+        let rule_calls = [
+            ("vpn_connect", &connect, "overrides_for_manual_connect("),
+            ("vpn_disconnect", &disconnect, "end_session_by_user("),
+            (
+                "tray_vpn_connect",
+                &tray_connect,
+                "overrides_for_manual_connect(",
+            ),
+            (
+                "tray_vpn_disconnect",
+                &tray_disconnect,
+                "end_session_by_user(",
+            ),
+        ];
+        for (label, body, call) in rule_calls {
+            assert!(
+                body.contains(call),
+                "`{label}` must apply the session override rules (`{call}`)"
+            );
+        }
+        let for_connect = format!("{}(", "overrides_for_manual_connect");
+        for body in [&connect, &tray_connect] {
+            let rule_at = body
+                .find(for_connect.as_str())
+                .expect("a manual connect must apply the clear rule before it spawns");
+            let spawn_at = body
+                .find("prepare_spawn_config(")
+                .expect("a manual connect must prepare its spawn config through the seam");
+            assert!(
+                rule_at < spawn_at,
+                "the clear rule must run BEFORE the spawn config is prepared"
+            );
+        }
+        let after_disconnect = format!("{}(", "end_session_by_user");
+        assert!(
+            disconnect.contains(after_disconnect.as_str()),
+            "the window disconnect applies the carry rule",
+        );
+        let background = [
+            session_door_body(vpn, "pub async ", "respawn_sidecar"),
+            adapter_retry_body(),
+        ];
+        for body in &background {
+            for rule in [for_connect.as_str(), after_disconnect.as_str()] {
+                assert!(
+                    !body.contains(rule),
+                    "a background reconnect must never reset the overrides ({rule})"
+                );
+            }
+            assert!(
+                !body.contains("SessionOverrides::default()"),
+                "a background reconnect must never reset the overrides"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tray_door_marks_its_session_windowless_and_the_window_door_clears_the_mark() {
+        // D-17: a tray connect has no window to show the DNS dialog, so its plate carries the note;
+        // a window connect never does. Both doors set the mark before they prepare the spawn.
+        let tray = include_str!("../tray.rs");
+        let tray_connect = session_door_body(tray, "pub ", "tray_vpn_connect");
+        let window_connect =
+            session_door_body(include_str!("./vpn.rs"), "pub async ", "vpn_connect");
+        let tray_mark = format!("{} = {}", "windowless_connect", "true");
+        let window_mark = format!("{} = {}", "windowless_connect", "false");
+        let prepare = format!("{}(", "prepare_spawn_config");
+        for (label, body, mark) in [
+            ("tray_vpn_connect", &tray_connect, &tray_mark),
+            ("vpn_connect", &window_connect, &window_mark),
+        ] {
+            let marked = body
+                .find(mark.as_str())
+                .unwrap_or_else(|| panic!("`{label}` must set `{mark}` on the session context"));
+            let spawn = body
+                .find(prepare.as_str())
+                .expect("the door prepares its spawn config");
+            assert!(
+                marked < spawn,
+                "`{label}` marks the session before its spawn is prepared"
+            );
+            assert!(
+                body.contains("session_context"),
+                "`{label}` writes the mark on the session context"
+            );
+        }
+        assert!(
+            !tray_connect.contains(window_mark.as_str()),
+            "the tray door never clears the mark"
+        );
+        assert!(
+            !window_connect.contains(tray_mark.as_str()),
+            "the window door never sets the mark"
+        );
+    }
+
     /// The body of `start_adapter_retry` (production source only, whole-line comments dropped), or
     /// a panic explaining why it could not be measured. The needle is built at runtime and only the
     /// text before the test module is searched, so this test's own literals cannot be the match.
+    /// Whitespace removed and a trailing comma before `)` dropped, so a needle matches however
+    /// rustfmt wraps a call or adds its trailing comma.
+    fn squash_code(s: &str) -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace(",)", ")")
+    }
+
     fn adapter_retry_body() -> String {
         let source = include_str!("./vpn.rs");
         let production =
@@ -4957,8 +7470,251 @@ mod tests {
         after[..end].to_string()
     }
 
+    /// The production bodies of the restart inside a connect: the decision, then the restart.
+    fn stuck_core_body() -> String {
+        // Normalised so the end marker below is found on a CRLF checkout too.
+        let source = include_str!("./vpn.rs").replace("\r\n", "\n");
+        let production =
+            d02_strip_line_comments(source.split("\n#[cfg(test)]").next().unwrap_or(&source));
+        ["\nfn claim_stuck_core(", "\nasync fn respawn_stuck_core("]
+            .iter()
+            .map(|needle| {
+                let hits = production.matches(needle).count();
+                assert_eq!(
+                    hits, 1,
+                    "cannot measure `{}`: {hits} definitions, expected exactly 1 — renamed, removed \
+                     or duplicated. This is a FAILURE, not a pass.",
+                    needle.trim()
+                );
+                let after = production.split(needle).nth(1).unwrap_or("");
+                let end = after.find("\n}\n").expect("the end was not found");
+                after[..end + 2].to_string()
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_adapter_retry_rechecks_ownership_around_the_restart_and_picks_its_reason_through_the_seam() {
+    fn both_reasons_restart_the_core_only_after_the_claim() {
+        let source = include_str!("./vpn.rs").replace("\r\n", "\n");
+        let production = source.split("\n#[cfg(test)]").next().unwrap();
+        for head in [
+            "pub fn start_handshake_stall_watch(",
+            "pub(crate) fn restart_for_silent_names(",
+        ] {
+            let after = production.split(head).nth(1).expect(head);
+            let body = &after[..after.find("\n}\n").unwrap()];
+            let claim = body.find("claim_stuck_core(").expect("the claim");
+            let restart = body.find("respawn_stuck_core(").expect("the restart");
+            assert!(claim < restart, "{head}");
+        }
+        assert_eq!(
+            production.matches("respawn_stuck_core(&app").count(),
+            2,
+            "nobody else restarts without a claim"
+        );
+    }
+
+    /// CONN-DNS-04: nothing is protected during the pause, so only a connect that has not succeeded
+    /// yet may have it. The claim checks that; this keeps every other restart away from it.
+    /// `a_connect_that_takes_over_from_a_connected_session_never_pauses` covers the server change.
+    #[test]
+    fn only_silent_names_inside_a_first_connect_pause_between_two_cores() {
+        let production = |source: &str| {
+            let source = source.replace("\r\n", "\n");
+            source.split("\n#[cfg(test)]").next().unwrap().to_string()
+        };
+        let vpn = production(include_str!("./vpn.rs"));
+        let pause = "BeforeStart::WaitForNames";
+        assert_eq!(
+            vpn.matches(pause).count(),
+            2,
+            "one user and the pause itself"
+        );
+        let body = |head: &str, end: &str| {
+            let from = &vpn[vpn.find(head).unwrap()..];
+            from[..from.find(end).unwrap()].to_string()
+        };
+        assert!(body("fn before_the_restart_on_silent_names(", "\n    }\n").contains(pause));
+        assert!(body("fn restart_for_silent_names(", "\n}\n")
+            .contains("respawn_stuck_core(&app, captured_generation, before_start)"));
+        assert_eq!(
+            vpn.matches("before_the_restart_on_silent_names(").count(),
+            2,
+            "one caller"
+        );
+        for other in [
+            production(include_str!("../connectivity.rs")),
+            production(include_str!("../sidecar.rs")),
+            production(include_str!("../tray.rs")),
+        ] {
+            assert!(!other.contains(pause));
+        }
+    }
+
+    #[test]
+    fn a_connect_that_takes_over_from_a_connected_session_never_pauses() {
+        let state = test_app_state();
+        let connected = |yes| state.session_context.lock().unwrap().session_connected_once = yes;
+        // The connect of a user who had disconnected before: nothing was promised in between.
+        connected(true);
+        state.note_takeover(5);
+        assert_eq!(
+            state.before_the_restart_on_silent_names(5),
+            BeforeStart::WaitForNames
+        );
+        // A server change or a save-and-reconnect of a connected session.
+        state.stamp_switch_authorized_if_pending(true);
+        state.note_takeover(7);
+        assert!(!state.consume_switch_stamp_and_should_bail(6));
+        state.overrides_for_manual_connect("c:/cfg/b.toml", None);
+        assert_eq!(
+            state.before_the_restart_on_silent_names(7),
+            BeforeStart::Nothing
+        );
+        assert_eq!(
+            state.before_the_restart_on_silent_names(8),
+            BeforeStart::WaitForNames,
+            "the next connect is a new story"
+        );
+        // A server change while the first connect had not succeeded.
+        state.stamp_switch_authorized_if_pending(true);
+        state.note_takeover(9);
+        assert_eq!(
+            state.before_the_restart_on_silent_names(9),
+            BeforeStart::WaitForNames
+        );
+    }
+
+    #[test]
+    fn a_takeover_is_noted_before_the_marks_of_the_old_session_go() {
+        let body = session_door_body(include_str!("./vpn.rs"), "pub async ", "vpn_connect");
+        let at = |call: &str| body.find(call).expect(call);
+        let noted = at("note_takeover(connect_generation)");
+        let consumed = at("consume_switch_stamp_and_should_bail(");
+        assert!(noted < consumed);
+        assert!(noted < at("overrides_for_manual_connect("));
+        // And no refusal leaves the stamp behind for the next connect.
+        assert!(consumed < at("vpn_connect_path_guard("));
+        assert!(consumed < at("rules_load_outcome("));
+    }
+
+    #[test]
+    fn only_the_connect_that_restarted_its_core_counts_as_restarted() {
+        let state = test_app_state();
+        let now = |status| *state.vpn_status.lock().unwrap() = status;
+        now(VpnStatus::Connecting);
+        assert!(!state.connect_restarted_for_silent_names(3));
+        state
+            .session_context
+            .lock()
+            .unwrap()
+            .silent_names_restart_ledger = (3, 1);
+        assert!(state.connect_restarted_for_silent_names(3));
+        assert!(
+            !state.connect_restarted_for_silent_names(4),
+            "a new connect"
+        );
+        now(VpnStatus::Reconnecting);
+        assert!(
+            !state.connect_restarted_for_silent_names(3),
+            "a reconnect of the same session hours later"
+        );
+    }
+
+    #[test]
+    fn the_pause_follows_the_last_change_of_the_dns_and_the_connect_is_checked_again_after_it() {
+        let body = session_door_body(include_str!("./vpn.rs"), "pub async ", "respawn_sidecar");
+        let dns = body.find("restore_snapshot_flush").expect("the DNS step");
+        let wait = body.find("wait_until_names_are_back(").expect("the pause");
+        let check = wait
+            + body[wait..]
+                .find("if !owns() {")
+                .expect("the check after it");
+        let spawn = body.find("spawn_trusttunnel(").expect("the new core");
+        assert!(dns < wait && wait < check && check < spawn);
+        assert!(
+            !body[wait..spawn].contains("dns_guard::"),
+            "a DNS change right before the core makes AdGuard begin again"
+        );
+    }
+
+    #[test]
+    fn the_handshake_stall_watch_marks_the_core_before_the_restart_and_rechecks_ownership_after() {
+        // CORE-H3-02: the watch needs a live AppHandle and a core, so its wiring is pinned by
+        // reading the source; every assertion is something a later edit could drop with the pure
+        // decision tests still green.
+        let body = stuck_core_body();
+        let decide = body
+            .find("handshake_stall_restart(")
+            .expect("the watch no longer decides through the pure seam");
+        let owns = body
+            .find("connect_may_respawn(&state")
+            .expect("the watch no longer checks that it owns the session");
+        let mark = body
+            .find("contact.stall_restart = true")
+            .expect("the stopped core is no longer marked, so its exit would end the session");
+        let restart = body
+            .find("respawn_sidecar(")
+            .expect("the watch no longer restarts through respawn_sidecar (the existing door)");
+        assert!(
+            owns < decide && decide < mark && mark < restart,
+            "check, decide, mark, then restart"
+        );
+        let call: String = body[restart..]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            call.contains("captured_generation,None,"),
+            "the restart passes `None`: the session must stay «Подключение...»",
+        );
+        assert!(
+            body[restart..].contains("spawn_connect_timeout_watchdog("),
+            "a restarted core needs its own connect-timeout window",
+        );
+        assert!(
+            body[restart..].contains("connect_may_respawn(&state"),
+            "ownership must be checked AGAIN after the restart before an Error is written",
+        );
+    }
+
+    #[test]
+    fn the_terminated_arm_hands_a_stall_stopped_core_to_the_restart_before_any_status_write() {
+        // CORE-H3-02: the mark must be read after the ownership gate and before the supervisor
+        // hand-off and the never-connected classification, or the stopped core's exit would end
+        // the session the restart is bringing up.
+        let sidecar = include_str!("../sidecar.rs");
+        let production = sidecar.split("\n#[cfg(test)]").next().unwrap_or(sidecar);
+        let gate = production
+            .find("terminated_arm_may_write_status(")
+            .expect("the Terminated arm's ownership gate is gone");
+        let mark = production
+            .find("if stopping_for_stall_restart(")
+            .expect("the Terminated arm no longer reads the stall-restart mark");
+        assert_eq!(
+            production
+                .matches("|| stopping_for_stall_restart(&app_handle, my_pid)")
+                .count(),
+            2,
+            "both fatal-marker calls must treat a stall-stopped core like a user stop",
+        );
+        let supervisor = production
+            .find("let supervisor_live = state_opt")
+            .expect("the Terminated arm's supervisor check moved");
+        let classify = production
+            .find("never_connected_exit_reason(")
+            .expect("the never-connected classification moved");
+        assert!(gate < mark && mark < supervisor && mark < classify);
+        // Phase 40 (A2): a dying hold core is asked about after the same gate and before both too.
+        let hold = production
+            .find("GiveUpPath::SidecarTerminated")
+            .expect("the Terminated arm no longer asks the hold rule");
+        assert!(gate < hold && hold < supervisor && hold < classify);
+    }
+
+    #[test]
+    fn the_adapter_retry_rechecks_ownership_around_the_restart_and_picks_its_reason_through_the_seam(
+    ) {
         // WR-02: `start_adapter_retry` needs a live AppHandle, so its wiring is pinned by reading
         // the source. Each assertion is something a later edit can drop with every pure decision
         // test still green.
@@ -4969,13 +7725,16 @@ mod tests {
         let restart = body
             .find("respawn_sidecar(")
             .expect("the retry no longer restarts through respawn_sidecar (the existing door)");
-        assert!(before < restart, "ownership must be checked BEFORE the restart");
+        assert!(
+            before < restart,
+            "ownership must be checked BEFORE the restart"
+        );
         assert!(
             body[restart..].contains("may_respawn(&state)"),
             "ownership must be checked AGAIN after the restart before an Error is written",
         );
         assert!(
-            body[restart..].contains("captured_generation, None)"),
+            squash_code(&body[restart..]).contains("captured_generation,None,"),
             "the retry restarts with `None`: the session must stay «Подключение...», not become \
              «Переподключение»",
         );
@@ -4998,8 +7757,15 @@ mod tests {
         // exhausted branch and the generic path already stamp; the two «could not restart» Errors
         // of `start_adapter_retry` must too.
         let body = adapter_retry_body();
-        let writes: Vec<usize> = body.match_indices("set_vpn_status(").map(|(i, _)| i).collect();
-        assert_eq!(writes.len(), 2, "expected the two «could not restart» Error writes");
+        let writes: Vec<usize> = body
+            .match_indices("set_vpn_status(")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            writes.len(),
+            2,
+            "expected the two «could not restart» Error writes"
+        );
         let mut previous = 0usize;
         for at in writes {
             assert!(
@@ -5117,5 +7883,337 @@ mod tests {
             "recording a cause must NOT move the status — the supervisor above owns the terminal \
              state, and a second writer here would race it",
         );
+    }
+}
+
+#[cfg(test)]
+mod hold_wiring_tests {
+    use super::*;
+
+    fn payload(held: Option<bool>) -> VpnStatusPayload {
+        VpnStatusPayload {
+            status: VpnStatus::Reconnecting,
+            error: None,
+            attempt: None,
+            max: None,
+            failover: None,
+            http2_retry: None,
+            pause_secs: None,
+            server: None,
+            held,
+        }
+    }
+
+    #[test]
+    fn hold_wiring_held_payload_is_a_flag() {
+        assert_eq!(VPN_HELD_EVENT, "vpn-held");
+        assert_eq!(
+            serde_json::to_string(&VpnHeldPayload { held: true }).unwrap(),
+            r#"{"held":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VpnHeldPayload { held: false }).unwrap(),
+            r#"{"held":false}"#
+        );
+    }
+
+    #[test]
+    fn hold_wiring_snapshot_adds_held_only_while_held() {
+        assert_eq!(
+            serde_json::to_string(&payload(None)).unwrap(),
+            r#"{"status":"reconnecting","error":null}"#,
+            "not held: byte-identical to today's status and error pair"
+        );
+        assert_eq!(
+            serde_json::to_string(&payload(Some(true))).unwrap(),
+            r#"{"status":"reconnecting","error":null,"held":true}"#
+        );
+    }
+}
+
+#[cfg(test)]
+mod hold_wiring_watchdog_tests {
+    use super::*;
+
+    fn production() -> String {
+        include_str!("./vpn.rs")
+            .replace("\r\n", "\n")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn body_of(text: &str, head: &str) -> String {
+        let from = text
+            .find(head)
+            .unwrap_or_else(|| panic!("`{head}` is gone"));
+        let rest = &text[from..];
+        rest[..rest.find("\n}\n").expect("end of the function")].to_string()
+    }
+
+    #[test]
+    fn hold_wiring_watchdog_stands_down_for_the_hold_core() {
+        let mut rows = 0;
+        for bits in 0u8..16 {
+            for (captured, live) in [(3u64, 3u64), (3, 4)] {
+                let got = decide_timeout_action(
+                    true,
+                    bits & 1 != 0,
+                    bits & 2 != 0,
+                    bits & 4 != 0,
+                    captured,
+                    live,
+                    bits & 8 != 0,
+                );
+                assert_eq!(
+                    got,
+                    WatchdogDecision::NoOp,
+                    "bits={bits} gens={captured}/{live}"
+                );
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 32);
+    }
+
+    #[test]
+    fn hold_wiring_first_connect_timeout_still_releases() {
+        // D-10: not a hold core, not connected, not disconnecting, no earlier Error, current
+        // generation, owns the child: the watchdog ends it exactly as before.
+        assert_eq!(
+            decide_timeout_action(false, false, false, false, 5, 5, true),
+            WatchdogDecision::Abort
+        );
+    }
+
+    #[test]
+    fn hold_wiring_watchdog_reads_hold_core_when_it_fires() {
+        let text = production();
+        let body = body_of(&text, "pub fn spawn_connect_timeout_watchdog(");
+        let waited = body.find("tokio::time::timeout(").expect("the wait");
+        let first = body
+            .find("hold_core_is_live(")
+            .expect("the first read at the deadline");
+        let decide = body.find("decide_timeout_action(").expect("the decision");
+        assert!(
+            waited < first && first < decide,
+            "read after the wait, before the decision"
+        );
+        let second = body[first + 1..]
+            .find("hold_core_is_live(")
+            .map(|i| i + first + 1)
+            .expect("a second read under the child lock");
+        let lock = body.find("child_arc.lock()").map(|_| {
+            body.rfind("if let Ok(mut guard) = child_arc.lock()")
+                .expect("the child-lock block")
+        });
+        let kill = body.find("child.child.kill()").expect("the kill");
+        assert!(
+            lock.unwrap() < second && second < kill,
+            "re-read inside the lock, before the kill"
+        );
+    }
+
+    #[test]
+    fn hold_wiring_stall_watch_stands_down_for_the_hold_core() {
+        let text = production();
+        let body = body_of(&text, "fn claim_stuck_core(");
+        let check = body
+            .find("ctx.overrides.hold_core")
+            .expect("the stall watch checks the hold core");
+        let decide = body.find("handshake_stall_restart(").expect("the decision");
+        assert!(
+            !body.contains("respawn_sidecar("),
+            "the restart follows the claim"
+        );
+        assert!(check < decide);
+        assert!(body[check..decide].contains("return"));
+    }
+}
+
+#[cfg(test)]
+mod hold_wiring_release_tests {
+    use super::tests::test_app_state;
+    use super::*;
+
+    fn production(source: &str) -> String {
+        source
+            .replace("\r\n", "\n")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn body_of(text: &str, head: &str) -> String {
+        let from = text
+            .find(head)
+            .unwrap_or_else(|| panic!("`{head}` is gone"));
+        let rest = &text[from..];
+        rest[..rest.find("\n}\n").expect("end of the function")].to_string()
+    }
+
+    #[test]
+    fn hold_wiring_releases_hold_truth_table() {
+        for (status, releases) in [
+            (VpnStatus::Connecting, true),
+            (VpnStatus::Disconnecting, true),
+            (VpnStatus::Disconnected, true),
+            (VpnStatus::Error, true),
+            (VpnStatus::Connected, false),
+            (VpnStatus::Reconnecting, false),
+            (VpnStatus::Recovering, false),
+        ] {
+            assert_eq!(releases_hold(status), releases, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn hold_wiring_held_drops_attempt_progress() {
+        let progress = || ReconnectProgress {
+            attempt: 2,
+            max: 5,
+            failover: true,
+            http2_retry: true,
+            pause_secs: None,
+            server: Some("name".to_string()),
+        };
+        assert!(progress_while_held(true, Some(progress())).is_none());
+        assert!(progress_while_held(true, None).is_none());
+        let kept = progress_while_held(false, Some(progress())).expect("kept while not held");
+        assert_eq!((kept.attempt, kept.max), (2, 5));
+        assert!(progress_while_held(false, None).is_none());
+    }
+
+    #[test]
+    fn hold_wiring_every_status_write_releases_before_it_writes() {
+        let text = production(include_str!("./vpn.rs"));
+        let body = body_of(&text, "\nfn write_vpn_status_and_emit(");
+        let releases = body.find("releases_hold(").expect("the release guard");
+        let held = body.find("set_held(").expect("the guard ends the hold");
+        let write = body.find("vpn_status.lock()").expect("the status write");
+        let emit = body.find("\"vpn-status\"").expect("the emit");
+        assert!(
+            releases < write && held < write,
+            "the hold ends before the status is written"
+        );
+        assert!(releases < emit && held < emit, "and before it is shown");
+        let progress = body
+            .find("progress_while_held(")
+            .expect("the progress is dropped while held");
+        assert!(progress < emit);
+    }
+
+    #[test]
+    fn hold_wiring_every_direct_writer_reaches_the_guard() {
+        let vpn = production(include_str!("./vpn.rs"));
+        for head in [
+            "\npub fn set_vpn_status_inner(",
+            "\npub fn set_vpn_status_reconnecting_attempt(",
+        ] {
+            assert!(
+                body_of(&vpn, head).contains("write_vpn_status_and_emit("),
+                "{head} must reach the one function that carries the guard"
+            );
+        }
+        let sources = [
+            ("vpn.rs", vpn.clone()),
+            (
+                "connectivity.rs",
+                production(include_str!("../connectivity.rs")),
+            ),
+            ("sidecar.rs", production(include_str!("../sidecar.rs"))),
+            ("tray.rs", production(include_str!("../tray.rs"))),
+            ("lib.rs", production(include_str!("../lib.rs"))),
+        ];
+        // `emit(` then optional whitespace then the event name: a listener does not match.
+        let mut emits = 0;
+        let mut callers: Vec<String> = Vec::new();
+        for (_, text) in &sources {
+            for (at, _) in text.match_indices("emit(") {
+                if text[at + "emit(".len()..]
+                    .trim_start()
+                    .starts_with("\"vpn-status\"")
+                {
+                    emits += 1;
+                }
+            }
+            for (at, _) in text.match_indices("set_vpn_status_inner(") {
+                if text[..at].ends_with("fn ") {
+                    continue;
+                }
+                let before = &text[..at];
+                let name_start = before.rfind("fn ").expect("a call sits in a function") + 3;
+                let name: String = before[name_start..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                callers.push(name);
+            }
+        }
+        assert_eq!(
+            emits, 1,
+            "one emit of vpn-status, in write_vpn_status_and_emit"
+        );
+        callers.sort();
+        assert_eq!(
+            callers,
+            vec![
+                "set_vpn_status".to_string(),
+                "spawn_connect_timeout_watchdog".to_string()
+            ],
+            "a new direct caller of set_vpn_status_inner must be reviewed against the hold guard"
+        );
+    }
+
+    #[test]
+    fn hold_wiring_manual_connect_clears_the_session_flags() {
+        let state = test_app_state();
+        {
+            let mut ctx = state.session_context.lock().unwrap();
+            ctx.session_connected_once = true;
+            ctx.overrides.hold_core = true;
+            ctx.hold_core_started_at = Some(std::time::Instant::now());
+        }
+        state.overrides_for_manual_connect("c:/cfg/a.toml", None);
+        let ctx = state.session_context.lock().unwrap();
+        assert!(
+            !ctx.session_connected_once,
+            "a new connect has not connected yet (D-10)"
+        );
+        assert!(!ctx.overrides.hold_core);
+        assert_eq!(ctx.hold_core_started_at, None);
+    }
+
+    #[test]
+    fn hold_wiring_user_disconnect_ends_the_hold_core_override() {
+        let state = test_app_state();
+        *state.config_path.lock().unwrap() = Some("c:/cfg/a.toml".to_string());
+        state.session_context.lock().unwrap().overrides.hold_core = true;
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        assert!(!state.session_context.lock().unwrap().overrides.hold_core);
+        // The disconnect leg of a save-and-reconnect carries overrides, never the hold core.
+        state.session_context.lock().unwrap().overrides.hold_core = true;
+        state.record_reconnect_same_server(true, Some(false));
+        state.end_session_by_user(true, EndedBy::Disconnect, None);
+        assert!(!state.session_context.lock().unwrap().overrides.hold_core);
+    }
+
+    #[test]
+    fn hold_wiring_new_profiles_still_get_kill_switch_on() {
+        // D-15: nothing in the hold changes the default of a new profile. Every profile the app
+        // creates comes out of this one template.
+        let profile: toml_edit::DocumentMut =
+            crate::ssh::build_client_config("hostname = \"h\"", "test")
+                .parse()
+                .unwrap();
+        assert_eq!(profile["killswitch_enabled"].as_bool(), Some(true));
     }
 }

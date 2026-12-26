@@ -3,7 +3,10 @@
  *
  * 5-block layout (per CONTROL-PANEL-SPEC.md §4.6 + UI-SPEC §Mount Location):
  *   1. BBR Toggle Card             (D-4.2 — plain Card, no Modal)
+ *   1b. IPv6 access card           (Phase 40, D-23a — only for a server with usable IPv6)
  *   2. MTProto Card+Modal          (Plan 17-04 — Card preview + MtProtoModal trigger)
+ *   2b. Camouflage Card+Modal      (Phase 39, D-14)
+ *   2c. Relay Card+Modal           (Phase 42, D-06)
  *   3. Benchmark Card+Modal        (Plan 17-03 — Card preview + BenchmarkModal trigger)
  *   4. ProtocolUpdateSection Card  (Phase 19 Plan 19-03 — dropdown + Install + Refresh)
  *   5. Logs Card+Modal             (Plan 17-05 — Card preview + LogsViewerModal trigger)
@@ -20,142 +23,96 @@
  *   - i18n namespace `server.utilities.*` → `server.service.*` (Wave 1 Plan 19-02).
  *   - Tab id `"utilities"` → `"service"` (ServerTabId in shared/types.ts).
  *
- * Block 4 (ProtocolUpdateSection) requires `sidecarInfo` from
- * `useUpdateChecker(sshParams)` — passed down from `ControlPanelPage` via
- * `ServerPanel` → `ServerTabs`. When `sshParams` is unavailable (extremely rare —
- * worktree mount race), ProtocolUpdateSection still mounts but its internal
- * useSidecarVersions hook short-circuits (null params).
+ * Block 4 (ProtocolUpdateSection) takes the installed version and what the app can install from the
+ * panel's own probe (`state.serverInfo`).
  */
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Zap } from "lucide-react";
+import { Button } from "../../shared/ui/Button";
 import { Card } from "../../shared/ui/Card";
 import { Toggle } from "../../shared/ui/Toggle";
 import { Accordion } from "../../shared/ui/Accordion";
 import type { ServerState } from "./useServerState";
 import { useBbrState } from "./useBbrState";
-import { useMtProtoState } from "./useMtProtoState";
+import { proxyUnread, useMtProtoState } from "./useMtProtoState";
 import { MtProtoSection } from "./MtProtoSection";
+import { useCamouflageState } from "./useCamouflageState";
+import { CamouflageSection } from "./CamouflageSection";
+import type { RelayState } from "./useRelayState";
+import { RelaySection } from "./RelaySection";
+import { hasRelay } from "./relayView";
+import { useIpv6State } from "./useIpv6State";
+import { Ipv6Section } from "./Ipv6Section";
 import { BenchmarkSection } from "./BenchmarkSection";
 import { LogsSection } from "./LogsSection";
 import { DangerZoneSection } from "./DangerZoneSection";
 import { ProtocolUpdateSection } from "./ProtocolUpdateSection";
-import { useSidecarVersions } from "./useSidecarVersions";
-import { compareSemver } from "../../shared/utils/compareSemver";
-import { latestSemver } from "../../shared/utils/latestSemver";
 
 interface Props {
   state: ServerState;
   /**
-   * Sidecar version info from `useUpdateChecker(sshParams)` in `ControlPanelPage`
-   * (Phase 19 cascade prop drill). All four fields needed for
-   * `ProtocolUpdateSection` per its frozen `ProtocolUpdateSectionProps` contract
-   * (Plan 19-03).
-   *
-   * `currentVersion` — `"unknown"` when protocol is not yet installed (State G).
-   * `sidecarAvailable` — drives the «Доступно новое обновление» Badge + Card #8 ArrowUp.
-   * `latestVersion` — top of `useSidecarVersions` dropdown when available.
+   * Is the Service tab the visible one? The tabs stay mounted, so `ServerTabs` says so. Sections
+   * that read server state each time they are shown (the journal level, E-02) use it. Defaults to
+   * shown.
    */
-  currentVersion?: string;
-  sidecarAvailable?: boolean;
-  latestVersion?: string;
-  /**
-   * Phase 19 cascade fix — invoked by `ProtocolUpdateSection` after a
-   * successful `update_sidecar`. `ControlPanelPage` then re-runs
-   * `checkSidecarForServer({...})` so `sidecarCurrentVersion` reflects the
-   * post-update value pulled via SSH.
-   */
-  onSidecarUpdateApplied?: () => void;
-  /**
-   * One-shot mount-time signal — fired on the first render of the Service tab
-   * whenever a sidecar update is available, so the parent can dismiss the
-   * bottom-tab «Панель управления» pill dot. Logic lives in
-   * `ControlPanelPage.handleSidecarUpdateSeen` (writes
-   * `tt_dismissed_update_<version>=true` via `dismissSidecarUpdate`). Badge
-   * inside `ProtocolUpdateSection` is NOT affected (it ignores dismissed).
-   */
-  onSidecarUpdateSeen?: () => void;
+  active?: boolean;
+  /** Phase 42 (RELAY-02): the relay in front of this server. `ServerTabs` holds it, the Users tab reads it too. */
+  relay?: RelayState;
 }
 
 export function ServiceTabSection({
   state,
-  currentVersion: _propCurrentVersion,
-  sidecarAvailable: _propSidecarAvailable,
-  latestVersion: _propLatestVersion,
-  onSidecarUpdateApplied,
-  // E-15 (Plan 09-21): consumed no longer — dismissal moved to ServerTabs'
-  // visit-keyed effect (Plan 09-13). Kept on Props for backwards compatibility;
-  // underscore marks the intentional non-use.
-  onSidecarUpdateSeen: _onSidecarUpdateSeen,
+  active = true,
+  relay,
 }: Props) {
   const { t } = useTranslation();
   const { sshParams, pushSuccess } = state;
 
   const bbr = useBbrState(sshParams, pushSuccess);
-  const mtproto = useMtProtoState(sshParams, pushSuccess);
+  const { unread: bbrUnread, detect: detectBbr } = bbr;
+  // Phase 40 (D-23a): the IPv6 card shows only for a server that can do both protocols.
+  const ipv6 = useIpv6State(sshParams, pushSuccess);
+  // Phase 39 (D-07): after an upgrade the server info reloads silently, so the Overview mark
+  // (39-18) disappears without a manual refresh.
+  const mtproto = useMtProtoState(sshParams, pushSuccess, () => {
+    void state.loadServerInfo(true);
+  });
+  const { load: loadMtProto } = mtproto;
+  const mtprotoUnread = proxyUnread(mtproto);
 
-  // ─── Sidecar version — local source of truth ────────────────────────────
-  //
-  // The old wiring pulled `currentVersion / sidecarAvailable / latestVersion`
-  // from `useUpdateChecker.checkSidecarForServer` via `ControlPanelPage` props.
-  // That path was unreliable in production — when the SSH probe inside
-  // `check_sidecar_version` failed or never completed, every consumer below
-  // stayed pinned to the initial empty string. UI symptoms: bottomless
-  // Skeleton, dropdown without «(установлена)» suffix, every option labelled
-  // «(новая)» (because `compareSemver("", anything)` is always negative),
-  // bare Install button.
-  //
-  // Switch: read the installed version straight from `state.serverInfo.version`
-  // (already populated by `check_server_installation` — the same call that
-  // drives Overview Card #8, which always works) and pull the GitHub releases
-  // list locally via `useSidecarVersions(sshParams)`. Compute `available`
-  // here too. Props from `ControlPanelPage` are kept on the interface for
-  // backwards compatibility but ignored — the underscore prefix marks intent.
-  const serverInfoVersion = state.serverInfo?.version ?? "";
-  const { versions: githubReleases } = useSidecarVersions(sshParams);
-  // E-17 (Plan 09-21): the GitHub releases feed is ordered by PUBLISH time, not
-  // by semver — a hotfix for an older minor can be published AFTER a newer
-  // release, so `githubReleases[0]` is not reliably the highest version. Derive
-  // "latest" by semver-max via the shared `latestSemver` helper (created in
-  // 09-13, also used by useSidecarUpdateCascade) so the update dot/arrow compare
-  // against the true newest release.
-  const latestFromGitHub = latestSemver(githubReleases.map((r) => r.version));
-  const computedCurrentVersion = serverInfoVersion || "unknown";
-  const computedSidecarAvailable =
-    !!serverInfoVersion &&
-    !!latestFromGitHub &&
-    // Direction: shared compareSemver is ASCENDING. The former descending
-    // compareSemverDesc(serverInfo, latest) > 0 meant "serverInfo < latest"
-    // (an update is available); the ascending equivalent is `< 0`.
-    compareSemver(serverInfoVersion, latestFromGitHub) < 0;
+  // What the server did not answer is asked again when the tab is shown again, as the camouflage
+  // and relay cards are.
+  const unreadRef = useRef({ bbr: bbrUnread, mtproto: mtprotoUnread });
+  useEffect(() => {
+    unreadRef.current = { bbr: bbrUnread, mtproto: mtprotoUnread };
+  }, [bbrUnread, mtprotoUnread]);
+  useEffect(() => {
+    if (!active) return;
+    if (unreadRef.current.bbr) void detectBbr();
+    if (unreadRef.current.mtproto) void loadMtProto();
+  }, [active, detectBbr, loadMtProto]);
 
-  // E-15 (Plan 09-21): the one-shot mount-effect that fired `onSidecarUpdateSeen`
-  // here was removed. Dismissal of the «Панель управления» pill dot now happens
-  // on VISIT — ServerTabs (Plan 09-13) owns a visit-keyed effect that fires when
-  // the user actually opens the «Сервис» tab. Dismissing on this panel's mount
-  // was the prime-suspect bug: the dot cleared before the user ever looked at the
-  // tab. `onSidecarUpdateSeen` is kept on the Props interface for backwards
-  // compatibility but is no longer consumed (ServerTabs no longer forwards it).
+  // Phase 39 (CAM-02, D-14): the site camouflage card. `active` lets a locked card read the
+  // server again when the tab is shown again.
+  const camouflage = useCamouflageState(sshParams, pushSuccess, active);
 
   // ─── After-update version refresh ───────────────────────────────────────
   //
-  // Since we switched the source of truth to `state.serverInfo.version`
-  // (populated by `check_server_installation`), after `update_sidecar`
-  // succeeds we MUST re-probe that command — otherwise Overview Card #8
-  // and the Service tab caption keep showing the pre-update version
-  // forever. Parent (`ControlPanelPage`) also re-probes its own pipeline
-  // via `onSidecarUpdateApplied`; here we additionally trigger the panel
-  // state reload so `serverInfo.version` picks up the new value.
+  // The installed version comes from the panel's probe, so after `update_sidecar` the panel probes
+  // again: otherwise Overview Card #8 and this tab keep showing the version from before.
   //
-  // 0ms + 2500ms two-shot — same window as the parent retry; matches
-  // the time `trusttunnel_endpoint` needs to restart and answer `--version`.
+  // 0ms + 2500ms two-shot: the time `trusttunnel_endpoint` needs to restart.
+  //
+  // The returned promise settles with the first read: the progress window waits for it, so the
+  // card never comes back with the version that was just replaced (owner, build z3nkip).
   const handleAppliedWithRefresh = useCallback(() => {
-    onSidecarUpdateApplied?.();
-    void state.loadServerInfo(true);
+    const firstRead = state.loadServerInfo(true);
     window.setTimeout(() => {
       void state.loadServerInfo(true);
     }, 2500);
-  }, [onSidecarUpdateApplied, state]);
+    return firstRead;
+  }, [state]);
 
   return (
     <div aria-live="polite" className="space-y-4">
@@ -173,7 +130,9 @@ export function ServiceTabSection({
               <p className="text-caption" style={{ color: "var(--color-text-muted)" }}>
                 {bbr.loading
                   ? t("server.service.bbr.detecting")
-                  : t("server.service.bbr.description")}
+                  : bbrUnread
+                    ? t("server.service.bbr.unread")
+                    : t("server.service.bbr.description")}
               </p>
             </div>
           </div>
@@ -183,36 +142,56 @@ export function ServiceTabSection({
               Loader2/Toggle swap removed the switch and dropped a differently
               sized/positioned spinner in its place → a visible flicker/jump on
               every toggle. While loading the Toggle is non-interactive and
-              reports aria-busy. */}
-          <Toggle
-            checked={bbr.enabled}
-            loading={bbr.loading}
-            onChange={() => void bbr.toggle()}
-            aria-label={t("server.service.bbr.label")}
-          />
+              reports aria-busy.
+              A switch whose state is not known cannot be switched, so «Повторить» stands in its
+              place until the server has answered. */}
+          {bbrUnread ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void detectBbr()}
+              loading={bbr.loading}
+              data-testid="bbr-retry-button"
+            >
+              {t("server.service.bbr.retry")}
+            </Button>
+          ) : (
+            <Toggle
+              checked={bbr.enabled}
+              loading={bbr.loading}
+              onChange={() => void bbr.toggle()}
+              aria-label={t("server.service.bbr.label")}
+            />
+          )}
         </div>
       </Card>
 
+      {/* Block 1b — IPv6 access card (Phase 40, D-23a): hidden unless the server can do IPv6 */}
+      <Ipv6Section state={ipv6} />
+
       {/* Block 2 — MTProto Card+Modal (Plan 17-04, D-4.1) */}
       <MtProtoSection state={mtproto} sshParams={sshParams} />
+
+      {/* Block 2b — Site camouflage card (Phase 39, D-14): directly after MTProto */}
+      <CamouflageSection state={camouflage} />
+
+      {/* Block 2c — Relay card (Phase 42, D-06): after the camouflage card */}
+      {relay && <RelaySection state={relay} />}
 
       {/* Block 3 — Benchmark Card+Modal (Plan 17-03) */}
       <BenchmarkSection sshParams={sshParams} />
 
       {/* Block 4 — ProtocolUpdateSection (Phase 19 Plan 19-03 + 19-04 wire-up).
-          Mounted between Benchmark and Logs per UI-SPEC §Mount Location.
-          Falls back to empty/safe placeholders when cascade props are undefined
-          (defensive — should not occur in production wiring). */}
+          Mounted between Benchmark and Logs per UI-SPEC §Mount Location. */}
       <ProtocolUpdateSection
         sshParams={sshParams}
-        currentVersion={computedCurrentVersion}
-        sidecarAvailable={computedSidecarAvailable}
-        latestVersion={latestFromGitHub}
+        currentVersion={state.serverInfo?.version || "unknown"}
+        shippedVersions={state.serverInfo?.shippedVersions}
         onSidecarUpdateApplied={handleAppliedWithRefresh}
       />
 
       {/* Block 5 — Logs Card+Modal (Plan 17-05, D-2.4) */}
-      <LogsSection state={state} />
+      <LogsSection state={state} active={active} />
 
       {/* Block 6 — Danger Zone Accordion (D-4.3: closed by default) */}
       <Accordion
@@ -229,7 +208,7 @@ export function ServiceTabSection({
                 {t("server.danger.title")}
               </span>
             ),
-            content: <DangerZoneSection state={state} />,
+            content: <DangerZoneSection state={state} hasRelay={hasRelay(relay?.status)} />,
           },
         ]}
       />

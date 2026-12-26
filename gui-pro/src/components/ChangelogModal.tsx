@@ -2,11 +2,11 @@ import { useMemo, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import { FileText, Sparkles, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { open } from "@tauri-apps/plugin-shell";
 import { Modal } from "../shared/ui/Modal";
 import { Badge } from "../shared/ui/Badge";
 import { Divider } from "../shared/ui/Divider";
 import { parseReleaseNotes } from "../shared/utils/parseReleaseNotes";
+import { useOpenExternalLink } from "../shared/utils/openExternalLink";
 // Заметки установленной версии приезжают ИЗ САМОЙ СБОРКИ, а не из сети и не с диска: Vite
 // подставляет содержимое файла строковой константой на этапе сборки. Поэтому окно «Что нового»
 // работает без интернета, всегда содержит текст и всегда остаётся русским — ровно то, ради чего
@@ -17,6 +17,28 @@ import { parseReleaseNotes } from "../shared/utils/parseReleaseNotes";
 import releaseNotesRaw from "../shared/release-notes/RELEASE_NOTES.ru.md?raw";
 
 type CP = { children?: ReactNode };
+
+/**
+ * Ссылка из текста выпуска. Адрес отдаётся единому помощнику (SEC-01): он открывает только
+ * https:// и сам объясняет пользователю, почему другая ссылка не открыта.
+ */
+function NoteLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const openLink = useOpenExternalLink();
+  return (
+    <a
+      href={href}
+      className="cursor-pointer text-[var(--color-accent-fg)] underline underline-offset-2 opacity-80 hover:opacity-100"
+      onClick={(e) => {
+        // Перехват — не оптимизация, а правило: адрес из текста выпуска уходит системному
+        // браузеру, окно приложения на него не переходит.
+        e.preventDefault();
+        void openLink(href);
+      }}
+    >
+      {children}
+    </a>
+  );
+}
 
 /**
  * Набор правил «тег → оформление» для текста выпуска.
@@ -112,20 +134,7 @@ const notesComponents = {
   // содержимого приложения. Убрать это правило = вернуть отрисовку картинок из чужого текста
   // выпуска: незаданный тег библиотека рисует сама.
   img: () => null,
-  a: ({ href, children }: { href?: string; children?: ReactNode }) => (
-    <a
-      href={href}
-      className="cursor-pointer text-[var(--color-accent-fg)] underline underline-offset-2 opacity-80 hover:opacity-100"
-      onClick={(e) => {
-        // Перехват — не оптимизация, а правило: адрес из текста выпуска уходит системному
-        // браузеру, окно приложения на него не переходит.
-        e.preventDefault();
-        if (href) open(href);
-      }}
-    >
-      {children}
-    </a>
-  ),
+  a: NoteLink,
 };
 
 /**

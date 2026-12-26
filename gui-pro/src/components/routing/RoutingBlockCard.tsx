@@ -169,6 +169,17 @@ export function RoutingBlockCard({
             {t(config.descriptionKey)}
           </p>
 
+          {/* Secure-DNS hint: the browser's own DNS bypasses the direct-list DNS rules whatever
+              the Kill Switch state, so the line sits next to the list it is about (D-17). */}
+          {action === "direct" && (
+            <p
+              className="text-xs px-1 mb-2"
+              style={{ color: "var(--color-text-muted)" }}
+            >
+              {t("routing.directDnsHint")}
+            </p>
+          )}
+
           {/* Redundant mode hint */}
           {isRedundant && (
             <div

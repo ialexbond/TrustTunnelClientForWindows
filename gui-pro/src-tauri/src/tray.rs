@@ -1,14 +1,14 @@
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
-use tauri::Manager;
-use tauri::Emitter;
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::image::Image;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::Emitter;
+use tauri::Manager;
 
-use crate::commands::{AppState, kill_stale_sidecar};
-use crate::commands::vpn::{VpnStatus, set_vpn_status, spawn_connect_timeout_watchdog};
-use crate::{routing_rules, geodata_v2ray, sidecar};
+use crate::commands::vpn::{set_vpn_status, spawn_connect_timeout_watchdog, VpnStatus};
+use crate::commands::{kill_stale_sidecar, AppState};
+use crate::{geodata_v2ray, routing_rules, sidecar};
 
 /// Tray icon theme — hardcoded `"dark"` (контрастный шилд).
 ///
@@ -56,17 +56,17 @@ fn status_bucket(status: &str) -> &'static str {
 pub fn load_tray_icon(status: &str, theme: &str) -> Image<'static> {
     let bytes: &[u8] = match (status_bucket(status), theme) {
         ("connected", "light") => include_bytes!("../icons/tray/tray-light-connected-32.png"),
-        ("connected", _)       => include_bytes!("../icons/tray/tray-dark-connected-32.png"),
+        ("connected", _) => include_bytes!("../icons/tray/tray-dark-connected-32.png"),
         ("reconnect", "light") => include_bytes!("../icons/tray/tray-light-reconnect-32.png"),
-        ("reconnect", _)       => include_bytes!("../icons/tray/tray-dark-reconnect-32.png"),
+        ("reconnect", _) => include_bytes!("../icons/tray/tray-dark-reconnect-32.png"),
         // 🔴 RED bucket — терминальная ошибка. Собственный красный shield glyph
         // (02-22 redesign): пользователь сгенерировал tray-{dark,light}-error-32.png
         // из своего .ico. Раньше (Stage 3) красного PNG не было — был placeholder на
         // жёлтый reconnect-asset; теперь это настоящие красные иконки.
-        ("error", "light")     => include_bytes!("../icons/tray/tray-light-error-32.png"),
-        ("error", _)           => include_bytes!("../icons/tray/tray-dark-error-32.png"),
-        (_, "light")           => include_bytes!("../icons/tray/tray-light-off-32.png"),
-        (_, _)                 => include_bytes!("../icons/tray/tray-dark-off-32.png"),
+        ("error", "light") => include_bytes!("../icons/tray/tray-light-error-32.png"),
+        ("error", _) => include_bytes!("../icons/tray/tray-dark-error-32.png"),
+        (_, "light") => include_bytes!("../icons/tray/tray-light-off-32.png"),
+        (_, _) => include_bytes!("../icons/tray/tray-dark-off-32.png"),
     };
     Image::from_bytes(bytes).expect("Failed to load tray icon PNG")
 }
@@ -78,22 +78,66 @@ pub fn get_locale(app: &tauri::AppHandle) -> String {
         .unwrap_or_else(|| "ru".to_string())
 }
 
-/// Build the tray context menu based on current VPN status and locale.
-pub fn build_tray_menu(app: &tauri::AppHandle, status: &str) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let locale = get_locale(app);
-    let is_ru = locale == "ru";
+/// The hold shows only on a status that is already a way of waiting (`connecting`, `reconnecting`,
+/// `recovering`): the hold is a flag beside `Reconnecting` (K4), and any other status ends it.
+fn held_view(status: &str, held: bool) -> bool {
+    held && matches!(status, "connecting" | "reconnecting" | "recovering")
+}
 
-    let (status_text, toggle_id, toggle_text, toggle_enabled) = match status {
+/// Whether the Kill Switch hold is up (`AppState.held`); false when the state is not there yet.
+fn tray_held(app: &tauri::AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .is_some_and(|state| state.held.load(Ordering::SeqCst))
+}
+
+/// The menu's status line and toggle for a status (pure, so the held view is testable). While the
+/// Kill Switch hold keeps the internet closed (D-12, S4) an active status reads «Нет связи» with an
+/// enabled «Отключить» that gives the internet back in one click; the hold is never shown with
+/// `connected`, `error`, `disconnected` or `disconnecting`.
+fn tray_menu_texts(
+    status: &str,
+    held: bool,
+    is_ru: bool,
+) -> (&'static str, &'static str, &'static str, bool) {
+    if held_view(status, held) {
+        return (
+            if is_ru {
+                "Нет связи"
+            } else {
+                "No connection"
+            },
+            "disconnect",
+            if is_ru {
+                "Отключить"
+            } else {
+                "Disconnect"
+            },
+            true,
+        );
+    }
+    match status {
         "connected" => (
-            if is_ru { "Подключен" } else { "Connected" },
+            if is_ru {
+                "Подключен"
+            } else {
+                "Connected"
+            },
             "disconnect",
             // F22 (14-UAT round 2): the tray toggle must match the Connection-tab buttons
             // (buttons.disconnect = «Отключить»), not the reflexive «Отключиться».
-            if is_ru { "Отключить" } else { "Disconnect" },
+            if is_ru {
+                "Отключить"
+            } else {
+                "Disconnect"
+            },
             true,
         ),
         "connecting" => (
-            if is_ru { "Подключение..." } else { "Connecting..." },
+            if is_ru {
+                "Подключение..."
+            } else {
+                "Connecting..."
+            },
             "disconnect",
             if is_ru { "Отменить" } else { "Cancel" },
             true,
@@ -105,36 +149,138 @@ pub fn build_tray_menu(app: &tauri::AppHandle, status: &str) -> tauri::Result<ta
         // см. 02-STATUS-SPEC.md §4). Без отдельной ветки `reconnecting` падал бы в
         // `_` → «Отключен»/«Подключить» (неверный текст и действие).
         "reconnecting" => (
-            if is_ru { "Переподключение..." } else { "Reconnecting..." },
+            if is_ru {
+                "Переподключение..."
+            } else {
+                "Reconnecting..."
+            },
             "disconnect",
             if is_ru { "Отмена" } else { "Cancel" },
             true,
         ),
         "recovering" => (
-            if is_ru { "Восстановление..." } else { "Recovering..." },
+            if is_ru {
+                "Восстановление..."
+            } else {
+                "Recovering..."
+            },
             "disconnect",
             if is_ru { "Отмена" } else { "Cancel" },
             true,
         ),
         "disconnecting" => (
-            if is_ru { "Отключение..." } else { "Disconnecting..." },
+            if is_ru {
+                "Отключение..."
+            } else {
+                "Disconnecting..."
+            },
             "noop",
-            if is_ru { "Отключение..." } else { "Disconnecting..." },
+            if is_ru {
+                "Отключение..."
+            } else {
+                "Disconnecting..."
+            },
             false,
         ),
         "error" => (
             if is_ru { "Ошибка" } else { "Error" },
             "connect",
-            if is_ru { "Подключить" } else { "Connect" },
+            if is_ru {
+                "Подключить"
+            } else {
+                "Connect"
+            },
             true,
         ),
         _ => (
-            if is_ru { "Отключен" } else { "Disconnected" },
+            if is_ru {
+                "Отключен"
+            } else {
+                "Disconnected"
+            },
             "connect",
-            if is_ru { "Подключить" } else { "Connect" },
+            if is_ru {
+                "Подключить"
+            } else {
+                "Connect"
+            },
             true,
         ),
-    };
+    }
+}
+
+/// The tray tooltip for a status (pure). The hold says the internet is closed on purpose (D-12).
+fn tray_tooltip(status: &str, held: bool, is_ru: bool) -> &'static str {
+    if held_view(status, held) {
+        return if is_ru {
+            "TrustTunnel Pro — Нет связи, интернет закрыт"
+        } else {
+            "TrustTunnel Pro — No connection, internet closed"
+        };
+    }
+    match status {
+        "connected" => {
+            if is_ru {
+                "TrustTunnel Pro — Подключен"
+            } else {
+                "TrustTunnel Pro — Connected"
+            }
+        }
+        "connecting" => {
+            if is_ru {
+                "TrustTunnel Pro — Подключение..."
+            } else {
+                "TrustTunnel Pro — Connecting..."
+            }
+        }
+        "reconnecting" => {
+            if is_ru {
+                "TrustTunnel Pro — Переподключение..."
+            } else {
+                "TrustTunnel Pro — Reconnecting..."
+            }
+        }
+        "recovering" => {
+            if is_ru {
+                "TrustTunnel Pro — Восстановление..."
+            } else {
+                "TrustTunnel Pro — Recovering..."
+            }
+        }
+        "disconnecting" => {
+            if is_ru {
+                "TrustTunnel Pro — Отключение..."
+            } else {
+                "TrustTunnel Pro — Disconnecting..."
+            }
+        }
+        "error" => {
+            if is_ru {
+                "TrustTunnel Pro — Ошибка"
+            } else {
+                "TrustTunnel Pro — Error"
+            }
+        }
+        _ => {
+            if is_ru {
+                "TrustTunnel Pro — Отключен"
+            } else {
+                "TrustTunnel Pro — Disconnected"
+            }
+        }
+    }
+}
+
+/// Build the tray context menu based on current VPN status and locale.
+pub fn build_tray_menu(
+    app: &tauri::AppHandle,
+    status: &str,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let locale = get_locale(app);
+    let is_ru = locale == "ru";
+
+    let (status_text, toggle_id, toggle_text, toggle_enabled) =
+        tray_menu_texts(status, tray_held(app), is_ru);
 
     let status_item = MenuItemBuilder::with_id("status", status_text)
         .enabled(false)
@@ -144,12 +290,15 @@ pub fn build_tray_menu(app: &tauri::AppHandle, status: &str) -> tauri::Result<ta
         .build(app)?;
     let show_item = MenuItemBuilder::with_id(
         "show",
-        if is_ru { "Показать окно" } else { "Show Window" },
-    ).build(app)?;
-    let quit_item = MenuItemBuilder::with_id(
-        "quit",
-        if is_ru { "Выход" } else { "Quit" },
-    ).build(app)?;
+        if is_ru {
+            "Показать окно"
+        } else {
+            "Show Window"
+        },
+    )
+    .build(app)?;
+    let quit_item =
+        MenuItemBuilder::with_id("quit", if is_ru { "Выход" } else { "Quit" }).build(app)?;
 
     MenuBuilder::new(app)
         .item(&status_item)
@@ -182,7 +331,8 @@ pub fn update_tray_icon(app: &tauri::AppHandle, status: &str) {
 
         // Всегда статичная иконка — bucket резолвится из status в load_tray_icon.
         // `disconnecting` (WR-06, FE-local transient, D-09) попадает в off bucket.
-        tray.set_icon(Some(load_tray_icon(status, &system_theme))).ok();
+        tray.set_icon(Some(load_tray_icon(status, &system_theme)))
+            .ok();
 
         let locale = get_locale(app);
         let is_ru = locale == "ru";
@@ -191,15 +341,7 @@ pub fn update_tray_icon(app: &tauri::AppHandle, status: &str) {
         //   recovering   → «Восстановление…» (ждём возврата локальной сети),
         //   reconnecting → «Переподключение…» (re-establish туннеля).
         // Без отдельной ветки `reconnecting` падал в `_` → «Отключен» (неверно).
-        let tooltip = match status {
-            "connected" => if is_ru { "TrustTunnel Pro — Подключен" } else { "TrustTunnel Pro — Connected" },
-            "connecting" => if is_ru { "TrustTunnel Pro — Подключение..." } else { "TrustTunnel Pro — Connecting..." },
-            "reconnecting" => if is_ru { "TrustTunnel Pro — Переподключение..." } else { "TrustTunnel Pro — Reconnecting..." },
-            "recovering" => if is_ru { "TrustTunnel Pro — Восстановление..." } else { "TrustTunnel Pro — Recovering..." },
-            "disconnecting" => if is_ru { "TrustTunnel Pro — Отключение..." } else { "TrustTunnel Pro — Disconnecting..." },
-            "error" => if is_ru { "TrustTunnel Pro — Ошибка" } else { "TrustTunnel Pro — Error" },
-            _ => if is_ru { "TrustTunnel Pro — Отключен" } else { "TrustTunnel Pro — Disconnected" },
-        };
+        let tooltip = tray_tooltip(status, tray_held(app), is_ru);
         tray.set_tooltip(Some(tooltip)).ok();
 
         // Rebuild native menu to reflect new status (Connect ↔ Disconnect).
@@ -215,13 +357,13 @@ pub fn update_tray_icon(app: &tauri::AppHandle, status: &str) {
 /// tested: the live handler only ever runs inside a real `TrayIconEvent`, which no test can build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayClick {
-    /// The window is genuinely on screen — tuck it away to the tray.
+    /// The user was in the window — tuck it away to the tray.
     HideToTray,
-    /// The window is hidden OR shown-but-minimized — bring it back to the front.
+    /// The window is hidden, shown-but-minimized or behind other windows — bring it to the front.
     RestoreToFront,
 }
 
-/// Decide what a tray left-click means, from the two window flags Windows reports.
+/// Decide what a tray left-click means, from two window flags Windows reports and the stacking order.
 ///
 /// WHY `is_visible` ALONE IS NOT ENOUGH. On Windows a MINIMIZED window still reports
 /// `is_visible() == true` — the taskbar button IS its visible form. The old predicate tested
@@ -231,12 +373,17 @@ pub enum TrayClick {
 /// makes the click behave the way a Windows tray app is expected to: hidden or minimized → restore
 /// to the front; genuinely on screen → hide to the tray.
 ///
+/// WHY `was_used_last`. A window can be on screen and still be behind other windows. Hiding it there
+/// looks like a click that did nothing, and it took two more clicks to see the window. So the first
+/// click brings it to the front, and only a window the user was in is hidden.
+///
 /// DELIBERATELY NOT IN THE PREDICATE: focus. An earlier version also required the window to be
 /// focused, which broke the toggle outright — clicking the tray icon itself takes focus off the
 /// main window, so the focused test was always false and the click always showed, never hid. Do
-/// not reintroduce it.
-pub fn decide_tray_click(is_visible: bool, is_minimized: bool) -> TrayClick {
-    if is_visible && !is_minimized {
+/// not reintroduce it: `window_order` answers the same question from the stacking order, which the
+/// click does not change.
+pub fn decide_tray_click(is_visible: bool, is_minimized: bool, was_used_last: bool) -> TrayClick {
+    if is_visible && !is_minimized && was_used_last {
         TrayClick::HideToTray
     } else {
         TrayClick::RestoreToFront
@@ -254,7 +401,12 @@ pub fn decide_tray_click(is_visible: bool, is_minimized: bool) -> TrayClick {
 /// means anything), then unminimize, then focus last so it lands in front of whatever else is open.
 /// Every call is best-effort (`.ok()`): a window-manager refusal must never abort the caller.
 pub fn restore_main_window_to_front(app: &tauri::AppHandle) {
-    let Some(w) = app.get_webview_window("main") else { return; };
+    let Some(w) = app.get_webview_window("main") else {
+        return;
+    };
+    // A short screen, or a size restored from a larger monitor, must not leave the window taller
+    // than the work area: shrink and move it before it appears.
+    crate::window_fit::fit_main_window(&w);
     w.show().ok();
     w.unminimize().ok();
     w.set_focus().ok();
@@ -301,7 +453,9 @@ fn stored_config_path(state: &AppState) -> Option<String> {
 
 /// Connect VPN from tray menu (no frontend involvement).
 pub fn tray_vpn_connect(app: tauri::AppHandle) {
-    let Some(state) = app.try_state::<AppState>() else { return; };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
 
     // R8 / WR-02: refuse a connect ONLY when a session is genuinely live. A bare
     // `guard.is_some()` was the same unsafe presence-only check R8 removed from the command
@@ -356,7 +510,8 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
         // установку. Payload несёт ТОЛЬКО строку-цель навигации — никаких
         // учётных данных, никакого пути к конфигу (граница threat-model).
         // Зеркалит форму emit'а `deep-link-url` из lib.rs:66.
-        app.emit("tray-navigate", serde_json::json!({ "target": "install" })).ok();
+        app.emit("tray-navigate", serde_json::json!({ "target": "install" }))
+            .ok();
         // Shared restore path: show + unminimize + focus. A bare show() would leave a minimized
         // window minimized (on Windows it still reports itself visible), so the user would get the
         // navigation event on a window they still cannot see.
@@ -372,15 +527,22 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
     let requested_config_path = config_path.clone();
 
     // Read here (it used to be read after the path guard) so the connect line below can report it.
-    let log_level = state.log_level.lock()
+    let log_level = state
+        .log_level
+        .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| "info".to_string());
 
     // Same line, same prefix as the window door's `vpn_connect`, so one search of app.log finds
     // both doors; `origin=tray` tells them apart. A tray-started session used to leave no connect
     // record at all. Written before the path guard so a refused connect is on record too. app.log
-    // is the debug stream (D-29): a file path and a level, never config contents or credentials.
-    crate::logging::log_app("INFO", &format!("VPN connect: config={requested_config_path}, log_level={log_level}, origin=tray"));
+    // is the debug stream (D-29): a level, the door and the server's display name, never a config
+    // path, contents or credentials.
+    let target = crate::drop_journal::connect_target(&config_path);
+    crate::logging::log_app(
+        "INFO",
+        &format!("VPN connect: requested, log_level={log_level}, origin=tray, server: {target}"),
+    );
 
     // CA-2, THE THIRD SPAWN DOOR (30.1 regression defect 2). The window door
     // (`vpn_connect`), the reconnect door (`respawn_sidecar`) and eight path-taking IPC
@@ -408,11 +570,7 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
         Err(e) => {
             crate::logging::log_app(
                 "ERROR",
-                &format!(
-                    "[tray] connect REFUSED by the path guard (CA-2): config={config_path} \
-                     is outside the data root {} — {e}",
-                    crate::ssh::user_data_dir().to_string_lossy()
-                ),
+                &crate::commands::vpn::connect_refusal_log_line("tray", &e),
             );
             set_vpn_status(
                 &app,
@@ -424,18 +582,25 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
         }
     };
 
-    let geodata_state = app.state::<Arc<geodata_v2ray::GeoDataState>>().inner().clone();
+    let geodata_state = app
+        .state::<Arc<geodata_v2ray::GeoDataState>>()
+        .inner()
+        .clone();
 
     tauri::async_runtime::spawn(async move {
-        let Some(state) = app.try_state::<AppState>() else { return; };
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
 
         // 3.3 R-SERIAL (F13/F14): serialize this tray connect body against vpn_connect / vpn_disconnect
         // and the tray disconnect twin (the shared lifecycle_flow mutex) so it cannot interleave with
         // an in-flight teardown. Held across the whole spawned body; dropped when the task ends.
+        let mut clock = crate::connect_prep::PrepClock::start();
         let flow = Arc::clone(&state.lifecycle_flow);
         let _flow_guard = flow.lock().await;
+        clock.lap("earlier command");
 
-        // Fable R3 (MAJOR-A belt): re-check liveness INSIDE the lock, mirroring `vpn_connect`'s R8 guard
+        // R3 (MAJOR-A belt): re-check liveness INSIDE the lock, mirroring `vpn_connect`'s R8 guard
         // which sits AFTER its `_flow_guard` (vpn.rs:1191). The ENTRY guard (top of this fn) reads status
         // OUTSIDE `lifecycle_flow`, so between it passing and this body acquiring the lock a RIVAL connect
         // (a second tray click, or a window `vpn_connect`) can have gone live and released the lock.
@@ -463,7 +628,7 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
 
         // Phase 19 UAT (G-19-2, all-entry-points): bump the connection generation HERE — right
         // after the in-lock liveness re-check (which already bailed on an active session, so there
-        // is no bump-after-refuse) and BEFORE emit Connecting, the pre-connect ping await, and
+        // is no bump-after-refuse) and BEFORE emit Connecting and
         // kill_stale_sidecar + its 500ms sleep. The bump used to sit at the pre-spawn point (AFTER
         // kill_stale + the sleep), which was TOO LATE: a stale sidecar from a prior idle/failed
         // session, killed by kill_stale_sidecar, delivered its Terminated during the 500ms sleep
@@ -482,8 +647,7 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
                 .sidecar_child
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            connect_generation =
-                state.connection_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            connect_generation = state.connection_generation.fetch_add(1, Ordering::SeqCst) + 1;
             // G-03.1-5 parity with `vpn_connect` (G-19-6 v2): record the config this connect
             // uses in AppState.config_path, at the same moment and under the same lock as the
             // generation bump — only after the refuse checks above, so a refused or duplicate
@@ -505,38 +669,32 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
         // hold (the requested spelling), not the canonical `\\?\` form, which matched no card
         // (gap G-03.1-5). Carries origin + the config PATH only — paths already cross this
         // boundary via the config commands; no secret (D-29).
-        app.emit("vpn-flow", tray_connect_flow_payload(&requested_config_path)).ok();
+        app.emit(
+            "vpn-flow",
+            tray_connect_flow_payload(&requested_config_path),
+        )
+        .ok();
 
-        // Fable R3 (MAJOR-A): emit `Connecting` FIRST — BEFORE the pre-connect ping probe below. The probe
-        // eats its FULL 1.5s timeout on an unreachable endpoint, and it used to run while status was still
-        // `Disconnected` → up to 1.5s of ZERO feedback (grey tray icon, menu still «Подключить») AND an
-        // extended window where an impatient second «Подключить» click passes the entry R8 guard (which
-        // reads status OUTSIDE `lifecycle_flow`) and queues a full second connect. Staging the ping is only
-        // read by the FAR-LATER Connected edge (`maybe_fire`, after spawn + handshake), so emitting
-        // Connecting first still lands the ping before Connected — while collapsing the guard window back
-        // to ~ms and giving instant feedback.
+        // R3 (MAJOR-A): emit `Connecting` FIRST, before anything slow. While the status is still
+        // `Disconnected` the user sees nothing happen, and an impatient second «Подключить» click passes
+        // the entry R8 guard (which reads status OUTSIDE `lifecycle_flow`) and queues a full second
+        // connect.
         set_vpn_status(&app, &state, VpnStatus::Connecting, None);
 
-        // F23 (14-UAT round 2): stage the config's DIRECT pre-connect ping so the connect notification
-        // shows a REAL number, not «—». A tray-initiated connect never set it (the window paths push it
-        // from the FE, the tray path runs entirely in Rust), so the plate rendered «—» on every tray
-        // connect. The endpoint is still DISCONNECTED here (the tunnel comes up only when the sidecar
-        // spawns below), so a direct probe measures the real RTT — the SAME reachability ping the cards
-        // use (SSRF-safe, D-29: never the password). Bounded 1.5s; any non-ok result stages None → the
-        // plate keeps the honest «—». Done SYNCHRONOUSLY before the tunnel comes up so it is set before
-        // the Connected edge `maybe_fire` reads it — no race, no leak into the next connect.
-        let tray_connect_ping: Option<u32> =
-            match crate::commands::ping::ping_config_endpoint(config_path.clone(), 1500).await {
-                Ok(crate::commands::ping::PingResult::Ok { ms }) => Some(ms as u32),
-                _ => None,
-            };
-        if let Ok(mut g) = state.pending_connect_ping.lock() {
-            *g = tray_connect_ping;
-        }
+        // Adapters of other VPN programs are looked for here as in `vpn_connect`: a connect from
+        // the tray said nothing about them. Beside the connect, because PowerShell is slow.
+        let app_bg = app.clone();
+        std::thread::spawn(move || {
+            crate::commands::vpn::emit_adapter_conflict_if_any(&app_bg);
+        });
 
-        // Kill stale sidecar processes
-        kill_stale_sidecar();
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Kill stale sidecar processes; the pause gives the adapter of a killed core time to go.
+        if kill_stale_sidecar() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        clock.lap("stale core");
+        // Runs beside the steps below; its verdict is recorded before the spawn.
+        let preflight = crate::connect_prep::Preflight::start();
 
         // Resolve routing rules.
         //
@@ -549,20 +707,19 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
         //
         // `Connecting` was emitted at :410, so the refusal must move the status off it — the same
         // rule the window path follows, through the same single mutator.
-        let rules = match crate::commands::vpn::rules_load_outcome(
-            routing_rules::load_routing_rules(),
-        ) {
-            Ok(rules) => rules,
-            Err(reason) => {
-                crate::logging::log_app(
+        let rules =
+            match crate::commands::vpn::rules_load_outcome(routing_rules::load_routing_rules()) {
+                Ok(rules) => rules,
+                Err(reason) => {
+                    crate::logging::log_app(
                     "ERROR",
                     "[tray] routing_rules.json could not be parsed — refusing the connect (D-02)",
                 );
-                set_vpn_status(&app, &state, VpnStatus::Error, Some(reason.to_string()));
-                return;
-            }
-        };
-        // FAB-R4 (Fable-5 review of Phase 14) — CONSUME the switch-authorized stamp on
+                    set_vpn_status(&app, &state, VpnStatus::Error, Some(reason.to_string()));
+                    return;
+                }
+            };
+        // FAB-R4 (review of Phase 14) — CONSUME the switch-authorized stamp on
         // this connect entry point too. A tray «Подключиться» is a fresh user-initiated
         // connect, NOT a switch destination, so it must NEVER bail on the stamp — but a
         // stamp left alive by an aborted switch (whose `vpn_connect(B)` never ran, so it
@@ -583,21 +740,29 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
             Some(&app),
             &state.connection_generation,
             connect_generation,
-        ).await {
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => {
                 set_vpn_status(&app, &state, VpnStatus::Disconnected, None);
                 return;
             }
             Err(e) => {
-                crate::logging::log_app("ERROR", &format!("[tray] routing policy preparation failed: {}", e.detail));
+                crate::logging::log_app(
+                    "ERROR",
+                    &format!("[tray] routing policy preparation failed: {}", e.detail),
+                );
                 set_vpn_status(&app, &state, VpnStatus::Error, Some(e.reason.to_string()));
                 return;
             }
         }
+        clock.lap("rules");
 
         // Reset flags
-        if let Ok(mut d) = state.disconnecting.lock() { *d = false; }
+        if let Ok(mut d) = state.disconnecting.lock() {
+            *d = false;
+        }
         // AUDIT-2026-06-11 #3: also clear the DURABLE user-disconnect intent, exactly
         // like `vpn_connect` does (T-31 contract: set by a disconnect, cleared by the
         // NEXT connect — on EVERY connect entry point). Without this a tray-started
@@ -605,7 +770,9 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
         // reconnect supervisor's very first intent check aborted to a forced
         // Disconnected on the first drop — i.e. tray sessions silently lost ALL
         // auto-reconnect.
-        state.user_disconnect_requested.store(false, Ordering::SeqCst);
+        state
+            .user_disconnect_requested
+            .store(false, Ordering::SeqCst);
         // Deep review of AUD-08, M-1: the per-attempt pre-flight verdict, measured HERE
         // exactly like `vpn_connect` measures it. The never-connected classifier
         // (`lifecycle::never_connected_exit_reason`) reads `last_preflight_offline` on every
@@ -614,25 +781,21 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
         // an earlier attempt could name «Нет подключения к интернету» on a machine that is
         // online. Warning only, never a block (same reasoning as the window door: captive
         // and corporate networks fail this probe while the VPN still connects).
-        let preflight_offline = !crate::connectivity::check_adapter_online().await;
-        state.last_preflight_offline.store(preflight_offline, Ordering::SeqCst);
-        if preflight_offline {
-            sidecar::emit_preflight_offline_marker(&app);
-        }
+        preflight.record(&app, &state, connect_generation).await;
+        clock.lap("own network");
         // CR-03: the connection-generation bump moved UP (Phase 19 UAT G-19-2) — to right after
         // the in-lock liveness re-check, BEFORE kill_stale_sidecar + the 500ms sleep — so a
         // superseded child's late Terminated is suppressed by F12 (see the long note above). It
-        // still neutralizes a stale reconnect supervisor from a previous session (the Codex HIGH
+        // still neutralizes a stale reconnect supervisor from a previous session (the
         // stale-actor guard), just earlier; `connect_generation` was captured there. Mirror of the
         // window `vpn_connect` R8-block fix and of Light's tray path.
 
         let child_arc = Arc::clone(&state.sidecar_child);
         let disc_arc = Arc::clone(&state.disconnecting);
 
-        let sidecar_log_level = match log_level.as_str() {
-            "error" | "warn" => "info",
-            other => other,
-        };
+        // 37.1 E-03: the core's level is decided inside `spawn_trusttunnel`
+        // (`sidecar::core_level`), so this door passes the level it was asked for and cannot
+        // forget the stored verbose setting.
 
         // AUDIT-2026-06-11 #5 / FIX-A (RC-2): snapshot the pre-VPN system DNS before the
         // tunnel comes up, mirroring `vpn_connect` (same direct sync calls in an async
@@ -643,27 +806,81 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
         // reconnect can never capture the tunnel resolver as "pre-VPN".
         crate::dns_guard::snapshot_system_dns();
         crate::dns_guard::flush_dns_cache();
+        clock.lap("dns");
 
-        // Egress guard — MUST mirror vpn_connect (a tray-started session is a full connect, so
-        // without this a tray user on a machine with a foreign virtual adapter would still fail).
-        let egress_override = crate::net_egress::override_for_connect(&config_path)
-            .map(|p| p.to_string_lossy().into_owned());
+        // One override seam (E-11) — MUST mirror vpn_connect (a tray-started session is a full
+        // connect, so without the egress guard a tray user on a machine with a foreign virtual
+        // adapter would still fail). A tray connect is a manual connect: it starts from the
+        // profile's own settings (E-12, D-09, D-11), dropping whatever an earlier session or a
+        // failover walk forced, BEFORE its own spawn config is prepared.
+        let saved_profile = crate::session_override::read_profile_values(&config_path);
+        let session_overrides = state.overrides_for_manual_connect(
+            &crate::lifecycle::canonical_path_key(&requested_config_path),
+            saved_profile.as_ref(),
+        );
+        // D-07: an open drop ends here as «you connected by hand», not at the next disconnect.
+        state.end_open_drop_for_manual_connect(Some(&app));
+        // LC-01: a connect of another server ends a planned restart of the session it replaces.
+        state.end_planned_restart_for_connect(
+            &crate::lifecycle::canonical_path_key(&requested_config_path),
+            Some(&app),
+        );
+        // No window is showing the DNS dialog for this connect, so its plate carries the note.
+        state
+            .session_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windowless_connect = true;
+        let mut prepared = match crate::session_override::prepare_spawn_config(
+            &config_path,
+            &session_overrides,
+            crate::lifecycle::StepProtocol::Profile,
+        ) {
+            Ok(p) => p,
+            Err(code) => {
+                crate::logging::log_app(
+                    "ERROR",
+                    &format!("[tray_vpn_connect] spawn config refused: {code}"),
+                );
+                set_vpn_status(&app, &state, VpnStatus::Error, Some(code.to_string()));
+                crate::commands::vpn::give_dns_back(&app, connect_generation);
+                return;
+            }
+        };
+
+        clock.lap("settings copy");
+        crate::logging::log_app("INFO", &clock.line());
 
         // F-6: map the non-Send `Box<dyn StdError>` spawn error to a Send `String` BEFORE the match.
         // The Ok arm's new cancel-re-check kill (`kill_sidecar(child).await`) is an await point, and a
         // `match` keeps the scrutinee temporary (the whole Result, incl. its non-Send Err) alive
         // across the arm body — so without this the spawned task's future is no longer `Send`.
-        let spawn_config_path = egress_override.as_deref().unwrap_or(config_path.as_str());
-        let spawn_result = sidecar::spawn_trusttunnel(&app, spawn_config_path, sidecar_log_level, child_arc, disc_arc, connect_generation)
-            .await
-            .map_err(|e| e.to_string());
+        let spawn_result = sidecar::spawn_trusttunnel(
+            &app,
+            &prepared.spawn_path,
+            &log_level,
+            child_arc,
+            disc_arc,
+            connect_generation,
+        )
+        .await
+        .map_err(|e| e.to_string());
         match spawn_result {
             Ok(child) => {
-                eprintln!("[tray_vpn_connect] Sidecar spawned OK (PID {})", child.child.pid());
+                // The copy now lives exactly as long as this core, whichever branch drops the child.
+                let mut child = child;
+                child.override_copy = prepared.copy.take();
+                eprintln!(
+                    "[tray_vpn_connect] Sidecar spawned OK (PID {})",
+                    child.child.pid()
+                );
                 // Same app.log line as the window door (vpn_connect): a tray session used to leave
                 // no spawn record. A process id only (D-29).
-                crate::logging::log_app("INFO", &format!("Sidecar spawned OK (PID {})", child.child.pid()));
-                // 3.3 F-6 (Fable-5): mirror vpn_connect's #19 post-spawn cancel re-check on the tray
+                crate::logging::log_app(
+                    "INFO",
+                    &format!("Sidecar spawned OK (PID {})", child.child.pid()),
+                );
+                // 3.3 F-6: mirror vpn_connect's #19 post-spawn cancel re-check on the tray
                 // path. `spawn_trusttunnel` is async; a tray/window disconnect can land (and complete)
                 // WHILE the spawn is in flight — and even under the 3.3 lock the tray-DISCONNECT twin's
                 // intent preamble + child-take run OUTSIDE the lock, so it can set the durable intent +
@@ -681,18 +898,31 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
                         "INFO",
                         "[tray] cancel observed after spawn — killing fresh child, not storing it (F-6, mirrors #19)",
                     );
-                    if let Ok(mut d) = child.disconnecting.lock() { *d = true; }
+                    if let Ok(mut d) = child.disconnecting.lock() {
+                        *d = true;
+                    }
                     sidecar::kill_sidecar(child).await.ok();
                     set_vpn_status(&app, &state, VpnStatus::Disconnected, None);
-                    if let Ok(mut d) = state.disconnecting.lock() { *d = false; }
+                    if let Ok(mut d) = state.disconnecting.lock() {
+                        *d = false;
+                    }
                     return;
                 }
                 // 3.6 F-TRAY: save the PID file for crash-cleanup fallback, exactly like vpn_connect
-                // does — this was the drift Fable found: a tray-started session had NO PID-file sweep,
+                // does — this was the drift the review found: a tray-started session had NO PID-file sweep,
                 // so a crash between spawn and app-death could leave an orphan the next launch missed.
                 crate::commands::vpn::save_sidecar_pid(child.child.pid());
                 if let Ok(mut guard) = state.sidecar_child.lock() {
                     *guard = Some(child);
+                }
+                // What this session was started with (after the overrides), for the next drop (E-11).
+                // LC-01: a spawn inside a planned restart is its reconnect.
+                if let Ok(mut ctx) = state.session_context.lock() {
+                    crate::session_override::record_spawn(&mut ctx, prepared.facts.take());
+                    crate::session_override::note_planned_respawn(
+                        &mut ctx,
+                        std::time::Instant::now(),
+                    );
                 }
                 set_vpn_status(&app, &state, VpnStatus::Connecting, None);
 
@@ -704,16 +934,20 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
             }
             Err(e) => {
                 if !crate::lifecycle::respawn_may_store(
-                        connect_generation,
-                        state.connection_generation.load(Ordering::SeqCst),
-                        state.user_disconnect_requested.load(Ordering::SeqCst),
-                    )
-                {
+                    connect_generation,
+                    state.connection_generation.load(Ordering::SeqCst),
+                    state.user_disconnect_requested.load(Ordering::SeqCst),
+                ) {
                     return;
                 }
-                eprintln!("[tray_vpn_connect] Failed: {e}");
-                // e is a derived spawn error string, not a credential (D-29).
-                set_vpn_status(&app, &state, VpnStatus::Error, Some(e.to_string()));
+                crate::commands::vpn::give_dns_back(&app, connect_generation);
+                let msg = format!("Failed to start sidecar: {e}");
+                eprintln!("[tray_vpn_connect] {msg}");
+                crate::logging::log_app("ERROR", &msg);
+                // Only a stable code goes to the window: it shows the English text of the system
+                // as it is, and has its own words for a start that failed.
+                let reason = (e == crate::lifecycle::CORE_VERSION_MISMATCH_REASON).then_some(e);
+                set_vpn_status(&app, &state, VpnStatus::Error, reason);
             }
         }
     });
@@ -733,8 +967,12 @@ static TRAY_ICON_RECT: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
 ///   - vertical: над иконкой (taskbar обычно снизу), fallback снизу
 fn compute_menu_position(
     win: &tauri::WebviewWindow,
-    ix: f64, iy: f64, iw: f64, ih: f64,
-    mw: i32, mh: i32,
+    ix: f64,
+    iy: f64,
+    iw: f64,
+    ih: f64,
+    mw: i32,
+    mh: i32,
 ) -> (i32, i32) {
     let gap = 2_i32;
     let icon_left = ix as i32;
@@ -753,9 +991,15 @@ fn compute_menu_position(
         if x + mw > sw - 4 {
             x = icon_left - mw - gap;
         }
-        if x < 4 { x = 4; }
-        if y < 4 { y = icon_bottom + gap; }
-        if y + mh > sh - 4 { y = sh - mh - 4; }
+        if x < 4 {
+            x = 4;
+        }
+        if y < 4 {
+            y = icon_bottom + gap;
+        }
+        if y + mh > sh - 4 {
+            y = sh - mh - 4;
+        }
     }
     (x, y)
 }
@@ -774,7 +1018,9 @@ pub fn show_custom_tray_menu(
     icon_w: f64,
     icon_h: f64,
 ) {
-    let Some(win) = app.get_webview_window("tray-menu") else { return; };
+    let Some(win) = app.get_webview_window("tray-menu") else {
+        return;
+    };
 
     if let Ok(mut guard) = TRAY_ICON_RECT.lock() {
         *guard = Some((icon_x, icon_y, icon_w, icon_h));
@@ -797,12 +1043,18 @@ pub fn show_custom_tray_menu(
 /// под новый размер + applies setSize + setPosition.
 #[tauri::command]
 pub fn tray_menu_reposition(app: tauri::AppHandle, width: u32, height: u32) {
-    let Some(win) = app.get_webview_window("tray-menu") else { return; };
+    let Some(win) = app.get_webview_window("tray-menu") else {
+        return;
+    };
     let rect = {
-        let Ok(guard) = TRAY_ICON_RECT.lock() else { return; };
+        let Ok(guard) = TRAY_ICON_RECT.lock() else {
+            return;
+        };
         *guard
     };
-    let Some((ix, iy, iw, ih)) = rect else { return; };
+    let Some((ix, iy, iw, ih)) = rect else {
+        return;
+    };
 
     let scale = win.scale_factor().unwrap_or(1.0);
     let mw_phys = (width as f64 * scale).ceil() as i32;
@@ -876,15 +1128,8 @@ pub fn tray_menu_action(app: tauri::AppHandle, action: String) {
         // Shared restore path — show + unminimize + focus, so «Показать» from the custom tray
         // menu can never hand back a window that is visible but still minimized.
         "show" => restore_main_window_to_front(&app),
-        "quit" => {
-            if let Some(state) = app.try_state::<AppState>() {
-                // R4: signal shutdown (intent + generation bump) before the kill so a
-                // live reconnect supervisor can't respawn a sidecar after the user quit.
-                crate::commands::begin_shutdown(&state);
-                crate::commands::kill_sidecar_from_state(&state);
-            }
-            app.exit(0);
-        }
+        // Asks the window first when an edit needs an answer (D-16); see unsaved_exit.rs.
+        "quit" => crate::unsaved_exit::request_quit(&app),
         _ => {}
     }
 }
@@ -944,7 +1189,9 @@ pub fn tray_menu_current_locale(app: tauri::AppHandle) -> String {
 pub fn tray_menu_has_config(app: tauri::AppHandle) -> bool {
     // The SAME resolver as tray_vpn_connect — если здесь true,
     // значит clicked "Подключиться" реально подключит VPN.
-    let stored = app.try_state::<AppState>().and_then(|s| stored_config_path(&s));
+    let stored = app
+        .try_state::<AppState>()
+        .and_then(|s| stored_config_path(&s));
     resolve_tray_connect_target(
         stored,
         crate::commands::manifest::last_used_config_path,
@@ -955,7 +1202,9 @@ pub fn tray_menu_has_config(app: tauri::AppHandle) -> bool {
 
 /// Disconnect VPN from tray menu.
 pub fn tray_vpn_disconnect(app: tauri::AppHandle) {
-    let Some(state) = app.try_state::<AppState>() else { return; };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
 
     // 3.6 F-TRAY (F10/F11): mirror the tray disconnect to the window at the START of the teardown so a
     // config switch in flight ABORTS its FE settle-park WITHOUT a revert (the user's disconnect wins —
@@ -973,15 +1222,22 @@ pub fn tray_vpn_disconnect(app: tauri::AppHandle) {
     // a supervisor respawn gap was either a silent no-op or left no durable trace —
     // and the supervisor's next pre-attempt intent check happily reconnected against
     // the user's explicit cancel (the exact T-31 double-press bug, on the tray path).
-    if let Ok(mut d) = state.disconnecting.lock() { *d = true; }
+    if let Ok(mut d) = state.disconnecting.lock() {
+        *d = true;
+    }
     // T-31: raise the DURABLE user-disconnect intent. Unlike the transient
     // `disconnecting` (cleared at the end of the task below — WR-01), this stays set
     // until the next connect, so a supervisor that re-reads intent AFTER this
     // disconnect completes still aborts instead of flipping the session back on.
-    state.user_disconnect_requested.store(true, Ordering::SeqCst);
-    // Codex HIGH stale-actor guard: bump the generation so any in-flight
+    state
+        .user_disconnect_requested
+        .store(true, Ordering::SeqCst);
+    // E-12: a tray disconnect is never a save-and-reconnect, so the session's overrides always end
+    // with it (and a leftover save-and-reconnect raise is consumed, the tray disconnect wins).
+    state.end_session_by_user(false, crate::drop_journal::EndedBy::Disconnect, Some(&app));
+    // stale-actor guard: bump the generation so any in-flight
     // connect-timeout watchdog / supervisor attempt from the session being torn down
-    // sees a mismatch and neutralizes itself (mirrors `vpn_disconnect`). 3.3 F-5 (Fable-5): CAPTURE
+    // sees a mismatch and neutralizes itself (mirrors `vpn_disconnect`). 3.3 F-5: CAPTURE
     // the post-bump generation so the spawned task's DNS/hosts/status tail can re-check it — the
     // preamble + child-take run OUTSIDE the lock, so a vpn_connect(B) that WINS the lock race can
     // store a live B before this tail runs; the guard stops us from tearing B's state down.
@@ -1002,7 +1258,9 @@ pub fn tray_vpn_disconnect(app: tauri::AppHandle) {
     let had_child = child.is_some();
 
     if let Some(ref child) = child {
-        if let Ok(mut d) = child.disconnecting.lock() { *d = true; }
+        if let Ok(mut d) = child.disconnecting.lock() {
+            *d = true;
+        }
 
         // WR-06 / 3.4 R-DCT: kill_sidecar can take seconds (graceful wait + confirm-exit poll). The
         // tray icon AND the window are driven by vpn-status events, and previously no event fired
@@ -1037,7 +1295,7 @@ pub fn tray_vpn_disconnect(app: tauri::AppHandle) {
         }
         // Re-look up state inside the 'static task and route through the mutator.
         if let Some(state) = app_clone.try_state::<AppState>() {
-            // 3.3 F-5 (Fable-5): the preamble + child-take ran OUTSIDE the lock, so a vpn_connect(B)
+            // 3.3 F-5: the preamble + child-take ran OUTSIDE the lock, so a vpn_connect(B)
             // that was already in flight can WIN this lock race — sweep C_A, reset the intent flags,
             // and store a live B — before this tail runs. If a NEWER session now owns the shared
             // state, restoring DNS / clearing hosts / writing Disconnected here would tear down B's
@@ -1047,7 +1305,7 @@ pub fn tray_vpn_disconnect(app: tauri::AppHandle) {
             // teardown will restore them. (B's connect also already reset `disconnecting=false`.)
             let live_gen = state.connection_generation.load(Ordering::SeqCst);
             if !crate::lifecycle::is_current_generation(teardown_generation, live_gen) {
-                // R2-4 (Fable-5 re-review): normally the newer session owns the DNS/hosts (its own
+                // R2-4 (re-review): normally the newer session owns the DNS/hosts (its own
                 // connect applied them; its later teardown restores them), so we skip. BUT if that
                 // newer connect's SPAWN FAILED it left NO live child AND never restored the pre-VPN
                 // DNS — the machine would stay on the dead tunnel resolver until the next user action.
@@ -1067,6 +1325,19 @@ pub fn tray_vpn_disconnect(app: tauri::AppHandle) {
                 );
                 return;
             }
+            // A respawn that was under way at the click stores its core only after the slot was
+            // emptied above. The lock and the generation say that it belongs to this session.
+            let late = {
+                let slot = state.sidecar_child.lock();
+                slot.unwrap_or_else(|e| e.into_inner()).take()
+            };
+            let had_child = had_child || late.is_some();
+            if let Some(late) = late {
+                if let Ok(mut d) = late.disconnecting.lock() {
+                    *d = true;
+                }
+                stop_failed |= sidecar::kill_sidecar(late).await.is_err();
+            }
             // AUDIT-2026-06-11 #7: cleanup runs even when the child slot was empty — a tray cancel
             // mid-respawn / mid-recovery must still tear the session down (the supervisor's T-31
             // Aborted branch handles any in-flight respawn). Moved INSIDE the state block so the
@@ -1078,22 +1349,26 @@ pub fn tray_vpn_disconnect(app: tauri::AppHandle) {
             // `vpn_disconnect`. The hard-killed sidecar never restores it itself.
             crate::dns_guard::restore_system_dns();
             if stop_failed {
-                set_vpn_status(&app_clone, &state, VpnStatus::Error, Some("disconnect-failed".to_owned()));
-                if let Ok(mut flag) = state.disconnecting.lock() { *flag = false; }
+                set_vpn_status(
+                    &app_clone,
+                    &state,
+                    VpnStatus::Error,
+                    Some("disconnect-failed".to_owned()),
+                );
+                if let Ok(mut flag) = state.disconnecting.lock() {
+                    *flag = false;
+                }
                 return;
             }
             // AUDIT-2026-06-11 #7: on the empty-slot path only write Disconnected
             // when the session is genuinely active (the supervisor/recovery states a
             // tray «Отмена» is cancelling). A settled Disconnected/Error stays put —
             // overwriting a terminal Error here would erase its reason for nothing.
-            // R2-1 (Fable-5 re-review): `Disconnecting` is ACTIVE here too — when a rapid twin tray
+            // R2-1 (re-review): `Disconnecting` is ACTIVE here too — when a rapid twin tray
             // disconnect already wrote «Отключение» and THIS surviving actor's slot is empty, the
             // settling Disconnected must still be written, else the wire strands on «Отключение».
             let write_disconnected = had_child || {
-                let status_now = *state
-                    .vpn_status
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let status_now = *state.vpn_status.lock().unwrap_or_else(|e| e.into_inner());
                 matches!(
                     status_now,
                     VpnStatus::Connecting
@@ -1117,7 +1392,9 @@ pub fn tray_vpn_disconnect(app: tauri::AppHandle) {
             // stale `true` from outliving the tray-initiated disconnect — and per
             // AUDIT-2026-06-11 #2/#7 it now runs on the empty-slot path too, so the
             // unconditional preamble can never strand the flag.
-            if let Ok(mut d) = state.disconnecting.lock() { *d = false; }
+            if let Ok(mut d) = state.disconnecting.lock() {
+                *d = false;
+            }
         } else {
             // AppState gone (app shutting down): best-effort cleanup, nothing to gate or write.
             crate::dns_guard::restore_system_dns();
@@ -1169,7 +1446,9 @@ mod tests {
     /// list of files can only ever find doors in the files somebody already thought of — which
     /// is the same blind spot, one level up, as guarding the doors a review happened to name.
     fn all_rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() {
@@ -1198,13 +1477,19 @@ mod tests {
         // it is expected to hold zero calls and needs no guard of its own.
         let expected: &[(&str, usize, &str)] = &[
             ("commands/vpn.rs", 2, "vpn_connect_path_guard("),
-            ("tray.rs", 1, "crate::commands::paths::validate_app_path_canonical("),
+            (
+                "tray.rs",
+                1,
+                "crate::commands::paths::validate_app_path_canonical(",
+            ),
         ];
 
         let mut found: Vec<(String, usize, String)> = Vec::new();
         let mut total = 0usize;
         for path in &files {
-            let Ok(raw) = std::fs::read_to_string(path) else { continue };
+            let Ok(raw) = std::fs::read_to_string(path) else {
+                continue;
+            };
             let body = production_half(&raw);
             let n = body
                 .matches("spawn_trusttunnel(")
@@ -1224,7 +1509,8 @@ mod tests {
 
         // THE COUNT. Three doors: the window connect, its reconnect twin, and the tray.
         assert_eq!(
-            total, 3,
+            total,
+            3,
             "the sidecar spawn-door census expected 3 doors and found {total}: {:?}. A NEW door \
              must be classified — does it confine its config path before spawning? — before this \
              test can speak again. Guarding only the doors a review happens to name is exactly \
@@ -1244,7 +1530,10 @@ mod tests {
                      came to be missing on one of three paths"
                 );
             };
-            assert_eq!(n, want_n, "{label} must hold exactly {want_n} spawn door(s)");
+            assert_eq!(
+                n, want_n,
+                "{label} must hold exactly {want_n} spawn door(s)"
+            );
             assert!(
                 body.contains(guard),
                 "{label} has a sidecar spawn door but no path confinement (`{guard}`). An \
@@ -1255,7 +1544,9 @@ mod tests {
             // The guard must run BEFORE the spawn — a confinement check after the fact is not a
             // confinement check. Positional, because there is no other way to say "before".
             let guard_at = body.find(guard).expect("asserted present above");
-            let spawn_at = body.find("spawn_trusttunnel(").expect("the door is why we are here");
+            let spawn_at = body
+                .find("spawn_trusttunnel(")
+                .expect("the door is why we are here");
             assert!(
                 guard_at < spawn_at,
                 "{label}: the path guard must run BEFORE the spawn, not after it"
@@ -1279,12 +1570,14 @@ mod tests {
     // they must do it before the spawn that the verdict is about.
     #[test]
     fn both_fresh_connect_doors_record_their_own_preflight_verdict() {
-        let store = "last_preflight_offline.store(";
+        let look = "connect_prep::Preflight::start()";
+        let store = "preflight.record(&app,&state,connect_generation)";
         for (label, raw) in [
             ("commands/vpn.rs", include_str!("commands/vpn.rs")),
             ("tray.rs", include_str!("tray.rs")),
         ] {
-            let body = production_half(raw);
+            // Squashed, so the needle matches however rustfmt wraps the method chain.
+            let body = squashed(&production_half(raw));
             let store_at = body.find(store).unwrap_or_else(|| {
                 panic!(
                     "{label} starts a fresh connect but never records its own pre-flight verdict \
@@ -1292,12 +1585,58 @@ mod tests {
                      attempt"
                 )
             });
+            // Begun before the routing data is prepared, so the connect does not wait for it.
+            let look_at = body.find(look).expect("the look at the own network");
+            let rules_at = body
+                .find("prepare_and_apply_for_connect(&config_path")
+                .expect("the rules step");
+            assert!(look_at < rules_at, "{label}: the look begins too late");
             let spawn_at = body
                 .find("spawn_trusttunnel(")
                 .expect("the fresh-connect door is why this file is listed");
             assert!(
                 store_at < spawn_at,
                 "{label}: the pre-flight verdict must be recorded BEFORE the spawn it describes"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tray_door_spawns_through_the_seam_and_the_old_egress_wrapper_is_gone() {
+        // E-11: the tray is the third spawn door; it shares the seam with the window connect and
+        // the reconnect door. No production file may still call the old egress-only wrapper.
+        let seam = format!("{}::{}", "session_override", "prepare_spawn_config");
+        let body = tray_connect_body();
+        assert!(
+            body.contains(seam.as_str()),
+            "tray_vpn_connect must spawn through the session override seam"
+        );
+        assert!(
+            body.contains("override_copy"),
+            "the copy must be handed to the child that reads it"
+        );
+        assert!(
+            body.contains("record_spawn("),
+            "the tray door must record the facts of what it spawned"
+        );
+
+        let old_call = format!("{}{}", "override_for_connect", "(");
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        all_rust_sources(&src_root, &mut files);
+        assert!(
+            files.len() > 10,
+            "the source walk reached only {} files: CANNOT MEASURE",
+            files.len()
+        );
+        for path in &files {
+            let Ok(raw) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            assert!(
+                !production_half(&raw).contains(old_call.as_str()),
+                "{} still calls the removed egress-only wrapper; every door goes through the seam",
+                path.display()
             );
         }
     }
@@ -1323,8 +1662,50 @@ mod tests {
             .expect("tray_vpn_connect must exist in the production half");
         let rest = &prod[start..];
         // The function is top-level: its closing brace is the first `}` in column 0.
-        let end = rest.find("\n}\n").expect("tray_vpn_connect must end at column 0");
+        let end = rest
+            .find("\n}\n")
+            .expect("tray_vpn_connect must end at column 0");
         rest[..end].to_string()
+    }
+
+    #[test]
+    fn the_tray_door_logs_a_failed_start_and_hands_the_window_a_code_only() {
+        let body = tray_connect_body();
+        let failed = body
+            .find("Failed to start sidecar: {e}")
+            .expect("the message of a failed start");
+        let arm = &body[failed..];
+        assert!(arm.contains("log_app(\"ERROR\", &msg)"));
+        assert!(arm.contains("CORE_VERSION_MISMATCH_REASON).then_some(e)"));
+        assert!(!arm.contains("Some(e.to_string())"));
+        // The refused path itself is not in the log.
+        assert!(body.contains("connect_refusal_log_line(\"tray\", &e)"));
+        assert!(!body.contains("config={config_path}"));
+    }
+
+    #[test]
+    fn the_tray_door_computes_no_core_level_of_its_own() {
+        // E-03: the level is decided inside `spawn_trusttunnel` (`sidecar::core_level`), so every
+        // door, this one included, inherits the verbose setting. Needles use concat! so this test
+        // never spells what it forbids.
+        let local_binding = concat!("let sidecar", "_log_level");
+        let old_mapping = concat!("\"error\" | ", "\"warn\" =>");
+        let body = tray_connect_body();
+        assert!(
+            !body.contains(local_binding),
+            "the tray door must not bind a level of its own"
+        );
+        assert!(
+            !body.contains(old_mapping),
+            "the tray door must not map the level itself"
+        );
+        let spawn_at = body.find("spawn_trusttunnel(").expect("the door spawns");
+        let call = &body[spawn_at..];
+        let call = &call[..call.find(')').expect("the spawn call closes")];
+        assert!(
+            call.contains("&log_level,"),
+            "the tray door must pass the requested level straight to the spawn: {call}"
+        );
     }
 
     #[test]
@@ -1343,7 +1724,9 @@ mod tests {
              capture the `\\\\?\\` form the window cannot match"
         );
 
-        let emit_at = body.find("\"vpn-flow\"").expect("the door must announce the connect");
+        let emit_at = body
+            .find("\"vpn-flow\"")
+            .expect("the door must announce the connect");
         let window: String = body[emit_at..].chars().take(240).collect();
         assert!(
             window.contains("requested_config_path"),
@@ -1375,7 +1758,9 @@ mod tests {
             .find("if session_active {")
             .map(|i| first + 1 + i)
             .expect("the in-lock liveness re-check must exist inside the spawned task");
-        let emit_at = body.find("\"vpn-flow\"").expect("the door must announce the connect");
+        let emit_at = body
+            .find("\"vpn-flow\"")
+            .expect("the door must announce the connect");
         assert!(
             emit_at > recheck_at,
             "the `vpn-flow` connect announcement must follow the in-lock re-check, so an aborted \
@@ -1431,11 +1816,7 @@ mod tests {
 
     #[test]
     fn with_nothing_stored_and_no_marker_the_first_detected_config_is_the_last_resort() {
-        let got = resolve_tray_connect_target(
-            None,
-            || None,
-            || Some("C:\\cfg\\first.toml".into()),
-        );
+        let got = resolve_tray_connect_target(None, || None, || Some("C:\\cfg\\first.toml".into()));
         assert_eq!(got, Some("C:\\cfg\\first.toml".to_string()));
     }
 
@@ -1458,13 +1839,17 @@ mod tests {
     #[test]
     fn a_stored_pointer_to_a_deleted_file_is_dropped() {
         let gone = missing_config_path("gone");
-        assert!(!std::path::Path::new(&gone).exists(), "fixture must not exist");
+        assert!(
+            !std::path::Path::new(&gone).exists(),
+            "fixture must not exist"
+        );
         assert_eq!(keep_existing_config(Some(gone)), None);
     }
 
     #[test]
     fn a_stored_pointer_to_an_existing_file_is_kept() {
-        let present = std::env::temp_dir().join(format!("tt-wr01-{}-present.toml", std::process::id()));
+        let present =
+            std::env::temp_dir().join(format!("tt-wr01-{}-present.toml", std::process::id()));
         std::fs::write(&present, "x").expect("write fixture");
         let path = present.to_string_lossy().into_owned();
         let got = keep_existing_config(Some(path.clone()));
@@ -1547,7 +1932,10 @@ mod tests {
             commit_at > bump_at && commit_at - bump_at < 300,
             "the pointer is committed in the same locked block as the generation bump"
         );
-        assert!(commit_at < spawn_at, "the pointer is committed before the spawn");
+        assert!(
+            commit_at < spawn_at,
+            "the pointer is committed before the spawn"
+        );
     }
 
     // ─── G-03.1-5 (03.1-05): the tray trail in app.log matches the window's ───
@@ -1555,7 +1943,7 @@ mod tests {
     // A tray session left no `VPN connect: config=…`, no `Sidecar spawned OK` and no `VPN
     // disconnected` line in app.log (the window door writes all three), so a tray-started
     // session could only be reconstructed from indirect evidence. The lines go to app.log via
-    // `log_app` — the debug stream — and carry a file path and a PID only, never config
+    // `log_app` — the debug stream — and carry a level and a PID only, never a config path, config
     // contents, never a password, and never the activity-log / `vpn-log` channel (D-29).
 
     /// Whitespace removed, so a needle matches however rustfmt wraps the call.
@@ -1566,12 +1954,14 @@ mod tests {
     #[test]
     fn the_tray_connect_logs_the_config_it_connects_before_the_path_guard() {
         let body = squashed(&tray_connect_body());
-        let line = squashed(
-            "log_app(\"INFO\", &format!(\"VPN connect: config={requested_config_path}",
-        );
+        let line = squashed("log_app(\"INFO\", &format!(\"VPN connect: requested");
         let line_at = body.find(&line).expect(
-            "the tray connect must write `VPN connect: config=…` to app.log — the prefix the \
-             window door writes, so one search finds both doors",
+            "the tray connect must write `VPN connect: requested…` to app.log, the prefix the window door writes",
+        );
+        let line_end = line_at + body[line_at..].find(';').expect("the call ends");
+        assert!(
+            !body[line_at..line_end].contains("requested_config_path"),
+            "D-29: the connect line names no config path"
         );
         assert!(
             body.contains(&squashed("log_level={log_level}, origin=tray")),
@@ -1596,9 +1986,9 @@ mod tests {
         let body = squashed(&tray_connect_body());
         let ok_at = body.find("Ok(child)=>").expect("the spawn Ok arm");
         let line = squashed("log_app(\"INFO\", &format!(\"Sidecar spawned OK (PID");
-        let line_at = body
-            .find(&line)
-            .expect("the Ok arm must write `Sidecar spawned OK (PID n)` to app.log like the window door");
+        let line_at = body.find(&line).expect(
+            "the Ok arm must write `Sidecar spawned OK (PID n)` to app.log like the window door",
+        );
         assert!(line_at > ok_at, "the PID line belongs to the spawn Ok arm");
     }
 
@@ -1619,7 +2009,10 @@ mod tests {
                 "the tray disconnect must write `VPN disconnected` to app.log inside the branch \
                  that writes Disconnected — the window door writes it after its teardown",
             );
-        assert!(line_at > write_at, "the line follows the Disconnected write");
+        assert!(
+            line_at > write_at,
+            "the line follows the Disconnected write"
+        );
     }
 
     #[test]
@@ -1641,19 +2034,31 @@ mod tests {
 
     // Tray left-click decision — the fix for "a second tray click brings the window back still
     // minimized". The live handler lives inside a `TrayIconEvent` that no test can build, so the
-    // decision was extracted into `decide_tray_click` and the four flag combinations are pinned
-    // here. The handler is now a thin caller of this function.
+    // decision was extracted into `decide_tray_click` and the flag combinations are pinned here. The
+    // handler is now a thin caller of this function.
 
     #[test]
-    fn a_tray_click_hides_a_window_that_is_genuinely_on_screen() {
-        // The only state that should hide: really on screen (visible, not minimized).
-        assert_eq!(decide_tray_click(true, false), TrayClick::HideToTray);
+    fn a_tray_click_hides_the_window_the_user_was_in() {
+        // The only state that should hide: really on screen (visible, not minimized) and used last.
+        assert_eq!(decide_tray_click(true, false, true), TrayClick::HideToTray);
+    }
+
+    #[test]
+    fn a_tray_click_brings_an_open_window_from_behind_others_to_the_front() {
+        // Hiding it here looked like a click that did nothing.
+        assert_eq!(
+            decide_tray_click(true, false, false),
+            TrayClick::RestoreToFront
+        );
     }
 
     #[test]
     fn a_tray_click_restores_a_hidden_window() {
         // Hidden in the tray → the click brings it back.
-        assert_eq!(decide_tray_click(false, false), TrayClick::RestoreToFront);
+        assert_eq!(
+            decide_tray_click(false, false, false),
+            TrayClick::RestoreToFront
+        );
     }
 
     #[test]
@@ -1661,26 +2066,37 @@ mod tests {
         // THE reported bug. On Windows a minimized window still reports is_visible() == true, so
         // the old visibility-only predicate hid it here — the window vanished as if closed and the
         // user needed a SECOND click to get it back (still minimized). Minimized must restore.
-        assert_eq!(decide_tray_click(true, true), TrayClick::RestoreToFront);
+        assert_eq!(
+            decide_tray_click(true, true, false),
+            TrayClick::RestoreToFront
+        );
     }
 
     #[test]
     fn a_tray_click_restores_a_window_that_is_both_hidden_and_minimized() {
         // Hidden while minimized (hide() from the minimized state) — the state the second click
         // used to land in. It must restore, and the restore path unminimizes as well as shows.
-        assert_eq!(decide_tray_click(false, true), TrayClick::RestoreToFront);
+        assert_eq!(
+            decide_tray_click(false, true, false),
+            TrayClick::RestoreToFront
+        );
     }
 
     #[test]
     fn only_a_window_on_screen_is_ever_hidden_by_a_tray_click() {
         // Whole truth table in one guard: hide is reachable from exactly one input combination.
-        for (visible, minimized) in [(true, false), (true, true), (false, false), (false, true)] {
-            let expected = if visible && !minimized {
+        for flags in 0..8 {
+            let (visible, minimized, used_last) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+            let expected = if visible && !minimized && used_last {
                 TrayClick::HideToTray
             } else {
                 TrayClick::RestoreToFront
             };
-            assert_eq!(decide_tray_click(visible, minimized), expected, "visible={visible} minimized={minimized}");
+            assert_eq!(
+                decide_tray_click(visible, minimized, used_last),
+                expected,
+                "visible={visible} minimized={minimized} used_last={used_last}"
+            );
         }
     }
 
@@ -1726,5 +2142,159 @@ mod tests {
                 "non-error status {status:?} must never resolve to the red bucket",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod held_tray_tests {
+    use super::*;
+
+    const HELD_RU: &str = "TrustTunnel Pro — Нет связи, интернет закрыт";
+    const HELD_EN: &str = "TrustTunnel Pro — No connection, internet closed";
+
+    #[test]
+    fn a_held_active_status_shows_no_connection_and_a_working_disconnect() {
+        for status in ["reconnecting", "recovering", "connecting"] {
+            assert_eq!(
+                tray_menu_texts(status, true, true),
+                ("Нет связи", "disconnect", "Отключить", true),
+                "{status}"
+            );
+            assert_eq!(
+                tray_menu_texts(status, true, false),
+                ("No connection", "disconnect", "Disconnect", true),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_without_a_hold_keeps_its_old_texts() {
+        assert_eq!(
+            tray_menu_texts("reconnecting", false, true),
+            ("Переподключение...", "disconnect", "Отмена", true)
+        );
+        assert_eq!(
+            tray_menu_texts("reconnecting", false, false),
+            ("Reconnecting...", "disconnect", "Cancel", true)
+        );
+        assert_eq!(
+            tray_menu_texts("connected", true, true),
+            ("Подключен", "disconnect", "Отключить", true)
+        );
+        assert_eq!(
+            tray_menu_texts("disconnected", true, true),
+            ("Отключен", "connect", "Подключить", true)
+        );
+        assert_eq!(
+            tray_menu_texts("error", true, false),
+            ("Error", "connect", "Connect", true)
+        );
+    }
+
+    #[test]
+    fn the_held_tooltip_says_the_internet_is_closed() {
+        assert_eq!(tray_tooltip("reconnecting", true, true), HELD_RU);
+        assert_eq!(tray_tooltip("reconnecting", true, false), HELD_EN);
+        assert_eq!(tray_tooltip("recovering", true, true), HELD_RU);
+        assert_eq!(
+            tray_tooltip("reconnecting", false, true),
+            "TrustTunnel Pro — Переподключение..."
+        );
+        assert_eq!(
+            tray_tooltip("connected", true, false),
+            "TrustTunnel Pro — Connected"
+        );
+        assert_eq!(
+            tray_tooltip("disconnected", false, true),
+            "TrustTunnel Pro — Отключен"
+        );
+        assert_eq!(
+            tray_tooltip("error", true, true),
+            "TrustTunnel Pro — Ошибка"
+        );
+    }
+
+    #[test]
+    fn the_hold_keeps_the_existing_yellow_icon_bucket() {
+        assert_eq!(status_bucket("reconnecting"), "reconnect");
+    }
+
+    #[test]
+    fn held_quit_needs_no_confirmation() {
+        // D-14: «Выход» during a hold just exits; the hold ends with the app.
+        assert_eq!(
+            crate::unsaved_exit::quit_decision(true, false, false, false),
+            crate::unsaved_exit::QuitDecision::ExitNow
+        );
+    }
+
+    /// Production code only: no comment lines, nothing from the test modules.
+    fn production_half(src: &str) -> String {
+        let src = src.replace("\r\n", "\n");
+        let production = src.split("\n#[cfg(test)]").next().unwrap_or("");
+        production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn body_of(src: &str, head: &str) -> String {
+        let from = src.find(head).unwrap_or_else(|| panic!("`{head}` is gone"));
+        // The production half has no trailing newline, so the last function needs one to end on.
+        let rest = format!("{}\n", &src[from..]);
+        rest[..rest.find("\n}\n").expect("end of the function")].to_string()
+    }
+
+    #[test]
+    fn the_tray_disconnect_ends_the_hold_before_its_first_status_write() {
+        let tray = production_half(include_str!("./tray.rs"));
+        let vpn = production_half(include_str!("./commands/vpn.rs"));
+        let disconnect = body_of(&tray, "pub fn tray_vpn_disconnect(");
+        // (a) the first status write is a set_vpn_status call, with no direct lock before it
+        let first_write = disconnect
+            .find("set_vpn_status(")
+            .expect("the tray's first status write");
+        assert!(
+            !disconnect[..first_write].contains("vpn_status.lock()"),
+            "no status assignment precedes the first set_vpn_status"
+        );
+        // (b) that call reaches the one writer
+        assert!(body_of(&vpn, "pub fn set_vpn_status(").contains("set_vpn_status_inner("));
+        assert!(
+            body_of(&vpn, "pub fn set_vpn_status_inner(").contains("write_vpn_status_and_emit(")
+        );
+        // (c) the writer's guard ends the hold before its first status lock, or the tray does
+        let writer = body_of(&vpn, "\nfn write_vpn_status_and_emit(");
+        let guarded = match (
+            writer.find("releases_hold("),
+            writer.find("set_held("),
+            writer.find("vpn_status.lock()"),
+        ) {
+            (Some(check), Some(release), Some(lock)) => check < release && release < lock,
+            _ => false,
+        };
+        let fallback = disconnect
+            .find("set_held(")
+            .is_some_and(|release| release < first_write);
+        assert!(
+            guarded || fallback,
+            "neither the writer's guard nor the tray ends the hold before the first status write"
+        );
+    }
+
+    #[test]
+    fn the_tray_first_write_releases_the_hold() {
+        assert!(crate::commands::vpn::releases_hold(
+            VpnStatus::Disconnecting
+        ));
+    }
+
+    #[test]
+    fn the_quit_arm_stays_a_plain_request_quit() {
+        let tray = production_half(include_str!("./tray.rs"));
+        let arm = body_of(&tray, "pub fn tray_menu_action(");
+        assert!(arm.contains("\"quit\" => crate::unsaved_exit::request_quit(&app),"));
     }
 }

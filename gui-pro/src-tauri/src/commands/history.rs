@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::ssh;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -24,7 +24,14 @@ fn load_history() -> Vec<SessionRecord> {
 
 fn save_history(records: &[SessionRecord]) {
     // Keep last 100 records
-    let trimmed: Vec<&SessionRecord> = records.iter().rev().take(100).collect::<Vec<_>>().into_iter().rev().collect();
+    let trimmed: Vec<&SessionRecord> = records
+        .iter()
+        .rev()
+        .take(100)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     if let Ok(json) = serde_json::to_string_pretty(&trimmed) {
         let _ = std::fs::write(history_path(), json);
     }
@@ -103,7 +110,9 @@ fn format_timestamp(secs: u64) -> String {
 fn parse_timestamp(ts: &str) -> Result<i64, ()> {
     // Parse "YYYY-MM-DDThh:mm:ssZ" back to epoch seconds
     let parts: Vec<&str> = ts.split(['T', '-', ':', 'Z']).collect();
-    if parts.len() < 6 { return Err(()); }
+    if parts.len() < 6 {
+        return Err(());
+    }
     let y: i64 = parts[0].parse().map_err(|_| ())?;
     let mo: i64 = parts[1].parse().map_err(|_| ())?;
     let d: i64 = parts[2].parse().map_err(|_| ())?;
@@ -121,14 +130,31 @@ fn days_to_ymd(total_days: u64) -> (u64, u64, u64) {
     let mut remaining = total_days as i64;
     loop {
         let days_in_year = if is_leap(y) { 366 } else { 365 };
-        if remaining < days_in_year { break; }
+        if remaining < days_in_year {
+            break;
+        }
         remaining -= days_in_year;
         y += 1;
     }
-    let months = [31, if is_leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let months = [
+        31,
+        if is_leap(y) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mut mo = 1u64;
     for &m in &months {
-        if remaining < m { break; }
+        if remaining < m {
+            break;
+        }
         remaining -= m;
         mo += 1;
     }
@@ -141,9 +167,24 @@ fn ymd_to_days(y: i64, mo: i64, d: i64) -> i64 {
     for year in 1970..y {
         days += if is_leap(year as u64) { 366 } else { 365 };
     }
-    let months = [31, if is_leap(y as u64) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let months = [
+        31,
+        if is_leap(y as u64) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     for i in 0..(mo - 1) as usize {
-        if i < months.len() { days += months[i]; }
+        if i < months.len() {
+            days += months[i];
+        }
     }
     days + d - 1
 }

@@ -228,6 +228,52 @@ describe("ConfirmDialogProvider", () => {
     expect(results).toEqual([false]);
   });
 
+  it("owner rule 8: confirm() shows the close cross and «Отмена»; the cross resolves false", async () => {
+    const results: boolean[] = [];
+    render(
+      <ConfirmDialogProvider>
+        <TriggerHarness onResult={(v) => results.push(v)} />
+      </ConfirmDialogProvider>,
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "ask" }));
+    expect(screen.getByRole("button", { name: "Отмена" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: i18n.t("buttons.close") }));
+    await act(async () => { await Promise.resolve(); });
+    expect(results).toEqual([false]);
+  });
+
+  it("owner rule 8: the cross is disabled while the confirmed action runs", async () => {
+    let resolveAction!: () => void;
+    const action = vi.fn().mockReturnValue(
+      new Promise<void>((res) => {
+        resolveAction = res;
+      }),
+    );
+    const results: boolean[] = [];
+    render(
+      <ConfirmDialogProvider>
+        <TriggerHarness
+          onResult={(v) => results.push(v)}
+          options={{ title: "Delete", message: "sure?", variant: "danger", action }}
+        />
+      </ConfirmDialogProvider>,
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "ask" }));
+    await user.click(screen.getByRole("button", { name: /Подтвердить/i }));
+    expect(screen.getByRole("button", { name: i18n.t("buttons.close") })).toBeDisabled();
+
+    await act(async () => {
+      resolveAction();
+      await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(results).toEqual([true]);
+  });
+
   it("action prop: Cancel is ignored while action is in flight", async () => {
     const results: boolean[] = [];
     let resolveAction!: () => void;

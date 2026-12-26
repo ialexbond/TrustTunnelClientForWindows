@@ -17,6 +17,8 @@ src-tauri/gen/
 geodata/
 routing_rules.json
 webview_data/
+# Invented data of an older version that the tests read
+!src-tauri/tests/fixtures/**
 
 # Binary files (sidecar, DLLs) — download or build separately
 src-tauri/binaries/*.exe
@@ -33,4 +35,6 @@ Thumbs.db
 .vscode/
 
 *storybook.log
+# Only says when Storybook first ran in this folder.
+.storybook/storybook.lock
 storybook-static

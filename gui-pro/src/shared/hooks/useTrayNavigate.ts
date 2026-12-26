@@ -15,8 +15,7 @@ import { listen } from "@tauri-apps/api/event";
  * config path (threat-model boundary T-06-17-02). The target is a string union
  * so the consumer routes only on the known value and ignores anything else.
  *
- * Pattern follows useRulesTomlChanged.ts shape: listen() + then(unlisten)
- * cleanup, empty deps (callback captured via closure).
+ * listen() + then(unlisten) cleanup, empty deps (callback captured via closure).
  *
  * Usage:
  *   useTrayNavigate((target) => {

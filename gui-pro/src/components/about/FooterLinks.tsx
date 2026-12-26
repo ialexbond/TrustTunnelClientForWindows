@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Compass, ExternalLink, Github } from "lucide-react";
-import { open } from "@tauri-apps/plugin-shell";
+import { useOpenExternalLink } from "../../shared/utils/openExternalLink";
 
 /** The repository the first footer item opens. Not a link target in the DOM sense — see below. */
 const REPOSITORY_URL = "https://github.com/ialexbond/TrustTunnelClientForWindows";
@@ -70,6 +70,7 @@ const FOOTER_TEXT =
  */
 export function FooterLinks() {
   const { t } = useTranslation();
+  const openExternalLink = useOpenExternalLink();
 
   return (
     // `py-[var(--space-1)]` rather than the demo's `pt-` alone: the focus ring is an OUTER shadow,
@@ -84,7 +85,7 @@ export function FooterLinks() {
         // The visible label is a bare product name, so the accessible name has to say what pressing
         // it actually does — and that it leaves the application.
         aria-label={t("about.github_aria")}
-        onClick={() => void open(REPOSITORY_URL)}
+        onClick={() => void openExternalLink(REPOSITORY_URL)}
       >
         <Github className="h-3.5 w-3.5" aria-hidden="true" />
         GitHub

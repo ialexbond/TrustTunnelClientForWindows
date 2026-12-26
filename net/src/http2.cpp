@@ -4,9 +4,11 @@
 #include <cassert>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <event2/buffer.h>
 #include <nghttp2/nghttp2.h>
+#include <openssl/rand.h>
 
 #include "util.h"
 
@@ -135,6 +137,26 @@ static ssize_t on_send_callback(
 
     log_sess(session, trace, "returned length {}", length);
     return static_cast<ssize_t>(length);
+}
+
+// An observer sees the size of every TLS record. Without padding the request that opens a tunnel has a few dozen bytes, the
+// same number in every connection, while the first request of a browser carries hundreds. For the data see `DataPadding`.
+static ssize_t on_select_padding_callback(
+        nghttp2_session *ngsession, const nghttp2_frame *frame, size_t max_length, void *user_data) {
+    size_t length = frame->hd.length;
+    uint8_t random = 0;
+    RAND_bytes(&random, sizeof(random));
+    if (frame->hd.type == NGHTTP2_HEADERS) {
+        length += (frame->hd.stream_id == 1) ? 192 + random / 4 : random / 2;
+    } else if (frame->hd.type == NGHTTP2_DATA) {
+        Http2Session *h2_session = ((HttpSession *) user_data)->h2;
+        khiter_t iter = kh_get(h2_streams_ht, h2_session->streams, (khint32_t) frame->hd.stream_id);
+        if (iter != kh_end(h2_session->streams)) {
+            length = h2_session->data_padding.pad(kh_value(h2_session->streams, iter)->sent_data_frames_num++, length,
+                    max_length, nghttp2_session_get_remote_window_size(ngsession), random);
+        }
+    }
+    return (ssize_t) std::min(length, max_length);
 }
 
 static int on_frame_recv_callback(nghttp2_session *ngsession, const nghttp2_frame *frame, void *user_data) {
@@ -436,6 +458,8 @@ Http2Session *http2_session_init(HttpSession *ctx) {
     nghttp2_session_callbacks_set_error_callback(ngcallbacks, error_callback);
     // output callback
     nghttp2_session_callbacks_set_send_callback(ngcallbacks, on_send_callback);
+    // padding of requests
+    nghttp2_session_callbacks_set_select_padding_callback(ngcallbacks, on_select_padding_callback);
 
     // Session options
     nghttp2_option_new(&ngoption);
@@ -513,10 +537,8 @@ int http_session_send_settings(HttpSession *session) {
     nghttp2_settings_entry settings[] = {
             {NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, 65536 /* Chrome/Firefox constant */},
             {NGHTTP2_SETTINGS_ENABLE_PUSH, false},
-            {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 1000 /* Chrome constant */},
             {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, (uint32_t) session->params.stream_window_size},
-            // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
-            {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, 1 << 14 /* Firefox constant */},
+            {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, 262144 /* Chrome constant */},
     };
 
     int r = nghttp2_submit_settings(ngsession, 0, settings, sizeof(settings) / sizeof(settings[0]));
@@ -530,7 +552,21 @@ int http_session_send_settings(HttpSession *session) {
         goto finish;
     }
 
-    r = nghttp2_session_send(ngsession);
+    {
+        // Chrome sends the preface, its settings and the window of the session as one TLS record. nghttp2 hands over each of
+        // the three on its own.
+        std::vector<uint8_t> opening;
+        const uint8_t *part = nullptr;
+        ssize_t length = 0;
+        while (0 < (length = nghttp2_session_mem_send(ngsession, &part))) {
+            opening.insert(opening.end(), part, part + length);
+        }
+        r = (int) length;
+        if (r == 0) {
+            HttpOutputEvent event = {opening.data(), opening.size()};
+            session->params.handler.handler(session->params.handler.arg, HTTP_EVENT_OUTPUT, &event);
+        }
+    }
 
 finish:
     log_sess(session, trace, "returned {}", r);
@@ -628,6 +664,27 @@ int http_session_reset_stream(HttpSession *session, int32_t stream_id, int error
 
 finish:
     log_sid(session, stream_id, trace, "returned {}", r);
+    return r;
+}
+
+int http_session_finish_stream(HttpSession *session, int32_t stream_id) {
+    const auto *streams = session->h2->streams;
+    if (kh_get(h2_streams_ht, streams, (khint32_t) stream_id) == kh_end(streams)) {
+        log_sid(session, stream_id, trace, "already closed");
+        return 0;
+    }
+    return http_session_reset_stream(session, stream_id, NGHTTP2_NO_ERROR);
+}
+
+int http_session_send_ping(HttpSession *session) {
+    log_sess(session, trace, "");
+    nghttp2_session *ngsession = session->h2->ngsession;
+    int r = nghttp2_submit_ping(ngsession, NGHTTP2_FLAG_NONE, nullptr);
+    if (r == 0) {
+        r = nghttp2_session_send(ngsession);
+    }
+
+    log_sess(session, trace, "returned {}", r);
     return r;
 }
 

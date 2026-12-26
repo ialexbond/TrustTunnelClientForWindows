@@ -1,11 +1,38 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
+import { desktopDir, join } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Settings, Power, EyeOff, FileText, FolderOpen, RefreshCw } from "lucide-react";
-import { IconButton, RowToggle, SettingsCard, SettingsRow } from "../../shared/ui";
+import { saveFileDialog } from "../../shared/utils/saveFileDialog";
+import { logArchiveFileName } from "../../shared/utils/logArchiveFileName";
+import {
+  Settings,
+  Power,
+  EyeOff,
+  FileText,
+  FileSearch,
+  FolderOpen,
+  Download,
+  Trash2,
+  HardDrive,
+  CalendarClock,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
+import {
+  ConfirmDialog,
+  HelpHint,
+  IconButton,
+  RowToggle,
+  Select,
+  SettingsCard,
+  SettingsRow,
+} from "../../shared/ui";
 import { emitGeodataAutoUpdateChanged } from "../../shared/utils/geodataAutoUpdateSignal";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
+import { SessionNote } from "../connection/SessionNote";
+import { revertTo } from "./revertTo";
+import { useRestartSetting, type RestartSetting } from "./useRestartSetting";
 
 // Phase 12 (12-07): the «Автоподключение при запуске» toggle MOVED out of «Основные» into
 // «Авто-режим» (AutoModeSettings). It reads/writes the SAME `tt_auto_connect` localStorage key
@@ -22,7 +49,9 @@ interface Props {
    * as it always did.
    */
   active?: boolean;
-  onSaved?: () => void;
+  /** A done write. `messageKey` replaces «Настройки сохранены» for an action that saves nothing
+   * (clearing the logs). */
+  onSaved?: (messageKey?: string) => void;
   /**
    * 28-06: the other half of `onSaved`. Every write in this section goes to the backend and can
    * therefore refuse; until now each refusal was swallowed and the switch simply did not move,
@@ -34,13 +63,55 @@ interface Props {
 }
 
 /**
- * The four rows, in the order they are drawn.
+ * The rows that write through a pending mark, in the order they are drawn.
  *
  * Declared here rather than imported from `components/_story/settingsDemos.tsx`, which names the
  * same union: the story tier never ships (it is excluded from the release branch), so a production
  * file importing from it would put Storybook-only code on the release path.
  */
-type GeneralRowKey = "autostart" | "startMinimized" | "logging" | "geodata";
+type GeneralRowKey =
+  | "autostart"
+  | "startMinimized"
+  | "logging"
+  | "logSize"
+  | "logKeep"
+  | "geodata";
+
+/**
+ * The fixed choices for how much and how long the client keeps its logs (D-13). The same sets the
+ * app accepts in `set_log_retention`; a value outside them is refused there, so the lists are the
+ * whole vocabulary of the two selects.
+ */
+/** The Desktop is where people look first; without it the dialog picks its own folder. */
+async function defaultArchivePath(fileName: string): Promise<string> {
+  try {
+    return await join(await desktopDir(), fileName);
+  } catch {
+    return fileName;
+  }
+}
+
+const LOG_SIZE_CHOICES_MB = [5, 20, 50] as const;
+const LOG_KEEP_CHOICES_DAYS = [7, 30, 90] as const;
+const DEFAULT_LOG_RETENTION = { maxMb: 5, keepDays: 30 };
+
+interface LogRetention {
+  maxMb: number;
+  keepDays: number;
+}
+
+/** What `get_log_retention` answered, or the defaults when it said nothing usable. */
+function readRetention(value: unknown): LogRetention {
+  const v = (value ?? {}) as Partial<LogRetention>;
+  return {
+    maxMb: (LOG_SIZE_CHOICES_MB as readonly number[]).includes(v.maxMb as number)
+      ? (v.maxMb as number)
+      : DEFAULT_LOG_RETENTION.maxMb,
+    keepDays: (LOG_KEEP_CHOICES_DAYS as readonly number[]).includes(v.keepDays as number)
+      ? (v.keepDays as number)
+      : DEFAULT_LOG_RETENTION.keepDays,
+  };
+}
 
 /**
  * Refusal code → the sentences the user actually reads. TWO sentences per code, because there are
@@ -135,25 +206,33 @@ function autostartReadFailureKey(error: unknown): string {
   );
 }
 
-/**
- * Put a switch back after a refused write, on the value the APP reports.
- *
- * NOT the inverse of what was pressed: inverting locally assumes the write was the only thing that
- * could have changed the setting, and after a failure that assumption is exactly what is in doubt.
- * The FAB-05 re-read the geodata row already did is the pattern; this generalises it. If even the
- * re-read fails there is nothing to ask, so the switch falls back to the last value the app
- * reported — still a value it gave us, never one invented here.
- */
-async function revertTo(
-  apply: (value: boolean) => void,
-  lastReported: boolean,
-  reread: () => Promise<boolean>
-) {
-  try {
-    apply(await reread());
-  } catch {
-    apply(lastReported);
-  }
+/** Under a row whose change is saved but could not be applied at once. */
+function AppliesLater({ setting }: { setting: RestartSetting }) {
+  const { t } = useTranslation();
+  if (!setting.appliesLater) return null;
+  return (
+    <p role="status" className="pb-[var(--space-3)] text-xs text-[var(--color-text-secondary)]">
+      {t("settings.app.restart_next_connect")}
+    </p>
+  );
+}
+
+/** Asked when a switch that needs a reconnect is pressed while the VPN is connected. */
+function RestartQuestion({ setting }: { setting: RestartSetting }) {
+  const { t } = useTranslation();
+  return (
+    <ConfirmDialog
+      isOpen={setting.asking}
+      variant="warning"
+      title={t("settings.app.restart_title")}
+      message={t("settings.app.restart_message")}
+      confirmLabel={t("settings.app.restart_now")}
+      secondaryLabel={t("settings.app.restart_later")}
+      onConfirm={setting.reconnect}
+      onSecondary={setting.later}
+      onCancel={setting.cancel}
+    />
+  );
 }
 
 /**
@@ -167,8 +246,8 @@ async function revertTo(
  * tab's canonical «four independent Tauri-backed toggles» section, so a redesign that disturbed
  * one of them would be a regression dressed as a restyle.
  *
- * Four rows, top to bottom, in a fixed order: autostart, start minimized, logging, routing-database
- * updates. The order used to be pinned by a comment saying the tests addressed switches by their
+ * The rows stand in a fixed order: autostart, start minimized, DNS leaks, logging and what belongs
+ * to it, routing-database updates. The order used to be pinned by a comment saying the tests addressed switches by their
  * place in the card; that stopped being true in this plan's first commit, and the comment was
  * deleted with it — the order is kept because it is the designed reading order, not because a
  * selector depends on it.
@@ -562,6 +641,70 @@ export function GeneralSection({ onSaved, onSaveFailed, active = true }: Props) 
     }
   };
 
+  // ─── Client verbose log (D-19, persisted Rust-side in app_settings.json) ───
+  // Switched on and off by hand only, no timer: the owner turns it on and leaves it on until a
+  // sporadic failure happens, so the state is read back from the app when the section opens (it
+  // survives an app restart) and, while it is on, the section says so in words (T-37.1-24).
+  const clientVerbose = useRestartSetting({
+    read: "get_client_verbose",
+    write: "set_client_verbose",
+    plannedKind: "client-verbose",
+    onSaved,
+    onSaveFailed,
+  });
+
+  // ─── DNS leaks (persisted Rust-side in app_settings.json) ───
+  // One switch for every connection: where names are asked is a matter of this computer, not of a
+  // server. Off until the user asks for it: names that only the router knows are not found with it.
+  const dnsInside = useRestartSetting({
+    read: "get_dns_inside",
+    write: "set_dns_inside",
+    onSaved,
+    onSaveFailed,
+  });
+
+  // ─── Log size and age (D-13, persisted Rust-side in app_settings.json) ───
+  // Shown only while logging is on: with no log there is nothing to size or to age. The pair is
+  // written together because `set_log_retention` takes both values; the other half is always the
+  // one on screen, read from a ref so two quick changes cannot send a stale half.
+  const [retention, setRetention] = useState<LogRetention>(DEFAULT_LOG_RETENTION);
+  const retentionRef = useRef<LogRetention>(DEFAULT_LOG_RETENTION);
+  const retentionTouched = useRef(false);
+  const applyRetention = useCallback((value: LogRetention) => {
+    retentionRef.current = value;
+    setRetention(value);
+  }, []);
+
+  useEffect(() => {
+    invoke<LogRetention>("get_log_retention")
+      .then((value) => {
+        if (!retentionTouched.current) applyRetention(readRetention(value));
+      })
+      .catch(() => {});
+  }, [applyRetention]);
+
+  const handleRetentionChange = async (row: "logSize" | "logKeep", next: Partial<LogRetention>) => {
+    const reported = retentionRef.current;
+    const wanted = { ...reported, ...next };
+    retentionTouched.current = true;
+    markPending(row, true);
+    applyRetention(wanted);
+    try {
+      await invoke("set_log_retention", wanted);
+      onSaved?.();
+    } catch {
+      // Back to what the app itself reports; the last value it gave us if even that read fails.
+      try {
+        applyRetention(readRetention(await invoke<LogRetention>("get_log_retention")));
+      } catch {
+        applyRetention(reported);
+      }
+      onSaveFailed?.();
+    } finally {
+      markPending(row, false);
+    }
+  };
+
   // ─── Geodata auto-update (persisted Rust-side in app_settings.json) ───
   // Phase 23 (D-12/D-13): this setting used to be a session-local switch on the Routing card that
   // only drove a 30-min timer while that tab was mounted — so the databases never actually updated
@@ -623,11 +766,59 @@ export function GeneralSection({ onSaved, onSaveFailed, active = true }: Props) 
     }
   };
 
+  // «Очистить логи»: empties the log files on disk so a test starts from a clean log. Deleting is
+  // not undoable, so the icon only asks; the dialog's confirm does the work.
+  const [askedClearLogs, setAskedClearLogs] = useState(false);
+  const [clearingLogs, setClearingLogs] = useState(false);
+
+  const handleClearLogs = async () => {
+    setClearingLogs(true);
+    try {
+      await invoke("clear_log_files");
+      onSaved?.("messages.logs_cleared");
+    } catch {
+      onSaveFailed?.("messages.logs_clear_failed");
+    } finally {
+      setClearingLogs(false);
+      setAskedClearLogs(false);
+    }
+  };
+
+  // «Сохранить логи в архив»: one ZIP with the logs, a 24-hour report and a contents page, masked
+  // in Rust like the report. The icon turns while the archive is built; a second press waits.
+  const [packingLogs, setPackingLogs] = useState(false);
+
+  const handleSaveLogArchive = async () => {
+    if (packingLogs) return;
+    setPackingLogs(true);
+    try {
+      const fileName = logArchiveFileName(new Date());
+      const destination = await saveFileDialog({
+        defaultPath: await defaultArchivePath(fileName),
+        filters: [{ name: t("common.zip_archive"), extensions: ["zip"] }],
+      });
+      // Cancelling is a choice, not a failure: nothing is written and nothing is said.
+      if (!destination) return;
+      await invoke("save_log_archive", { destination, buildLabel: __BUILD_HASH__ || null });
+      onSaved?.("messages.logs_archive_saved");
+    } catch {
+      onSaveFailed?.("messages.logs_archive_failed");
+    } finally {
+      setPackingLogs(false);
+    }
+  };
+
   const autostartLabel = t("settings.app.autostart");
   const startMinimizedLabel = t("settings.app.start_minimized");
   const loggingLabel = t("settings.app.logging");
   const geodataLabel = t("settings.app.geodata_auto_update");
   const showFolderLabel = t("settings.app.logging_show_folder");
+  const clearLogsLabel = t("settings.app.logging_clear");
+  const archiveLogsLabel = t("settings.app.logging_archive");
+  const dnsInsideLabel = t("settings.app.dns_inside");
+  const clientVerboseLabel = t("settings.app.client_verbose");
+  const logSizeLabel = t("settings.app.log_size");
+  const logKeepLabel = t("settings.app.log_keep");
 
   return (
     <SettingsCard
@@ -678,6 +869,27 @@ export function GeneralSection({ onSaved, onSaveFailed, active = true }: Props) 
             />
           }
         />
+        <SettingsRow
+          separated
+          icon={<ShieldCheck className="h-3.5 w-3.5" />}
+          label={dnsInsideLabel}
+          description={t("settings.app.dns_inside_desc")}
+          labelExtra={
+            <HelpHint
+              text={t("settings.app.dns_inside_help")}
+              label={t("settings.help_more_about", { label: dnsInsideLabel })}
+            />
+          }
+          control={
+            <RowToggle
+              checked={dnsInside.checked}
+              onChange={dnsInside.change}
+              busy={dnsInside.busy}
+              aria-label={dnsInsideLabel}
+            />
+          }
+        />
+        <AppliesLater setting={dnsInside} />
 
         {/* «Показать в папке» is the same device the app already uses in «Подключение» for the
             config file path (ConfigEditView): a folder glyph with a tooltip, right next to the
@@ -695,13 +907,30 @@ export function GeneralSection({ onSaved, onSaveFailed, active = true }: Props) 
           control={
             <span className="flex items-center gap-[var(--space-2)]">
               {loggingEnabled && (
-                <IconButton
-                  icon={<FolderOpen className="h-4 w-4" />}
-                  aria-label={showFolderLabel}
-                  tooltip={showFolderLabel}
-                  className="shrink-0"
-                  onClick={handleOpenLogs}
-                />
+                <>
+                  <IconButton
+                    icon={<Trash2 className="h-4 w-4" />}
+                    aria-label={clearLogsLabel}
+                    tooltip={clearLogsLabel}
+                    className="shrink-0"
+                    onClick={() => setAskedClearLogs(true)}
+                  />
+                  <IconButton
+                    icon={<Download className="h-4 w-4" />}
+                    aria-label={archiveLogsLabel}
+                    tooltip={archiveLogsLabel}
+                    className="shrink-0"
+                    loading={packingLogs}
+                    onClick={() => void handleSaveLogArchive()}
+                  />
+                  <IconButton
+                    icon={<FolderOpen className="h-4 w-4" />}
+                    aria-label={showFolderLabel}
+                    tooltip={showFolderLabel}
+                    className="shrink-0"
+                    onClick={handleOpenLogs}
+                  />
+                </>
               )}
               <RowToggle
                 checked={loggingEnabled}
@@ -712,6 +941,74 @@ export function GeneralSection({ onSaved, onSaveFailed, active = true }: Props) 
             </span>
           }
         />
+
+        <SettingsRow
+          separated
+          icon={<FileSearch className="h-3.5 w-3.5" />}
+          label={clientVerboseLabel}
+          description={t("settings.app.client_verbose_desc")}
+          control={
+            <RowToggle
+              checked={clientVerbose.checked}
+              onChange={clientVerbose.change}
+              busy={clientVerbose.busy}
+              aria-label={clientVerboseLabel}
+            />
+          }
+        />
+        {clientVerbose.checked && (
+          <div className="pb-[var(--space-3)]">
+            <SessionNote>{t("settings.app.client_verbose_on_note")}</SessionNote>
+          </div>
+        )}
+        <AppliesLater setting={clientVerbose} />
+
+        {loggingEnabled && (
+          <>
+            <SettingsRow
+              separated
+              icon={<HardDrive className="h-3.5 w-3.5" />}
+              label={logSizeLabel}
+              description={t("settings.app.log_size_desc")}
+              control={
+                <Select
+                  fullWidth={false}
+                  className="w-32"
+                  aria-label={logSizeLabel}
+                  options={LOG_SIZE_CHOICES_MB.map((mb) => ({
+                    value: String(mb),
+                    label: t("settings.app.log_size_option", { mb }),
+                  }))}
+                  value={String(retention.maxMb)}
+                  onChange={(e) =>
+                    void handleRetentionChange("logSize", { maxMb: Number(e.target.value) })
+                  }
+                />
+              }
+            />
+            <SettingsRow
+              separated
+              icon={<CalendarClock className="h-3.5 w-3.5" />}
+              label={logKeepLabel}
+              description={t("settings.app.log_keep_desc")}
+              control={
+                <Select
+                  fullWidth={false}
+                  className="w-32"
+                  aria-label={logKeepLabel}
+                  options={LOG_KEEP_CHOICES_DAYS.map((days) => ({
+                    value: String(days),
+                    label: t("settings.app.log_keep_option", { count: days }),
+                  }))}
+                  value={String(retention.keepDays)}
+                  onChange={(e) =>
+                    void handleRetentionChange("logKeep", { keepDays: Number(e.target.value) })
+                  }
+                />
+              }
+            />
+          </>
+        )}
 
         <SettingsRow
           separated
@@ -728,6 +1025,19 @@ export function GeneralSection({ onSaved, onSaveFailed, active = true }: Props) 
           }
         />
       </div>
+      <RestartQuestion setting={dnsInside} />
+      <RestartQuestion setting={clientVerbose} />
+      <ConfirmDialog
+        isOpen={askedClearLogs}
+        variant="danger"
+        size="sm"
+        title={t("settings.app.logging_clear_title")}
+        message={t("settings.app.logging_clear_message")}
+        confirmLabel={t("settings.app.logging_clear_confirm")}
+        loading={clearingLogs}
+        onConfirm={handleClearLogs}
+        onCancel={() => setAskedClearLogs(false)}
+      />
     </SettingsCard>
   );
 }

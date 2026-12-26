@@ -26,3 +26,14 @@ if (!window.matchMedia) {
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
 }
+
+// jsdom has no ResizeObserver. ActionRow (every ConfirmDialog footer) and the pinned Modal body
+// observe their size; a silent stub keeps those components renderable in any suite. Tests that
+// need to fire resizes replace it with vi.stubGlobal.
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}

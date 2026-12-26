@@ -3,7 +3,13 @@ pub fn check_process_conflict() -> Option<String> {
     #[cfg(windows)]
     {
         let output = std::process::Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq trusttunnel_client*", "/FO", "CSV", "/NH"])
+            .args([
+                "/FI",
+                "IMAGENAME eq trusttunnel_client*",
+                "/FO",
+                "CSV",
+                "/NH",
+            ])
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&output.stdout);

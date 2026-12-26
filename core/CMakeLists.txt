@@ -92,6 +92,12 @@ add_unit_test(test_dns_routing "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
 target_link_libraries(test_dns_routing PRIVATE vpnlibs_core mock_dns_server)
 add_unit_test(test_certificate_verification "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
 target_link_libraries(test_certificate_verification PRIVATE vpnlibs_core)
+add_unit_test(test_socks_idle_close "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+target_link_libraries(test_socks_idle_close PRIVATE vpnlibs_core)
+add_unit_test(test_http2_upstream "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+target_link_libraries(test_http2_upstream PRIVATE vpnlibs_core)
+add_unit_test(test_http2_client_hello "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+target_link_libraries(test_http2_client_hello PRIVATE vpnlibs_core)
 
 set(MOCKED_SOURCE_FILES
         ${SOURCE_FILES}
@@ -132,6 +138,7 @@ target_include_directories(vpnlibs_core_mocked PUBLIC ${TEST_EXTRA_INCLUDES})
 add_unit_test(test_domain_filter "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE FALSE)
 add_unit_test(test_utils "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE FALSE)
 add_unit_test(test_domain_extractor "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE FALSE)
+add_unit_test(test_domain_extractor_split "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE FALSE)
 
 add_unit_test(test_tunnel "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
 add_unit_test(test_memory_buffer "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
@@ -143,6 +150,7 @@ add_unit_test(test_vpn_dns_resolver "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE 
 add_unit_test(test_quic_connection_migration "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
 add_unit_test(test_connection_statistics "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
 add_unit_test(test_http_udp_multiplexer "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
+add_unit_test(test_http2_receive_window "${TEST_DIR}" "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
 
 add_unit_test(test_vpn_manager_fsm ${TEST_DIR} "${TEST_EXTRA_INCLUDES}" TRUE TRUE)
 add_unit_test(test_vpn_manager_fsm_recovery ${TEST_DIR} "${TEST_EXTRA_INCLUDES}" TRUE TRUE)

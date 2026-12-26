@@ -45,7 +45,7 @@ vi.mock("./usePerConfigPing", async (importOriginal) => {
     usePerConfigPing: (targets: PingTarget[]) => {
       const out: Record<string, ConfigPing> = {};
       for (const t of targets) if (liveMap[t.id]) out[t.id] = liveMap[t.id];
-      return { pings: out, refreshPings: async () => {}, pinging: pingingFlag };
+      return { pings: out, refreshPings: async () => {}, pinging: pingingFlag, dropPing: () => {} };
     },
   };
 });

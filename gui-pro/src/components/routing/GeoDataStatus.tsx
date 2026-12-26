@@ -21,6 +21,12 @@ interface GeoUpdateCheck {
   latest_tag: string | null;
 }
 
+/** A text list the backend refused for size (plan 35-12). `list` is an id, never shown. */
+interface TextListIssue {
+  list: string;
+  had_previous: boolean;
+}
+
 interface GeoDataStatusProps {
   status: GeoDataStatusType;
   downloading: boolean;
@@ -61,6 +67,33 @@ export function GeoDataStatusCard({ status, downloading, busy = false, onDownloa
     // automatic and suppressing the D-05 badge for the whole session, fixable only by a restart.
     // Re-reading on the Settings write's broadcast keeps the two in step without a poll.
     return onGeodataAutoUpdateChanged(read);
+  }, []);
+
+  // Lists the backend refused for size (SEC-03, D-11). The backend keeps them in memory and sends
+  // the FULL current list on every change, so an event replaces state and an empty list clears the
+  // line. The first read covers a refusal that happened before this card mounted.
+  const [listIssues, setListIssues] = useState<TextListIssue[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    let eventSeen = false;
+    let unlisten: (() => void) | null = null;
+    listen<TextListIssue[]>("geodata-list-issue", (event) => {
+      eventSeen = true;
+      setListIssues(Array.isArray(event.payload) ? event.payload : []);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    invoke<TextListIssue[]>("get_text_list_issues")
+      .then((issues) => {
+        // A newer event already told the truth; a late first read must not undo it.
+        if (!cancelled && !eventSeen && Array.isArray(issues)) setListIssues(issues);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
 
   // Listen for progress events
@@ -354,6 +387,30 @@ export function GeoDataStatusCard({ status, downloading, busy = false, onDownloa
           )}
         </div>
       </div>
+
+      {/* A text list was refused for size (SEC-03). One short line per case, warning tone; the list
+          id and the raw code never reach the screen. The "previous list in use" wording and the
+          "unavailable, routing works without it" wording are different facts, so both can show. */}
+      {listIssues.some((i) => i.had_previous) && (
+        <p
+          role="status"
+          className="mb-3 flex items-start gap-1.5 text-xs"
+          style={{ color: "var(--color-warning-fg)" }}
+        >
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-px" aria-hidden="true" />
+          {t("routing.geodata.list_too_large")}
+        </p>
+      )}
+      {listIssues.some((i) => !i.had_previous) && (
+        <p
+          role="status"
+          className="mb-3 flex items-start gap-1.5 text-xs"
+          style={{ color: "var(--color-warning-fg)" }}
+        >
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-px" aria-hidden="true" />
+          {t("routing.geodata.list_too_large_no_previous")}
+        </p>
+      )}
 
       {/* Progress during download — under the details, above the rule. Only once the backend has
           reported a real step: the button's own spinner covers the "something is happening" part,

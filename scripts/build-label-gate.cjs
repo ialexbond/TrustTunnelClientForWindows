@@ -26,13 +26,32 @@
  *   embed would be reading a bundle that does not ship, so that case reports STALE rather than a
  *   verdict about the wrong file.
  *
- * Usage: node scripts/build-label-gate.cjs --dist <dir> --exe <path>
- * Exit:  0 no label, 1 label compiled in, 2 cannot measure / stale.
+ * WHY THE GATE STILL LOOKS FOR THE HOTSPOT DIAGNOSTIC (Phase 41, D-22)
+ *   The test builds of the hotspot sharing could be built with a diagnostic that wrote about the
+ *   network of the computer. Its code is gone from the source, but an executable of those days can
+ *   still lie in a target folder, and it must not be published. Such a build carries one marker
+ *   string, stored uncompressed (unlike the Brotli-compressed assets), so a plain byte search finds
+ *   it. A test checks that no source file brings the marker back.
+ *
+ * WHICH EXECUTABLE IS JUDGED
+ *   An explicit `--exe <path>` always wins. Without it the gate judges the executable the build
+ *   shipped: `$CARGO_TARGET_DIR/release/trusttunnel.exe` when that variable is set (a build with
+ *   CARGO_TARGET_DIR leaves nothing in the default folder, and an old executable left there would
+ *   be judged instead — the same rule as scripts/build-test-installer.ps1), else
+ *   `gui-pro/src-tauri/target/release/trusttunnel.exe` next to this script's repository.
+ *
+ * Usage: node scripts/build-label-gate.cjs --dist <dir> [--exe <path>]
+ *        node scripts/build-label-gate.cjs --diag-only [--exe <path>]   (the marker check alone)
+ * Exit:  0 clean, 1 label or diagnostic marker compiled in, 2 cannot measure / stale.
+ *        With both checks any 1 wins, else any 2, else 0.
  */
 "use strict";
 
 const fs = require("fs");
 const path = require("path");
+
+/** The marker of the test builds that had the hotspot diagnostic switched on. In two halves, so that no file spells it. */
+const DIAG_MARKER = "TT-HOTSPOT-" + "DIAG-ON";
 
 /**
  * All `buildHash:` property-literal occurrences in `text`.
@@ -185,26 +204,79 @@ function judge({ distDir, exePath }) {
   return { code: 0, lines };
 }
 
+/**
+ * Whether the executable at `exePath` carries the hotspot diagnostic marker.
+ * Returns `{ code, lines }`: 2 when the file cannot be read, 1 with the marker, 0 without it. The
+ * pass line is not `RESULT: PASS`, so a stale-label verdict cannot be mistaken for it.
+ */
+function judgeDiag({ exePath }) {
+  const name = path.basename(exePath);
+  let exeBuffer;
+  try {
+    exeBuffer = fs.readFileSync(exePath);
+  } catch {
+    return {
+      code: 2,
+      lines: [`CANNOT MEASURE: cannot read ${exePath} — build the installer first (npx tauri build --bundles nsis)`],
+    };
+  }
+  if (exeBuffer.indexOf(Buffer.from(DIAG_MARKER, "latin1")) !== -1) {
+    return {
+      code: 1,
+      lines: [`RESULT: FAIL — ${name} is an old test build with the hotspot diagnostic switched on; build the installer again`],
+    };
+  }
+  return { code: 0, lines: [`OK: no hotspot diagnostic in ${name}`] };
+}
+
+/** Any 1 gives 1, else any 2 gives 2, else 0: a failure is never hidden by an unmeasurable check. */
+function combineCodes(...codes) {
+  if (codes.includes(1)) return 1;
+  if (codes.includes(2)) return 2;
+  return 0;
+}
+
+/**
+ * The executable to judge: the explicit argument, else the one under `CARGO_TARGET_DIR` when that is
+ * set, else the default target folder of the app crate.
+ */
+function resolveExe({ exeArg, env = process.env, cwd = process.cwd() }) {
+  if (exeArg) return path.resolve(cwd, exeArg);
+  const targetDir = env.CARGO_TARGET_DIR;
+  if (targetDir) return path.resolve(cwd, targetDir, "release", "trusttunnel.exe");
+  return path.resolve(__dirname, "..", "gui-pro", "src-tauri", "target", "release", "trusttunnel.exe");
+}
+
 function main(argv) {
   const args = argv.slice(2);
   const distIdx = args.indexOf("--dist");
   const exeIdx = args.indexOf("--exe");
   const distArg = distIdx !== -1 ? args[distIdx + 1] : undefined;
   const exeArg = exeIdx !== -1 ? args[exeIdx + 1] : undefined;
-  if (!distArg || !exeArg) {
+  const diagOnly = args.includes("--diag-only");
+  // A flag that is given but has no value (`--exe` last) is a usage error, not "use the default".
+  if ((exeIdx !== -1 && !exeArg) || (!distArg && !diagOnly)) {
     console.error("build-label-gate: usage:");
-    console.error("  node scripts/build-label-gate.cjs --dist <dir> --exe <path>");
+    console.error("  node scripts/build-label-gate.cjs --dist <dir> [--exe <path>]");
+    console.error("  node scripts/build-label-gate.cjs --diag-only [--exe <path>]");
     return 2;
   }
-  const result = judge({ distDir: path.resolve(distArg), exePath: path.resolve(exeArg) });
-  for (const line of result.lines) console.log(line);
-  return result.code;
+  const exePath = resolveExe({ exeArg });
+  const results = [];
+  if (!diagOnly) results.push(judge({ distDir: path.resolve(distArg), exePath }));
+  results.push(judgeDiag({ exePath }));
+  for (const result of results) for (const line of result.lines) console.log(line);
+  return combineCodes(...results.map((r) => r.code));
 }
 
 module.exports = {
+  DIAG_MARKER,
+  combineCodes,
   findLabelLiterals,
   isChunkEmbedded,
   judge,
+  judgeDiag,
+  resolveExe,
 };
 
 if (require.main === module) process.exit(main(process.argv));

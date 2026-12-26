@@ -353,7 +353,10 @@ fn scan_marker(body: &str, data_root: &Path, report: &mut LeftoverReport) {
             continue;
         }
         let path = Path::new(entry);
-        let base = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let base = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         let Some(known) = allow.iter().copied().find(|a| a.eq_ignore_ascii_case(base)) else {
             report.marker_unrecognised += 1;
             continue;
@@ -415,7 +418,10 @@ fn remove_listed_leftover(
         return RemovalOutcome::Refused;
     }
     let path = data_root.join(name);
-    if protected.iter().any(|p| crate::data_adoption::same_dir(&path, p)) {
+    if protected
+        .iter()
+        .any(|p| crate::data_adoption::same_dir(&path, p))
+    {
         return RemovalOutcome::Refused;
     }
     match std::fs::symlink_metadata(&path) {
@@ -514,7 +520,12 @@ pub(crate) fn run_startup_report() -> LeftoverReport {
         eprintln!("{line}");
     };
 
-    sweep_legacy_leftovers(&data_root, exe_dir.as_deref(), current_exe.as_deref(), &mut emit)
+    sweep_legacy_leftovers(
+        &data_root,
+        exe_dir.as_deref(),
+        current_exe.as_deref(),
+        &mut emit,
+    )
 }
 
 #[cfg(test)]
@@ -576,7 +587,11 @@ mod tests {
         for name in legacy_binary_names() {
             touch(&root, name, 1024);
         }
-        for name in ["ssh_credentials.json", "configs.json", "my home server.toml"] {
+        for name in [
+            "ssh_credentials.json",
+            "configs.json",
+            "my home server.toml",
+        ] {
             touch(&root, name, 32);
         }
         let exe = sandbox("six-exe");
@@ -587,9 +602,16 @@ mod tests {
         found.sort_unstable();
         let mut want = legacy_binary_names();
         want.sort_unstable();
-        assert_eq!(found, want, "the pass must name exactly the six binaries it knows");
+        assert_eq!(
+            found, want,
+            "the pass must name exactly the six binaries it knows"
+        );
 
-        for name in ["ssh_credentials.json", "configs.json", "my home server.toml"] {
+        for name in [
+            "ssh_credentials.json",
+            "configs.json",
+            "my home server.toml",
+        ] {
             assert!(
                 !log.contains(name),
                 "the report names '{name}', which is the user's own file. The folder this walks \
@@ -625,7 +647,11 @@ mod tests {
         for name in legacy_binary_names() {
             assert!(root.join(name).exists(), "{name} must still be on disk");
         }
-        assert_eq!(report.stale.len(), legacy_binary_names().len(), "still reported, just not touched");
+        assert_eq!(
+            report.stale.len(),
+            legacy_binary_names().len(),
+            "still reported, just not touched"
+        );
     }
 
     /// **A clean machine gets one line saying it looked, and no names.**
@@ -642,7 +668,10 @@ mod tests {
 
         let (report, log) = run(&root, Some(&exe), None);
 
-        assert!(report.stale.is_empty(), "nothing to find, so nothing may be reported found");
+        assert!(
+            report.stale.is_empty(),
+            "nothing to find, so nothing may be reported found"
+        );
         assert!(!report.marker_present);
         assert!(!report.refused_same_folder);
         assert!(
@@ -674,7 +703,10 @@ mod tests {
 
         let (report, log) = run(&root, Some(&root), None);
 
-        assert!(report.refused_same_folder, "the equality must be refused, not merely survived");
+        assert!(
+            report.refused_same_folder,
+            "the equality must be refused, not merely survived"
+        );
         assert!(
             report.stale.is_empty(),
             "the refusal is unconditional: nothing may be examined once the two folders are one"
@@ -686,7 +718,10 @@ mod tests {
                  running:\n{log}"
             );
         }
-        assert!(!log.trim().is_empty(), "a refusal must be reported, not silent");
+        assert!(
+            !log.trim().is_empty(),
+            "a refusal must be reported, not silent"
+        );
     }
 
     /// **One launch removes exactly the six listed binaries and leaves every other file
@@ -708,7 +743,10 @@ mod tests {
             ("ssh_credentials.json", "{\"user\":\"redacted\"}"),
             ("rules.toml", "rule = 1"),
             ("routing_rules.json", "[]"),
-            ("trusttunnel.exe.bak", "a lookalike name, not the real binary"),
+            (
+                "trusttunnel.exe.bak",
+                "a lookalike name, not the real binary",
+            ),
             ("notes.txt", "keep me"),
         ];
         let mut before: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -721,24 +759,44 @@ mod tests {
         let (report, log) = run(&root, Some(&exe), None);
 
         for name in legacy_binary_names() {
-            assert!(!root.join(name).exists(), "'{name}' must be gone after one launch");
+            assert!(
+                !root.join(name).exists(),
+                "'{name}' must be gone after one launch"
+            );
         }
         for (name, want) in &before {
-            let got = std::fs::read(root.join(name))
-                .unwrap_or_else(|e| panic!("'{name}' vanished, and it is the user's own data: {e}"));
-            assert_eq!(got, *want, "'{name}' must be byte-identical after the sweep:\n{log}");
+            let got = std::fs::read(root.join(name)).unwrap_or_else(|e| {
+                panic!("'{name}' vanished, and it is the user's own data: {e}")
+            });
+            assert_eq!(
+                got, *want,
+                "'{name}' must be byte-identical after the sweep:\n{log}"
+            );
         }
 
         let mut removed: Vec<&str> = report.removed.iter().map(|(n, _)| *n).collect();
         removed.sort_unstable();
         let mut want_names = legacy_binary_names();
         want_names.sort_unstable();
-        assert_eq!(removed, want_names, "exactly the six listed names must be reported removed");
+        assert_eq!(
+            removed, want_names,
+            "exactly the six listed names must be reported removed"
+        );
 
-        assert_eq!(log.lines().count(), 1, "one launch, one summary line:\n{log}");
-        assert!(log.contains("removed leftovers"), "the line must say what happened:\n{log}");
+        assert_eq!(
+            log.lines().count(),
+            1,
+            "one launch, one summary line:\n{log}"
+        );
+        assert!(
+            log.contains("removed leftovers"),
+            "the line must say what happened:\n{log}"
+        );
         for name in legacy_binary_names() {
-            assert!(log.contains(name), "the summary line must name '{name}':\n{log}");
+            assert!(
+                log.contains(name),
+                "the summary line must name '{name}':\n{log}"
+            );
         }
     }
 
@@ -787,10 +845,15 @@ mod tests {
         );
         let mut removed: Vec<&str> = report.removed.iter().map(|(n, _)| *n).collect();
         removed.sort_unstable();
-        let mut want_names: Vec<&str> =
-            legacy_binary_names().into_iter().filter(|n| *n != MAIN_BINARY_NAME).collect();
+        let mut want_names: Vec<&str> = legacy_binary_names()
+            .into_iter()
+            .filter(|n| *n != MAIN_BINARY_NAME)
+            .collect();
         want_names.sort_unstable();
-        assert_eq!(removed, want_names, "every OTHER listed name must still be removed");
+        assert_eq!(
+            removed, want_names,
+            "every OTHER listed name must still be removed"
+        );
     }
 
     /// **A busy leftover waits for the next launch; the marker follows it (D-24).**
@@ -827,18 +890,26 @@ mod tests {
             if name == "wintun.dll" {
                 assert!(root.join(name).exists(), "the busy file must survive run 1");
             } else {
-                assert!(!root.join(name).exists(), "'{name}' must be gone after run 1");
+                assert!(
+                    !root.join(name).exists(),
+                    "'{name}' must be gone after run 1"
+                );
             }
         }
         assert_eq!(report1.busy, vec!["wintun.dll"]);
-        let busy_lines: Vec<&str> =
-            log1.lines().filter(|l| l.contains("wintun.dll") && l.contains("in use")).collect();
+        let busy_lines: Vec<&str> = log1
+            .lines()
+            .filter(|l| l.contains("wintun.dll") && l.contains("in use"))
+            .collect();
         assert_eq!(
             busy_lines.len(),
             1,
             "exactly one line must name the busy file as in use:\n{log1}"
         );
-        assert!(busy_lines[0].contains("retried"), "the busy line must promise a retry:\n{log1}");
+        assert!(
+            busy_lines[0].contains("retried"),
+            "the busy line must promise a retry:\n{log1}"
+        );
         assert!(
             exe.join(LEGACY_SURVIVOR_MARKER_BASENAME).exists(),
             "the marker must survive while a listed name remains"
@@ -853,13 +924,20 @@ mod tests {
             "the previously busy file must be gone after run 2"
         );
         assert_eq!(report2.removed, vec![("wintun.dll", 32u64)]);
-        assert!(report2.marker_removed, "the marker must go once the folder is clean");
+        assert!(
+            report2.marker_removed,
+            "the marker must go once the folder is clean"
+        );
         assert!(!exe.join(LEGACY_SURVIVOR_MARKER_BASENAME).exists());
 
         let (report3, log3) = run(&root, Some(&exe), None);
         assert!(report3.stale.is_empty());
         assert!(!report3.marker_present);
-        assert_eq!(log3.lines().count(), 1, "run 3 must be silent but for one line:\n{log3}");
+        assert_eq!(
+            log3.lines().count(),
+            1,
+            "run 3 must be silent but for one line:\n{log3}"
+        );
         assert!(log3.contains("none found"));
     }
 
@@ -878,7 +956,10 @@ mod tests {
         let (report, _log) = run(&root, Some(&exe), None);
 
         assert!(report.stale.is_empty());
-        assert!(report.marker_removed, "nothing is stale, so a present marker must be removed at once");
+        assert!(
+            report.marker_removed,
+            "nothing is stale, so a present marker must be removed at once"
+        );
         assert!(!exe.join(LEGACY_SURVIVOR_MARKER_BASENAME).exists());
     }
 
@@ -898,7 +979,10 @@ mod tests {
 
         let (report, _log) = run(&root, Some(&exe), Some(&current_exe));
 
-        assert!(root.join(MAIN_BINARY_NAME).exists(), "the protected binary must remain");
+        assert!(
+            root.join(MAIN_BINARY_NAME).exists(),
+            "the protected binary must remain"
+        );
         assert!(
             !report.marker_removed,
             "a listed name is still in the data folder, so the marker must stay"
@@ -938,7 +1022,10 @@ mod tests {
         drop(handle);
 
         let (report2, _log2) = run(&root, Some(&exe), None);
-        assert!(report2.marker_removed, "retried next run, the marker can finally go");
+        assert!(
+            report2.marker_removed,
+            "retried next run, the marker can finally go"
+        );
     }
 
     /// **Every entry of the installer's record is accounted for, and one pointing elsewhere is not
@@ -950,8 +1037,8 @@ mod tests {
     /// folder; an entry naming anything else at all is counted and never printed, which is what
     /// keeps an arbitrary string in that file out of `app.log`.
     #[test]
-    fn every_marker_entry_is_accounted_for_and_one_outside_the_data_folder_is_not_called_a_leftover()
-    {
+    fn every_marker_entry_is_accounted_for_and_one_outside_the_data_folder_is_not_called_a_leftover(
+    ) {
         let root = sandbox("marker");
         let exe = sandbox("marker-exe");
         touch(&root, "wintun.dll", 64);
@@ -967,14 +1054,23 @@ mod tests {
 
         let (report, log) = run(&root, Some(&exe), None);
 
-        assert!(report.marker_present, "the record is on disk and must be reported as read");
+        assert!(
+            report.marker_present,
+            "the record is on disk and must be reported as read"
+        );
         assert_eq!(
             report.marker_named,
             vec!["wintun.dll"],
             "only the entry that is both on the closed list and in the data folder may be named"
         );
-        assert_eq!(report.marker_elsewhere, 1, "the entry pointing outside must be counted");
-        assert_eq!(report.marker_unrecognised, 1, "the shortcut is counted, never named");
+        assert_eq!(
+            report.marker_elsewhere, 1,
+            "the entry pointing outside must be counted"
+        );
+        assert_eq!(
+            report.marker_unrecognised, 1,
+            "the shortcut is counted, never named"
+        );
         assert!(
             !log.contains(".lnk"),
             "an entry this build does not look for reached the log by name; the record is \
@@ -997,7 +1093,10 @@ mod tests {
 
         let (report, log) = run(&root, Some(&exe), None);
 
-        assert!(report.marker_error.is_some(), "an unreadable record must be reported as such");
+        assert!(
+            report.marker_error.is_some(),
+            "an unreadable record must be reported as such"
+        );
         assert_eq!(
             report.stale.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
             vec!["wintun.dll"],
@@ -1019,7 +1118,10 @@ mod tests {
     #[test]
     fn no_name_in_the_projects_user_data_list_can_ever_be_reported_as_a_leftover() {
         let user_data = crate::lifecycle::tests::USER_DATA;
-        assert!(!user_data.is_empty(), "CANNOT MEASURE: the user-data list is empty");
+        assert!(
+            !user_data.is_empty(),
+            "CANNOT MEASURE: the user-data list is empty"
+        );
 
         let allow = legacy_binary_names();
         for name in user_data {
@@ -1039,9 +1141,15 @@ mod tests {
         let exe = sandbox("userdata-exe");
         let (report, log) = run(&root, Some(&exe), None);
 
-        assert!(report.stale.is_empty(), "a folder of pure user data has no leftovers in it");
+        assert!(
+            report.stale.is_empty(),
+            "a folder of pure user data has no leftovers in it"
+        );
         for name in user_data {
-            assert!(!log.contains(name), "the report named the user's '{name}':\n{log}");
+            assert!(
+                !log.contains(name),
+                "the report named the user's '{name}':\n{log}"
+            );
         }
     }
 
@@ -1074,7 +1182,10 @@ mod tests {
         );
         assert_eq!(report.marker_unrecognised, user_data.len());
         for name in user_data {
-            assert!(!log.contains(name), "the forged record put '{name}' into the log:\n{log}");
+            assert!(
+                !log.contains(name),
+                "the forged record put '{name}' into the log:\n{log}"
+            );
         }
     }
 
@@ -1091,7 +1202,10 @@ mod tests {
         let exe = sandbox("privacy-exe");
 
         let (_report, log) = run(&root, Some(&exe), None);
-        assert!(log.contains("wintun.dll"), "the leftover must still be named:\n{log}");
+        assert!(
+            log.contains("wintun.dll"),
+            "the leftover must still be named:\n{log}"
+        );
 
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             let profile = profile.to_string_lossy().into_owned();
@@ -1106,7 +1220,10 @@ mod tests {
             let user = user.to_string_lossy().into_owned();
             // Two characters is not a name, it is a substring that would match by accident.
             if user.len() > 2 {
-                assert!(!log.contains(&user), "the report carried the account name:\n{log}");
+                assert!(
+                    !log.contains(&user),
+                    "the report carried the account name:\n{log}"
+                );
             }
         }
     }
@@ -1214,7 +1331,8 @@ mod tests {
         sweep.sort();
         sweep.dedup();
 
-        let only_installer: Vec<&String> = installer.iter().filter(|n| !sweep.contains(n)).collect();
+        let only_installer: Vec<&String> =
+            installer.iter().filter(|n| !sweep.contains(n)).collect();
         let only_sweep: Vec<&String> = sweep.iter().filter(|n| !installer.contains(n)).collect();
 
         assert!(
@@ -1277,8 +1395,11 @@ mod tests {
         // Directory removal and directory enumeration have no legitimate site anywhere in the
         // shipped half — neither permitted function ever touches a directory.
         let dir_needles = [concat!("remove_", "dir"), concat!("read_", "dir")];
-        let dir_offenders: Vec<&str> =
-            dir_needles.iter().copied().filter(|n| shipped.contains(n)).collect();
+        let dir_offenders: Vec<&str> = dir_needles
+            .iter()
+            .copied()
+            .filter(|n| shipped.contains(n))
+            .collect();
         assert!(
             dir_offenders.is_empty(),
             "this module enumerates or removes a directory, which no permitted removal ever needs:\n  {}",
@@ -1299,15 +1420,20 @@ mod tests {
         while let Some(rel) = shipped[search_from..].find(file_needle) {
             let at = search_from + rel;
             let before = &shipped[..at];
-            let fn_at =
-                before.rfind("fn ").expect("CANNOT MEASURE: a removal call sits before any `fn`");
+            let fn_at = before
+                .rfind("fn ")
+                .expect("CANNOT MEASURE: a removal call sits before any `fn`");
             let after_fn = &before[fn_at + 3..];
             let name_end = after_fn.find('(').unwrap_or(after_fn.len());
             owners.push(after_fn[..name_end].trim());
             search_from = at + file_needle.len();
         }
 
-        let intruders: Vec<&str> = owners.iter().copied().filter(|o| !allowed.contains(o)).collect();
+        let intruders: Vec<&str> = owners
+            .iter()
+            .copied()
+            .filter(|o| !allowed.contains(o))
+            .collect();
         assert!(
             intruders.is_empty(),
             "a removal call belongs to {intruders:?}, which is not one of the two functions this \
@@ -1321,14 +1447,21 @@ mod tests {
                 "{name} must contain exactly one removal call; owners found: {owners:?}"
             );
         }
-        assert_eq!(owners.len(), 2, "exactly two removal calls total; owners found: {owners:?}");
+        assert_eq!(
+            owners.len(),
+            2,
+            "exactly two removal calls total; owners found: {owners:?}"
+        );
 
         let fn_body = |name: &str| -> &str {
             let at = shipped.find(&format!("fn {name}")).unwrap_or_else(|| {
                 panic!("CANNOT MEASURE: `fn {name}` was not found in the shipped half")
             });
             let after = &shipped[at..];
-            let next_fn = after[3..].find("\nfn ").map(|i| i + 3).unwrap_or(after.len());
+            let next_fn = after[3..]
+                .find("\nfn ")
+                .map(|i| i + 3)
+                .unwrap_or(after.len());
             &after[..next_fn]
         };
 

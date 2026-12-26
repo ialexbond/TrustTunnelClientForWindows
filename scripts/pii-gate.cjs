@@ -112,7 +112,7 @@ const SKIP_BASENAMES = new Set([
 const SKIP_EXTS = new Set([
   ".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".svg", ".pdf",
   ".woff", ".woff2", ".ttf", ".otf", ".eot",
-  ".exe", ".dll", ".so", ".dylib", ".bin", ".zip", ".gz", ".7z", ".msi", ".pdb", ".lib", ".obj",
+  ".exe", ".dll", ".so", ".dylib", ".bin", ".zip", ".gz", ".br", ".7z", ".msi", ".pdb", ".lib", ".obj",
   ".mp4", ".webm", ".mp3", ".wav",
 ]);
 
@@ -177,6 +177,7 @@ const ALLOWED_DOMAINS = new Set([
   "cloudflare.com", "msftconnecttest.com", "google.com", "gstatic.com", "googleapis.com",
   "speedtest.net", "opencck.org", "quad9.net", "letsencrypt.org",
   "maxmind.com",                       // GeoIP database vendor — named in routing code and docs
+  "ipinfo.io",                         // public IP-country page the hotspot step list asks the phone user to open (Phase 41)
   "adguard-dns.com", "adguard.com",    // DNS upstreams offered in Settings
   "yandex.net", "yandex.ru",           // DoT/DoH upstreams offered in Settings
   // domains that appear as ROUTING-RULE EXAMPLES — the product's whole subject is deciding which
@@ -187,6 +188,7 @@ const ALLOWED_DOMAINS = new Set([
   "wintun.net",                        // WireGuard's WinTUN driver — bundled, and linked in docs
   "react.dev", "apple.com", "jsdelivr.net", "serverfault.com", "openpgp.org", "ytimg.com",
   "openfontlicense.org",               // SIL OFL steward — named by the bundled font licences, verbatim
+  "apache.org",                        // named by the Apache licence of the server build, verbatim
 ]);
 
 /*

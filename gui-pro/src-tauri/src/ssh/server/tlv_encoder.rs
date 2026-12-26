@@ -1,13 +1,19 @@
-//! TLV post-encoding for 4 fields not supported by upstream endpoint CLI.
+//! TLV post-encoding for the fields not supported by upstream endpoint CLI.
 //!
 //! # Path A implementation (per memory/users-tab-upstream-audit-phase14.1.md)
 //!
-//! Upstream CLI emits a deeplink with up to 5 fields (0x03 custom_sni, 0x05 server address,
-//! 0x0B client_random_prefix, 0x0C name, 0x0D dns_upstreams). We post-append 4 gap fields:
+//! Upstream CLI always writes 0x00 version, 0x01 hostname, 0x05 username and 0x06 password, and
+//! 0x02 address (one TLV per entry); it writes 0x03 custom_sni, 0x0B client_random_prefix,
+//! 0x0C name and 0x0D dns_upstreams when set. This module keeps ascending-tag order by
+//! prepending 0x00 version when the CLI left it out, then appending 0x04 has_ipv6 (only
+//! `false`, see below) and the 3 gap fields:
 //! - 0x07 skip_verification (bool)
 //! - 0x08 certificate DER (bytes)
 //! - 0x09 upstream_protocol (1-byte enum: 1=HTTP/2, 2=HTTP/3)
-//! - 0x0A anti_dpi (bool)
+//!
+//! 0x0A anti_dpi stays out of every link. The official apps answer it by cutting each TLS hello
+//! after its first byte, which no browser does; this app has its second try without the flag
+//! (`ssh::build_client_config`).
 //!
 //! # Encoding rules (from upstream deeplink/src/encode.rs + varint.rs, 2026-04-18)
 //! - Bool: single byte 0x01 (true) or 0x00 (false)
@@ -50,15 +56,42 @@ const TAG_HAS_IPV6: u8 = 0x04;
 const TAG_SKIP_VERIFICATION: u8 = 0x07;
 const TAG_CERTIFICATE: u8 = 0x08;
 const TAG_UPSTREAM_PROTOCOL: u8 = 0x09;
-const TAG_ANTI_DPI: u8 = 0x0A;
+const TAG_SUBSCRIPTION_URL: u8 = 0x0E;
 
-/// Append the 4 gap TLV fields to a deeplink produced by the upstream endpoint CLI.
+/// Encode a link that older clients can open too (see [`open_to_older_clients`]).
+pub(crate) fn encode_link(
+    config: &trusttunnel_settings::trusttunnel_deeplink::DeepLinkConfig,
+) -> Result<String, String> {
+    trusttunnel_settings::trusttunnel_deeplink::encode(config)
+        .map(|link| open_to_older_clients(&link))
+        .map_err(|e| e.to_string())
+}
+
+/// Format 2 only added the subscription, but every link of a new encoder carries that number, and
+/// a client refuses a number above the one it knows. A link without a subscription is the same in
+/// both formats, so it gets the number 1. Anything else comes back unchanged.
+pub(crate) fn open_to_older_clients(link: &str) -> String {
+    let Some(mut bytes) = link
+        .strip_prefix("tt://?")
+        .and_then(|raw| B64.decode(raw).ok())
+    else {
+        return link.to_string();
+    };
+    if !bytes.starts_with(&[TAG_VERSION, 0x01, 0x02])
+        || tlv_tag_present(&bytes, TAG_SUBSCRIPTION_URL)
+    {
+        return link.to_string();
+    }
+    bytes[2] = 0x01;
+    format!("tt://?{}", B64.encode(&bytes))
+}
+
+/// Append the 3 gap TLV fields to a deeplink produced by the upstream endpoint CLI.
 ///
 /// # Arguments
 /// - `base_deeplink`: raw "tt://?<base64url>" string from upstream CLI
 /// - `has_ipv6`: TLV 0x04 — bool, spec default true → omitted when true; emitted
 ///   as `false` only when the server has IPv6 disabled (CF-02)
-/// - `anti_dpi`: TLV 0x0A — bool, omitted if false (default)
 /// - `skip_verification`: TLV 0x07 — bool, omitted if false (default)
 /// - `upstream_protocol`: TLV 0x09 — "h2"→1, "h3"→2, None/"auto"→omit
 /// - `certificate_der`: TLV 0x08 — raw DER bytes with varint length prefix; None→omit
@@ -71,7 +104,6 @@ const TAG_ANTI_DPI: u8 = 0x0A;
 pub fn append_missing_tlvs(
     base_deeplink: &str,
     has_ipv6: bool,
-    anti_dpi: bool,
     skip_verification: bool,
     upstream_protocol: Option<&str>,
     certificate_der: Option<&[u8]>,
@@ -134,9 +166,6 @@ pub fn append_missing_tlvs(
             };
             write_protocol_tlv(TAG_UPSTREAM_PROTOCOL, proto_byte, &mut bytes);
         }
-    }
-    if anti_dpi {
-        write_bool_tlv(TAG_ANTI_DPI, true, &mut bytes);
     }
 
     if bytes.len() > MAX_DEEPLINK_BYTES {
@@ -261,38 +290,69 @@ mod tests {
     }
 
     #[test]
-    fn anti_dpi_appends_0a_01_01() {
-        // Start with a dummy payload: tag=0x05 (server addr), len=5, "alice"
-        let base = make_base_deeplink(&[0x05, 0x05, b'a', b'l', b'i', b'c', b'e']);
-        let result = append_missing_tlvs(&base, true, true, false, None, None).unwrap();
-        let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
-        // Must contain [0x0A, 0x01, 0x01] somewhere
-        assert!(raw.windows(3).any(|w| w == [0x0A, 0x01, 0x01]),
-            "Expected [0x0A, 0x01, 0x01] in {:?}", raw);
+    fn a_link_without_a_subscription_carries_the_older_format() {
+        use trusttunnel_settings::trusttunnel_deeplink::{self, DeepLinkConfig, Protocol};
+        let config = |subscription_url: Option<&str>| DeepLinkConfig {
+            hostname: Some("vpn.example.com".into()),
+            addresses: vec!["198.51.100.10:443".into()],
+            username: Some("anna".into()),
+            password: Some("secret".into()),
+            client_random_prefix: None,
+            client_random_auth_key: None,
+            tls_profile: None,
+            custom_sni: None,
+            has_ipv6: true,
+            skip_verification: false,
+            // Bytes that read like tags must not be taken for one.
+            certificate: Some(vec![TAG_SUBSCRIPTION_URL, 0x01, 0x02, TAG_VERSION]),
+            upstream_protocol: Protocol::Http2,
+            anti_dpi: false,
+            name: None,
+            dns_upstreams: vec![],
+            subscription_url: subscription_url.map(String::from),
+        };
+        let version =
+            |link: &str| B64.decode(link.strip_prefix("tt://?").unwrap()).unwrap()[..3].to_vec();
+
+        let plain = encode_link(&config(None)).unwrap();
+        assert_eq!(version(&plain), [0, 1, 1]);
+        assert_eq!(trusttunnel_deeplink::decode(&plain).unwrap(), config(None));
+
+        let subscription = encode_link(&config(Some("https://vpn.example.com/s"))).unwrap();
+        assert_eq!(version(&subscription), [0, 1, 2]);
+
+        for other in ["tt://?not base64", "https://vpn.example.com", ""] {
+            assert_eq!(open_to_older_clients(other), other);
+        }
     }
 
     #[test]
     fn defaults_omitted() {
         let base = make_base_deeplink(&[0x05, 0x05, b'a', b'l', b'i', b'c', b'e']);
-        let result = append_missing_tlvs(&base, true, false, false, None, None).unwrap();
+        let result = append_missing_tlvs(&base, true, false, None, None).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
         // None of the gap tags should appear when all defaults
-        assert!(!raw.contains(&TAG_SKIP_VERIFICATION), "0x07 should not appear");
+        assert!(
+            !raw.contains(&TAG_SKIP_VERIFICATION),
+            "0x07 should not appear"
+        );
         assert!(!raw.contains(&TAG_CERTIFICATE), "0x08 should not appear");
-        assert!(!raw.contains(&TAG_UPSTREAM_PROTOCOL), "0x09 should not appear");
-        assert!(!raw.contains(&TAG_ANTI_DPI), "0x0A should not appear");
+        assert!(
+            !raw.contains(&TAG_UPSTREAM_PROTOCOL),
+            "0x09 should not appear"
+        );
     }
 
     // ── CF-01 (0x00 version) + CF-02 (0x04 has_ipv6) ───────────────────
     //
     // RED-first regression for the deeplink format-version + has_ipv6 conformance
-    // fixes. Mirrors `anti_dpi_appends_0a_01_01` / `defaults_omitted`.
+    // fixes. Mirrors `defaults_omitted`.
 
     #[test]
     fn version_tag_prepended_when_absent() {
         // CF-01: a base payload WITHOUT 0x00 must come out marked version 1.
         let base = make_base_deeplink(&[0x05, 0x05, b'a', b'l', b'i', b'c', b'e']);
-        let result = append_missing_tlvs(&base, true, false, false, None, None).unwrap();
+        let result = append_missing_tlvs(&base, true, false, None, None).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
         assert!(
             raw.windows(3).any(|w| w == [0x00, 0x01, 0x01]),
@@ -300,24 +360,31 @@ mod tests {
             raw
         );
         // The version tag must be at the very front (canonical ascending order).
-        assert_eq!(&raw[0..3], &[0x00, 0x01, 0x01], "version TLV must be prepended first");
+        assert_eq!(
+            &raw[0..3],
+            &[0x00, 0x01, 0x01],
+            "version TLV must be prepended first"
+        );
     }
 
     #[test]
     fn version_tag_not_double_prepended_when_present() {
         // CF-01: if the base payload already carries 0x00, do not add a second one.
         let base = make_base_deeplink(&[0x00, 0x01, 0x01, 0x05, 0x01, b'x']);
-        let result = append_missing_tlvs(&base, true, false, false, None, None).unwrap();
+        let result = append_missing_tlvs(&base, true, false, None, None).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
         let version_tlvs = raw.windows(3).filter(|w| *w == [0x00, 0x01, 0x01]).count();
-        assert_eq!(version_tlvs, 1, "0x00 must appear exactly once, got {version_tlvs}");
+        assert_eq!(
+            version_tlvs, 1,
+            "0x00 must appear exactly once, got {version_tlvs}"
+        );
     }
 
     #[test]
     fn has_ipv6_false_emitted_when_disabled() {
         // CF-02: server with IPv6 disabled → emit [0x04, 0x01, 0x00] (bool false).
         let base = make_base_deeplink(&[0x05, 0x01, b'x']);
-        let result = append_missing_tlvs(&base, false, false, false, None, None).unwrap();
+        let result = append_missing_tlvs(&base, false, false, None, None).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
         assert!(
             raw.windows(3).any(|w| w == [0x04, 0x01, 0x00]),
@@ -330,25 +397,31 @@ mod tests {
     fn has_ipv6_true_omitted() {
         // CF-02: default true → OMIT the 0x04 tag entirely.
         let base = make_base_deeplink(&[0x05, 0x01, b'x']);
-        let result = append_missing_tlvs(&base, true, false, false, None, None).unwrap();
+        let result = append_missing_tlvs(&base, true, false, None, None).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
-        assert!(!raw.contains(&TAG_HAS_IPV6), "0x04 should be omitted when ipv6 available");
+        assert!(
+            !raw.contains(&TAG_HAS_IPV6),
+            "0x04 should be omitted when ipv6 available"
+        );
     }
 
     #[test]
     fn skip_verification_appends_07_01_01() {
         let base = make_base_deeplink(&[0x05, 0x01, b'x']);
-        let result = append_missing_tlvs(&base, true, false, true, None, None).unwrap();
+        let result = append_missing_tlvs(&base, true, true, None, None).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
-        assert!(raw.windows(3).any(|w| w == [0x07, 0x01, 0x01]),
-            "Expected [0x07, 0x01, 0x01] in {:?}", raw);
+        assert!(
+            raw.windows(3).any(|w| w == [0x07, 0x01, 0x01]),
+            "Expected [0x07, 0x01, 0x01] in {:?}",
+            raw
+        );
     }
 
     #[test]
     fn cert_der_appends_0x08_with_correct_length() {
         let base = make_base_deeplink(&[0x05, 0x01, b'x']);
         let cert = vec![0xAAu8; 100];
-        let result = append_missing_tlvs(&base, true, false, false, None, Some(&cert)).unwrap();
+        let result = append_missing_tlvs(&base, true, false, None, Some(&cert)).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
         assert!(raw.contains(&TAG_CERTIFICATE), "0x08 tag should appear");
         // Count 0xAA bytes — should be exactly 100
@@ -359,27 +432,33 @@ mod tests {
     #[test]
     fn upstream_protocol_h2_appends_0x09() {
         let base = make_base_deeplink(&[0x05, 0x01, b'x']);
-        let result = append_missing_tlvs(&base, true, false, false, Some("h2"), None).unwrap();
+        let result = append_missing_tlvs(&base, true, false, Some("h2"), None).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
-        assert!(raw.contains(&TAG_UPSTREAM_PROTOCOL), "0x09 should appear for h2");
+        assert!(
+            raw.contains(&TAG_UPSTREAM_PROTOCOL),
+            "0x09 should appear for h2"
+        );
     }
 
     #[test]
     fn upstream_protocol_auto_omitted() {
         let base = make_base_deeplink(&[0x05, 0x01, b'x']);
-        let result = append_missing_tlvs(&base, true, false, false, Some("auto"), None).unwrap();
+        let result = append_missing_tlvs(&base, true, false, Some("auto"), None).unwrap();
         let raw = B64.decode(result.strip_prefix("tt://?").unwrap()).unwrap();
-        assert!(!raw.contains(&TAG_UPSTREAM_PROTOCOL), "0x09 should be omitted for auto");
+        assert!(
+            !raw.contains(&TAG_UPSTREAM_PROTOCOL),
+            "0x09 should be omitted for auto"
+        );
     }
 
     #[test]
     fn missing_prefix_rejected() {
-        assert!(append_missing_tlvs("not-a-deeplink", true, true, false, None, None).is_err());
+        assert!(append_missing_tlvs("not-a-deeplink", true, false, None, None).is_err());
     }
 
     #[test]
     fn invalid_base64_rejected() {
-        assert!(append_missing_tlvs("tt://?@@not_valid_b64@@", true, true, false, None, None).is_err());
+        assert!(append_missing_tlvs("tt://?@@not_valid_b64@@", true, false, None, None).is_err());
     }
 
     #[test]
@@ -387,7 +466,7 @@ mod tests {
         let base = make_base_deeplink(&[0x05]);
         // FIX-OO-6: cap is now 32768 — pick something comfortably above.
         let huge = vec![0u8; 40_000];
-        assert!(append_missing_tlvs(&base, true, false, false, None, Some(&huge)).is_err());
+        assert!(append_missing_tlvs(&base, true, false, None, Some(&huge)).is_err());
     }
 
     #[test]
@@ -425,7 +504,9 @@ mod tests {
     // these tests fail, catching the regression before it ships.
     mod roundtrip_via_upstream {
         use super::super::*;
-        use trusttunnel_settings::trusttunnel_deeplink::{decode, encode, DeepLinkConfig, Protocol};
+        use trusttunnel_settings::trusttunnel_deeplink::{
+            decode, encode, DeepLinkConfig, Protocol,
+        };
 
         fn base_deeplink() -> String {
             let cfg = DeepLinkConfig::builder()
@@ -438,13 +519,44 @@ mod tests {
             encode(&cfg).unwrap()
         }
 
+        /// E-16 / D-24: the endpoint encodes one Address TLV per entry and decodes repeated
+        /// tags into a vector; our encoder only appends gap tags, so a dual-stack list passes
+        /// through unchanged and in the same order (IPv4 first).
+        #[test]
+        fn two_addresses_pass_through_in_order() {
+            let cfg = DeepLinkConfig::builder()
+                .hostname("vpn.example.com".to_string())
+                .addresses(vec![
+                    "203.0.113.10:443".to_string(),
+                    "[2001:db8::10]:443".to_string(),
+                ])
+                .username("alice".to_string())
+                .password("s3cret".to_string())
+                .build()
+                .unwrap();
+            let base = encode(&cfg).unwrap();
+            let out = append_missing_tlvs(&base, true, false, Some("h3"), None).unwrap();
+            let decoded = decode(&out).unwrap();
+            assert_eq!(
+                decoded.addresses,
+                vec![
+                    "203.0.113.10:443".to_string(),
+                    "[2001:db8::10]:443".to_string()
+                ]
+            );
+            assert_eq!(decoded.upstream_protocol, Protocol::Http3);
+        }
+
         #[test]
         fn bool_tlvs_decode_back_through_upstream() {
             let base = base_deeplink();
-            let out = append_missing_tlvs(&base, true, true, true, None, None).unwrap();
+            let out = append_missing_tlvs(&base, true, true, None, None).unwrap();
             let decoded = decode(&out).unwrap();
-            assert!(decoded.anti_dpi);
             assert!(decoded.skip_verification);
+            assert!(
+                !decoded.anti_dpi,
+                "no link asks the official apps to cut the hello"
+            );
         }
 
         #[test]
@@ -454,12 +566,12 @@ mod tests {
             // and reads 0x04 into `has_ipv6`). The base deeplink from upstream
             // `encode()` defaults has_ipv6=true; we force it false here.
             let base = base_deeplink();
-            let out = append_missing_tlvs(&base, false, false, false, None, None).unwrap();
+            let out = append_missing_tlvs(&base, false, false, None, None).unwrap();
             let decoded = decode(&out).unwrap();
             assert!(!decoded.has_ipv6, "has_ipv6 must round-trip as false");
             // The existing required/base fields must still be intact.
-            assert_eq!(decoded.hostname, "vpn.example.com");
-            assert_eq!(decoded.username, "alice");
+            assert_eq!(decoded.hostname.as_deref(), Some("vpn.example.com"));
+            assert_eq!(decoded.username.as_deref(), Some("alice"));
         }
 
         #[test]
@@ -467,7 +579,7 @@ mod tests {
             // When ipv6 is available we omit 0x04; the upstream decoder must still
             // report the spec default (true).
             let base = base_deeplink();
-            let out = append_missing_tlvs(&base, true, false, false, None, None).unwrap();
+            let out = append_missing_tlvs(&base, true, false, None, None).unwrap();
             let decoded = decode(&out).unwrap();
             assert!(decoded.has_ipv6, "omitted 0x04 must default to true");
         }
@@ -475,7 +587,7 @@ mod tests {
         #[test]
         fn upstream_protocol_h3_decodes_back() {
             let base = base_deeplink();
-            let out = append_missing_tlvs(&base, true, false, false, Some("h3"), None).unwrap();
+            let out = append_missing_tlvs(&base, true, false, Some("h3"), None).unwrap();
             let decoded = decode(&out).unwrap();
             assert_eq!(decoded.upstream_protocol, Protocol::Http3);
         }
@@ -483,7 +595,7 @@ mod tests {
         #[test]
         fn upstream_protocol_h2_decodes_back() {
             let base = base_deeplink();
-            let out = append_missing_tlvs(&base, true, false, false, Some("h2"), None).unwrap();
+            let out = append_missing_tlvs(&base, true, false, Some("h2"), None).unwrap();
             let decoded = decode(&out).unwrap();
             assert_eq!(decoded.upstream_protocol, Protocol::Http2);
         }
@@ -492,7 +604,7 @@ mod tests {
         fn small_cert_decodes_back() {
             let base = base_deeplink();
             let cert = vec![0xAAu8; 50]; // < 64 — single-byte varint length
-            let out = append_missing_tlvs(&base, true, false, false, None, Some(&cert)).unwrap();
+            let out = append_missing_tlvs(&base, true, false, None, Some(&cert)).unwrap();
             let decoded = decode(&out).unwrap();
             assert_eq!(decoded.certificate.as_deref(), Some(&cert[..]));
         }
@@ -505,7 +617,7 @@ mod tests {
             // garbage and decode() returns a parse error.
             let base = base_deeplink();
             let cert = vec![0xBBu8; 500];
-            let out = append_missing_tlvs(&base, true, false, false, None, Some(&cert)).unwrap();
+            let out = append_missing_tlvs(&base, true, false, None, Some(&cert)).unwrap();
             let decoded = decode(&out).unwrap();
             assert_eq!(decoded.certificate.as_deref(), Some(&cert[..]));
         }
@@ -515,26 +627,25 @@ mod tests {
             let base = base_deeplink();
             // 8192 is the cap; 4096 is realistic for an EC cert chain.
             let cert = vec![0xCCu8; 4096];
-            let out = append_missing_tlvs(&base, true, false, false, None, Some(&cert)).unwrap();
+            let out = append_missing_tlvs(&base, true, false, None, Some(&cert)).unwrap();
             let decoded = decode(&out).unwrap();
             assert_eq!(decoded.certificate.as_deref(), Some(&cert[..]));
         }
 
         #[test]
-        fn all_four_tlvs_decode_back_together() {
+        fn all_three_tlvs_decode_back_together() {
             // The UAT failure path: user pins a cert AND opts into
-            // anti-DPI + skip-verify + h3. All four gap TLVs present at once.
+            // skip-verify + h3. All three gap TLVs present at once.
             let base = base_deeplink();
             let cert = vec![0xDDu8; 800];
-            let out = append_missing_tlvs(&base, true, true, true, Some("h3"), Some(&cert)).unwrap();
+            let out = append_missing_tlvs(&base, true, true, Some("h3"), Some(&cert)).unwrap();
             let decoded = decode(&out).unwrap();
-            assert!(decoded.anti_dpi);
             assert!(decoded.skip_verification);
             assert_eq!(decoded.upstream_protocol, Protocol::Http3);
             assert_eq!(decoded.certificate.as_deref(), Some(&cert[..]));
             // Sanity: base fields preserved.
-            assert_eq!(decoded.hostname, "vpn.example.com");
-            assert_eq!(decoded.username, "alice");
+            assert_eq!(decoded.hostname.as_deref(), Some("vpn.example.com"));
+            assert_eq!(decoded.username.as_deref(), Some("alice"));
         }
     }
 }

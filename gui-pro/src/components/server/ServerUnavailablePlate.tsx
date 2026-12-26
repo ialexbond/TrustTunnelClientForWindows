@@ -2,6 +2,8 @@ import { useTranslation } from "react-i18next";
 import { ServerOff } from "lucide-react";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { Button } from "../../shared/ui/Button";
+import type { HostKeyProblem } from "../../shared/utils/sshRetry";
+import { ForgetHostKeyButton } from "./ForgetHostKeyButton";
 
 interface ServerUnavailablePlateProps {
   onRetry: () => void;
@@ -14,6 +16,23 @@ interface ServerUnavailablePlateProps {
   onDisconnect?: () => void;
   /** Label for the disconnect button (defaults to «Отключиться от сервера»). */
   disconnectLabel?: string;
+  /**
+   * The load stopped at the server key, so the plate names the key and not the network.
+   * - `hostKeyChanged` (D-12): the pinned key differs (reinstalled server or interception); the
+   *   plate offers the deliberate forget button.
+   * - `hostKeyNotAccepted`: a new key was declined or not answered in time; the plate says where to
+   *   confirm it. No forget button: nothing is pinned.
+   * - `hostKeysUnreadable`: the file with the pinned keys cannot be read. The forget button is the
+   *   way out here too: it starts that file anew.
+   */
+  hostKeyProblem?: HostKeyProblem | null;
+  /**
+   * The server answered and did not let the app in: a wrong password, a refused or lost key, a
+   * login without root rights. The sentence says which; the server itself is on.
+   */
+  loginRefusal?: string;
+  host?: string;
+  port?: number | null;
 }
 
 /**
@@ -34,16 +53,22 @@ export function ServerUnavailablePlate({
   onRetry,
   onDisconnect,
   disconnectLabel,
+  hostKeyProblem,
+  loginRefusal,
+  host,
+  port,
 }: ServerUnavailablePlateProps) {
   const { t } = useTranslation();
+  const words = hostKeyProblem ? `server.unavailable.${hostKeyProblem}` : "server.unavailable";
+  const refused = !hostKeyProblem && !!loginRefusal;
   return (
     // max-w-md so the plate stays centered and does not stretch across the
     // 1000px-capped shell (UI-SPEC §D-05).
     <div className="max-w-md mx-auto">
       <EmptyState
         icon={<ServerOff className="w-8 h-8" />}
-        heading={t("server.unavailable.heading")}
-        body={t("server.unavailable.body")}
+        heading={refused ? t("server.unavailable.refused") : t(`${words}.heading`)}
+        body={refused ? loginRefusal : t(`${words}.body`)}
       />
       {onDisconnect ? (
         // Two equal-width halves (grid-cols-2): «Отключиться» LEFT (secondary),
@@ -61,6 +86,11 @@ export function ServerUnavailablePlate({
           <Button variant="primary" onClick={onRetry}>
             {t("server.unavailable.retry")}
           </Button>
+        </div>
+      )}
+      {hostKeyProblem && hostKeyProblem !== "hostKeyNotAccepted" && (
+        <div className="mt-2">
+          <ForgetHostKeyButton host={host ?? ""} port={port ?? null} />
         </div>
       )}
     </div>

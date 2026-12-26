@@ -122,7 +122,7 @@ describe("RecoveryStep", () => {
     ).not.toBeInTheDocument();
   });
 
-  // ─── Host-key-changed fork (D-09, Gemini #11 + finding B) ────────────
+  // ─── Host-key-changed fork (D-09 + finding B) ────────────
 
   it("shows the 'trust the new key' affordance on the SSH_HOST_KEY_CHANGED cause", () => {
     const handleTrustNewKey = vi.fn();
@@ -144,6 +144,45 @@ describe("RecoveryStep", () => {
     expect(
       screen.queryByRole("button", { name: i18n.t("wizard.recovery.continue") }),
     ).not.toBeInTheDocument();
+  });
+
+  it("FIX-03: a raw errorMessage shows the sentence and a copy button, never the raw text", () => {
+    const w = makeWizardState({
+      step: "recovery",
+      recoveryProbe: probe(),
+      errorMessage: "Error: Permission denied (publickey) for C:\\Users\\Alice\\key",
+    });
+    render(<RecoveryStep {...w} />);
+    expect(screen.getByText("Не удалось установить TrustTunnel на сервер")).toBeVisible();
+    expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+    expect(screen.queryByText(/publickey/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Alice/)).not.toBeInTheDocument();
+  });
+
+  // WR-18 (T-35-56): the copied detail drops every value typed in the wizard, even when the
+  // server echoes it in prose; the visible sentence does not change.
+  it("WR-18: the copied detail contains none of the typed passwords, host or SSH user", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const w = makeWizardState({
+      step: "recovery",
+      recoveryProbe: probe(),
+      errorMessage: "SSH_INSTALL_FAILED|12 admin@vpn.example.com Sshp4ss!x then Vpnp4ss!x",
+      wizardSecrets: ["Sshp4ss!x", "Vpnp4ss!x", "vpn.example.com", "admin"],
+    });
+    render(<RecoveryStep {...w} />);
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+    expect(writeText).toHaveBeenCalledOnce();
+    const copied = writeText.mock.calls[0][0] as string;
+    for (const typed of ["Sshp4ss!x", "Vpnp4ss!x", "vpn.example.com", "admin"]) {
+      expect(copied).not.toContain(typed);
+    }
+  });
+
+  it("FIX-03: no error banner when errorMessage is empty", () => {
+    const w = makeWizardState({ step: "recovery", recoveryProbe: probe(), errorMessage: "" });
+    render(<RecoveryStep {...w} />);
+    expect(screen.queryByRole("button", { name: i18n.t("errors.copy_details") })).not.toBeInTheDocument();
   });
 
   it("the host-key-changed branch does NOT show Start over (the partial fork)", () => {

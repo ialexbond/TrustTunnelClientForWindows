@@ -1,5 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, fireEvent } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { screen, fireEvent, waitFor } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import i18n from "../shared/i18n";
 import LogPanel from "./LogPanel";
 import { renderWithProviders as render } from "../test/test-utils";
@@ -121,6 +122,112 @@ describe("LogPanel", () => {
     const searchInput = screen.getByPlaceholderText(i18n.t("logs_panel.search_placeholder"));
     fireEvent.change(searchInput, { target: { value: "zzz_no_match_zzz" } });
     expect(screen.getByText(i18n.t("logs_panel.no_matching"))).toBeInTheDocument();
+  });
+
+  // ── D-20: the incident report starts from the Logs tab ──────────────────────
+  describe("incident report button (37.1-14)", () => {
+    it("shows «Отчёт о сбое» next to «Копировать логи», enabled even with an empty journal", () => {
+      render(<LogPanel logs={[]} onClear={vi.fn()} />);
+      const report = screen.getByTestId("incident-report-button");
+      expect(report).toHaveTextContent("Отчёт о сбое");
+      expect(report).toBeEnabled();
+      // The report reads the files, not the on-screen list.
+      expect(report.parentElement).toBe(
+        screen.getByText(i18n.t("buttons.copy_logs")).closest("button")!.parentElement,
+      );
+    });
+
+    it("opens the report dialog when pressed", async () => {
+      render(<LogPanel logs={sampleLogs} onClear={vi.fn()} />);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("incident-report-button"));
+      expect(await screen.findByRole("dialog", { name: "Отчёт о сбое" })).toBeInTheDocument();
+    });
+  });
+
+  // ── D-14: the raw copy stays a raw tool, the hint points to the private report ─────
+  describe("privacy hint (D-14)", () => {
+    const RU = "В логах видны адреса сайтов. Чтобы передать логи кому-то, используйте «Отчёт о сбое».";
+    const EN =
+      "The logs show the addresses of the sites you visit. To share logs with someone, use «Incident report».";
+
+    it("shows the hint in Russian, below the header actions", () => {
+      render(<LogPanel logs={sampleLogs} onClear={vi.fn()} />);
+      const hint = screen.getByText(RU);
+      expect(hint).toBeVisible();
+      const copy = screen.getByText(i18n.t("buttons.copy_logs")).closest("button")!;
+      // The hint follows the action buttons in document order.
+      expect(copy.compareDocumentPosition(hint) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("shows the hint in English", async () => {
+      await i18n.changeLanguage("en");
+      render(<LogPanel logs={sampleLogs} onClear={vi.fn()} />);
+      expect(screen.getByText(EN)).toBeVisible();
+    });
+
+    it("shows the hint with an empty log list too", () => {
+      render(<LogPanel logs={[]} onClear={vi.fn()} />);
+      expect(screen.getByText(RU)).toBeVisible();
+    });
+
+    it("still copies the raw filtered lines", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      render(<LogPanel logs={sampleLogs} onClear={vi.fn()} />);
+      fireEvent.click(screen.getByText(i18n.t("buttons.copy_logs")).closest("button")!);
+      await waitFor(() => expect(writeText).toHaveBeenCalled());
+      expect(writeText.mock.calls[0][0]).toContain("12:00:02 [ERROR] Authentication failed");
+    });
+
+    it("confirms the copy in the interface language, from the bundles, not an inline default", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      await i18n.changeLanguage("en");
+      render(<LogPanel logs={sampleLogs} onClear={vi.fn()} />);
+      fireEvent.click(screen.getByText(i18n.t("buttons.copy_logs")).closest("button")!);
+      // The toast fades in, so presence (not visibility) is what the bundle lookup proves.
+      expect(await screen.findByText("Logs copied")).toBeInTheDocument();
+      expect(screen.queryByText("Логи скопированы")).not.toBeInTheDocument();
+    });
+  });
+
+  // ── D-19: the Logs tab says while the detailed client log is on ──────────────
+  describe("client verbose note (37.1-14)", () => {
+    const NOTE = "Подробный журнал клиента включён";
+
+    afterEach(() => {
+      vi.mocked(invoke).mockReset();
+      vi.mocked(invoke).mockResolvedValue(null);
+    });
+
+    it("shows the note while the client verbose mode is on", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => (cmd === "get_client_verbose" ? true : null));
+      render(<LogPanel logs={sampleLogs} onClear={vi.fn()} />);
+      expect(await screen.findByText(NOTE)).toBeInTheDocument();
+      expect(vi.mocked(invoke).mock.calls.filter((c) => c[0] === "get_client_verbose")).toHaveLength(1);
+    });
+
+    it("shows no note when the mode is off", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => (cmd === "get_client_verbose" ? false : null));
+      render(<LogPanel logs={sampleLogs} onClear={vi.fn()} />);
+      await waitFor(() =>
+        expect(vi.mocked(invoke).mock.calls.some((c) => c[0] === "get_client_verbose")).toBe(true),
+      );
+      expect(screen.queryByText(NOTE)).not.toBeInTheDocument();
+    });
+
+    it("shows no note and no error when the answer is unavailable", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "get_client_verbose") throw new Error("not ready");
+        return null;
+      });
+      render(<LogPanel logs={sampleLogs} onClear={vi.fn()} />);
+      await waitFor(() =>
+        expect(vi.mocked(invoke).mock.calls.some((c) => c[0] === "get_client_verbose")).toBe(true),
+      );
+      expect(screen.queryByText(NOTE)).not.toBeInTheDocument();
+    });
   });
 
   // ── T-30: stick-to-bottom only when already at the bottom ──────────────────

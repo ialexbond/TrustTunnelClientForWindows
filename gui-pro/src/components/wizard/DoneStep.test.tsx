@@ -84,6 +84,18 @@ describe("DoneStep", () => {
     expect(alert.textContent).not.toContain("COPY_SOURCE");
   });
 
+  it("FIX-03: offers a copy-details button next to the Save-As sentence when a detail exists", () => {
+    const w = makeWizardState({
+      step: "done",
+      configPath: "/tmp/c.toml",
+      saveAsError: "Не удалось сохранить файл подключения",
+      saveAsDetail: "denied",
+    });
+    render(<DoneStep {...w} />);
+    expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+    expect(screen.queryByText("denied")).not.toBeInTheDocument();
+  });
+
   it("shows no alert when the Save-As has not failed", () => {
     const w = makeWizardState({ step: "done", configPath: "/tmp/c.toml", saveAsError: "" });
     render(<DoneStep {...w} />);
@@ -247,5 +259,133 @@ describe("DoneStep", () => {
     expect(screen.getAllByText(i18n.t("wizard.done.go_to_panel"))).toHaveLength(1);
     // Three buttons: add_config (primary) + go_to_panel + save_as (both secondary).
     expect(container.querySelectorAll("button").length).toBe(3);
+  });
+  // ── 39-19 (D-14, E9): a site problem never fails the install ──
+
+  describe("site step warning", () => {
+    const WARNING = "VPN установлен. Маскировку включить не удалось, её можно включить позже на вкладке «Сервис».";
+    let writeText: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    });
+
+    it("shows the warning with copyable details when the site step ended in warn", () => {
+      const w = makeWizardState({
+        step: "done",
+        configPath: "/tmp/c.toml",
+        deploySteps: { site: { step: "site", status: "warn", message: "CAMOUFLAGE_WEB_SERVER_FAILED" } },
+      });
+      render(<DoneStep {...w} />);
+      expect(screen.getByText(WARNING)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Скопировать подробности" }));
+      expect(writeText).toHaveBeenCalledWith("CAMOUFLAGE_WEB_SERVER_FAILED");
+    });
+
+    it("keeps the success title and the next-step buttons next to the warning", () => {
+      const w = makeWizardState({
+        step: "done",
+        configPath: "/tmp/c.toml",
+        deploySteps: { site: { step: "site", status: "warn", message: "CAMOUFLAGE_UNAVAILABLE" } },
+      });
+      render(<DoneStep {...w} />);
+      expect(screen.getByText(i18n.t("wizard.done.title"))).toBeVisible();
+      expect(screen.getByText(i18n.t("wizard.done.add_config"))).toBeVisible();
+      expect(screen.getByText(i18n.t("wizard.done.go_to_panel"))).toBeVisible();
+    });
+
+    it("never prints the step message itself", () => {
+      const w = makeWizardState({
+        step: "done",
+        configPath: "/tmp/c.toml",
+        deploySteps: { site: { step: "site", status: "warn", message: "CAMOUFLAGE_UNAVAILABLE" } },
+      });
+      render(<DoneStep {...w} />);
+      expect(screen.queryByText("CAMOUFLAGE_UNAVAILABLE")).not.toBeInTheDocument();
+    });
+
+    it("offers no copy button when the step message is not a bare code (T-39-71)", () => {
+      const w = makeWizardState({
+        step: "done",
+        configPath: "/tmp/c.toml",
+        deploySteps: { site: { step: "site", status: "warn", message: "could not reach vpn.example.com" } },
+      });
+      render(<DoneStep {...w} />);
+      expect(screen.getByText(WARNING)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Скопировать подробности" })).not.toBeInTheDocument();
+      expect(screen.queryByText(/vpn\.example\.com/)).not.toBeInTheDocument();
+    });
+
+    it("shows no warning when the site step went fine", () => {
+      const w = makeWizardState({
+        step: "done",
+        configPath: "/tmp/c.toml",
+        deploySteps: { site: { step: "site", status: "ok", message: "ok" } },
+      });
+      render(<DoneStep {...w} />);
+      expect(screen.queryByText(WARNING)).not.toBeInTheDocument();
+    });
+
+    it("shows no warning when the site was not chosen", () => {
+      const w = makeWizardState({ step: "done", configPath: "/tmp/c.toml", deploySteps: {} });
+      render(<DoneStep {...w} />);
+      expect(screen.queryByText(WARNING)).not.toBeInTheDocument();
+    });
+
+    it("says the same in English", async () => {
+      await i18n.changeLanguage("en");
+      const w = makeWizardState({
+        step: "done",
+        configPath: "/tmp/c.toml",
+        deploySteps: { site: { step: "site", status: "warn", message: "CAMOUFLAGE_UNAVAILABLE" } },
+      });
+      render(<DoneStep {...w} />);
+      expect(
+        screen.getByText("The VPN is installed. Camouflage could not be enabled; you can enable it later on the Service tab."),
+      ).toBeVisible();
+    });
+  });
+  // G-39-50: the Rust side keeps the wizard's file out of «Подключение» behind a pending marker
+  // until add_config runs, so the only register call may come from «Добавить конфиг».
+  describe("G-39-50: only «Добавить конфиг» registers the config", () => {
+    beforeEach(() => {
+      localStorage.removeItem("tt_navigate_after_setup");
+    });
+
+    it("«Перейти к панели управления» finishes without a register flag", () => {
+      const onSetupComplete = vi.fn();
+      const w = makeWizardState({ step: "done", configPath: "/tmp/c.toml", onSetupComplete });
+      render(<DoneStep {...w} />);
+      fireEvent.click(screen.getByText(i18n.t("wizard.done.go_to_panel")));
+      expect(onSetupComplete).toHaveBeenCalledTimes(1);
+      expect(onSetupComplete.mock.calls[0]).toEqual(["/tmp/c.toml"]);
+      expect(onSetupComplete.mock.calls[0]).toHaveLength(1);
+    });
+
+    it("«Добавить конфиг» registers exactly once and opens «Подключение»", () => {
+      const onSetupComplete = vi.fn();
+      const w = makeWizardState({ step: "done", configPath: "/tmp/c.toml", onSetupComplete });
+      render(<DoneStep {...w} />);
+      fireEvent.click(screen.getByText(i18n.t("wizard.done.add_config")));
+      expect(onSetupComplete).toHaveBeenCalledTimes(1);
+      expect(onSetupComplete.mock.calls[0]).toEqual(["/tmp/c.toml", true]);
+      expect(localStorage.getItem("tt_navigate_after_setup")).toBe("connection");
+    });
+
+    it("«Сохранить как» saves the file and does not finish the wizard", () => {
+      const onSetupComplete = vi.fn();
+      const handleSaveAs = vi.fn();
+      const w = makeWizardState({
+        step: "done",
+        configPath: "/tmp/c.toml",
+        onSetupComplete,
+        handleSaveAs,
+      });
+      render(<DoneStep {...w} />);
+      fireEvent.click(screen.getByText(i18n.t("buttons.save_as")));
+      expect(handleSaveAs).toHaveBeenCalledTimes(1);
+      expect(onSetupComplete).not.toHaveBeenCalled();
+    });
   });
 });

@@ -41,6 +41,11 @@ export interface TabsInlineProps {
   idPrefix?: string;
   /** Optional aria-label на tablist (e.g. "Listen protocols"). */
   ariaLabel?: string;
+  /**
+   * Keep every panel mounted and hide the inactive ones, instead of mounting only the active panel.
+   * For panels that hold a draft or other local state a tab switch must not drop. Default false.
+   */
+  keepMounted?: boolean;
   className?: string;
 }
 
@@ -49,6 +54,7 @@ export function TabsInline({
   defaultTab,
   idPrefix,
   ariaLabel,
+  keepMounted = false,
   className,
 }: TabsInlineProps) {
   const reactId = useId();
@@ -126,14 +132,28 @@ export function TabsInline({
         })}
       </div>
 
-      {/* Active tab panel */}
-      <div
-        role="tabpanel"
-        id={`panel-${prefix}-${activePanel.id}`}
-        aria-labelledby={`tab-${prefix}-${activePanel.id}`}
-      >
-        {activePanel.content}
-      </div>
+      {/* Active tab panel; with keepMounted every panel stays in the tree and the others are hidden */}
+      {keepMounted ? (
+        tabs.map((tab) => (
+          <div
+            key={tab.id}
+            role="tabpanel"
+            id={`panel-${prefix}-${tab.id}`}
+            aria-labelledby={`tab-${prefix}-${tab.id}`}
+            hidden={tab.id !== activePanel.id}
+          >
+            {tab.content}
+          </div>
+        ))
+      ) : (
+        <div
+          role="tabpanel"
+          id={`panel-${prefix}-${activePanel.id}`}
+          aria-labelledby={`tab-${prefix}-${activePanel.id}`}
+        >
+          {activePanel.content}
+        </div>
+      )}
     </div>
   );
 }

@@ -79,8 +79,29 @@ export const STEPS_ORDER = [
   // between "service" and "export" and apt-installs ufw/fail2ban — tens of seconds over
   // SSH. Without a step here the wizard showed a silent gap at 70%. The backend always
   // resolves it (ok / warn / skipped) so it never hangs.
-  "connect", "auth", "check", "update", "install", "configure", "service", "security", "export", "save", "done",
+  // "site" (Phase 39, CAM-02): the optional site for strangers, added after the VPN is up and
+  // before the config export. Present in the list only when the user chose it (see
+  // visibleDeploySteps); a problem there ends as a warn, never as a failed install.
+  "connect", "auth", "check", "update", "install", "configure", "service", "security", "site", "export", "save", "done",
 ];
+
+/**
+ * The deploy steps to show for this install. The backend emits "security" only when a
+ * protection toggle is on and "site" only when the site option was chosen, so a step the server
+ * will never report is dropped from the list AND from the progress total (no phantom row).
+ */
+export function visibleDeploySteps(opts: {
+  enableFirewall: boolean;
+  enableFail2ban: boolean;
+  camouflageEnabled: boolean;
+}): string[] {
+  const showSecurity = opts.enableFirewall || opts.enableFail2ban;
+  return STEPS_ORDER.filter((id) => {
+    if (id === "security") return showSecurity;
+    if (id === "site") return opts.camouflageEnabled;
+    return true;
+  });
+}
 
 export const getStepLabels = (t: TFunction): Record<string, string> => ({
   connect: t('wizard.steps.connect'),
@@ -91,6 +112,7 @@ export const getStepLabels = (t: TFunction): Record<string, string> => ({
   configure: t('wizard.steps.configure'),
   service: t('wizard.steps.service'),
   security: t('wizard.steps.security'),
+  site: t('wizard.steps.site'),
   export: t('wizard.steps.export'),
   save: t('wizard.steps.save'),
   done: t('wizard.steps.done'),

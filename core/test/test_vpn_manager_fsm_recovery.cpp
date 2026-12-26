@@ -62,6 +62,8 @@ struct ConnectingVpnManagerTest : MockedTest {
     std::optional<VpnSessionState> session_state;
     VpnError vpn_error{};
     bool timed_out = false;
+    // Derived fixtures pick another connect retry policy before SetUp runs.
+    VpnConnectRetryInfo retry_info{.policy = VPN_CRP_SEVERAL_ATTEMPTS, .attempts_num = 1};
 
     void SetUp() override {
         MockedTest::SetUp();
@@ -85,7 +87,7 @@ struct ConnectingVpnManagerTest : MockedTest {
                                 .password = "1",
                                 .recovery = {.backoff_rate = 1},
                         },
-                .retry_info = {.policy = VPN_CRP_SEVERAL_ATTEMPTS, .attempts_num = 1},
+                .retry_info = retry_info,
         };
         vpn_connect(vpn, &parameters);
         vpn_event_loop_hijack(vpn->ev_loop.get());
@@ -111,6 +113,10 @@ struct ConnectingVpnManagerTest : MockedTest {
         case VPN_EVENT_TUNNEL_CONNECTION_CLOSED:
         case VPN_EVENT_CONNECTION_INFO:
             break;
+#ifdef __APPLE__
+        case VPN_EVENT_CHECK_LOCAL_NETWORK_PERMISSION:
+            break;
+#endif // __APPLE__
         case VPN_EVENT_STATE_CHANGED: {
             auto *event = (VpnStateChangedEvent *) data;
             self->session_state = event->state;
@@ -205,6 +211,15 @@ struct ConnectingVpnManagerTest : MockedTest {
     }
 };
 
+// A fresh connection with the recovery policy: the profile copy of the hold core sets
+// `connect_retry = "recovery"`, so a failed first connect must wait in recovery (keeping the
+// tunnel and its block) instead of ending the session.
+struct ConnectingRecoveryPolicyTest : public ConnectingVpnManagerTest {
+    ConnectingRecoveryPolicyTest() {
+        retry_info = {.policy = VPN_CRP_FALL_INTO_RECOVERY};
+    }
+};
+
 struct ConnectedVpnManagerTest : public ConnectingVpnManagerTest {
     void SetUp() override {
         ConnectingVpnManagerTest::SetUp();
@@ -222,6 +237,27 @@ struct ConnectedVpnManagerTest : public ConnectingVpnManagerTest {
         raise_client_event(vpn_client::EVENT_DISCONNECTED);
     }
 };
+
+TEST_F(ConnectingRecoveryPolicyTest, FailedFirstConnectWaitsInRecovery) {
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(await_state_change(VPN_SS_WAITING_RECOVERY));
+    // The session must stay alive: nothing may end it while the recovery waits.
+    ASSERT_FALSE(wait_state(VPN_SS_DISCONNECTED, Millis{300}));
+}
+
+// E-03: a fatal answer still ends the session even with the recovery policy. This documents the
+// NET-02c window (the block drops with the core); R-05 declined to change it.
+TEST_F(ConnectingRecoveryPolicyTest, FatalErrorStillDisconnects) {
+    VpnError error = {.code = VPN_EC_AUTH_REQUIRED, .text = "fatal"};
+    raise_client_event(vpn_client::EVENT_ERROR, &error);
+    ASSERT_TRUE(await_state_change(VPN_SS_DISCONNECTED));
+    ASSERT_EQ(VPN_EC_AUTH_REQUIRED, vpn_error.code);
+}
+
+// The TUN can be up before the session opens. The answer from the ping knows nothing of it.
+TEST_F(ConnectedVpnManagerTest, CompletedConnectLooksAgainWhatCanGoDirect) {
+    ASSERT_EQ(test_mock::g_client.bypass_availability_updates, 1u);
+}
 
 TEST_F(ConnectedVpnManagerTest, BypassRequestsAreBypassedImmediately) {
     auto &c = test_mock::g_client;
@@ -491,10 +527,71 @@ TEST_F(ConnectedVpnManagerTest, RecoveryStateResetAfterFatalDisconnect) {
     VpnError error = {.code = VPN_EC_AUTH_REQUIRED, .text = "fatal"};
     raise_client_event(vpn_client::EVENT_ERROR, &error);
     ASSERT_TRUE(wait_state(VPN_SS_DISCONNECTED));
+    ASSERT_EQ(VPN_EC_AUTH_REQUIRED, vpn_error.code);
+    ASSERT_STREQ("fatal", vpn_error.text);
 
     // The recovery state must be clean: zero attempts and no pending recovery task.
     ASSERT_EQ(0u, vpn->recovery.attempts);
     ASSERT_FALSE(vpn->recovery.task.has_value());
+}
+
+// Check that the pause goes on growing when the location is refreshed, and only up to its limit. It used to start over
+// again then, so a client whose endpoint was away for hours came back every few seconds, in the same rhythm.
+TEST_F(ConnectedVpnManagerTest, PauseGrowsAcrossLocationUpdates) {
+    using vpn_manager::RecoveryInfo;
+    vpn->upstream_config->recovery.location_update_period_ms = 1;
+    vpn->upstream_config->recovery.backoff_rate = 3;
+
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    ASSERT_EQ(SteadyClock::time_point{}, vpn->recovery.time.start_ts) << "the location is to be refreshed";
+    ASSERT_EQ(Millis{3 * VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS}, vpn->recovery.time.between_attempts);
+
+    vpn->upstream_config->recovery.backoff_rate = 1000;
+    ASSERT_NO_FATAL_FAILURE(fail_recovery_attempt());
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    ASSERT_GE(vpn->recovery.time.to_next, Millis{2 * VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS});
+    ASSERT_LE(vpn->recovery.time.to_next, Millis{4 * VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS});
+    ASSERT_EQ(RecoveryInfo::LONGEST_PAUSE, vpn->recovery.time.between_attempts);
+}
+
+// Check that the pause stays short while the system has no way to the endpoint: nobody sees such attempts, and the
+// tunnel should be back soon after the network is.
+TEST_F(ConnectedVpnManagerTest, PauseStaysShortWithoutNetwork) {
+    using vpn_manager::RecoveryInfo;
+    vpn->upstream_config->recovery.location_update_period_ms = 1;
+    vpn->upstream_config->recovery.backoff_rate = 1000;
+
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    vpn->recovery.time.between_attempts = Millis{VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS};
+    ASSERT_TRUE(wait_state(VPN_SS_RECOVERING));
+
+    vpn->recovery.time.between_attempts = RecoveryInfo::LONGEST_PAUSE;
+    auto handler = g_infos[test_mock::IDX_LOCATIONS_PINGER_START].get_arg<LocationsPingerHandler>(1);
+    LocationsPingerResult result{.id = "1", .ping_ms = -1, .no_network = true};
+    handler.func(handler.arg, &result);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    ASSERT_LE(vpn->recovery.time.to_next, RecoveryInfo::LONGEST_PAUSE_NO_NETWORK * 6 / 5) << "from the first pause on";
+    ASSERT_EQ(RecoveryInfo::LONGEST_PAUSE_NO_NETWORK, vpn->recovery.time.between_attempts);
+}
+
+// Check that a network change brings the short pause back
+TEST_F(ConnectedVpnManagerTest, NetworkChangeShortensThePause) {
+    vpn->upstream_config->recovery.location_update_period_ms = 1;
+
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    vpn->recovery.time.between_attempts = vpn_manager::RecoveryInfo::LONGEST_PAUSE;
+
+    notify_network_change(VPN_NS_CONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_RECOVERING));
+    ASSERT_EQ(Millis{VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS}, vpn->recovery.time.between_attempts);
+
+    vpn->recovery.time.between_attempts = vpn_manager::RecoveryInfo::LONGEST_PAUSE;
+    notify_network_change(VPN_NS_CONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    ASSERT_LE(vpn->recovery.time.to_next, Millis{2 * VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS});
 }
 
 // Check that a network change while waiting for recovery triggers an immediate recovery

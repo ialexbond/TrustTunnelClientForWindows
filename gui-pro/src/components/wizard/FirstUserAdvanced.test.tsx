@@ -39,16 +39,15 @@ describe("FirstUserAdvanced", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders ONLY the 3 trimmed controls (anti-DPI / display name / DNS) when expanded (06-uat fix 3)", () => {
+  it("renders ONLY the 2 trimmed controls (display name / DNS) when expanded (06-uat fix 3)", () => {
     renderBlock();
     fireEvent.click(screen.getByText(i18n.t("wizard.endpoint.first_user_advanced_label")));
-    // The 3 controls that remain.
-    expect(screen.getByText(i18n.t("server.users.toggle_anti_dpi"))).toBeInTheDocument();
+    // The 2 controls that remain.
     expect(screen.getByText(i18n.t("server.users.field_display_name"))).toBeInTheDocument();
     expect(screen.getByText(i18n.t("server.users.field_dns_upstreams"))).toBeInTheDocument();
   });
 
-  it("does NOT render the removed controls (custom SNI / upstream / skip-verify / pin-cert / CIDR) — 06-uat fix 3", () => {
+  it("does NOT render the removed controls (mark / custom SNI / upstream / skip-verify / pin-cert / CIDR) — 06-uat fix 3", () => {
     renderBlock();
     fireEvent.click(screen.getByText(i18n.t("wizard.endpoint.first_user_advanced_label")));
     expect(screen.queryByText(i18n.t("server.users.field_custom_sni"))).not.toBeInTheDocument();
@@ -58,34 +57,16 @@ describe("FirstUserAdvanced", () => {
     expect(screen.queryByText(i18n.t("server.users.toggle_skip_verify"))).not.toBeInTheDocument();
     expect(screen.queryByText(i18n.t("server.users.toggle_pin_cert"))).not.toBeInTheDocument();
     expect(screen.queryByText(i18n.t("server.users.cidr_label"))).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
   });
 
-  it("reflects the Users-tab DEFAULTS — anti-DPI is ON by default (C-04)", () => {
-    renderBlock(); // DEFAULT_DEEPLINK → antiDpi: true
-    fireEvent.click(screen.getByText(i18n.t("wizard.endpoint.first_user_advanced_label")));
-    const antiDpiToggle = screen.getByRole("switch", {
-      name: i18n.t("server.users.toggle_anti_dpi"),
-    });
-    expect(antiDpiToggle).toBeChecked();
-  });
-
-  it("anti-DPI OFF posture is reflected (updateField-driven, no silent default)", () => {
-    renderBlock({ antiDpi: false });
-    fireEvent.click(screen.getByText(i18n.t("wizard.endpoint.first_user_advanced_label")));
-    const antiDpiToggle = screen.getByRole("switch", {
-      name: i18n.t("server.users.toggle_anti_dpi"),
-    });
-    expect(antiDpiToggle).not.toBeChecked();
-  });
-
-  it("toggling a field calls updateField with the changed value", () => {
+  it("changing a field calls updateField with the changed value", () => {
     const { updateField } = renderBlock();
     fireEvent.click(screen.getByText(i18n.t("wizard.endpoint.first_user_advanced_label")));
-    const antiDpiToggle = screen.getByRole("switch", {
-      name: i18n.t("server.users.toggle_anti_dpi"),
+    fireEvent.change(screen.getByLabelText(i18n.t("server.users.field_display_name")), {
+      target: { value: "My laptop" },
     });
-    fireEvent.click(antiDpiToggle); // default ON → OFF
-    expect(updateField).toHaveBeenCalledWith("antiDpi", false);
+    expect(updateField).toHaveBeenCalledWith("displayName", "My laptop");
   });
 
   it("marks NO field required — no `*` marker inside the advanced block", () => {

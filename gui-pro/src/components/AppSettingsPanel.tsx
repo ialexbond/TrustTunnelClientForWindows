@@ -38,9 +38,12 @@ export default function AppSettingsPanel({
   const { t } = useTranslation();
   const pushSnack = useSnackBar();
 
-  const showSaved = useCallback(() => {
-    pushSnack(t("messages.settings_saved"));
-  }, [t, pushSnack]);
+  const showSaved = useCallback(
+    (messageKey?: string) => {
+      pushSnack(t(messageKey ?? "messages.settings_saved"));
+    },
+    [t, pushSnack]
+  );
 
   /**
    * The other half of the same contract: a section reports a write that did NOT persist.
@@ -79,7 +82,7 @@ export default function AppSettingsPanel({
             write that can refuse, so handing it a callback it could never fire would be a dead prop,
             and a dead prop reads as a wired one.
             WR-02 (Phase-28 review): «Авто-режим» is no longer in that group. The 28-06 note said
-            it «treats its one backend call, reorder_configs, as deliberately optimistic» — but
+            it «treats its one backend call, the order write, as deliberately optimistic» — but
             that stopped being its only backend call in this same phase. `set_failover_settings` is
             the second, and it is the one the whole feature depends on: if it refuses, the master
             toggle shows ON while `app_settings.json` reads OFF and the monitor never fires, with
@@ -89,6 +92,7 @@ export default function AppSettingsPanel({
           onSaveFailed={showSaveFailed}
           locked={isSwitching}
           activeConfigPath={activeConfigPath}
+          active={active}
         />
         <AppearanceSection
           theme={theme}

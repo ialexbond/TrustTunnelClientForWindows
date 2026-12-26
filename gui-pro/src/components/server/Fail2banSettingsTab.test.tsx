@@ -1,7 +1,8 @@
+import { createRef } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import i18n from "../../shared/i18n";
-import { Fail2banSettingsTab } from "./Fail2banSettingsTab";
+import { Fail2banSettingsTab, type Fail2banSettingsTabHandle } from "./Fail2banSettingsTab";
 import type { SecurityState } from "./useSecurityState";
 
 // E-5: the Fail2ban preset radio must SNAP BACK to the real server preset when a
@@ -89,5 +90,56 @@ describe("Fail2banSettingsTab — E-5 preset revert on failed apply", () => {
       expect(getRadio("strict").checked).toBe(true);
     });
     expect(getRadio("balanced").checked).toBe(false);
+  });
+});
+
+// ── Phase 37 (37-09 Task 1): the parent footer applies through a ref handle ──
+describe("Fail2banSettingsTab — applyCustom handle (37-09)", () => {
+  const customJail = { name: "sshd", maxretry: 7, bantime: "1200", findtime: "300" };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.changeLanguage("ru");
+  });
+
+  it("renders neither an apply button nor a dirty dot of its own", () => {
+    render(<Fail2banSettingsTab state={makeState()} jail={customJail} />);
+    fireEvent.change(screen.getByTestId("custom-maxretry-input"), { target: { value: "9" } });
+    expect(screen.queryByTestId("apply-custom-button")).toBeNull();
+    expect(screen.queryByTestId("custom-dirty-indicator")).toBeNull();
+  });
+
+  it("applyCustom sends the parsed draft and resolves true on success", async () => {
+    const ref = createRef<Fail2banSettingsTabHandle>();
+    const state = makeState();
+    render(<Fail2banSettingsTab ref={ref} state={state} jail={customJail} />);
+    fireEvent.change(screen.getByTestId("custom-maxretry-input"), { target: { value: "9" } });
+
+    expect(ref.current).not.toBeNull();
+    await expect(ref.current!.applyCustom()).resolves.toBe(true);
+    expect(state.applyFail2banCustom).toHaveBeenCalledWith({ maxretry: 9, bantime: "1200", findtime: "300" });
+  });
+
+  it("applyCustom resolves false with a validation error and sends nothing", async () => {
+    const ref = createRef<Fail2banSettingsTabHandle>();
+    const state = makeState();
+    render(<Fail2banSettingsTab ref={ref} state={state} jail={customJail} />);
+    fireEvent.change(screen.getByTestId("custom-maxretry-input"), { target: { value: "0" } });
+
+    expect(ref.current).not.toBeNull();
+    await expect(ref.current!.applyCustom()).resolves.toBe(false);
+    expect(await screen.findByTestId("custom-validation-error")).toBeVisible();
+    expect(state.applyFail2banCustom).not.toHaveBeenCalled();
+  });
+
+  it("applyCustom resolves false after the revert when the apply fails", async () => {
+    const ref = createRef<Fail2banSettingsTabHandle>();
+    const state = makeState({ applyFail2banCustom: vi.fn().mockResolvedValue(false) });
+    render(<Fail2banSettingsTab ref={ref} state={state} jail={balancedJail} />);
+    fireEvent.click(screen.getByTestId("preset-radio-custom"));
+
+    expect(ref.current).not.toBeNull();
+    await expect(ref.current!.applyCustom()).resolves.toBe(false);
+    await waitFor(() => expect(screen.getByTestId("preset-radio-balanced")).toBeChecked());
   });
 });

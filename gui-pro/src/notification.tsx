@@ -8,11 +8,18 @@ import "./index.css";
 import { ConnectionToast } from "./components/connection/ConnectionToast";
 import {
   getNotificationCopy,
+  getPlateActions,
   buildBody,
+  knownPlateNotes,
   plateCloseCopy,
+  plateNoteColor,
+  plateNoteCopy,
   type NotifyKind,
+  type PlateActionId,
   type PlateLang,
+  type PlateNote,
 } from "./components/connection/notificationCopy";
+import { Button } from "./shared/ui/Button";
 import { plateLifetime } from "./components/connection/plateLifetime";
 import { buildConnectDetails } from "./components/connection/plateDetails";
 
@@ -61,6 +68,10 @@ interface NotifyPlatePayload {
   /** Phase 13 (13-08) — the connect-time reachability PING in ms, threaded from Rust for CONNECT
    *  kinds only. A number → coloured by quality; absent/`null` → the plate renders «—» (no data). */
   pingMs?: number;
+  /** Phase 36 — short facts the plate shows under the body, as wire keys («killswitchKept»,
+   *  «failoverExhausted», «dnsRouterFilterBypassed», «dnsMissing», «http2Fallback»). Optional: a payload without notes
+   *  renders as before. Read through `knownPlateNotes`, so an unknown key is dropped, never shown. */
+  notes?: string[];
 }
 
 /** One plate render's data — the resolved copy for the current event. `null` before the first
@@ -75,10 +86,57 @@ interface PlateState {
   address: string | null;
   login: string | null;
   pingMs: number | null;
+  /** Phase 36 — the known notes of this plate (already filtered; never a raw key). */
+  notes: PlateNote[];
+  /** Counts the applied plates. The window is only hidden, never unmounted, so this is what gives
+   *  the buttons of a new plate a fresh state. */
+  sequence: number;
 }
 
 function hideSelf() {
   void getCurrentWindow().hide();
+}
+
+/** The command behind each plate button. No payload of the plate reaches any of them (D-29). */
+const PLATE_COMMANDS: Record<PlateActionId, string> = {
+  // The same user command the card and the tray call; the next plate replaces this one.
+  disconnect: "vpn_disconnect",
+};
+
+/** The buttons of a plate. While one press runs, the pressed button is busy and the other inert. A
+ *  success needs no reset: the plate is replaced or hidden. A rejection frees both, so the plate and
+ *  the app stay usable (T-40-48); nothing is logged. */
+function PlateActions({ actions }: { actions: { id: PlateActionId; label: string }[] }) {
+  const [running, setRunning] = useState<PlateActionId | null>(null);
+  // Guards a second press that comes before the next render.
+  const runningRef = useRef(false);
+
+  const press = (id: PlateActionId) => {
+    if (runningRef.current) return;
+    runningRef.current = true;
+    setRunning(id);
+    void invoke(PLATE_COMMANDS[id]).catch(() => {
+      runningRef.current = false;
+      setRunning(null);
+    });
+  };
+
+  return (
+    <div className="flex flex-wrap justify-end gap-[var(--space-2)]">
+      {actions.map(({ id, label }) => (
+        <Button
+          key={id}
+          variant="secondary"
+          size="sm"
+          loading={running === id}
+          disabled={running !== null}
+          onClick={() => press(id)}
+        >
+          {label}
+        </Button>
+      ))}
+    </div>
+  );
 }
 
 /** Exported for unit test (13-05). The production bootstrap at the bottom of this entry file
@@ -88,6 +146,7 @@ export function NotificationPlate() {
   const [plate, setPlate] = useState<PlateState | null>(null);
   // The running auto-dismiss timeout id, so a replace (D-03) can CLEAR it before restarting.
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sequenceRef = useRef(0);
 
   useEffect(() => {
     // D-08 / Pitfall 3 (mirrors tray-menu.tsx): harden the async-unlisten StrictMode race. This
@@ -113,6 +172,7 @@ export function NotificationPlate() {
       address?: string,
       login?: string,
       pingMs?: number,
+      notes?: string[],
     ) => {
       // 13-06: stamp the plate webview's OWN `data-theme` from the payload BEFORE rendering. This
       // window has an empty localStorage (Pitfall 5), so `useTheme` never set it here; without this
@@ -140,13 +200,16 @@ export function NotificationPlate() {
       // undefined → stored as null → the render shows no detail block. `pingMs` may legitimately be
       // undefined even on a connect kind (no measurement) — normalise to null so `buildConnectDetails`
       // renders the honest «—».
+      sequenceRef.current += 1;
       setPlate({
+        sequence: sequenceRef.current,
         kind,
         configName,
         language: language ?? "ru",
         address: address ?? null,
         login: login ?? null,
         pingMs: pingMs ?? null,
+        notes: knownPlateNotes(notes),
       });
 
       // D-02: sticky kinds (connectionError) carry no timer — they wait for an explicit × close.
@@ -171,6 +234,7 @@ export function NotificationPlate() {
         payload.address,
         payload.login,
         payload.pingMs,
+        payload.notes,
       );
     });
 
@@ -203,6 +267,7 @@ export function NotificationPlate() {
           payload.address,
           payload.login,
           payload.pingMs,
+          payload.notes,
         );
       } else {
         // Nothing staged: this window was Rust-shown with a lost emit (or is just an idle shown
@@ -248,6 +313,7 @@ export function NotificationPlate() {
   // 13-07: resolve the copy in the plate's threaded language (getNotificationCopy + buildBody both
   // take the language). icon/colour are language-independent; title/body come from the language map.
   const copy = getNotificationCopy(plate.kind, plate.language);
+  const actions = getPlateActions(plate.kind, plate.language);
 
   // 13-08: build the CONNECT detail rows (address / login / ping) ONLY when Rust threaded the connect
   // fields (address + login present — the connect kinds carry them; the compact kinds send none, so
@@ -260,6 +326,16 @@ export function NotificationPlate() {
       ? buildConnectDetails(plate.address, plate.login, plate.pingMs, plate.language)
       : undefined;
 
+  // Phase 36 (D-15 / E-15): the one «all failed» plate of a walk. Its error names the last candidate
+  // tried, which would mislead (the user chose none of them), so the note IS the body and is not
+  // repeated as a line below. Every other note stays a line under the body.
+  const allFailed =
+    plate.kind === "connectionError" && plate.notes.includes("failoverExhausted");
+  const body = allFailed
+    ? plateNoteCopy.failoverExhausted[plate.language]
+    : buildBody(plate.kind, plate.configName, plate.language);
+  const noteLines = allFailed ? plate.notes.filter((n) => n !== "failoverExhausted") : plate.notes;
+
   return (
     <ConnectionToast
       // 13-07 (defect 1 «подложка»): variant="plate" — the DWM-rounded opaque WINDOW is the plate,
@@ -268,9 +344,18 @@ export function NotificationPlate() {
       icon={createElement(copy.icon, { className: "h-5 w-5" })}
       iconColor={copy.iconColor}
       title={copy.title}
-      body={buildBody(plate.kind, plate.configName, plate.language)}
+      body={body}
+      // Phase 36: the notes under the body, in the plate's language, through the copy map only.
+      notes={noteLines.map((note) => ({
+        text: plateNoteCopy[note][plate.language],
+        color: plateNoteColor[note],
+      }))}
       // 13-08: the richer CONNECT detail block (address / login / ping) — undefined for compact kinds.
       details={details}
+      // The button of a plate that asks something (the hold); no row for the rest.
+      action={
+        actions.length > 0 ? <PlateActions key={plate.sequence} actions={actions} /> : undefined
+      }
       // Review #11: the × label/tooltip were hardcoded Russian inside ConnectionToast, so the close
       // affordance stayed «Закрыть уведомление» on an otherwise-English plate. Resolve the pair from
       // the shared plate copy per the threaded language (the same language as title/body above).

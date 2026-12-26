@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { Copy, Download } from "lucide-react";
@@ -8,16 +8,21 @@ import { Button } from "../../shared/ui/Button";
 import { Skeleton } from "../../shared/ui/Skeleton";
 import { Tooltip } from "../../shared/ui/Tooltip";
 import { ErrorBanner } from "../../shared/ui/ErrorBanner";
+import { SegmentedControl } from "../../shared/ui/SegmentedControl";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
-import { formatError } from "../../shared/utils/formatError";
-import { translatePathError } from "../../shared/utils/translatePathError";
-import { translateSshError } from "../../shared/utils/translateSshError";
+import {
+  errorLogCode,
+  usePresentError,
+  type PresentedError,
+} from "../../shared/utils/presentError";
 import { cn } from "../../shared/lib/cn";
-import { fromServerResponse as advancedFromServer } from "../../shared/utils/userAdvanced";
 import { buildConfigFileName } from "../../shared/utils/configFileName";
 import { saveFileDialog } from "../../shared/utils/saveFileDialog";
+import { COPY_FAILED_LOG_CODE, copyText } from "../../shared/utils/copyText";
 import { readCachedCountryCode } from "./useServerGeoIp";
+import { exportUserLink, hasAddressLimit } from "./userLink";
+import type { RelayForLinks } from "./relayView";
 
 /**
  * UserConfigModal — Phase 14 Plan 04 production implementation.
@@ -34,13 +39,15 @@ import { readCachedCountryCode } from "./useServerGeoIp";
  *     navigator.clipboard.writeText.
  *   - Download button: fetch_server_config → save() dialog → copy_file →
  *     delete_staged_temp_file (CR-01: the staged export carries the endpoint
- *     password, so it is removed from %TEMP% on every exit, not just the happy one).
+ *     password, so it is removed from the protected staging folder (E-08) on every exit,
+ *     not just the happy one).
  *
  * Close policy (D-10): backdrop click + Escape + X icon. No "Done" CTA.
  *
  * Security invariants (D-29):
  *   - Password values and deeplink content NEVER appear in activityLog payloads.
- *   - Only `user=<name>` is logged — usernames are non-sensitive.
+ *   - No user name, password or link content reaches activityLog (D-29); lines carry fixed
+ *     text and codes only.
  *
  * Storybook-only props `_deeplinkOverride`, `_forceLoading`, `_forceError`
  * are escape hatches so stories can demonstrate every state without a
@@ -65,12 +72,21 @@ export interface UserConfigModalProps {
    * the basic deeplink without the session-scoped TLV additions.
    */
   preloadedDeeplink?: string;
+  /**
+   * Phase 42 (D-12): the relay in front of this server. With it the window offers both ways, the
+   * relay first; the link, the QR code and the file follow the choice. While it is still being read
+   * the window waits, so the choice never appears over a link that is already shown.
+   */
+  relay?: RelayForLinks;
   /** Storybook-only: bypass backend deeplink fetch. */
   _deeplinkOverride?: string;
   /** Storybook-only: force the loading state (spinner). */
   _forceLoading?: boolean;
-  /** Storybook-only: force the error state with the provided message. */
-  _forceError?: string;
+  /**
+   * Storybook-only: force the error state. A string renders the sentence only; a
+   * PresentedError also renders its copy-details button.
+   */
+  _forceError?: string | PresentedError;
 }
 
 export function UserConfigModal({
@@ -79,6 +95,7 @@ export function UserConfigModal({
   sshParams,
   onClose,
   preloadedDeeplink,
+  relay: relayState = null,
   _deeplinkOverride,
   _forceLoading,
   _forceError,
@@ -86,10 +103,15 @@ export function UserConfigModal({
   const { t } = useTranslation();
   const pushSuccess = useSnackBar();
   const { log: activityLog } = useActivityLog();
+  const presentErr = usePresentError();
+  // IN-21: fetchDeeplink re-runs only when the user or SSH parameters change, so it reads the
+  // presenter through a ref; a language switch then reaches its next error sentence.
+  const presentErrRef = useRef(presentErr);
+  presentErrRef.current = presentErr;
 
   const [deeplink, setDeeplink] = useState<string | null>(null);
   const [deeplinkLoading, setDeeplinkLoading] = useState(false);
-  const [deeplinkError, setDeeplinkError] = useState<string | null>(null);
+  const [deeplinkError, setDeeplinkError] = useState<PresentedError | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
 
 
@@ -100,64 +122,31 @@ export function UserConfigModal({
   // WR-06: the cancelled-flag helper is closed over by useEffect to drop stale
   // replies when username/sshParams change mid-flight.
   const { host: sshHost, port: sshPort, user: sshUser, password: sshPassword, keyPath: sshKeyPath } = sshParams;
+  // WR-16: every fetch takes a number; a reply that is not the newest is dropped, so a Retry
+  // that lands after the modal moved to another user cannot put the old user's link in the QR.
+  const fetchSeqRef = useRef(0);
   const fetchDeeplink = useCallback(
-    async (isCancelled?: () => boolean) => {
+    async (cancelledByEffect?: () => boolean) => {
       if (!username) return;
+      const seq = ++fetchSeqRef.current;
+      const isCancelled = () => seq !== fetchSeqRef.current || cancelledByEffect?.() === true;
       setDeeplinkLoading(true);
       setDeeplinkError(null);
       try {
-        const sshArgs = {
-          host: sshHost,
-          port: sshPort,
-          user: sshUser,
-          password: sshPassword,
-          keyPath: sshKeyPath,
-        };
-        // FIX-NN: close+reopen FileText used to re-fetch via basic export,
-        // stripping every TLV the user saved on Add/Edit. Probe our sidecar
-        // file first — if advanced params are persisted we regenerate the
-        // deeplink with them baked in; otherwise fall back to the basic
-        // path so pre-FIX-NN servers keep working.
-        const advancedRaw = await invoke<unknown>("server_get_user_advanced", {
-          ...sshArgs,
+        // FIX-NN: the link carries the parameters saved for this user (see exportUserLink).
+        const link = await exportUserLink(
+          { host: sshHost, port: sshPort, user: sshUser, password: sshPassword, keyPath: sshKeyPath },
           username,
-        }).catch(() => null);
-        const advanced = advancedFromServer(advancedRaw);
-        const link = advanced
-          ? await invoke<string>("server_export_config_deeplink_advanced", {
-              ...sshArgs,
-              clientName: username,
-              customSni: advanced.customSni || null,
-              name: advanced.displayName || null,
-              upstreamProtocol:
-                advanced.upstreamProtocol !== "auto"
-                  ? advanced.upstreamProtocol
-                  : null,
-              antiDpi: advanced.antiDpi,
-              skipVerification: advanced.skipVerification,
-              // FIX-OO-7: we don't have the is_system_verifiable flag
-              // after a reopen (users-advanced.toml only stores the cert
-              // bytes). Size-gate as a defensive proxy — anything above
-              // ~2 KB base64 (≈ 1.5 KB decoded) cannot fit in a QR code
-              // binary-mode payload + the other TLVs, so skip embedding
-              // and let the sidecar use its platform verifier. Self-signed
-              // single-leaf certs are typically well under this threshold.
-              pinCertificateDer: advanced.pinCert &&
-                advanced.certDerB64 &&
-                advanced.certDerB64.length < 2048
-                ? advanced.certDerB64
-                : null,
-              dnsUpstreams: advanced.dnsUpstreams,
-            })
-          : await invoke<string>("server_export_config_deeplink", {
-              ...sshArgs,
-              clientName: username,
-            });
-        if (!isCancelled?.()) setDeeplink(link);
+        );
+        if (!isCancelled()) setDeeplink(link);
       } catch (e) {
-        if (!isCancelled?.()) setDeeplinkError(formatError(e));
+        if (!isCancelled()) setDeeplinkError(
+            presentErrRef.current(e, "errors.action.load_user_link", {
+              secrets: [sshPassword, sshHost, sshUser, username],
+            }),
+          );
       } finally {
-        if (!isCancelled?.()) setDeeplinkLoading(false);
+        if (!isCancelled()) setDeeplinkLoading(false);
       }
     },
     [username, sshHost, sshPort, sshUser, sshPassword, sshKeyPath],
@@ -205,6 +194,56 @@ export function UserConfigModal({
     fetchDeeplink,
   ]);
 
+  // ── The same link through the relay (Phase 42, D-12) ──
+  const relay = relayState === "reading" ? null : relayState;
+  const relayDomain = relay?.domain;
+  const relayAddress = relay?.address;
+  const relayPort = relay?.port;
+  const [route, setRoute] = useState<"relay" | "direct">("relay");
+  const throughRelay = relayDomain !== undefined && route === "relay";
+  // The direct link it was made of stays beside it, so the link of another user is never shown.
+  const [relayLink, setRelayLink] = useState<{ of: string; link: string | null } | null>(null);
+  useEffect(() => {
+    if (!isOpen || !deeplink || relayDomain === undefined) return;
+    let cancelled = false;
+    const settle = (link: string | null) => {
+      if (!cancelled) setRelayLink({ of: deeplink, link });
+    };
+    invoke<string>("relay_link", {
+      link: deeplink,
+      domain: relayDomain,
+      address: relayAddress,
+      port: relayPort,
+    }).then(settle, () => settle(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, deeplink, relayDomain, relayAddress, relayPort]);
+  const currentRelayLink = relayLink !== null && relayLink.of === deeplink ? relayLink : null;
+  /** What the window shows, copies and draws as a QR code. */
+  const shownLink = throughRelay ? (currentRelayLink?.link ?? null) : deeplink;
+
+  // ── A limit by IP address ──
+  // A user with one gets in only directly (see hasAddressLimit). Asked only when there is a relay,
+  // and before a link is shown.
+  const [limit, setLimit] = useState<{ of: string; limited: boolean } | null>(null);
+  useEffect(() => {
+    if (!isOpen || !username || relayDomain === undefined) return;
+    let cancelled = false;
+    const settle = (limited: boolean) => {
+      if (cancelled) return;
+      setLimit({ of: username, limited });
+      if (limited) setRoute("direct");
+    };
+    const ssh = { host: sshHost, port: sshPort, user: sshUser, password: sshPassword, keyPath: sshKeyPath };
+    // Not known: both ways stay as they are.
+    hasAddressLimit(ssh, username).then(settle, () => settle(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, username, relayDomain, sshHost, sshPort, sshUser, sshPassword, sshKeyPath]);
+  const currentLimit = limit !== null && limit.of === username ? limit : null;
+
   // ── Delayed cleanup after close ──
   // Runs 200ms after isOpen flips to false — matches Modal exit animation.
   // Keeps deeplink+loading+error rendered during the fade-out so the modal
@@ -213,6 +252,9 @@ export function UserConfigModal({
     if (isOpen) return;
     const timer = setTimeout(() => {
       setDeeplink(null);
+      setRelayLink(null);
+      setLimit(null);
+      setRoute("relay");
       setDeeplinkError(null);
       setDeeplinkLoading(false);
     }, 200);
@@ -231,13 +273,13 @@ export function UserConfigModal({
 
   // ── Copy deeplink text (D-23) ──
   const handleCopyLink = async () => {
-    if (!deeplink || !username) return;
-    try {
-      await navigator.clipboard.writeText(deeplink);
-      activityLog("USER", `user.config.link_copied user=${username}`);
+    if (!shownLink || !username) return;
+    if (await copyText(shownLink)) {
+      activityLog("USER", "user.config.link_copied");
       pushSuccess(t("server.users.link_copied"));
-    } catch (e) {
-      activityLog("ERROR", `user.config.link_copy_failed err=${formatError(e)}`);
+    } else {
+      activityLog("ERROR", `user.config.link_copy_failed code=${COPY_FAILED_LOG_CODE}`);
+      pushSuccess(t("errors.copy_failed"), "error");
     }
   };
 
@@ -247,13 +289,13 @@ export function UserConfigModal({
   //    copies the link — the QR stays on screen for scanning. D-29: the activity log never
   //    carries the link payload. ──
   const handleCopyQr = async () => {
-    if (!deeplink || !username) return;
-    try {
-      await navigator.clipboard.writeText(deeplink);
-      activityLog("USER", `user.config.link_copied user=${username}`);
+    if (!shownLink || !username) return;
+    if (await copyText(shownLink)) {
+      activityLog("USER", "user.config.link_copied");
       pushSuccess(t("server.users.link_copied"));
-    } catch (e) {
-      activityLog("ERROR", `user.config.qr_copy_failed err=${formatError(e)}`);
+    } else {
+      activityLog("ERROR", `user.config.qr_copy_failed code=${COPY_FAILED_LOG_CODE}`);
+      pushSuccess(t("errors.copy_failed"), "error");
     }
   };
 
@@ -261,13 +303,14 @@ export function UserConfigModal({
   const handleDownload = async () => {
     if (!username) return;
     setIsDownloading(true);
-    activityLog("USER", `user.config.download_initiated user=${username}`);
-    // CR-01: the file `fetch_server_config` stages in %TEMP% carries the endpoint PASSWORD
-    // (ssh/server/server_config.rs says so at the write itself). Remember its path the moment
-    // it exists, so the `finally` below can delete it down ALL THREE exits of this flow — the
-    // copy succeeded, the user cancelled Save-As (dest === null, copy_file never runs), or the
-    // copy failed. Before this, every download left a plaintext VPN credential in %TEMP% under
-    // a predictable name, and Windows never clears it.
+    activityLog("USER", "user.config.download_initiated");
+    // CR-01: the file `fetch_server_config` stages in the protected staging folder (E-08) carries
+    // the endpoint PASSWORD (ssh/server/server_config.rs says so at the write itself). Remember
+    // its path the moment it exists, so the `finally` below can delete it down ALL THREE exits of
+    // this flow — the copy succeeded, the user cancelled Save-As (dest === null, copy_file never
+    // runs), or the copy failed. Before this, every download left a plaintext VPN credential in
+    // %TEMP% (where builds before 38-11 staged it) under a predictable name, and Windows never
+    // clears it.
     let stagedPath: string | null = null;
     try {
       const path = await invoke<string>("fetch_server_config", {
@@ -281,11 +324,20 @@ export function UserConfigModal({
         // country prefix too. Best-effort cached GeoIP (undefined when unknown).
         countryCode: readCachedCountryCode(sshHost) || undefined,
         // Phase 19 UAT: the download is a SAVE action, not "add to app" — stage the fetched config
-        // into the OS temp dir (NOT the app data dir) so the folder-as-truth adoption scan never
-        // turns it into an unwanted Connection-tab card and it can't overwrite a tracked config.
+        // into the protected staging folder (E-08), NOT the app data dir, so the folder-as-truth
+        // adoption scan never turns it into an unwanted Connection-tab card and it can't
+        // overwrite a tracked config. The flag keeps its name from when it staged in %TEMP%.
         stageToTemp: true,
       });
       stagedPath = path;
+      if (throughRelay) {
+        await invoke("relay_config_file", {
+          path,
+          domain: relayDomain,
+          address: relayAddress,
+          port: relayPort,
+        });
+      }
       // UAT (06-uat fix 14): branded, consistent default name
       // `[COUNTRY_]TrustTunnel_<username>.toml` (matching the wizard DoneStep save).
       // The country prefix is BEST-EFFORT — read synchronously from the already-cached
@@ -298,66 +350,49 @@ export function UserConfigModal({
       // English sentence. The wrapper stamps SAVE_DIALOG_FAILED on it so the chain can
       // localize it — cancelling still resolves `null` and is still silent.
       const dest = await saveFileDialog({
-        defaultPath: buildConfigFileName(username, country),
-        filters: [{ name: "TOML Config", extensions: ["toml"] }],
+        // The two files of one user must not overwrite each other.
+        defaultPath: buildConfigFileName(throughRelay ? `${username}_relay` : username, country),
+        filters: [{ name: t("common.toml_file"), extensions: ["toml"] }],
       });
       if (dest) {
         await invoke("copy_file", { source: path, destination: dest });
-        activityLog("STATE", `user.config.downloaded user=${username}`);
+        activityLog("STATE", "user.config.downloaded");
         pushSuccess(t("server.users.config_saved", { user: username }));
       }
       // dest === null → user cancelled save dialog — silently return.
     } catch (e) {
       // Phase 25 (FLOW-01 / D-05): the log line and the snackbar deliberately carry
       // DIFFERENT text — do not "simplify" them back into one value.
-      //   • The log keeps the RAW backend string. `copy_file` fails with stable machine
-      //     codes from the Rust path validators (commands/paths.rs::validate_copy_source
-      //     → COPY_SOURCE_OUTSIDE_ROOTS / _REPARSE_POINT / _UNRESOLVABLE, and
-      //     COPY_FAILED from commands/config.rs). A code is greppable and pins the exact
-      //     rejected branch; a translated sentence would destroy that.
-      //   • The snackbar gets Russian, because the user cannot act on a machine code.
-      const raw = formatError(e);
-      activityLog("ERROR", `user.config.download_failed err=${raw}`);
-      // WR-01: THREE awaits fail into this one catch, and they speak two different code
-      // vocabularies. `copy_file` returns the PATH family (`COPY_*`, commands/paths.rs);
-      // `fetch_server_config` returns the SSH family (`SSH_*`) — and an SSH export failure
-      // (server down, sudo missing, disk full on the server) is by far the most likely way
-      // this flow breaks. Translating by the path vocabulary alone left exactly that case
-      // showing raw English, so the phase's own «Russian text, not a raw Rust error» bar was
-      // unmet for the common failure.
-      //
-      // Do NOT read a list of SSH codes into this comment. The family is open and has already
-      // grown once inside this phase (four uncoded exits of `fetch_server_config` were given
-      // codes after this chain was written). Its membership lives in exactly two places —
-      // the `Err(...)` sites under `ssh/` and the switch in `translateSshError` — and a
-      // hand-copied roster here would go stale the next time one is added.
-      //
-      // The chain is safe, and its ORDER is not load-bearing for correctness: the two families
-      // are disjoint by prefix, so no code can be claimed by both. Path goes first because this
-      // is primarily a local-file door. What makes the composition work is that
-      // `translatePathError` returns its input UNCHANGED when it recognises nothing — an
-      // untouched result is the signal to hand the string to the SSH vocabulary. And
-      // `translateSshError` falls through to the raw string in turn, so an error neither one
-      // knows still reaches the user verbatim instead of as a blank snackbar.
-      const localizedPath = translatePathError(e, t);
+      //   • The log keeps the machine code (`copy_file` fails with stable COPY_* codes,
+      //     the SSH export with SSH_* codes): a code is greppable and pins the rejected
+      //     branch. D-29: only the code, never the error text.
+      //   • The user gets a Russian sentence. presentError tries the path vocabulary and
+      //     then the SSH vocabulary (the two code families are disjoint by prefix); an
+      //     unknown error names the action, and its raw text is only on the copy button.
+      activityLog("ERROR", `user.config.download_failed code=${errorLogCode(e)}`);
+      const presented = presentErr(e, "errors.action.download_user_config", {
+        secrets: [sshPassword, sshHost, sshUser, username],
+      });
       pushSuccess(
-        localizedPath === raw ? translateSshError(raw, t) : localizedPath,
+        presented.text,
         "error",
+        presented.detail ? { detail: presented.detail } : undefined,
       );
     } finally {
       // CR-01: best-effort credential cleanup, on every exit. Deliberately NOT reported to the
       // user — the file they asked for is already saved, and a failed temp delete must never
       // turn a successful download into a red snackbar. It IS logged, so a cleanup that starts
       // failing is visible in diagnostics instead of silent. The backend command refuses any
-      // path outside the OS temp root and refuses the app data dir outright, so this can never
-      // reach the wizard's live config even if `stagedPath` were something unexpected.
+      // path outside the protected staging folder and the OS temp root (accepted only for
+      // exports staged by earlier builds) and refuses the app data dir outright, so this can
+      // never reach the wizard's live config even if `stagedPath` were something unexpected.
       if (stagedPath) {
         try {
           await invoke("delete_staged_temp_file", { path: stagedPath });
         } catch (cleanupError) {
           activityLog(
             "ERROR",
-            `user.config.staged_cleanup_failed err=${formatError(cleanupError)}`,
+            `user.config.staged_cleanup_failed code=${errorLogCode(cleanupError)}`,
           );
         }
       }
@@ -366,9 +401,24 @@ export function UserConfigModal({
   };
 
   // ── Storybook state overrides (props take priority over runtime state) ──
-  const effectiveLoading = _forceLoading ?? deeplinkLoading;
-  const effectiveError = _forceError ?? deeplinkError;
-  const effectiveDeeplink = effectiveError ? null : deeplink ?? "";
+  const effectiveLoading =
+    _forceLoading ??
+    (deeplinkLoading ||
+      relayState === "reading" ||
+      (relayDomain !== undefined && currentLimit === null) ||
+      (throughRelay && deeplink !== null && currentRelayLink === null));
+  const effectiveError: PresentedError | null =
+    _forceError === undefined
+      ? (deeplinkError ??
+        (throughRelay && currentRelayLink?.link === null
+          ? { text: t("server.service.relay.errors.RELAY_LINK_FAILED") }
+          : null))
+      : typeof _forceError === "string"
+        ? _forceError
+          ? { text: _forceError }
+          : null
+        : _forceError;
+  const effectiveDeeplink = effectiveError ? null : (shownLink ?? "");
 
   // NOTE: no early `return null` on !isOpen — Modal primitive manages its own
   // mounted/animating lifecycle (200ms exit animation). Returning null here
@@ -388,6 +438,29 @@ export function UserConfigModal({
       // D-10, D-11: close via X / backdrop / Escape, all blocked while a config
       // download is in flight (a half-finished export must not be dismissable).
       closeButtonDisabled={isDownloading}
+      header={
+        relay ? (
+          <div className="pb-[var(--space-3)] pr-[var(--space-7)]">
+            <SegmentedControl
+              aria-label={t("server.service.relay.link.label")}
+              value={route}
+              onChange={(next) => setRoute(next === "direct" ? "direct" : "relay")}
+              disabled={isDownloading}
+              options={[
+                { value: "relay", label: t("server.service.relay.link.relay") },
+                { value: "direct", label: t("server.service.relay.link.direct") },
+              ]}
+            />
+            {currentLimit?.limited && (
+              <ErrorBanner
+                variant="warning"
+                message={t("server.service.relay.link.limited")}
+                className="mt-[var(--space-3)]"
+              />
+            )}
+          </div>
+        ) : undefined
+      }
     >
       {effectiveLoading ? (
         // Skeleton, отражающий финальный layout (QR + caption + deeplink + download).
@@ -422,7 +495,8 @@ export function UserConfigModal({
         <div className="flex flex-col gap-[var(--space-3)] py-4">
           <ErrorBanner
             variant="error"
-            message={effectiveError}
+            message={effectiveError.text}
+            detail={effectiveError.detail}
             className="w-full"
           />
           <Button variant="secondary" fullWidth onClick={handleRetry}>

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { useConfigList, type ConfigSummary } from "./useConfigList";
 import { usePerConfigPing, toConfigPing, type PingTarget, type ConfigPing } from "./usePerConfigPing";
 import { configPingToReading, type Reading } from "../lib/configPingToReading";
@@ -89,25 +90,6 @@ export interface ConfigPingSource {
    * drives no decision — see the note above.
    */
   activeReading: Reading;
-  /**
-   * F29: seed a config's retained pre-connect band directly (path + numeric ms), bypassing the probe
-   * loop. Used on AUTO-CONNECT-ON-LAUNCH (and a manual connect right after launch) where the VPN
-   * connects BEFORE the background probe loop has a warm reading — `useAutoConnect` already measures the
-   * config's honest DIRECT RTT right before `vpn_connect` (for the notification plate); this delivers
-   * that SAME number into the freeze cache so the connected card shows the real ping instead of «—» or a
-   * cold-boot 200/500. Honest (a direct pre-connect measurement, never through-tunnel) and it makes the
-   * card + the notification agree.
-   */
-  seedRetainedPing: (path: string, ms: number) => void;
-  /**
-   * G-19-PING v2: read a config's CURRENT retained pre-connect band (ms) straight from the live
-   * `lastGoodByPath` ref — the SAME honest number the card shows AT REST — or `null` when none is
-   * cached. Unlike the `pings`/`patchedPings` snapshot a caller closes over (which can lag one render
-   * behind during a synchronous switch+revert), this reads the REF, so it is always current. The
-   * D-05 revert uses it to restore A's ping WITHOUT a fresh probe — a fresh probe of the reverted-to
-   * server fails through the just-failed B's killswitch (→ «—»); the frozen band is the honest value.
-   */
-  getRetainedPing: (path: string) => number | null;
 }
 
 /**
@@ -191,7 +173,7 @@ export function useConfigPingSource(activeConfigPath: string, status: VpnStatus)
   // Manual ping: `usePerConfigPing` no longer pings automatically (no on-mount, no interval — owner's
   // decision). `refreshPings` runs ONE round over the current targets on demand (the «Обновить пинг»
   // button); `pinging` drives the button spinner. The band map feeds the cards.
-  const { pings, refreshPings, pinging } = usePerConfigPing(targets);
+  const { pings, refreshPings, pinging, dropPing } = usePerConfigPing(targets);
 
   // F23/F24: cache each config's LAST-KNOWN good DIRECT reading (a numeric band measured while probed —
   // i.e. while disconnected), keyed by path. While the tunnel is up NOTHING is probed, so this retained
@@ -257,7 +239,7 @@ export function useConfigPingSource(activeConfigPath: string, status: VpnStatus)
     // F23: invalidate entries whose path left the config list (deleted config), so a REUSED path
     // (delete X, import a different server Y at the same filename) never serves X's retained RTT to
     // Y's card. Mirrors usePerConfigPing's WR-05 prune of the id-keyed pings map.
-    // Fable R2 review (MINOR): SKIP the prune when the list is transiently EMPTY. useConfigList.reload()'s
+    // R2 review (MINOR): SKIP the prune when the list is transiently EMPTY. useConfigList.reload()'s
     // catch does setConfigs([]) on a failed list_configs invoke; without this guard a single failed
     // reload while connected would wipe the WHOLE cache — including the connected active config's
     // retained pre-connect RTT, which BRIDGES the card until the first live tunnel-latency reading lands
@@ -281,34 +263,25 @@ export function useConfigPingSource(activeConfigPath: string, status: VpnStatus)
     }
   }, [pings, visibleConfigs, tunnelUp]);
 
-  // F29 (14-UAT round 3): seed a config's retained band directly. On AUTO-CONNECT-ON-LAUNCH the VPN
-  // connects FASTER than the background probe loop gets a warm reading, so at the connecting→connected
-  // freeze the cache is either EMPTY (the in-flight probe was cancelled by the re-seed) → card «—», or
-  // holds a cold-boot 200/500 (the one round that raced OS startup measured cold DNS + first TCP on a
-  // just-woken network) → frozen wrong for the whole session. `useAutoConnect` ALREADY measures the
-  // config's honest DIRECT RTT right before `vpn_connect` (after `network_ready`, for the notification
-  // plate) — this delivers that best-available number into `lastGoodByPath` so the card shows the real
-  // ping. `seedVersion` bumps a state so the `patchedPings` / `candidates` memos (whose deps —
-  // pings/visibleConfigs/tunnelUp — do NOT change on the connecting→connected transition) recompute and
-  // actually SHOW the seeded value; without it the ref write would be invisible past the freeze. One
-  // extra render per connect — no storm. Stays honest: a direct pre-connect measurement, never
-  // through-tunnel (the cancel-on-re-seed invariant in usePerConfigPing already blocks any probe that
-  // could have resolved after the tunnel started forming).
+  // The core measures the round trip to its server at every connect, outside the tunnel, so the card of
+  // the connected server has an honest number on every path: the window, the tray, the launch, a failover.
+  // The notification of that connect shows the same one, so an older number of that card goes: it was
+  // measured before the connect, or through the tunnel of another server. `seedVersion` makes the memos
+  // below look again: a write to the ref alone re-renders nothing.
   const [seedVersion, setSeedVersion] = useState(0);
-  const seedRetainedPing = useCallback((path: string, ms: number) => {
-    // F2: normalize the seed key so `useAutoConnect`'s path form (whatever it passes) lands under the
-    // SAME key the manifest-path read sites resolve — otherwise a seeded-but-unnormalized entry would be
-    // invisible to activeReading/candidates and the seeded card would still read «—».
-    lastGoodByPath.current[normalizePath(path)] = toConfigPing({ status: "ok", ms });
-    setSeedVersion((v) => v + 1);
-  }, []);
-
-  // G-19-PING v2: read the live frozen band for a path from the ref (never a memo snapshot), under the
-  // SAME normalized key seedRetainedPing / the effect at line ~217 write. Returns the numeric ms or null.
-  const getRetainedPing = useCallback((path: string): number | null => {
-    const retained = lastGoodByPath.current[normalizePath(path)];
-    return retained && typeof retained.valueMs === "number" ? retained.valueMs : null;
-  }, []);
+  useEffect(() => {
+    if (status !== "connected") return;
+    invoke<{ path: string; ms: number } | null>("session_ping")
+      .then((ping) => {
+        if (!ping) return;
+        lastGoodByPath.current[normalizePath(ping.path)] = toConfigPing({ status: "ok", ms: ping.ms });
+        dropPing(ping.path);
+        setSeedVersion((v) => v + 1);
+      })
+      .catch(() => {
+        // No number: the card keeps the one it has.
+      });
+  }, [status, dropPing]);
 
   // F24/F26 (14-UAT round 3): build the card ping map.
   //   - DISCONNECTED: `pings` already holds live DIRECT probes for every card — use as-is (bridged).
@@ -370,7 +343,7 @@ export function useConfigPingSource(activeConfigPath: string, status: VpnStatus)
       else if (retained) next[c.id] = retained;
     }
     return next;
-    // F29: `seedVersion` forces THIS memo to recompute after a post-freeze `seedRetainedPing` ref write —
+    // F29: `seedVersion` forces THIS memo to recompute after the ref write of the session's ping —
     // the other deps do not change on the connecting→connected transition, so without it the seeded active
     // card would stay «—». It is not read in the body, so exhaustive-deps calls it "unnecessary"; it is
     // exactly the intended recompute trigger, so the rule is disabled for this deps line.
@@ -412,7 +385,7 @@ export function useConfigPingSource(activeConfigPath: string, status: VpnStatus)
   // measuring it (see the note in `src-tauri/src/commands/ping.rs`). While DISCONNECTED it is the live
   // direct probe. A config with no retained reading reads honest `no-data` rather than a fabricated
   // number. One honesty thread: the D-04-truthful measurement feeds BOTH the card and this.
-  // seedVersion re-derives this after a post-freeze seedRetainedPing ref write (same reason patchedPings
+  // seedVersion re-derives this after the ref write of the session's ping (same reason patchedPings
   // depends on it), so the connecting→connected transition surfaces the seeded active band here too.
   // Like `candidates`, this drives no decision since 28-09 — see the interface note above.
   const activeReading: Reading = useMemo(() => {
@@ -445,7 +418,5 @@ export function useConfigPingSource(activeConfigPath: string, status: VpnStatus)
     loading,
     candidates,
     activeReading,
-    seedRetainedPing,
-    getRetainedPing,
   };
 }

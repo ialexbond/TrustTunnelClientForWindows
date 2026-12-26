@@ -3,6 +3,7 @@ import { screen, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import i18n from "../../shared/i18n";
 import { renderWithProviders } from "../../test/test-utils";
+import { __resetDnsFlagsStoreForTests } from "../../shared/hooks/useDnsFlags";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { listen } from "@tauri-apps/api/event";
 import type { ConfigSummary } from "../../shared/hooks/useConfigList";
@@ -59,12 +60,12 @@ const ONE: ConfigSummary[] = [
   { id: "cfg-a", name: "Германия — Frankfurt", host: "de1.example.com", display_host: "de1.example.com", user: "swift-fox", path: "C:/app/a.toml", order: 0, last_used: true },
 ];
 
-function setup() {
+function setup(status: "disconnected" | "connected" = "disconnected") {
   renderWithProviders(
     <ConnectionPanel
       onImport={vi.fn()}
-      status="disconnected"
-      activeConfigPath=""
+      status={status}
+      activeConfigPath={status === "connected" ? ONE[0].path : ""}
       onConnect={vi.fn()}
       onDisconnect={vi.fn().mockResolvedValue(undefined)}
       onSwitchTo={vi.fn()}
@@ -130,7 +131,7 @@ describe("ConnectionPanel — T-34 second-VPN banner (GREEN in 16-02)", () => {
     await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
   });
 
-  // Test D (Fable review #151): a stale banner must clear at the START of the next connect
+  // Test D (review #151): a stale banner must clear at the START of the next connect
   // attempt. The backend emits `vpn-adapter-conflict` only on a NON-empty conflict set, so a
   // resolved conflict produces no all-clear event; without this reset the banner would assert a
   // resolved conflict for the whole session. On status → "connecting" the banner clears; a
@@ -216,5 +217,31 @@ describe("ConnectionPanel — T-34 second-VPN banner (GREEN in 16-02)", () => {
     await waitFor(() => expect(screen.getByText("Германия — Frankfurt")).toBeInTheDocument());
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(AMNEZIA_WARNING);
+  });
+});
+
+// G-38-12, CONN-DNS-03: this tab has no StatusPanel, so without its own copy the user would never see
+// what the backend says about names while the main tab is open.
+describe("ConnectionPanel — what the backend says about names", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    localStorage.clear();
+    __resetDnsFlagsStoreForTests();
+    setupListenMock();
+    invokeMock.mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "list_configs" ? ONE : cmd === "ping_config_endpoint" ? { status: "no-data" } : null),
+    );
+  });
+
+  it.each([
+    ["vpn-dns-notice", "dns_notice.message"],
+    ["vpn-adguard-dns", "adguard_dns_hint.message"],
+  ])("shows %s on the main tab", async (event, key) => {
+    setup("connected");
+    await screen.findAllByText("Германия — Frankfurt");
+    await act(async () => {
+      for (const callback of listenCallbacks[event] ?? []) callback({ payload: { active: true } });
+    });
+    expect(screen.getByText(i18n.t(key))).toBeVisible();
   });
 });

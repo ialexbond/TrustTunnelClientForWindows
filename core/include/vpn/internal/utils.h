@@ -39,10 +39,13 @@ struct ConnectRequestResult {
     std::optional<ag::VpnConnectAction> action;
     std::string appname;
     int uid = 0;
+    // The client tried to identify the program that owns the connection and could not
+    bool owner_unknown = false;
 
     [[nodiscard]] std::string to_string() const {
-        return str_format("ID=%" PRIu64 " action=%s appname=%s", this->id,
-                magic_enum::enum_name(this->action.value_or(ag::VPN_CA_DEFAULT)).data(), this->appname.c_str());
+        return str_format("ID=%" PRIu64 " action=%s appname=%s owner_unknown=%d", this->id,
+                magic_enum::enum_name(this->action.value_or(ag::VPN_CA_DEFAULT)).data(), this->appname.c_str(),
+                this->owner_unknown ? 1 : 0);
     }
 };
 

@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { invoke } from "@tauri-apps/api/core";
+import { useLeftRef } from "../../shared/hooks/useLeftRef";
 import { formatError } from "../../shared/utils/formatError";
-import { translateSshError } from "../../shared/utils/translateSshError";
+import {
+  redactErrorDetail,
+  usePresentError,
+  type PresentedError,
+} from "../../shared/utils/presentError";
 
 // ═══════════════════════════════════════════════════════
 // Phase 16 Plan 04 — Fail2Ban presets (D-4.2).
@@ -47,6 +53,8 @@ export interface FirewallRule {
   action: string;
   proto: string;
   comment: string;
+  /** The login over SSH stands on this rule; the backend refuses to delete it. */
+  keeps_ssh: boolean;
 }
 
 export interface FirewallStatus {
@@ -61,19 +69,9 @@ export interface FirewallStatus {
   vpn_port: number | null;
 }
 
-export interface SshKeyStatus {
-  generated: boolean;
-  authorized_on_server: boolean;
-  pubkey_fingerprint?: string;
-  password_auth_disabled: boolean;
-}
-
 export interface SecurityStatus {
   fail2ban: Fail2banStatus;
   firewall: FirewallStatus;
-  // Phase 16 — additive optional field per R-9 backwards-compat (OverviewSection
-  // security summary block consumes existing shape unchanged).
-  ssh_key?: SshKeyStatus;
 }
 
 // Phase 16 Plan 05 — Certbot timer (auto-renewal) status (D-5.3).
@@ -145,7 +143,31 @@ export interface SshParams {
   [key: string]: unknown;
 }
 
-type PushSuccess = (msg: string, type?: "success" | "error") => void;
+type PushSuccess = (
+  msg: string,
+  type?: "success" | "error",
+  options?: { detail?: string },
+) => void;
+
+// ═══════════════════════════════════════════════════════
+// Backend error markers
+// ═══════════════════════════════════════════════════════
+
+/**
+ * Maps the security-specific markers a backend error can carry to their sentence, or null
+ * when none matches. The sentences never include the marker's payload (FIX-03, D-09): the
+ * payload travels separately as the copyable detail.
+ */
+function mapSecurityMarker(raw: string, t: TFunction): string | null {
+  if (raw.includes("SECURITY_UFW_REFUSE_DELETE_SSH")) return t("server.security.errors.refuse_delete_ssh");
+  if (raw.includes("SECURITY_UFW_SSH_REFUSED"))  return t("server.security.errors.ssh_refused");
+  if (raw.includes("SECURITY_UFW_INVALID_RULE")) return t("server.security.errors.generic_rule_rejected");
+  if (raw.includes("SECURITY_F2B_START_FAILED")) return t("server.security.errors.fail2ban_not_started");
+  if (raw.includes("SECURITY_F2B_INVALID_IP"))   return t("server.security.errors.ip_invalid");
+  if (raw.includes("SECURITY_F2B_INVALID_JAIL")) return t("server.security.errors.generic_rule_rejected");
+  if (raw.includes("CERTBOT_TIMER_ENABLE_FAILED")) return t("server.security.errors.certbot_timer_failed");
+  return null;
+}
 
 // ═══════════════════════════════════════════════════════
 // Hook
@@ -154,8 +176,19 @@ type PushSuccess = (msg: string, type?: "success" | "error") => void;
 export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess) {
   const { t } = useTranslation();
 
+  const presentErr = usePresentError();
+
+  // Depend on primitives, not the sshParams object.
+  const { host, port, user, password, keyPath } = sshParams;
+
   const showError = useCallback((msg: string) => {
     pushSuccess(msg, "error");
+  }, [pushSuccess]);
+
+  // A presented error carries the redacted raw text only as a copyable detail (FIX-03, D-09).
+  const showPresented = useCallback((p: PresentedError) => {
+    if (p.detail) pushSuccess(p.text, "error", { detail: p.detail });
+    else pushSuccess(p.text, "error");
   }, [pushSuccess]);
 
   const [status, setStatus] = useState<SecurityStatus | null>(null);
@@ -177,81 +210,55 @@ export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess)
   const [newRule, setNewRule] = useState({ port: "", proto: "tcp", action: "allow", from: "", comment: "" });
 
   // Phase 16 Plan 05 — Certbot timer (TLS auto-renewal) state.
+  /** null: not read yet, or the server did not answer. */
   const [certbotTimerStatus, setCertbotTimerStatus] = useState<CertbotTimerStatus | null>(null);
+  const [certbotTimerLoading, setCertbotTimerLoading] = useState(true);
 
 
-  // Depend on primitives, not the sshParams object.
-  const { host, port, user, password, keyPath } = sshParams;
+  // Security-specific markers keep their own Russian text; anything else goes through the
+  // boundary (SSH vocabulary, else the generic sentence). The raw text is never displayed.
+  const presentBackendError = useCallback((e: unknown): PresentedError => {
+    // Typed values are scrubbed by exact match from the copied detail: a server can echo them
+    // back (D-29). Marker mapping reads the unredacted text, which only matches fixed markers.
+    const raw = formatError(e);
+    const secrets = [password, host, user];
+    const mapped = mapSecurityMarker(raw, t);
+    if (mapped !== null) {
+      // A bare code says nothing beyond the sentence, so there is nothing to copy.
+      return /^[A-Z][A-Z0-9_]*$/.test(raw.trim())
+        ? { text: mapped }
+        : { text: mapped, detail: redactErrorDetail(raw, secrets) };
+    }
+    return presentErr(e, "server.security.errors.backend_generic", { secrets });
+  }, [t, presentErr, password, host, user]);
+
+  // IN-21: `load` re-runs only when the SSH parameters change, so it reads the presenter through
+  // refs; a language switch then reaches its next error sentence.
+  const presentBackendErrorRef = useRef(presentBackendError);
+  presentBackendErrorRef.current = presentBackendError;
+  const showPresentedRef = useRef(showPresented);
+  showPresentedRef.current = showPresented;
+
+  const leftRef = useLeftRef();
   const load = useCallback(async () => {
+    if (leftRef.current) return;
     setLoading(true);
     try {
       const s = await invoke<SecurityStatus>("security_get_status", { host, port, user, password, keyPath });
       setStatus(s);
     } catch (e) {
-      // FIX-MM: run raw error through translateSshError first — otherwise
-      // codes like SSH_CHANNEL_FAILED leak into the UI as "Операция не
-      // выполнена: SSH_CHANNEL_FAILED|Failed to open channel (ConnectFailed)",
-      // which is unhelpful. translateSshError maps known codes to i18n; if
-      // nothing matches it returns raw — so backend_generic wraps either
-      // the localized message or the raw fallback uniformly.
-      const raw = formatError(e);
-      const translated = translateSshError(raw, t);
-      pushSuccess(
-        translated !== raw
-          ? translated
-          : t("server.security.errors.backend_generic", { msg: raw }),
-        "error",
-      );
+      // Leaving the server ends the reads that are still running.
+      if (leftRef.current) return;
+      // FIX-MM: codes like SSH_CHANNEL_FAILED must not leak into the UI; the boundary maps
+      // known ones to their translation and shows the generic sentence otherwise.
+      showPresentedRef.current(presentBackendErrorRef.current(e));
     } finally {
       setLoading(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host, port, user, password, keyPath]);
+  }, [host, port, user, password, keyPath, leftRef]);
 
   useEffect(() => { void load(); }, [load]);
 
-  const formatBackendError = useCallback((e: unknown): string => {
-    const raw = formatError(e);
-    if (raw.includes("SECURITY_UFW_REFUSE_DELETE_SSH")) return t("server.security.errors.refuse_delete_ssh");
-    if (raw.includes("SECURITY_UFW_INVALID_RULE")) return t("server.security.errors.generic_rule_rejected");
-    if (raw.includes("SECURITY_F2B_INVALID_IP"))   return t("server.security.errors.ip_invalid");
-    if (raw.includes("SECURITY_F2B_INVALID_JAIL")) return t("server.security.errors.generic_rule_rejected");
-    if (raw.includes("SSH_UNSUPPORTED_OS")) {
-      return t("server.security.errors.unsupported_os");
-    }
-    // Phase 16 — SSH key + disable PWAuth + certbot timer error markers.
-    if (raw.includes("KEY_GEN_FAILED"))               return t("server.security.errors.key_gen_failed");
-    if (raw.includes("KEY_STORE_FAILED"))             return t("server.security.errors.key_store_failed");
-    if (raw.includes("KEY_NOT_FOUND"))                return t("server.security.errors.key_not_found");
-    if (raw.includes("INVALID_ED25519_PUBKEY") || raw.includes("INVALID_PEM"))
-                                                      return t("server.security.errors.pubkey_invalid");
-    if (raw.includes("AUTHORIZED_KEYS_WRITE_FAILED")) return t("server.security.errors.authorized_keys_failed");
-    if (raw.includes("KEY_BACKUP_WRITE_FAILED")) {
-      const detail = raw.split("|").slice(1).join("|");
-      return t("server.security.errors.key_backup_write_failed", { detail });
-    }
-    if (raw.includes("KEY_IMPORT_READ_FAILED")) {
-      const detail = raw.split("|").slice(1).join("|");
-      return t("server.security.errors.key_import_read_failed", { detail });
-    }
-    if (raw.includes("PWAUTH_DISABLE_FAILED|sshd_validation")) {
-      const detail = raw.split("|").slice(2).join("|");
-      return t("server.security.errors.pwauth_sshd_validation_failed", { detail });
-    }
-    if (raw.includes("PWAUTH_DISABLE_FAILED|restart_failed")) {
-      const detail = raw.split("|").slice(2).join("|");
-      return t("server.security.errors.pwauth_restart_failed", { detail });
-    }
-    if (raw.includes("PWAUTH_DISABLE_FAILED|backup_failed")) return t("server.security.errors.pwauth_backup_failed");
-    if (raw.includes("CERTBOT_TIMER_ENABLE_FAILED"))         return t("server.security.errors.certbot_timer_failed");
-    // FIX-MM: defer to the generic SSH error translator for codes we didn't
-    // special-case above (SSH_CHANNEL_FAILED, SSH_CONNECT_FAILED, etc.).
-    // That table already covers the common connection-layer failures — no
-    // point duplicating it here.
-    const translated = translateSshError(raw, t);
-    if (translated !== raw) return translated;
-    return t("server.security.errors.backend_generic", { msg: raw });
-  }, [t]);
 
   // E-5/E-6 fix (Behavioral Cluster 5): run() now REPORTS its outcome via an
   // additive success boolean instead of swallowing the error and resolving void.
@@ -260,15 +267,22 @@ export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess)
   // callers can now gate their close/clear/revert on the real result:
   //   - addRule keeps the form open with values when this is false (E-6)
   //   - the Fail2ban tab reverts the optimistic preset radio when this is false (E-5)
-  const run = async (key: string, fn: () => Promise<unknown>, successMsg?: string): Promise<boolean> => {
+  // A message that depends on the answer of the server is given as a function of it.
+  const run = async <T,>(
+    key: string,
+    fn: () => Promise<T>,
+    success?: string | ((answer: T) => string),
+  ): Promise<boolean> => {
     setBusySet(prev => { const n = new Set(prev); n.add(key); return n; });
     let ok = false;
+    let successMsg = "";
     try {
-      await fn();
+      const answer = await fn();
+      successMsg = (typeof success === "function" ? success(answer) : success) ?? "";
       await load();
       ok = true;
     } catch (e) {
-      showError(formatBackendError(e));
+      showPresented(presentBackendError(e));
     } finally {
       setBusySet(prev => { const n = new Set(prev); n.delete(key); return n; });
       if (ok && successMsg) pushSuccess(successMsg);
@@ -288,8 +302,12 @@ export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess)
   const installFail2ban = () =>
     run(
       "install-f2b",
-      () => invoke("security_install_fail2ban", sshParams),
-      t("server.security.snack.fail2ban_installed"),
+      () => invoke<{ settingsKept: boolean } | null>("security_install_fail2ban", sshParams),
+      (answer) => t(
+        answer?.settingsKept
+          ? "server.security.snack.fail2ban_installed_settings_kept"
+          : "server.security.snack.fail2ban_installed",
+      ),
     );
   const uninstallFail2ban = () =>
     run(
@@ -354,12 +372,6 @@ export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess)
       "install-fw",
       () => invoke("security_install_firewall", { ...sshParams, keepHttpOpen: false }),
       t("server.security.snack.firewall_enabled"),
-    );
-  const uninstallFirewall = () =>
-    run(
-      "uninstall-fw",
-      () => invoke("security_uninstall_firewall", sshParams),
-      t("server.security.snack.firewall_disabled"),
     );
   const stopFirewall = () =>
     run(
@@ -453,23 +465,17 @@ export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess)
   };
 
   // ── Phase 16 Plan 05 — Certbot timer (TLS auto-renewal) actions (D-5.3) ──
-  // Reads systemd timer state via `server_get_certbot_timer_status`. If the
-  // backend command rejects (cert path missing / certbot not installed),
-  // we fallback to an all-false stub so the UI can render the
-  // "Включить автообновление" CTA without throwing.
+  // Reads systemd timer state via `server_get_certbot_timer_status`. A server without certbot answers
+  // «off»; a rejection means that no answer came, which says nothing about the renewal.
   const loadCertbotTimerStatus = useCallback(async () => {
+    setCertbotTimerLoading(true);
     try {
       const result = await invoke<CertbotTimerStatus>("server_get_certbot_timer_status", sshParams);
       setCertbotTimerStatus(result);
     } catch {
-      // Non-fatal — backend rejects when cert/certbot missing. UI shows
-      // "auto_renewal_not_setup" + enable CTA, mirroring real-world flow.
-      setCertbotTimerStatus({
-        timer_enabled: false,
-        timer_active: false,
-        cron_present: false,
-        auto_renewal_active: false,
-      });
+      setCertbotTimerStatus(null);
+    } finally {
+      setCertbotTimerLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- depend on primitives just like load()
   }, [host, port, user, password, keyPath]);
@@ -483,11 +489,6 @@ export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess)
     // Refresh timer status so UI flips to auto_renewal_active=true.
     await loadCertbotTimerStatus();
   };
-
-  // P UAT 2026-05-04 — getPubkeyForRecovery + verifyCertbotRenewal удалены
-  // вместе с SSH-key UI и TLS «Проверить» button. Backend commands остаются
-  // available в Rust (security_get_pubkey_for_recovery + server_verify_certbot_renewal),
-  // но UI-flow убран per user request.
 
   return {
     // State
@@ -515,10 +516,9 @@ export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess)
     load,
     installFail2ban, uninstallFail2ban, startFail2ban, stopFail2ban,
     banIp, unbanIp, saveJail, loadF2bLog,
-    installFirewall, uninstallFirewall, startFirewall, stopFirewall,
+    installFirewall, startFirewall, stopFirewall,
     deleteRule, addRule, loadFwLog,
 
-    // P UAT 2026-05-04 — SSH key actions removed (feature deleted from UI).
 
     // Phase 16 Plan 04 — Fail2Ban preset actions
     applyFail2banPreset,
@@ -526,6 +526,7 @@ export function useSecurityState(sshParams: SshParams, pushSuccess: PushSuccess)
 
     // Phase 16 Plan 05 — Certbot timer (TLS auto-renewal)
     certbotTimerStatus,
+    certbotTimerLoading,
     loadCertbotTimerStatus,
     enableCertbotTimer,
 

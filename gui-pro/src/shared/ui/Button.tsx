@@ -112,16 +112,22 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     { variant, size, fullWidth, loading, icon, className, children, disabled, ...props },
     ref
   ) => {
+    // A pressed button looks like its disabled neighbours while work runs (owner rule,
+    // 2026-11-12); it stays `disabled` so it cannot be clicked twice.
     return (
       <button
         ref={ref}
         disabled={disabled || loading}
+        aria-busy={loading || undefined}
         // data-variant exposes the resolved variant so tests can assert the
         // semantic intent (e.g. MTProto Stop=danger / Start=primary, 09-25)
         // without coupling to volatile CVA class strings. Falls back to the
         // primary default to mirror defaultVariants above.
         data-variant={variant ?? "primary"}
-        className={cn(buttonVariants({ variant, size, fullWidth }), className)}
+        className={cn(
+          buttonVariants({ variant, size, fullWidth }),
+          className
+        )}
         {...props}
       >
         {loading && <Loader2 className="w-4 h-4 animate-spin" />}

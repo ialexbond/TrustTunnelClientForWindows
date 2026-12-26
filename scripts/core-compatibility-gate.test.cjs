@@ -50,7 +50,7 @@ test("matching Windows core reports its measured hash and only uses read-only qu
   const { calls, options } = fixture({}, bytes);
   const result = verifyCore(DEFAULT_CORE, options);
   assert.deepEqual(calls, ["--version", "--help", "--routing-policy-version", "--endpoint-probe-version", "--network-guard-cleanup-version"]);
-  assert.equal(result.version, "1.1.11");
+  assert.equal(result.version, "1.3.0");
   assert.equal(result.policyVersion, "1");
   assert.equal(result.endpointProbeVersion, "1");
   assert.equal(result.cleanupVersion, "1");
@@ -59,11 +59,17 @@ test("matching Windows core reports its measured hash and only uses read-only qu
 
 test("installed 1.1.7 is rejected before any fork-only flag is sent", () => {
   const { calls, options } = fixture({ "--version": { status: 0, stdout: "trusttunnel_client 1.1.7\n" } });
-  assert.throws(() => verifyCore(DEFAULT_CORE, options), /must report trusttunnel_client 1\.1\.11/);
+  assert.throws(() => verifyCore(DEFAULT_CORE, options), /must report trusttunnel_client 1\.3\.0/);
   assert.deepEqual(calls, ["--version"]);
 });
 
-test("official 1.1.11 without the fork capability is rejected without querying an unknown flag", () => {
+test("fork core 1.1.12 is rejected after the 1.3.0 sync before any fork-only flag is sent", () => {
+  const { calls, options } = fixture({ "--version": { status: 0, stdout: "trusttunnel_client 1.1.12\r\n" } });
+  assert.throws(() => verifyCore(DEFAULT_CORE, options), /must report trusttunnel_client 1\.3\.0/);
+  assert.deepEqual(calls, ["--version"]);
+});
+
+test("official 1.3.0 without the fork capability is rejected without querying an unknown flag", () => {
   const { calls, options } = fixture({ "--help": { status: 1, stdout: "--help\n--version\n" } });
   assert.throws(() => verifyCore(DEFAULT_CORE, options), /does not advertise/);
   assert.deepEqual(calls, ["--version", "--help"]);
@@ -136,7 +142,7 @@ test("release and bundle hooks check the exact Tauri sidecar, and prerelease exe
   assert.equal(conf.build.beforeBuildCommand, "npm run core:check && npm run build");
   assert.equal(conf.build.beforeBundleCommand, "npm run core:check");
   assert.equal(pkg.scripts["core:check"], "node ../scripts/windows-build-inputs.cjs && node ../scripts/core-compatibility-gate.cjs");
-  assert.equal(pkg.scripts["core:test"], "node ../scripts/windows-build-inputs.test.cjs && node ../scripts/core-compatibility-gate.test.cjs");
+  assert.equal(pkg.scripts["core:test"], "node ../scripts/windows-build-inputs.test.cjs && node ../scripts/core-compatibility-gate.test.cjs && node ../scripts/kill-switch-order.test.cjs");
   assert.ok(pkg.scripts.prerelease.startsWith("npm run core:test && npm run core:check &&"));
 });
 

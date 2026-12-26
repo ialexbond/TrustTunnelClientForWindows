@@ -48,7 +48,8 @@ beforeEach(() => {
   localStorage.clear();
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
     if (cmd === "list_configs") return liveConfigs;
-    if (cmd === "reorder_configs") return liveConfigs;
+    // Nothing stored yet: the list opens in manifest order.
+    if (cmd === "get_failover_settings") return { enabled: false, excluded_ids: [], order: [] };
     return null;
   });
 });
@@ -62,15 +63,14 @@ describe("AutoModeSettings — the failover promise", () => {
     await screen.findByText("Авто-режим");
 
     expect(screen.getByRole("switch", { name: FAILOVER_LABEL })).toBeInTheDocument();
+    // Both halves of the rule: a server that answers is tried first (`WalkKind::SessionLoss`), a silent
+    // one is left at once (`FAILOVER_ORIGIN_ATTEMPTS = 0`, lifecycle.rs). Until 2026-09-23 this text
+    // promised a retry of the lost server in every case, which the code never made.
     expect(
-      screen.getByText(/сразу перейдёт к следующему серверу в списке ниже/i),
+      screen.getByText(
+        /сначала ещё раз пробует тот же сервер, если он отвечает, затем остальные по кругу, начиная со следующего/i,
+      ),
     ).toBeInTheDocument();
-
-    // 2026-09-23: the description promised «один раз попробует переподключиться к текущему серверу»,
-    // and this assertion pinned that wording in place. The code gives the origin ZERO attempts on a
-    // server drop with a queue of more than one (`FAILOVER_ORIGIN_ATTEMPTS = 0`, lifecycle.rs), so
-    // the sentence described a retry that never happened. The promise is checked here as a negative
-    // too, because a text that once drifted is the text that drifts again.
     expect(screen.queryByText(/один раз попроб/i)).not.toBeInTheDocument();
 
     // The retired vocabulary must be gone from the card entirely, label AND description.
@@ -393,7 +393,7 @@ describe("AutoModeSettings — keyboard reorder and announcements", () => {
     fireEvent.keyDown(within(list).getAllByRole("listitem")[1], { key: "ArrowUp" });
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("reorder_configs", {
+      expect(invoke).toHaveBeenCalledWith("set_failover_order", {
         ids: ["cfg-b", "cfg-a", "cfg-c"],
       }),
     );
@@ -418,13 +418,13 @@ describe("AutoModeSettings — keyboard reorder and announcements", () => {
     fireEvent.keyDown(within(list).getAllByRole("listitem")[1], { key: "ArrowUp" });
 
     await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("reorder_configs", {
+      expect(invoke).toHaveBeenCalledWith("set_failover_order", {
         ids: ["cfg-b", "cfg-a", "cfg-c"],
       }),
     );
     const writes = vi
       .mocked(invoke)
-      .mock.calls.filter(([cmd]) => cmd === "reorder_configs");
+      .mock.calls.filter(([cmd]) => cmd === "set_failover_order");
     expect(writes).toHaveLength(1);
     // The confirmation rides with the write, so it must not double either — two «Настройки
     // сохранены» snackbars for one keypress is the same defect wearing a different face.
@@ -509,7 +509,7 @@ describe("AutoModeSettings — the lock while a switch is in flight", () => {
     const list = await findList();
 
     fireEvent.keyDown(within(list).getAllByRole("listitem")[1], { key: "ArrowUp" });
-    expect(invoke).not.toHaveBeenCalledWith("reorder_configs", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("set_failover_order", expect.anything());
   });
 
   // Phase-14 IN-01, preserved verbatim: a drag that STARTED before the lock must persist nothing
@@ -527,7 +527,7 @@ describe("AutoModeSettings — the lock while a switch is in flight", () => {
     rerender(<AutoModeSettings locked />); // the switch starts mid-drag
     fireEvent.dragEnd(rows[1]);
 
-    expect(invoke).not.toHaveBeenCalledWith("reorder_configs", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("set_failover_order", expect.anything());
   });
 });
 
@@ -563,7 +563,7 @@ describe("AutoModeSettings — the eleven list states", () => {
     expect(screen.queryByText(ORDER_LABEL)).not.toBeInTheDocument();
     expect(screen.queryByRole("list", { name: LIST_ARIA })).not.toBeInTheDocument();
     expect(screen.queryByTestId("automode-live-region")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("switch")).toHaveLength(3); // master + the two below it
+    expect(screen.getAllByRole("switch")).toHaveLength(4); // master + the three below it
   });
 
   it("no-servers: the master toggle is inactive and an invitation stands where the panel would be", async () => {
@@ -784,7 +784,7 @@ describe("AutoModeSettings — item 9 (30.1): a refused reorder confirms nothing
   function refuseReorder() {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "list_configs") return liveConfigs;
-      if (cmd === "reorder_configs") throw new Error("disk full");
+      if (cmd === "set_failover_order") throw new Error("disk full");
       return null;
     });
   }
@@ -848,4 +848,250 @@ describe("AutoModeSettings — item 9 (30.1): a refused reorder confirms nothing
     const rows = within(list).getAllByRole("listitem");
     expect(rows[0]).toHaveTextContent("Config B");
   });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 36 (D-01, E-02, E-06): the list is the STORED failover order, not the manifest order.
+//
+// Reordering here used to rewrite the manifest `order`, which is also what «Подключение» shows, so
+// moving a server in failover moved it in the connection list. The order now lives in its own store
+// (`get_failover_settings().order` / `set_failover_order`) and the manifest order is only the
+// fallback for rows the stored order does not mention.
+// ─────────────────────────────────────────────────────────────────────────
+describe("AutoModeSettings — the stored failover order (Phase 36)", () => {
+  /** Rust holds `order` and accepts or refuses the order write. */
+  function withStoredOrder(order: string[], refuseWrite = false) {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_configs") return liveConfigs;
+      if (cmd === "get_failover_settings") return { enabled: true, excluded_ids: [], order };
+      if (cmd === "set_failover_order" && refuseWrite) throw new Error("disk full");
+      return null;
+    });
+  }
+
+  const names = (list: HTMLElement) =>
+    within(list)
+      .getAllByRole("listitem")
+      .map((li) => /Config [ABC]/.exec(li.textContent ?? "")?.[0]);
+
+  it("opens in the stored order, with unmentioned servers last in manifest order", async () => {
+    masterOn();
+    withStoredOrder(["cfg-c", "cfg-a"]);
+    render(<AutoModeSettings />);
+    const list = await findList();
+
+    await waitFor(() => expect(names(list)).toEqual(["Config C", "Config A", "Config B"]));
+  });
+
+  it("writes the new order with set_failover_order, once under StrictMode, never reorder_configs", async () => {
+    masterOn();
+    withStoredOrder(["cfg-c", "cfg-a"]);
+    render(
+      <StrictMode>
+        <AutoModeSettings />
+      </StrictMode>,
+    );
+    const list = await findList();
+    await waitFor(() => expect(names(list)).toEqual(["Config C", "Config A", "Config B"]));
+
+    // Config B is last; one step up puts it between C and A.
+    fireEvent.keyDown(within(list).getAllByRole("listitem")[2], { key: "ArrowUp" });
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("set_failover_order", {
+        ids: ["cfg-c", "cfg-b", "cfg-a"],
+      }),
+    );
+    const writes = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "set_failover_order");
+    expect(writes).toHaveLength(1);
+    expect(invoke).not.toHaveBeenCalledWith("reorder_configs", expect.anything());
+  });
+
+  // A server added after the order was stored is shown last but is not in the stored order. A drag
+  // used to look rows up in the stored order alone, so a drop onto that row, or a drag of it, found
+  // no slot and did nothing: the top server could not reach the bottom, nor the bottom the top.
+  it("drags the top server onto a last server the stored order does not mention", async () => {
+    masterOn();
+    withStoredOrder(["cfg-c", "cfg-a"]);
+    render(<AutoModeSettings />);
+    const list = await findList();
+    await waitFor(() => expect(names(list)).toEqual(["Config C", "Config A", "Config B"]));
+    const rows = within(list).getAllByRole("listitem");
+
+    fireEvent.dragStart(rows[0], { dataTransfer: { effectAllowed: "" } });
+    fireEvent.dragEnter(rows[2]);
+    fireEvent.dragEnd(rows[0]);
+
+    expect(names(list)).toEqual(["Config A", "Config B", "Config C"]);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("set_failover_order", {
+        ids: ["cfg-a", "cfg-b", "cfg-c"],
+      }),
+    );
+  });
+
+  it("drags a last server the stored order does not mention up to the top", async () => {
+    masterOn();
+    withStoredOrder(["cfg-c", "cfg-a"]);
+    render(<AutoModeSettings />);
+    const list = await findList();
+    await waitFor(() => expect(names(list)).toEqual(["Config C", "Config A", "Config B"]));
+    const rows = within(list).getAllByRole("listitem");
+
+    fireEvent.dragStart(rows[2], { dataTransfer: { effectAllowed: "" } });
+    fireEvent.dragEnter(rows[0]);
+    fireEvent.dragEnd(rows[2]);
+
+    expect(names(list)).toEqual(["Config B", "Config C", "Config A"]);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("set_failover_order", {
+        ids: ["cfg-b", "cfg-c", "cfg-a"],
+      }),
+    );
+  });
+
+  it("puts the stored order back and reports when the write is refused", async () => {
+    const onSaveFailed = vi.fn();
+    masterOn();
+    withStoredOrder(["cfg-c", "cfg-a"], true);
+    render(<AutoModeSettings onSaveFailed={onSaveFailed} />);
+    const list = await findList();
+    await waitFor(() => expect(names(list)).toEqual(["Config C", "Config A", "Config B"]));
+
+    fireEvent.keyDown(within(list).getAllByRole("listitem")[2], { key: "ArrowUp" });
+
+    await waitFor(() => expect(onSaveFailed).toHaveBeenCalled());
+    await waitFor(() => expect(names(list)).toEqual(["Config C", "Config A", "Config B"]));
+  });
+
+  // E-06: the stored order arrives asynchronously. A move the user made in the meantime is newer than
+  // what Rust returned, so the late answer must not put the list back.
+  it("does not overwrite a move made before the stored order loaded", async () => {
+    masterOn();
+    let release: (value: unknown) => void = () => {};
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_configs") return liveConfigs;
+      if (cmd === "get_failover_settings") return pending;
+      return null;
+    });
+    render(<AutoModeSettings />);
+    const list = await findList();
+
+    fireEvent.keyDown(within(list).getAllByRole("listitem")[1], { key: "ArrowUp" });
+    await waitFor(() => expect(names(list)).toEqual(["Config B", "Config A", "Config C"]));
+
+    await act(async () => {
+      release({ enabled: true, excluded_ids: [], order: ["cfg-c", "cfg-a", "cfg-b"] });
+      await pending;
+    });
+
+    expect(names(list)).toEqual(["Config B", "Config A", "Config C"]);
+  });
+
+  it("ignores a failed read of the stored order and shows no error for it (E-03)", async () => {
+    masterOn();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_configs") return liveConfigs;
+      if (cmd === "get_failover_settings") throw new Error("unreadable");
+      return null;
+    });
+    render(<AutoModeSettings />);
+    const list = await findList();
+
+    expect(names(list)).toEqual(["Config A", "Config B", "Config C"]);
+    expect(screen.queryByText("unreadable")).not.toBeInTheDocument();
+  });
+
+  it("writes nothing while locked, keyboard or drag, even with a stored order", async () => {
+    masterOn();
+    withStoredOrder(["cfg-c", "cfg-a"]);
+    render(<AutoModeSettings locked />);
+    const list = await findList();
+    await waitFor(() => expect(names(list)).toEqual(["Config C", "Config A", "Config B"]));
+    const rows = within(list).getAllByRole("listitem");
+
+    fireEvent.keyDown(rows[2], { key: "ArrowUp" });
+    fireEvent.dragStart(rows[2], { dataTransfer: { effectAllowed: "" } });
+    fireEvent.dragEnter(rows[0]);
+    fireEvent.dragEnd(rows[2]);
+
+    expect(invoke).not.toHaveBeenCalledWith("set_failover_order", expect.anything());
+    expect(names(list)).toEqual(["Config C", "Config A", "Config B"]);
+  });
+
+  // E-22: the notes depend on the rows and the exclusions only, never on where the order came from.
+  it("keeps the one-server note with a stored order present", async () => {
+    masterOn();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_configs") return [liveConfigs[0]];
+      if (cmd === "get_failover_settings") {
+        return { enabled: true, excluded_ids: [], order: ["cfg-a"] };
+      }
+      return null;
+    });
+    render(<AutoModeSettings />);
+    await findList(1);
+
+    expect(screen.getByText(/Пока сервер один, переключаться некуда/)).toBeInTheDocument();
+  });
+
+  it("keeps the one-participating note with a stored order present", async () => {
+    localStorage.setItem("tt_auto_switch_excluded_ids", JSON.stringify(["cfg-b", "cfg-c"]));
+    masterOn();
+    withStoredOrder(["cfg-c", "cfg-a"]);
+    render(<AutoModeSettings />);
+    await findList();
+
+    expect(screen.getByText(/Пока сервер один, переключаться некуда/)).toBeInTheDocument();
+  });
+
+  it("keeps the all-excluded note with a stored order present", async () => {
+    localStorage.setItem(
+      "tt_auto_switch_excluded_ids",
+      JSON.stringify(["cfg-a", "cfg-b", "cfg-c"]),
+    );
+    masterOn();
+    withStoredOrder(["cfg-c", "cfg-a"]);
+    render(<AutoModeSettings />);
+    await findList();
+
+    expect(screen.getByText("Все серверы исключены — переключаться не на что")).toBeInTheDocument();
+  });
+});
+
+describe("AutoModeSettings — the VPN over the hotspot (Phase 41, D-36)", () => {
+  it("has one switch of the hotspot, between the auto-connect and the notifications", async () => {
+    render(<AutoModeSettings />);
+    await findToggles();
+
+    const names = screen.getAllByRole("switch").map((el) => el.getAttribute("aria-label"));
+    const at = names.indexOf("Раздавать VPN через хот-спот");
+    expect(names.slice(at - 1, at + 2)).toEqual([
+      "Автоподключение при запуске",
+      "Раздавать VPN через хот-спот",
+      "Уведомления о состоянии подключения",
+    ]);
+    expect(names.filter((name) => name?.includes("хот-спот"))).toHaveLength(1);
+  });
+
+  it("hands its save callbacks to the switch", async () => {
+    const onSaved = vi.fn();
+    render(<AutoModeSettings onSaved={onSaved} />);
+    await findToggles();
+
+    fireEvent.click(screen.getByRole("switch", { name: "Раздавать VPN через хот-спот" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_hotspot_sharing", { enabled: false });
+  });
+
+  /** The switches are there from the first render; the answers of the backend settle after it. */
+  async function findToggles() {
+    await screen.findByRole("switch", { name: "Раздавать VPN через хот-спот" });
+    await act(async () => {
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+    });
+  }
 });

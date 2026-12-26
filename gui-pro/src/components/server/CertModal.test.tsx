@@ -18,9 +18,9 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 // CertModal itself does not consume useActivityLog (renew errors go to the
-// SnackBar toast via state.pushSuccess, and the certbot output is rendered in
-// the expandable `cert-renew-output` <pre>). We still wire the shared named
-// activity-log spy so the D-29 renew-error assertion can prove the certbot
+// SnackBar toast via state.pushSuccess, and the certbot output is never
+// displayed: only the redacted copy-details button carries it). We still wire the
+// shared named activity-log spy so the D-29 renew-error assertion can prove the certbot
 // error output NEVER reaches the activity-log channel from this surface.
 //
 // 09-23 H-5: wire the NAMED `activityLogSpy` DIRECTLY here — NOT
@@ -89,6 +89,13 @@ async function clickConfirmDialogRenew(): Promise<void> {
   });
   fireEvent.click(confirmBtn);
 }
+
+const RENEWAL_OFF = {
+  timer_enabled: false,
+  timer_active: false,
+  cron_present: false,
+  auto_renewal_active: false,
+};
 
 describe("CertModal (P1-9 + P1-10)", () => {
   beforeEach(() => {
@@ -268,8 +275,31 @@ describe("CertModal (P1-9 + P1-10)", () => {
     expect(screen.queryByTestId("enable-auto-renewal-button")).toBeNull();
   });
 
-  it("enable-auto-renewal button calls security.enableCertbotTimer when not active", async () => {
+  // A Russian date ends with «г.», and a sentence that ended behind it had two dots.
+  it.each(["server.cert.renew_hint", "server.cert.self_signed_renew_note"])("%s has no doubled dot", (key) => {
+    expect(i18n.t(key, { lng: "ru", date: "3 мар. 2027 г." })).not.toContain("..");
+  });
+
+  it("a state that was not read is said so, and is read again on «Повторить»", async () => {
     const security = mockSecurityFactory();
+    const modal = (s: typeof security) => (
+      <CertModal isOpen={true} onClose={vi.fn()} state={makeState()} security={s} />
+    );
+    const { rerender } = render(modal(security));
+    expect(await screen.findByText(i18n.t("server.security.summary.unread"))).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("server.cert.auto_renewal_not_setup"))).toBeNull();
+    expect(screen.queryByTestId("enable-auto-renewal-button")).toBeNull();
+    const retry = () => screen.getByRole("button", { name: i18n.t("server.security.summary.retry") });
+    fireEvent.click(retry());
+    expect(security.loadCertbotTimerStatus).toHaveBeenCalledTimes(1);
+
+    rerender(modal(mockSecurityFactory({ certbotTimerLoading: true })));
+    expect(screen.getByText(i18n.t("server.security.summary.checking"))).toBeInTheDocument();
+    expect(retry()).toBeDisabled();
+  });
+
+  it("enable-auto-renewal button calls security.enableCertbotTimer when not active", async () => {
+    const security = mockSecurityFactory({ certbotTimerStatus: RENEWAL_OFF });
     render(
       <CertModal
         isOpen={true}
@@ -309,7 +339,7 @@ describe("CertModal (P1-9 + P1-10)", () => {
         isOpen={true}
         onClose={vi.fn()}
         state={makeState()}
-        security={mockSecurityFactory()}
+        security={mockSecurityFactory({ certbotTimerStatus: RENEWAL_OFF })}
       />,
     );
     expect(await screen.findByTestId("cert-auto-renewal-section")).toBeInTheDocument();
@@ -567,41 +597,161 @@ describe("CertModal (P1-9 + P1-10)", () => {
     expect(screen.queryByTestId("cert-renew-not-due")).toBeNull();
   }, 10000);
 
-  it("renew error path surfaces an expandable «Подробности» details block", async () => {
-    // Backend error format: "SSH_CERT_RENEW_FAILED|<code>\x1F<output_tail>".
-    const certbotErrorOutput = "certbot: rate limit exceeded for vpn.example.com";
-    vi.mocked(invoke).mockRejectedValue(
-      `SSH_CERT_RENEW_FAILED|2${certbotErrorOutput}`,
-    );
-    const pushSuccess = vi.fn();
-    render(
-      <CertModal
-        isOpen={true}
-        onClose={vi.fn()}
-        state={makeState({ pushSuccess })}
-        security={mockSecurityFactory()}
-      />,
-    );
-    fireEvent.click(await screen.findByTestId("cert-renew-button"));
-    await clickConfirmDialogRenew();
+  // FIX-03 / D-09: a failed renewal shows a Russian sentence; the certbot output is
+  // never rendered, not even in an expandable block. It travels only as the
+  // redacted detail behind «Скопировать подробности».
+  describe("renew failure presentation (FIX-03)", () => {
+    let writeText: ReturnType<typeof vi.fn>;
+    const copyName = () => i18n.t("errors.copy_details");
 
-    // Error toast fired (rate-limit mapping).
-    await waitFor(() =>
-      expect(pushSuccess).toHaveBeenCalledWith(i18n.t("server.cert.error_rate_limit"), "error"),
-    );
+    beforeEach(() => {
+      writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+      });
+    });
 
-    // Expandable details block appears; expand it to reveal the certbot output.
-    const details = await screen.findByTestId("cert-renew-details");
-    const toggle = within(details).getByRole("button", {
-      name: new RegExp(i18n.t("server.cert.renew_error_details_label")),
-    });
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(toggle);
-    await waitFor(() => {
-      expect(toggle).toHaveAttribute("aria-expanded", "true");
-      expect(screen.getByTestId("cert-renew-output")).toHaveTextContent(certbotErrorOutput);
-    });
-  }, 10000);
+    async function renewAndFail(
+      pushSuccess: ServerState["pushSuccess"],
+      overrides: Partial<ServerState> = {},
+    ) {
+      render(
+        <CertModal
+          isOpen={true}
+          onClose={vi.fn()}
+          state={makeState({ pushSuccess, ...overrides })}
+          security={mockSecurityFactory()}
+        />,
+      );
+      fireEvent.click(await screen.findByTestId("cert-renew-button"));
+      await clickConfirmDialogRenew();
+    }
+
+    it("certbot exit 1: shows the certbot-failed toast with detail and a copy button, raw output absent", async () => {
+      const certbotOutput = "certbot: error: too many certificates";
+      vi.mocked(invoke).mockRejectedValue(`SSH_CERT_RENEW_FAILED|1\u001F${certbotOutput}`);
+      const pushSuccess = vi.fn();
+      await renewAndFail(pushSuccess);
+
+      await waitFor(() =>
+        expect(pushSuccess).toHaveBeenCalledWith(
+          i18n.t("server.cert.error_certbot_failed"),
+          "error",
+          { detail: expect.stringContaining(certbotOutput) },
+        ),
+      );
+      const details = await screen.findByTestId("cert-renew-details");
+      expect(within(details).getByRole("button", { name: copyName() })).toBeVisible();
+      expect(screen.queryByText(/too many certificates/)).toBeNull();
+      expect(screen.queryByTestId("cert-renew-output")).toBeNull();
+    }, 10000);
+
+    it("rate limit: toast keeps the Russian text, certbot output stays off screen", async () => {
+      const certbotOutput = "certbot: rate limit exceeded for vpn.example.com";
+      vi.mocked(invoke).mockRejectedValue(`SSH_CERT_RENEW_FAILED|2\u001F${certbotOutput}`);
+      const pushSuccess = vi.fn();
+      await renewAndFail(pushSuccess);
+
+      await waitFor(() =>
+        expect(pushSuccess).toHaveBeenCalledWith(
+          i18n.t("server.cert.error_rate_limit"),
+          "error",
+          { detail: expect.stringContaining("rate limit exceeded") },
+        ),
+      );
+      await screen.findByTestId("cert-renew-details");
+      expect(screen.queryByText(/rate limit exceeded/)).toBeNull();
+    }, 10000);
+
+    it("unknown raw text: shows the renew action sentence and the copy button, raw text absent", async () => {
+      vi.mocked(invoke).mockRejectedValue("Boom: unexpected socket hang up");
+      const pushSuccess = vi.fn();
+      await renewAndFail(pushSuccess);
+
+      await waitFor(() =>
+        expect(pushSuccess).toHaveBeenCalledWith(
+          i18n.t("errors.action.renew_cert"),
+          "error",
+          { detail: expect.stringContaining("unexpected socket hang up") },
+        ),
+      );
+      const details = await screen.findByTestId("cert-renew-details");
+      expect(within(details).getByRole("button", { name: copyName() })).toBeVisible();
+      expect(screen.queryByText(/unexpected socket hang up/)).toBeNull();
+    }, 10000);
+
+    it("the copy button writes the redacted certbot detail to the clipboard", async () => {
+      vi.mocked(invoke).mockRejectedValue(
+        "SSH_CERT_RENEW_FAILED|1\u001FFailed for C:\\Users\\Alice\\AppData\\x.log token=abc123",
+      );
+      await renewAndFail(vi.fn());
+
+      const details = await screen.findByTestId("cert-renew-details");
+      fireEvent.click(within(details).getByRole("button", { name: copyName() }));
+      expect(writeText).toHaveBeenCalledTimes(1);
+      const copied = String(writeText.mock.calls[0][0]);
+      expect(copied).toContain("Failed for");
+      expect(copied).not.toContain("Alice");
+      expect(copied).not.toContain("abc123");
+    }, 10000);
+
+    // IN-12 / WR-17 / T-35-55: typed values are removed by value BEFORE the shape passes, so
+    // a password shaped like an IPv4 address leaves no `Sx7pw-` fragment, and the typed host
+    // and user never reach the copied detail.
+    const typedState = {
+      sshParams: { host: "vpn.example.com", port: 22, user: "admin", password: "Sx7pw-10.0.0.5" },
+    } as Partial<ServerState>;
+    const typedNeedles = ["Sx7pw", "10.0.0.5", "vpn.example.com", "admin"];
+
+    it("certbot failure echoing the typed password, host and user: none reaches the copied detail", async () => {
+      vi.mocked(invoke).mockRejectedValue(
+        "SSH_CERT_RENEW_FAILED|1auth Sx7pw-10.0.0.5 for admin@vpn.example.com failed, see https://letsencrypt.org/docs/rate-limits/",
+      );
+      const pushSuccess = vi.fn();
+      await renewAndFail(pushSuccess, typedState);
+
+      const details = await screen.findByTestId("cert-renew-details");
+      fireEvent.click(within(details).getByRole("button", { name: copyName() }));
+      const copied = String(writeText.mock.calls[0][0]);
+      expect(copied).toContain("failed, see");
+      expect(copied).toContain("https://letsencrypt.org/docs/rate-limits/");
+      for (const needle of typedNeedles) expect(copied).not.toContain(needle);
+      const pushed = String(pushSuccess.mock.calls[0][2]?.detail ?? "");
+      for (const needle of typedNeedles) expect(pushed).not.toContain(needle);
+    }, 10000);
+
+    it("unmapped failure echoing the typed password, host and user: none reaches the detail", async () => {
+      vi.mocked(invoke).mockRejectedValue(
+        "Boom: Sx7pw-10.0.0.5 rejected for admin at vpn.example.com",
+      );
+      const pushSuccess = vi.fn();
+      await renewAndFail(pushSuccess, typedState);
+
+      await waitFor(() => expect(pushSuccess).toHaveBeenCalled());
+      const pushed = String(pushSuccess.mock.calls[0][2]?.detail ?? "");
+      expect(pushed).toContain("rejected for");
+      for (const needle of typedNeedles) expect(pushed).not.toContain(needle);
+    }, 10000);
+
+    it("a failed certificate reload reports the load action sentence, not the raw text", async () => {
+      vi.mocked(invoke).mockRejectedValue("Boom: ssh handshake reset by peer");
+      const pushSuccess = vi.fn();
+      await renewAndFail(pushSuccess);
+
+      // The reload runs after the 2s settle and rejects with the same raw text.
+      await waitFor(
+        () =>
+          expect(pushSuccess).toHaveBeenCalledWith(
+            i18n.t("errors.action.load_cert"),
+            "error",
+            { detail: expect.stringContaining("ssh handshake reset by peer") },
+          ),
+        { timeout: 4000 },
+      );
+      expect(screen.queryByText(/ssh handshake reset by peer/)).toBeNull();
+    }, 10000);
+  });
 
   // ── D-29 security invariant (NEW spy) ─────────────────────────────────────
 
@@ -614,8 +764,8 @@ describe("CertModal (P1-9 + P1-10)", () => {
   // useActivityLog at all today, so the spy stays empty and the invariant holds.
   it("D-29: certbot renew-error output is NEVER written to the activity log", async () => {
     // T-03-04-02 (threat register): the certbot renew-error output may echo
-    // server-side diagnostics; it is shown in the in-modal <pre> and the
-    // SnackBar toast, but it must NEVER reach the activity-log channel. This
+    // server-side diagnostics; it only travels as the copyable detail, and
+    // it must NEVER reach the activity-log channel. This
     // spy proves the surface routes nothing of the error output into the log.
     const certbotErrorOutput = "certbot-secret-diagnostic-blob-DO-NOT-LOG";
     vi.mocked(invoke).mockRejectedValue(
@@ -688,4 +838,42 @@ describe("CertModal (P1-9 + P1-10)", () => {
     expect(setCertRaw).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalledWith("server_get_cert_info", expect.anything());
   }, 10000);
+});
+
+// Phase 37 (D-18): the renew action sits in Modal's pinned footer; windows without it keep the
+// pinned layout with no footer row.
+describe("CertModal pinned footer", () => {
+  it("keeps the renew button in the footer and the title in the header", async () => {
+    render(<CertModal isOpen={true} onClose={vi.fn()} state={makeState()} security={mockSecurityFactory()} />);
+
+    const footer = await screen.findByTestId("modal-footer");
+    const renew = within(footer).getByTestId("cert-renew-button");
+    expect(renew).toHaveAttribute("data-variant", "secondary");
+    expect(renew).toHaveTextContent(i18n.t("server.cert.renew"));
+    expect(within(screen.getByTestId("modal-header")).getByRole("heading", { level: 2 })).toHaveTextContent(
+      i18n.t("server.cert.title"),
+    );
+    expect(within(screen.getByTestId("modal-body")).queryByTestId("cert-renew-button")).not.toBeInTheDocument();
+  });
+
+  it("keeps the renew hint in the scrolling body", async () => {
+    render(<CertModal isOpen={true} onClose={vi.fn()} state={makeState()} security={mockSecurityFactory()} />);
+
+    await screen.findByTestId("modal-footer");
+    expect(within(screen.getByTestId("modal-body")).getByTestId("cert-renew-hint")).toBeInTheDocument();
+  });
+
+  it("renders no footer row for a self-signed cert but keeps the pinned layout", async () => {
+    render(
+      <CertModal
+        isOpen={true}
+        onClose={vi.fn()}
+        state={makeState({ certRaw: sampleSelfSignedCert })}
+        security={mockSecurityFactory()}
+      />,
+    );
+
+    expect(await screen.findByTestId("modal-body")).toBeInTheDocument();
+    expect(screen.queryByTestId("modal-footer")).not.toBeInTheDocument();
+  });
 });

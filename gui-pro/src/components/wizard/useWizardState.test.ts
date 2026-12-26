@@ -2,11 +2,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import i18n from "../../shared/i18n";
 import { useWizardState } from "./useWizardState";
 import { useHostKeyVerification } from "../../shared/hooks/useHostKeyVerification";
-import type { ServerInfo } from "./types";
+import type { PresentedError } from "../../shared/utils/presentError";
+import type { TFunction } from "i18next";
+import { STEPS_ORDER, getStepLabels, visibleDeploySteps, type ServerInfo } from "./types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const mockSave = save as any;
@@ -140,8 +142,32 @@ describe("useWizardState", () => {
       expect(result.current.saveAsError).not.toContain("COPY_SOURCE_OUTSIDE_ROOTS");
     });
 
-    it("still surfaces an UNMAPPED Save-As failure verbatim", async () => {
+    it("FIX-03: an UNMAPPED Save-As failure shows the save sentence with a redacted copyable detail", async () => {
+      await act(async () => {
+        await i18n.changeLanguage("ru");
+      });
       mockSave.mockResolvedValueOnce("C:/Users/tester/config.toml");
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "copy_file") throw "denied at C:\\Users\\Alice\\x password=hunter2";
+        return null;
+      });
+      const { result } = renderWizard();
+      act(() => {
+        result.current.setHost("10.0.0.1");
+        result.current.setVpnUsername("keen-mole17");
+      });
+      await act(async () => {
+        await result.current.handleSaveAs();
+      });
+      expect(result.current.saveAsError).toBe("Не удалось сохранить файл подключения");
+      expect(result.current.saveAsError).not.toContain("denied");
+      expect(result.current.saveAsDetail).toContain("denied");
+      expect(result.current.saveAsDetail).not.toContain("Alice");
+      expect(result.current.saveAsDetail).not.toContain("hunter2");
+    });
+
+    it("FIX-03: the Save-As sentence and detail are cleared at the start of the next attempt", async () => {
+      mockSave.mockResolvedValueOnce("C:/Users/tester/config.toml").mockResolvedValueOnce(null);
       mockInvoke.mockImplementation(async (cmd: string) => {
         if (cmd === "copy_file") throw "some unmapped backend failure";
         return null;
@@ -154,7 +180,12 @@ describe("useWizardState", () => {
       await act(async () => {
         await result.current.handleSaveAs();
       });
-      expect(result.current.saveAsError).toBe("some unmapped backend failure");
+      expect(result.current.saveAsDetail).not.toBe("");
+      await act(async () => {
+        await result.current.handleSaveAs();
+      });
+      expect(result.current.saveAsError).toBe("");
+      expect(result.current.saveAsDetail).toBe("");
     });
 
     // Phase 25 round 2: `save()` sat OUTSIDE the try and DoneStep wires the handler as a
@@ -207,9 +238,10 @@ describe("useWizardState", () => {
       await act(async () => {
         await result.current.handleSaveAs();
       });
-      expect(result.current.saveAsError).toBe(i18n.t("commonErrors.unknown"));
+      expect(result.current.saveAsError).toBe(i18n.t("errors.action.save_config_as"));
       expect(result.current.saveAsError).toMatch(/[А-Яа-я]/);
       expect(result.current.saveAsError).not.toContain("Unknown error");
+      expect(result.current.saveAsDetail).toBe("");
     });
 
     // A cancelled dialog is not a failure — it must leave the screen clean.
@@ -240,6 +272,186 @@ describe("useWizardState", () => {
       });
       expect(result.current.errorMessage).toBe("");
       expect(result.current.saveAsError).not.toBe("");
+    });
+  });
+
+  // ─── 1c. copyLogsToClipboard redaction (FIX-03, T-35-35) ───────────
+  describe("copyLogsToClipboard redaction", () => {
+    it("writes no Windows path, user name or credential value to the clipboard", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+      });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          errorMessage: "failed reading C:\\Users\\Иван\\key.pem",
+          deployLogs: JSON.stringify([
+            { level: "error", message: "login password=hunter2 for C:\\Users\\Иван\\x" },
+          ]),
+        }),
+      );
+      const { result } = renderWizard();
+      await act(async () => {
+        result.current.copyLogsToClipboard();
+      });
+      expect(writeText).toHaveBeenCalledOnce();
+      const copied = writeText.mock.calls[0][0] as string;
+      expect(copied).toContain("failed reading");
+      expect(copied).not.toContain("Иван");
+      expect(copied).not.toContain("hunter2");
+      expect(copied).not.toMatch(/C:\\Users/);
+    });
+
+    // WR-18 (T-35-56): the deploy stream and the install error can echo a typed value in
+    // plain prose, with no `=` or `:` for the shape redaction to catch.
+    it("writes none of the typed passwords, host or SSH user, even in prose", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+      });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          errorMessage: "SSH_INSTALL_FAILED|12 admin@vpn.example.com Sshp4ss!x",
+          deployLogs: JSON.stringify([
+            { level: "info", message: "running useradd with Vpnp4ss!x" },
+            { level: "info", message: "rotating to Rotp4ss!x on vpn.example.com" },
+          ]),
+        }),
+      );
+      const { result } = renderWizard();
+      act(() => {
+        result.current.setHost("vpn.example.com");
+        result.current.setSshUser("admin");
+        result.current.setSshPassword("Sshp4ss!x");
+        result.current.setVpnPassword("Vpnp4ss!x");
+        result.current.setNewPassword("Rotp4ss!x");
+      });
+      await act(async () => {
+        result.current.copyLogsToClipboard();
+      });
+      expect(writeText).toHaveBeenCalledOnce();
+      const copied = writeText.mock.calls[0][0] as string;
+      expect(copied).toContain("useradd");
+      for (const typed of ["Sshp4ss!x", "Vpnp4ss!x", "Rotp4ss!x", "vpn.example.com", "admin"]) {
+        expect(copied).not.toContain(typed);
+      }
+    });
+
+    // WR-05: the server echoes the VPN user name and the domain too (for example
+    // `SSH_USER_ALREADY_EXISTS|<name>`), and both are typed in the wizard.
+    it("writes neither the typed VPN user name nor the domain", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+      });
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          errorMessage: "SSH_USER_ALREADY_EXISTS|vpn_operator",
+          deployLogs: JSON.stringify([
+            { level: "info", message: "creating endpoint user vpn_operator" },
+            { level: "info", message: "issuing a certificate for tunnel.example.org" },
+          ]),
+        }),
+      );
+      const { result } = renderWizard();
+      act(() => {
+        result.current.setVpnUsername("vpn_operator");
+        result.current.setDomain("tunnel.example.org");
+      });
+      await act(async () => {
+        result.current.copyLogsToClipboard();
+      });
+      expect(writeText).toHaveBeenCalledOnce();
+      const copied = writeText.mock.calls[0][0] as string;
+      expect(copied).toContain("creating endpoint user");
+      expect(copied).not.toContain("vpn_operator");
+      expect(copied).not.toContain("tunnel.example.org");
+    });
+
+    // WR-27 (whole-phase review): certbot echoes the e-mail, and the new user name, the pasted
+    // SSH key and the first user's display name are typed too; the copied logs lose all of them.
+    it("writes neither the e-mail, the new user name, a pasted key nor the display name", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+      });
+      const pastedKey = "-----BEGIN OPENSSH PRIVATE KEY-----AAAAb3BlbnNzaC1rZXk";
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({
+          errorMessage: "certbot failed for owner.mail@example.org",
+          deployLogs: JSON.stringify([
+            { level: "info", message: "Saving debug log; account owner.mail@example.org" },
+            { level: "info", message: "adding user second_vpn_user" },
+            { level: "info", message: `key ${pastedKey} accepted` },
+            { level: "info", message: "display name Office Laptop set" },
+          ]),
+        }),
+      );
+      const { result } = renderWizard();
+      act(() => {
+        result.current.setEmail("owner.mail@example.org");
+        result.current.setNewUsername("second_vpn_user");
+        result.current.setSshKeyData(pastedKey);
+        result.current.setFirstUserAdvanced({
+          ...result.current.firstUserAdvanced,
+          displayName: "Office Laptop",
+        });
+      });
+      await act(async () => {
+        result.current.copyLogsToClipboard();
+      });
+      const copied = writeText.mock.calls[0][0] as string;
+      expect(copied).toContain("Saving debug log");
+      expect(copied).not.toContain("owner.mail@example.org");
+      expect(copied).not.toContain("second_vpn_user");
+      expect(copied).not.toContain(pastedKey);
+      expect(copied).not.toContain("Office Laptop");
+    });
+
+    it("exposes the typed values as wizardSecrets and keeps them out of the stored draft", () => {
+      const { result } = renderWizard();
+      act(() => {
+        result.current.setHost("vpn.example.com");
+        result.current.setSshUser("admin");
+        result.current.setSshPassword("Sshp4ss!x");
+        result.current.setVpnPassword("Vpnp4ss!x");
+        result.current.setNewPassword("Rotp4ss!x");
+      });
+      expect(result.current.wizardSecrets).toEqual(
+        expect.arrayContaining(["vpn.example.com", "admin", "Sshp4ss!x", "Vpnp4ss!x", "Rotp4ss!x"]),
+      );
+      const stored = localStorage.getItem(STORAGE_KEY) ?? "";
+      expect(stored).not.toContain("Sshp4ss!x");
+      expect(stored).not.toContain("Vpnp4ss!x");
+      expect(stored).not.toContain("Rotp4ss!x");
+    });
+
+    // WR-18: Save-As presents the failure with the same typed values scrubbed.
+    it("keeps the typed SSH password out of the Save-As failure detail", async () => {
+      mockSave.mockResolvedValueOnce("C:/Users/tester/config.toml");
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "copy_file") throw new Error("COPY_FAILED|disk error for Sshp4ss!x");
+        return null;
+      });
+      const { result } = renderWizard();
+      act(() => {
+        result.current.setHost("10.0.0.1");
+        result.current.setSshPassword("Sshp4ss!x");
+        result.current.setVpnUsername("keen-mole17");
+      });
+      await act(async () => {
+        await result.current.handleSaveAs();
+      });
+      expect(result.current.saveAsDetail).not.toBe("");
+      expect(result.current.saveAsDetail).not.toContain("Sshp4ss!x");
     });
   });
 
@@ -432,20 +644,79 @@ describe("useWizardState", () => {
       expect(stored.certType).toBe("selfsigned");
     });
 
-    it("setAuthFailureStatusCode updates state and persists (advanced settings wiring)", () => {
-      // 06-uat install-wizard slimming: the setIcmpEnable persistence test was replaced
-      // by this one — the ICMP toggle was removed, but the 407/405 chooser is the kept
-      // advanced setting and exercises the SAME saveField persistence path.
+    it("setNonConnectAuthFailureStatusCode updates state and persists (advanced settings wiring)", () => {
       const { result } = renderWizard();
 
-      // Default 407; flip to 405 to prove the setter + persistence wiring.
+      // A fresh wizard answers requests without a password with 404.
+      expect(result.current.nonConnectAuthFailureStatusCode).toBe(404);
+
       act(() => {
-        result.current.setAuthFailureStatusCode(405);
+        result.current.setNonConnectAuthFailureStatusCode(403);
       });
 
-      expect(result.current.authFailureStatusCode).toBe(405);
+      expect(result.current.nonConnectAuthFailureStatusCode).toBe(403);
       const stored = JSON.parse(localStorage.getItem(STORAGE_KEY)!);
-      expect(stored.authFailureStatusCode).toBe(405);
+      expect(stored.nonConnectAuthFailureStatusCode).toBe(403);
+    });
+
+    // E-07: a draft saved before the split only knows authFailureStatusCode; that stored
+    // choice seeds the new chooser. Without any stored value the chooser starts at 404.
+    it.each([405, 407])("seeds the chooser from a legacy draft authFailureStatusCode %i", (legacy) => {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ authFailureStatusCode: legacy }));
+      const { result } = renderWizard();
+      expect(result.current.nonConnectAuthFailureStatusCode).toBe(legacy);
+    });
+
+    // IN-11: a corrupt or hand-edited draft must not reach the installer as a code the
+    // backend would refuse (or that is not even a number).
+    it.each([["404"], [200], [null], [true], [{ code: 404 }], [403.5]])(
+      "starts the chooser at 404 for the corrupt draft value %j",
+      (bad) => {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ nonConnectAuthFailureStatusCode: bad }));
+        const { result } = renderWizard();
+        expect(result.current.nonConnectAuthFailureStatusCode).toBe(404);
+      },
+    );
+
+    it("starts the chooser at 404 for a corrupt legacy authFailureStatusCode", () => {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ authFailureStatusCode: "407" }));
+      const { result } = renderWizard();
+      expect(result.current.nonConnectAuthFailureStatusCode).toBe(404);
+    });
+
+    it("keeps a valid stored 403 and never sends a corrupt draft code to the installer", async () => {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ nonConnectAuthFailureStatusCode: 403 }));
+      expect(renderWizard().result.current.nonConnectAuthFailureStatusCode).toBe(403);
+
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ nonConnectAuthFailureStatusCode: "404" }));
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "deploy_server") return "/path/to/config.toml";
+        if (cmd === "fetch_server_config") return "/path/to/user1.toml";
+        return null;
+      });
+      const { result } = renderWizard();
+      act(() => {
+        result.current.setHost("10.0.0.1");
+        result.current.setSshPassword("pass");
+        result.current.setVpnUsername("user1");
+        result.current.setVpnPassword("vpnpass");
+      });
+      await act(async () => {
+        await result.current.handleDeploy();
+      });
+      const call = mockInvoke.mock.calls.find((c: unknown[]) => c[0] === "deploy_server");
+      const settings = (call![1] as { settings: Record<string, unknown> }).settings;
+      expect(settings.nonConnectAuthFailureStatusCode).toBe(404);
+      expect(settings.authFailureStatusCode).toBe(407);
+    });
+
+    it("prefers the new stored key over a legacy authFailureStatusCode", () => {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ authFailureStatusCode: 405, nonConnectAuthFailureStatusCode: 403 }),
+      );
+      const { result } = renderWizard();
+      expect(result.current.nonConnectAuthFailureStatusCode).toBe(403);
     });
 
     // WIZARD-06 / D-01: the firewall + fail2ban toggles flip independently. They are
@@ -909,6 +1180,163 @@ describe("useWizardState", () => {
       expect(settings.enableFail2ban).toBe(true);
     });
 
+    // Phase 39 / CAM-02 (D-14, D-25): the wizard's site option reaches the install only with a
+    // real certificate path: Let's Encrypt, a typed domain, no domain error.
+    describe("camouflageEnabled (site option)", () => {
+      const deployedSettings = () => {
+        const call = mockInvoke.mock.calls.find((c: unknown[]) => c[0] === "deploy_server");
+        expect(call).toBeTruthy();
+        return (call![1] as { settings: Record<string, unknown> }).settings;
+      };
+
+      const fillBase = (result: ReturnType<typeof renderWizard>["result"]) => {
+        act(() => {
+          result.current.setHost("10.0.0.1");
+          result.current.setSshPassword("pass");
+          result.current.setVpnUsername("user1");
+          result.current.setVpnPassword("vpnpass");
+          result.current.setCertType("letsencrypt");
+          result.current.setDomain("vpn.example.org");
+          result.current.setEmail("me@example.org");
+        });
+      };
+
+      beforeEach(() => {
+        mockInvoke.mockImplementation(async (cmd: string) => {
+          if (cmd === "deploy_server") return "/path/to/config.toml";
+          if (cmd === "fetch_server_config") return "/path/to/user1.toml";
+          return null;
+        });
+      });
+
+      it("is off by default and sent as false", async () => {
+        const { result } = renderWizard();
+        fillBase(result);
+        expect(result.current.camouflageEnabled).toBe(false);
+        await act(async () => {
+          await result.current.handleDeploy();
+        });
+        expect(deployedSettings().camouflageEnabled).toBe(false);
+      });
+
+      it("is sent as true when chosen with Let's Encrypt and a valid domain", async () => {
+        const { result } = renderWizard();
+        fillBase(result);
+        act(() => result.current.setCamouflageEnabled(true));
+        expect(result.current.camouflageEnabled).toBe(true);
+        await act(async () => {
+          await result.current.handleDeploy();
+        });
+        expect(deployedSettings().camouflageEnabled).toBe(true);
+      });
+
+      it("switches itself off when the certificate choice leaves Let's Encrypt", async () => {
+        const { result } = renderWizard();
+        fillBase(result);
+        act(() => result.current.setCamouflageEnabled(true));
+        act(() => result.current.setCertType("selfsigned"));
+        expect(result.current.camouflageEnabled).toBe(false);
+        // Coming back does not turn it on again: the user chose it for another setup.
+        act(() => result.current.setCertType("letsencrypt"));
+        expect(result.current.camouflageEnabled).toBe(false);
+        await act(async () => {
+          await result.current.handleDeploy();
+        });
+        expect(deployedSettings().camouflageEnabled).toBe(false);
+      });
+
+      it("switches itself off when the domain is cleared", () => {
+        const { result } = renderWizard();
+        fillBase(result);
+        act(() => result.current.setCamouflageEnabled(true));
+        act(() => result.current.setDomain("   "));
+        expect(result.current.camouflageEnabled).toBe(false);
+      });
+
+      it("switches itself off when the domain is not valid for Let's Encrypt", () => {
+        const { result } = renderWizard();
+        fillBase(result);
+        act(() => result.current.setCamouflageEnabled(true));
+        act(() => result.current.setDomain("myserver.local"));
+        expect(result.current.leDomainError).toBe(true);
+        expect(result.current.camouflageEnabled).toBe(false);
+      });
+
+      it("cannot be turned on without a real certificate", () => {
+        const { result } = renderWizard();
+        fillBase(result);
+        act(() => result.current.setCertType("provided"));
+        act(() => result.current.setCamouflageEnabled(true));
+        expect(result.current.camouflageEnabled).toBe(false);
+      });
+
+      it("is not written to localStorage (a one-time install choice)", () => {
+        const { result } = renderWizard();
+        fillBase(result);
+        act(() => result.current.setCamouflageEnabled(true));
+        expect(JSON.stringify(localStorage)).not.toContain("camouflage");
+      });
+    });
+
+    // CAM-01 (D-08): the CONNECT code stays 407 so the core still reports a wrong VPN
+    // password; only the non-CONNECT code carries the wizard choice.
+    it.each([404, 403, 405, 407])(
+      "sends authFailureStatusCode 407 and nonConnectAuthFailureStatusCode %i in the deploy_server payload",
+      async (chosen) => {
+        mockInvoke.mockImplementation(async (cmd: string) => {
+          if (cmd === "deploy_server") return "/path/to/config.toml";
+          if (cmd === "fetch_server_config") return "/path/to/user1.toml";
+          return null;
+        });
+
+        const { result } = renderWizard();
+
+        act(() => {
+          result.current.setHost("10.0.0.1");
+          result.current.setSshPassword("pass");
+          result.current.setVpnUsername("user1");
+          result.current.setVpnPassword("vpnpass");
+          result.current.setNonConnectAuthFailureStatusCode(chosen);
+        });
+
+        await act(async () => {
+          await result.current.handleDeploy();
+        });
+
+        const call = mockInvoke.mock.calls.find((c: unknown[]) => c[0] === "deploy_server");
+        expect(call).toBeTruthy();
+        const settings = (call![1] as { settings: Record<string, unknown> }).settings;
+        expect(settings.authFailureStatusCode).toBe(407);
+        expect(settings.nonConnectAuthFailureStatusCode).toBe(chosen);
+      },
+    );
+
+    it("a fresh wizard sends the default 404 as the non-CONNECT code", async () => {
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "deploy_server") return "/path/to/config.toml";
+        if (cmd === "fetch_server_config") return "/path/to/user1.toml";
+        return null;
+      });
+
+      const { result } = renderWizard();
+
+      act(() => {
+        result.current.setHost("10.0.0.1");
+        result.current.setSshPassword("pass");
+        result.current.setVpnUsername("user1");
+        result.current.setVpnPassword("vpnpass");
+      });
+
+      await act(async () => {
+        await result.current.handleDeploy();
+      });
+
+      const call = mockInvoke.mock.calls.find((c: unknown[]) => c[0] === "deploy_server");
+      const settings = (call![1] as { settings: Record<string, unknown> }).settings;
+      expect(settings.authFailureStatusCode).toBe(407);
+      expect(settings.nonConnectAuthFailureStatusCode).toBe(404);
+    });
+
     // The flags reflect the CURRENT toggle state at deploy time, not a hard-coded true.
     it("carries the flipped firewall/fail2ban state into the deploy_server payload", async () => {
       mockInvoke.mockImplementation(async (cmd: string) => {
@@ -942,14 +1370,14 @@ describe("useWizardState", () => {
     // ─── 06-uat Option X: first-user advanced persist after deploy ──
     //
     // The install used to write ONLY credentials.toml (username+password); the
-    // first user's advanced posture (anti-DPI, display name, customSni=LE domain,
+    // first user's advanced posture (display name, customSni=LE domain,
     // DNS) was export-only and never reached the server user, so the Users-tab
     // editor showed those fields EMPTY. After a SUCCESSFUL deploy we now persist
-    // them via the two existing-user side-store commands (which never touch
+    // them via the existing-user side-store command (which never touches
     // credentials.toml — preserving D-02 no-clobber).
 
     it("persists the first user's advanced settings to the real server user after a successful deploy (Option X)", async () => {
-      // deploy_server returns the basic config; the two persist commands resolve;
+      // deploy_server returns the basic config; the persist command resolves;
       // fetch_server_config re-exports the advanced config and returns its path.
       mockInvoke.mockImplementation(async (cmd: string) => {
         if (cmd === "deploy_server") return "/path/to/config.toml";
@@ -966,9 +1394,8 @@ describe("useWizardState", () => {
         result.current.setVpnPassword("vpnpass");
         result.current.setCertType("letsencrypt");
         result.current.setDomain("vpn.example.com");
-        // Trim a display name + flip anti-DPI off so we assert the captured posture.
+        // Trim a display name so we assert the captured posture.
         result.current.updateFirstUserAdvanced("displayName", "  My Laptop  ");
-        result.current.updateFirstUserAdvanced("antiDpi", false);
         result.current.updateFirstUserAdvanced("dnsUpstreams", ["1.1.1.1"]);
       });
 
@@ -976,15 +1403,8 @@ describe("useWizardState", () => {
         await result.current.handleDeploy();
       });
 
-      // rules.toml write — anti-DPI prefix (regenerate for a fresh first user).
-      expect(mockInvoke).toHaveBeenCalledWith(
-        "server_update_user_config",
-        expect.objectContaining({
-          username: "user1",
-          antiDpi: false,
-          regeneratePrefix: true,
-        }),
-      );
+      // rules.toml stays as it is: a new user has no personal mark.
+      expect(mockInvoke).not.toHaveBeenCalledWith("server_update_user_config", expect.anything());
       // users-advanced.toml write — display name trimmed, customSni = LE domain, DNS.
       const advCall = mockInvoke.mock.calls.find(
         (c: unknown[]) => c[0] === "server_set_user_advanced",
@@ -1043,10 +1463,6 @@ describe("useWizardState", () => {
 
       expect(result.current.step).toBe("error");
       expect(mockInvoke).not.toHaveBeenCalledWith(
-        "server_update_user_config",
-        expect.anything(),
-      );
-      expect(mockInvoke).not.toHaveBeenCalledWith(
         "server_set_user_advanced",
         expect.anything(),
       );
@@ -1055,11 +1471,8 @@ describe("useWizardState", () => {
     it("a failing advanced-persist does NOT reject handleDeploy — install stays successful (best-effort)", async () => {
       mockInvoke.mockImplementation(async (cmd: string) => {
         if (cmd === "deploy_server") return "/path/to/config.toml";
-        // Both side-store writes fail — the install must still report success.
-        if (
-          cmd === "server_update_user_config" ||
-          cmd === "server_set_user_advanced"
-        ) {
+        // The side-store write fails — the install must still report success.
+        if (cmd === "server_set_user_advanced") {
           throw new Error("SSH_USERS_ADVANCED_WRITE_FAILED|1");
         }
         // The advanced re-export still succeeds (it re-reads whatever the server has).
@@ -1099,7 +1512,7 @@ describe("useWizardState", () => {
         if (cmd === "fetch_server_config") {
           throw new Error("SSH_EXPORT_FAILED|1");
         }
-        return null; // both persist side-stores resolve
+        return null; // the persist side-store resolves
       });
 
       const { result } = renderWizard();
@@ -1178,7 +1591,7 @@ describe("useWizardState", () => {
       expect(result.current.errorMessage).toContain("deploy failed");
     });
 
-    // ─── Bounded silent whole-deploy retry on SSH drop (D-03, Codex #6) ──
+    // ─── Bounded silent whole-deploy retry on SSH drop (D-03) ──
 
     it("retries the WHOLE deploy_server a bounded number of times on a transient SSH drop, then lands on recovery (no loop)", async () => {
       // deploy_server is a single RPC owning all stages — the retry unit is the whole
@@ -1434,8 +1847,12 @@ describe("useWizardState", () => {
       );
     });
 
-    it("sets errorMessage when add_server_user rejects", async () => {
-      mockInvoke.mockRejectedValueOnce(new Error("user exists"));
+    it("returns the failure, keeps what was typed and reads the list again", async () => {
+      // The user is in the files of the server, only its restart failed.
+      mockInvoke.mockImplementation(async (command: string) => {
+        if (command === "add_server_user") throw "ADD_USER_NOT_RESTARTED";
+        if (command === "check_server_installation") return { installed: true, users: ["dup"] };
+      });
 
       const { result } = renderWizard();
 
@@ -1446,11 +1863,15 @@ describe("useWizardState", () => {
         result.current.setSshPassword("sshpass");
       });
 
+      let failure: PresentedError | null = null;
       await act(async () => {
-        await result.current.handleAddUser();
+        failure = await result.current.handleAddUser();
       });
 
-      expect(result.current.errorMessage).toContain("user exists");
+      expect(failure).toMatchObject({ text: i18n.t("sshErrors.addUserNotRestarted") });
+      expect(result.current.newUsername).toBe("dup");
+      expect(result.current.addingUser).toBe(false);
+      expect(result.current.serverInfo?.users).toEqual(["dup"]);
     });
   });
 
@@ -1486,8 +1907,8 @@ describe("useWizardState", () => {
       expect(result.current.serverInfo?.users).toEqual(["bob"]);
     });
 
-    it("sets errorMessage when server_remove_user rejects", async () => {
-      mockInvoke.mockRejectedValueOnce(new Error("cannot remove"));
+    it("returns the failure of a deletion", async () => {
+      mockInvoke.mockRejectedValueOnce("SSH_DELETE_USER_FAILED");
 
       const { result } = renderWizard();
 
@@ -1496,11 +1917,13 @@ describe("useWizardState", () => {
         result.current.setSshPassword("pass");
       });
 
+      let failure: PresentedError | null = null;
       await act(async () => {
-        await result.current.handleDeleteUser("alice");
+        failure = await result.current.handleDeleteUser("alice");
       });
 
-      expect(result.current.errorMessage).toContain("cannot remove");
+      expect(failure).toMatchObject({ text: i18n.t("sshErrors.deleteUserFailed") });
+      expect(result.current.deletingUser).toBeNull();
     });
   });
 
@@ -1873,7 +2296,7 @@ describe("useWizardState", () => {
     });
 
     // ─── Resume secret read via the host-keyed load_ssh_credentials_for, target-
-    //     validated as defence-in-depth (Codex MEDIUM #10 + finding F; 06-19 / D-15) ───
+    //     validated as defence-in-depth (finding F; 06-19 / D-15) ───
 
     it("reads the secret via load_ssh_credentials_for WITH the target host/port/user args and repopulates it when the bundle MATCHES (06-19 / D-15)", async () => {
       localStorage.setItem(
@@ -2016,5 +2439,173 @@ describe("useWizardState", () => {
       // routes to the recovery fork (the user re-authenticates from the Control Panel).
       expect(result.current.step).toBe("recovery");
     });
+  });
+});
+
+// WR-06 (whole-phase review): «Выбрать файл» on the found-server step registers only a file
+// that was copied into the data folder; a failed copy comes back as a sentence for the screen.
+describe("handleSkip (import a file)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    i18n.changeLanguage("ru");
+  });
+
+  it("does not register the original path when the copy fails", async () => {
+    vi.mocked(open).mockResolvedValueOnce("C:/Downloads/office.toml");
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "copy_config_to_app_dir") throw new Error("CONFIG_COPY_FAILED");
+      return null;
+    });
+    const onSetupComplete = vi.fn();
+    const { result } = renderWizard({ onSetupComplete });
+    let presented: Awaited<ReturnType<typeof result.current.handleSkip>> = null;
+    await act(async () => {
+      presented = await result.current.handleSkip();
+    });
+    expect(onSetupComplete).not.toHaveBeenCalled();
+    expect(presented).not.toBeNull();
+    expect(presented!.text).toBe(i18n.t("errors.action.import_config"));
+  });
+});
+
+// WR-25 (whole-phase review): the error sentence names the operation that failed, not always
+// the install.
+describe("errorAction", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    i18n.changeLanguage("ru");
+  });
+
+  it("starts as the install action", () => {
+    const { result } = renderWizard();
+    expect(result.current.errorAction).toBe("errors.action.install_server");
+  });
+
+  it("names the uninstall when an uninstall fails", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "uninstall_server") throw new Error("connection dropped");
+      return null;
+    });
+    const { result } = renderWizard();
+    await act(async () => {
+      await result.current.handleUninstall();
+    });
+    expect(result.current.errorAction).toBe("errors.action.uninstall_server");
+  });
+
+  it("names the uninstall when «Начать заново» fails", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "uninstall_server") throw new Error("connection dropped");
+      return null;
+    });
+    const { result } = renderWizard();
+    await act(async () => {
+      await result.current.handleStartOver();
+    });
+    expect(result.current.errorAction).toBe("errors.action.uninstall_server");
+  });
+
+  it("names the server check when trusting the new key fails", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "forget_ssh_host_key") throw new Error("io failure");
+      return null;
+    });
+    const { result } = renderWizard();
+    await act(async () => {
+      await result.current.handleTrustNewKey();
+    });
+    expect(result.current.errorAction).toBe("errors.action.check_server");
+  });
+
+  it("goes back to the install action on «Попробовать снова»", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "uninstall_server") throw new Error("connection dropped");
+      return null;
+    });
+    const { result } = renderWizard();
+    await act(async () => {
+      await result.current.handleUninstall();
+    });
+    act(() => {
+      result.current.handleRetryToEndpoint();
+    });
+    expect(result.current.errorAction).toBe("errors.action.install_server");
+  });
+
+  // Batch review: errorMessage survives a reopen, so the action that goes with it must too.
+  it("keeps the failed action across a reopen of the wizard", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "uninstall_server") throw new Error("connection dropped");
+      return null;
+    });
+    const first = renderWizard();
+    await act(async () => {
+      await first.result.current.handleUninstall();
+    });
+    first.unmount();
+
+    const { result } = renderWizard();
+    expect(result.current.errorMessage).not.toBe("");
+    expect(result.current.errorAction).toBe("errors.action.uninstall_server");
+  });
+});
+
+// IN-30 (whole-phase review): a stored draft field of the wrong type falls back to its default,
+// so a damaged draft cannot crash a render that calls `.trim()` on it.
+describe("draft fields of the wrong type", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  it("falls back to the defaults", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ sshUser: null, host: 42, domain: { x: 1 }, port: ["22"] }),
+    );
+    const { result } = renderWizard();
+    expect(result.current.sshUser).toBe("root");
+    expect(result.current.host).toBe("");
+    expect(result.current.domain).toBe("");
+    expect(result.current.port).toBe("22");
+    expect(() => result.current.wizardSecrets).not.toThrow();
+  });
+});
+
+// Phase 39 / CAM-02 (D-14): the install progress lists the site step only when the user asked for it.
+describe("visibleDeploySteps", () => {
+  const off = { enableFirewall: false, enableFail2ban: false, camouflageEnabled: false };
+
+  it("shows the site step directly before export when the site was chosen", () => {
+    const steps = visibleDeploySteps({ ...off, camouflageEnabled: true });
+    expect(steps).toContain("site");
+    expect(steps.indexOf("site")).toBe(steps.indexOf("export") - 1);
+    expect(steps).not.toContain("security");
+  });
+
+  it("has no site step when the site was not chosen", () => {
+    expect(visibleDeploySteps(off)).not.toContain("site");
+    expect(visibleDeploySteps({ ...off, enableFirewall: true })).not.toContain("site");
+  });
+
+  it("keeps the security step before the site step", () => {
+    const steps = visibleDeploySteps({ enableFirewall: true, enableFail2ban: false, camouflageEnabled: true });
+    expect(steps.indexOf("security")).toBeGreaterThan(-1);
+    expect(steps.indexOf("security")).toBeLessThan(steps.indexOf("site"));
+  });
+
+  it("looks exactly as before when the option is off", () => {
+    const expected = STEPS_ORDER.filter((id) => id !== "site" && id !== "security");
+    expect(visibleDeploySteps(off)).toEqual(expected);
+    expect(visibleDeploySteps({ ...off, enableFail2ban: true })).toEqual(
+      STEPS_ORDER.filter((id) => id !== "site"),
+    );
+  });
+
+  it("labels the site step with the key wizard.steps.site", () => {
+    const t = ((key: string) => key) as unknown as TFunction;
+    expect(getStepLabels(t).site).toBe("wizard.steps.site");
   });
 });

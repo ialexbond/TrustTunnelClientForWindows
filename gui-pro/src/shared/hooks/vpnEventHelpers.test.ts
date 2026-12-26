@@ -5,6 +5,10 @@ import {
   CORE_MESSAGE_I18N,
   makeLocalizeError,
   localizeVpnError,
+  isProfilePasswordMissingError,
+  isHttp2AloneError,
+  http3MayHelp,
+  reasonKey,
 } from "./vpnEventHelpers";
 
 // Phase 28 (28-03, D-05) — the exhausted-queue verdict is its OWN sentence.
@@ -186,6 +190,8 @@ describe("vpnEventHelpers — reason-code localization", () => {
 
   const CORE_CODES: Record<string, string> = {
     "core-server-unreachable": "errors.core_server_unreachable",
+    "core-server-unreachable-http2": "errors.core_server_unreachable_http2",
+    "core-server-silent-http2": "errors.core_server_silent_http2",
     "core-auth-failed": "errors.auth_required",
     "core-certificate-failed": "errors.core_certificate_failed",
     "core-certificate-not-yet-valid": "errors.core_certificate_not_yet_valid",
@@ -261,5 +267,119 @@ describe("vpnEventHelpers — reason-code localization", () => {
     const localize = makeLocalizeError(i18n);
     const text = localize("core-server-unreachable");
     expect(text).not.toMatch(/Error:\s*\d/);
+  });
+
+  // Phase 36: the session Kill Switch override the failover walk raises can fail to hold; the
+  // backend sends the stable code `session-override-failed`, never a sentence.
+  it("maps session-override-failed to its own key and renders it in both languages", () => {
+    expect(REASON_CODE_I18N["session-override-failed"]).toBe("errors.session_override_failed");
+    const localize = makeLocalizeError(i18n);
+    i18n.changeLanguage("ru");
+    expect(localize("session-override-failed")).toBe(
+      "Подключение не запущено: не удалось включить его защиту. Попробуйте ещё раз",
+    );
+    i18n.changeLanguage("en");
+    expect(localize("session-override-failed")).toBe(
+      "Not connected: the protection of this connection could not be turned on. Try again",
+    );
+    i18n.changeLanguage("ru");
+  });
+
+  // 38-09: the spawn door could not read the profile and no protection edit was asked for. The
+  // sentence names the file, never the Kill Switch, on both channels.
+  it("maps profile-invalid and profile-missing to profile sentences in both languages", () => {
+    expect(REASON_CODE_I18N["profile-invalid"]).toBe("errors.config_parse_error");
+    expect(REASON_CODE_I18N["profile-missing"]).toBe("errors.config_not_found");
+    const localize = makeLocalizeError(i18n);
+    i18n.changeLanguage("ru");
+    expect(localize("profile-invalid")).toBe("Ошибка в файле конфигурации. Проверьте конфиг.");
+    expect(localizeVpnError("profile-missing", i18n)).toBe("Это подключение больше не найдено");
+    i18n.changeLanguage("en");
+    expect(localizeVpnError(new Error("profile-invalid"), i18n)).toBe(
+      "Configuration parse error. Check your config file.",
+    );
+    expect(localize("profile-missing")).toBe("This connection can no longer be found");
+    i18n.changeLanguage("ru");
+  });
+
+  // D-06: App asks this when the error is set, so the answer follows the reason code in either language.
+  it("isProfilePasswordMissingError recognises the sentence just localized, in either language", () => {
+    const localize = makeLocalizeError(i18n);
+    for (const lang of ["ru", "en"]) {
+      i18n.changeLanguage(lang);
+      expect(isProfilePasswordMissingError(localize("profile-password-missing"), i18n)).toBe(true);
+      expect(isProfilePasswordMissingError(localizeVpnError("profile-password-missing", i18n), i18n)).toBe(true);
+      expect(isProfilePasswordMissingError(localize("profile-endpoint-changed"), i18n)).toBe(true);
+      expect(isProfilePasswordMissingError(localize("core-server-unreachable"), i18n)).toBe(false);
+      expect(isProfilePasswordMissingError(null, i18n)).toBe(false);
+    }
+    i18n.changeLanguage("ru");
+  });
+
+  // Only these two leave HTTP/3 as a way to the same server; the plain code also stands for a relay,
+  // which carries no HTTP/3.
+  it("offers HTTP/3 for a failure of HTTP/2 alone, on the code and on its sentence", () => {
+    const localize = makeLocalizeError(i18n);
+    for (const lang of ["ru", "en"]) {
+      i18n.changeLanguage(lang);
+      for (const code of Object.keys(REASON_CODE_I18N)) {
+        const expected = code === "core-server-unreachable-http2" || code === "core-server-silent-http2";
+        expect(http3MayHelp(code), code).toBe(expected);
+        expect(isHttp2AloneError(localize(code), i18n), code).toBe(expected);
+        // The sentence and the button next to it speak of the same thing.
+        expect(/HTTP\/3/.test(localize(code) ?? ""), code).toBe(expected);
+      }
+    }
+    i18n.changeLanguage("ru");
+    expect(http3MayHelp(null)).toBe(false);
+    expect(isHttp2AloneError(null, i18n)).toBe(false);
+  });
+
+  it("a server that accepts the connection is not said to be down or misspelled", () => {
+    const text = makeLocalizeError(i18n)("core-server-silent-http2");
+    expect(text).toMatch(/принимает соединение/);
+    expect(text).not.toMatch(/адрес|запущен/);
+  });
+
+  it("reasonKey knows codes and core phrases, and nothing else", () => {
+    expect(reasonKey("sidecar-exit")).toBe("errors.sidecar_exit");
+    expect(reasonKey("Authorization failed")).toBe("errors.auth_required");
+    expect(reasonKey("C:\\data\\home.toml is broken")).toBeNull();
+  });
+
+  // SEC-BIND-01: the password was saved for another server than the profile names now.
+  it("maps profile-endpoint-changed on both channels, in both languages", () => {
+    const localize = makeLocalizeError(i18n);
+    for (const [lang, sentence] of [
+      ["ru", "Сервер в этом подключении изменили вне приложения, поэтому пароль не отправлен"],
+      ["en", "The server in this connection was changed outside the app, so the password was not sent"],
+    ]) {
+      i18n.changeLanguage(lang);
+      expect(localize("profile-endpoint-changed")).toBe(sentence);
+      expect(localizeVpnError(new Error("profile-endpoint-changed"), i18n)).toBe(sentence);
+    }
+    i18n.changeLanguage("ru");
+  });
+
+  // D-06 (38-07): the core was not started because no password for the profile exists on this
+  // computer. Both channels (status event and rejected connect) show the sentence, never the code.
+  it("maps profile-password-missing on both channels and renders it in both languages", () => {
+    expect(REASON_CODE_I18N["profile-password-missing"]).toBe("errors.profile_password_missing");
+    const localize = makeLocalizeError(i18n);
+    i18n.changeLanguage("ru");
+    expect(localize("profile-password-missing")).toBe(
+      "Пароль для этого подключения не найден на этом компьютере",
+    );
+    expect(localizeVpnError("profile-password-missing", i18n)).toBe(
+      "Пароль для этого подключения не найден на этом компьютере",
+    );
+    i18n.changeLanguage("en");
+    expect(localize("profile-password-missing")).toBe(
+      "The password for this connection is not on this computer",
+    );
+    expect(localizeVpnError(new Error("profile-password-missing"), i18n)).toBe(
+      "The password for this connection is not on this computer",
+    );
+    i18n.changeLanguage("ru");
   });
 });

@@ -1,9 +1,10 @@
 /* eslint-disable react-refresh/only-export-components -- CVA variants are co-located with the component by design */
-import { forwardRef, type HTMLAttributes } from "react";
+import { forwardRef, type HTMLAttributes, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { cva, type VariantProps } from "class-variance-authority";
 import { AlertTriangle, Info, X } from "lucide-react";
 import { cn } from "../lib/cn";
+import { CopyDetailsButton } from "./CopyDetailsButton";
 
 export const errorBannerVariants = cva(
   [
@@ -43,11 +44,18 @@ export interface ErrorBannerProps
   extends Omit<HTMLAttributes<HTMLDivElement>, "children">,
     VariantProps<typeof errorBannerVariants> {
   message: string;
+  /**
+   * Redacted raw error text. When present the banner offers «Скопировать подробности»;
+   * the text itself is never displayed (FIX-03, D-09).
+   */
+  detail?: string;
+  /** A button that solves the problem; it stands under the message, before «Скопировать подробности». */
+  action?: ReactNode;
   onDismiss?: () => void;
 }
 
 export const ErrorBanner = forwardRef<HTMLDivElement, ErrorBannerProps>(
-  ({ variant, message, onDismiss, className, ...props }, ref) => {
+  ({ variant, message, detail, action, onDismiss, className, ...props }, ref) => {
     const { t } = useTranslation();
     const Icon = variant === "info" ? Info : AlertTriangle;
 
@@ -68,7 +76,19 @@ export const ErrorBanner = forwardRef<HTMLDivElement, ErrorBannerProps>(
         {...props}
       >
         <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-        <span className="flex-1 break-words">{message}</span>
+        {/* The copy action sits under the message: beside it, the bordered button took
+            almost half of a modal's width and squeezed the message into short lines (G-35-8). */}
+        <div className="flex-1 min-w-0 flex flex-col items-start gap-2">
+          {/* w-full caps the width so a long unbroken word wraps instead of overflowing:
+              items-start would otherwise size the span to its content. */}
+          <span className="w-full break-words">{message}</span>
+          {(action || detail) && (
+            <div className="flex flex-wrap items-center gap-2">
+              {action}
+              {detail && <CopyDetailsButton detail={detail} />}
+            </div>
+          )}
+        </div>
         {onDismiss && (
           <button
             onClick={onDismiss}

@@ -24,6 +24,7 @@ import {
 import { Button, Card, PanelHeader, ProgressBar } from "../../shared/ui";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
+import { errorLogCode } from "../../shared/utils/presentError";
 import { formatError } from "../../shared/utils/formatError";
 import { formatRelativeCheck } from "../../shared/utils/formatRelativeCheck";
 import type { UpdateInfo } from "../../shared/types";
@@ -58,13 +59,23 @@ const SELF_UPDATE_CAUSE_KEY: Record<string, string> = {
   UPDATE_CHECKSUM_MISSING: "about.update_failed_integrity",
   UPDATE_CHECKSUM_MALFORMED: "about.update_failed_integrity",
   UPDATE_CHECKSUM_MISMATCH: "about.update_failed_integrity",
+  // D-11: the private update folder could not be prepared safely (38-01 rejects with
+  // `UPDATE_STAGING_UNSAFE|<class>` instead of falling back to the shared temp folder). «Попробуйте
+  // позже» would be wrong advice for a folder problem, so it names the cause and the way out.
+  UPDATE_STAGING_UNSAFE: "about.update_failed_staging",
 };
 
+/** The stable code part of a rejection: the text before the first `|`, trimmed. */
+function selfUpdateCode(rejected: unknown): string | undefined {
+  const text = rejected instanceof Error ? rejected.message : rejected;
+  if (typeof text !== "string") return undefined;
+  const bar = text.indexOf("|");
+  return (bar >= 0 ? text.slice(0, bar) : text).trim();
+}
+
 function selfUpdateCauseKey(rejected: unknown): string {
-  const code = rejected instanceof Error ? rejected.message : rejected;
-  return (
-    (typeof code === "string" ? SELF_UPDATE_CAUSE_KEY[code] : undefined) ?? "about.update_failed"
-  );
+  const code = selfUpdateCode(rejected);
+  return (code !== undefined ? SELF_UPDATE_CAUSE_KEY[code] : undefined) ?? "about.update_failed";
 }
 
 /**
@@ -270,7 +281,7 @@ export interface UpdateCardProps {
   updateInfo: UpdateInfo;
   /** Run a check. A retry IS a check — the panel threads the same handler for both. */
   onCheck: () => void;
-  /** Open the release page in the system browser (the manual «Скачать» path). */
+  /** Open the installer download (the release page only as a fallback) in the system browser (the manual «Скачать» path). */
   onOpenDownload: () => void;
   /**
    * Open the changelog window the panel owns.
@@ -314,6 +325,10 @@ export function UpdateCard({
   // above it and be prop-drilled back down.
   const [updating, setUpdating] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
+  // Session-only (D-11): the last self-update failed because the update folder could not be made
+  // safe. The existing download button then reads «Скачать вручную»; no second button is drawn
+  // (G-30-16, one action one button). A new check clears it.
+  const [stagingUnsafe, setStagingUnsafe] = useState(false);
 
   // Translate update progress message keys emitted by Rust.
   const translateProgress = useCallback(
@@ -422,6 +437,17 @@ export function UpdateCard({
     armWatchdogRef.current = armWatchdog;
   }, [armWatchdog]);
 
+  // A new update check starts from a clean slate: the old folder verdict says nothing about the
+  // release it finds, so the button goes back to «Скачать».
+  // Adjusted during render (React's "derived state" pattern), not in an effect: an effect would
+  // paint one frame of the stale label first.
+  const checking = updateInfo.checking;
+  const [wasChecking, setWasChecking] = useState(checking);
+  if (checking !== wasChecking) {
+    setWasChecking(checking);
+    if (checking) setStagingUnsafe(false);
+  }
+
   useEffect(() => {
     const unlisten = listen<UpdateProgressPayload>("update-progress", (event) => {
       setUpdateProgress(translateProgress(event.payload));
@@ -442,6 +468,9 @@ export function UpdateCard({
     // and not only in the styling.
     if (updating) return;
     setUpdating(true);
+    // The folder verdict belongs to the attempt that produced it: a retry starts without it, so a
+    // retry that fails for another reason does not keep advertising «Скачать вручную».
+    setStagingUnsafe(false);
     setUpdateProgress({ stage: "download", percent: 0, message: t("status.preparing") });
     try {
       await invoke("self_update", {
@@ -464,11 +493,19 @@ export function UpdateCard({
       setUpdating(false);
       setUpdateProgress(null);
     } catch (e) {
-      // A CAUSE ON SCREEN, THE PAYLOAD IN THE LOG. Both lines are deliberate and both are one
+      // A CAUSE ON SCREEN, A CODE IN THE LOG. Both lines are deliberate and both are one
       // statement each, so neither can drift into the other: `t(...)` of a key this file chose
-      // cannot carry a path, and `activityLog` does not render.
-      activityLog("ERROR", "about.self_update_failed", formatError(e));
-      pushSnack(t(selfUpdateCauseKey(e)), "error");
+      // cannot carry a path, and the log line carries only the backend's stable code (D-29),
+      // never the error text, which can hold the download address or a local path.
+      activityLog("ERROR", `about.self_update_failed code=${errorLogCode(e)}`);
+      if (selfUpdateCode(e) === "UPDATE_STAGING_UNSAFE") {
+        // The rejection is a fixed ASCII code plus a fixed class word (D-29-safe), so it may ride
+        // along as the copyable detail; `formatError` unwraps an Error or a bare string.
+        pushSnack(t(selfUpdateCauseKey(e)), "error", { detail: formatError(e) });
+        setStagingUnsafe(true);
+      } else {
+        pushSnack(t(selfUpdateCauseKey(e)), "error");
+      }
       setUpdating(false);
       setUpdateProgress(null);
     }
@@ -505,7 +542,13 @@ export function UpdateCard({
             size="sm"
             loading={plate.checkBusy}
             disabled={plate.checkPointless}
-            icon={<RefreshCw className="w-3.5 h-3.5" />}
+            // The busy spinner is a 16 px glyph; the 14 px icon sits in a 16 px box so the swap
+            // does not widen the button by 2 px and shift it and the heading beside it.
+            icon={
+              <span className="inline-flex w-4 h-4 shrink-0 items-center justify-center">
+                <RefreshCw className="w-3.5 h-3.5" />
+              </span>
+            }
             onClick={onCheck}
           >
             {t("buttons.check_updates")}
@@ -589,7 +632,7 @@ export function UpdateCard({
                     disabled={plate.updateActionsHeld}
                     onClick={onOpenDownload}
                   >
-                    {t("buttons.download")}
+                    {stagingUnsafe ? t("about.download_manually") : t("buttons.download")}
                   </Button>
                 </>
               )}

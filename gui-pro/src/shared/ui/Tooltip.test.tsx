@@ -43,6 +43,29 @@ describe("Tooltip", () => {
     vi.useRealTimers();
   });
 
+  it("lets a caller's position class replace its own relative positioning", () => {
+    // The password eye passes "absolute right-2.5 …" to sit inside the field. A root that kept
+    // "relative" next to it let the stylesheet order pick relative, so the eye fell out of the
+    // field and pushed the lock icon down; jsdom does no layout, so only the classes show it.
+    const { container } = render(
+      <Tooltip text="Показать пароль" className="absolute right-2.5 inline-flex">
+        <button type="button">eye</button>
+      </Tooltip>
+    );
+    const root = container.firstElementChild as HTMLElement;
+    expect(root).toHaveClass("absolute");
+    expect(root).not.toHaveClass("relative");
+  });
+
+  it("keeps its relative root when the caller passes no position class", () => {
+    const { container } = render(
+      <Tooltip text="Подсказка">
+        <button type="button">x</button>
+      </Tooltip>
+    );
+    expect(container.firstElementChild).toHaveClass("relative", "inline-flex");
+  });
+
   it("renders children (trigger element)", () => {
     render(
       <Tooltip text="Help info">

@@ -48,11 +48,11 @@ export interface VpnStatusGuards {
   switchSuperseded: boolean;
   reconnectPending: boolean;
   /**
-   * BUG-A2 (17-uat, Fable F1): the user pressed «Отмена» on an IN-FLIGHT connect/recovery (App's
+   * BUG-A2 (17-uat, F1): the user pressed «Отмена» on an IN-FLIGHT connect/recovery (App's
    * `connectCancelledRef`, set by handleUserCancel only when statusRef was connecting/recovering). A
    * one-shot flag — NOT derived from `prev`, because handleDisconnect optimistically sets
    * `disconnecting` BEFORE vpn_disconnect, so by the terminal `disconnected` edge `prev` is already
-   * `disconnecting` and a prev-based cancel test is UNREACHABLE from every real button (Fable F1). The
+   * `disconnecting` and a prev-based cancel test is UNREACHABLE from every real button (F1). The
    * reducer consumes it (via `consume-connect-cancelled`) on the terminal disconnected/connected/error
    * edge so a cancel that races to connected/error can never mislabel a LATER disconnect.
    */
@@ -81,7 +81,7 @@ export interface VpnStatusPayload {
  * - `snack:disconnected` — neutral «VPN отключён» snackbar.
  * - `snack:cancelled` — «Подключение отменено» snackbar (BUG-A2): a connect/recovery that the user
  *   cancelled before it ever became a live tunnel. Routed by the explicit `connectCancelled` flag
- *   (NOT by `prev` — Fable F1), so it fires on the REAL button path (handleUserCancel → optimistic
+ *   (NOT by `prev` — F1), so it fires on the REAL button path (handleUserCancel → optimistic
  *   `disconnecting` → terminal `disconnected`). Distinct from `snack:disconnected` (a GENUINE
  *   live-tunnel disconnect) so the toast honestly reads "cancelled", not "VPN отключён".
  * - `snack:error` — red «Connection failed» / localized error snackbar.
@@ -121,7 +121,7 @@ export function reduceVpnStatus(
   const effects: VpnStatusEffect[] = [];
   const status = payload.status;
 
-  // F0 (no-dwell guard, NARROWED — Codex M1 / AUDIT-8 / B5): suppress an intermediate
+  // F0 (no-dwell guard, NARROWED — AUDIT-8 / B5): suppress an intermediate
   // "disconnecting"/"disconnected" ONLY during «Переподключение» (a MANUAL save+reconnect,
   // where useVpnActions sets prev = "reconnecting" up-front and the teardown emits a transient
   // teardown edge we hide so the label stays continuous — no «Отключение»/«Отключён» flash).
@@ -154,12 +154,12 @@ export function reduceVpnStatus(
     // BUG-A2 F1: check the EXPLICIT connect-cancel flag FIRST — it is authoritative for "the user
     // pressed «Отмена» on an in-flight connect/recovery". It is NOT derived from `prev`: handleDisconnect
     // optimistically sets `disconnecting` BEFORE vpn_disconnect, so by this terminal `disconnected` edge
-    // `prev` is `disconnecting` — a prev-based cancel test is unreachable from every button (Fable F1).
+    // `prev` is `disconnecting` — a prev-based cancel test is unreachable from every button (F1).
     // Only a CLEAN teardown (no error) reads as a cancel; an error payload means a real failure raced in
     // (keep the red snack:error). Always CONSUME the flag here (one-shot), and skip the prev-based
     // routing below so a cancel is never ALSO toasted as «VPN отключён». A BACKEND edge (sidecar-exit-0,
     // recovery-give-up) never sets connectCancelledRef, so it falls through to the prev-based logic
-    // unchanged — no false «отменено» (Fable F5).
+    // unchanged — no false «отменено» (F5).
     if (guards.connectCancelled) {
       effects.push("consume-connect-cancelled");
       if (!suppressDisconnectSnack) {
@@ -180,7 +180,7 @@ export function reduceVpnStatus(
         // BACKEND-driven settle (e.g. a connect that failed straight to disconnected WITH a fixed error
         // string — F16 — or a recovery give-up). error present → red snack:error (F16 localizes it, or
         // the empty-generic errors.connection_failed); no error → neutral «VPN отключён» (the pre-BUG-A2
-        // routing, restored — the CANCEL case is now flag-based above, Fable F1/F5).
+        // routing, restored — the CANCEL case is now flag-based above, F1/F5).
         effects.push(payload.error ? "snack:error" : "snack:disconnected");
       }
     } else if (prev === "connected" || prev === "disconnecting") {

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseCertInfo, truncateFingerprint } from "./certUtils";
+import { parseCertInfo, truncateFingerprint, certExpiryTone } from "./certUtils";
 
 describe("certUtils Phase 16 Plan 05 extension", () => {
   it("parses subject CN from openssl-formatted string", () => {
@@ -155,5 +155,17 @@ describe("certUtils Phase 16 Plan 05 extension", () => {
   it("returns non-standard-format fingerprint unchanged when colon count < 16", () => {
     const odd = "AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH";
     expect(truncateFingerprint(odd)).toBe(odd);
+  });
+});
+
+// IN-15 (whole-phase review): one expiry ladder for the Overview tile, the Security card and the
+// certificate modal; the owner chose a 30-day warning (2026-10-25).
+describe("certExpiryTone", () => {
+  it("is danger at 7 days or less, warning up to 30 days, ok beyond", () => {
+    expect(certExpiryTone(-1)).toBe("danger");
+    expect(certExpiryTone(7)).toBe("danger");
+    expect(certExpiryTone(8)).toBe("warning");
+    expect(certExpiryTone(30)).toBe("warning");
+    expect(certExpiryTone(31)).toBe("ok");
   });
 });

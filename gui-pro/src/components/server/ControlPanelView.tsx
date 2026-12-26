@@ -24,14 +24,11 @@ export function ControlPanelView({
   lastHost,
   lastUser,
   lastPort,
-  serverInfoVersion,
   setServerInfoVersion,
   localSidecarAvailable,
-  latestFromGitHubCP,
   sidecarUpdateVisible,
   handleConnect,
   handleDisconnect,
-  handleSidecarUpdateApplied,
   handleSidecarUpdateSeen,
   onConfigExported,
   onSwitchToSetup,
@@ -71,10 +68,7 @@ export function ControlPanelView({
               onPanelRetry={() => setIsFirstConnect(true)}
               onServerInfoVersionChange={setServerInfoVersion}
               hasSidecarUpdate={sidecarUpdateVisible}
-              currentVersion={serverInfoVersion}
               sidecarAvailable={localSidecarAvailable}
-              latestVersion={latestFromGitHubCP}
-              onSidecarUpdateApplied={handleSidecarUpdateApplied}
               onSidecarUpdateSeen={handleSidecarUpdateSeen}
               onConfigExported={(path) => {
                 onConfigExported(path);

@@ -34,7 +34,7 @@ export function makeState(overrides: Partial<ServerState> = {}): ServerState {
       serviceActive: true,
       users: ["user1", "user2"],
       protocol: "WireGuard",
-      listenPort: 51820,
+      listenPort: 443,
     } as ServerState["serverInfo"],
     // R2-F08 (Plan 09-37): default to a settled/loaded state — existing tests
     // model a fully loaded panel, so users are "known" (the loading sentinel is

@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { screen, fireEvent } from "@testing-library/react";
 import { open } from "@tauri-apps/plugin-shell";
 import i18n from "../shared/i18n";
+import { renderWithProviders as render } from "../test/test-utils";
 import { ChangelogModal } from "./ChangelogModal";
 import { parseReleaseNotes } from "../shared/utils/parseReleaseNotes";
 // The window's own source and the package manifest, as text. Vite's `?raw` rather than `node:fs`:
@@ -194,6 +195,26 @@ describe("ChangelogModal", () => {
     const notCancelled = fireEvent.click(link);
     expect(notCancelled, "переход по умолчанию должен быть отменён").toBe(false);
     expect(open).toHaveBeenCalledWith("https://example.test/releases");
+  });
+
+  it("ссылка http:// не открывается, а окно объясняет почему", () => {
+    render(
+      <ChangelogModal
+        isOpen
+        onClose={onClose}
+        installedVersion={VERSION_WITH_A_SECTION}
+        installedNotes={"Смотри [отчёт](http://example.test/report)."}
+      />,
+    );
+
+    const notCancelled = fireEvent.click(screen.getByRole("link", { name: "отчёт" }));
+    expect(notCancelled, "переход по умолчанию должен быть отменён").toBe(false);
+    expect(open).not.toHaveBeenCalled();
+    // The toast fades in after mount; the live region is the user-facing contract.
+    expect(screen.getByRole("alert")).toHaveTextContent(i18n.t("errors.link_blocked"));
+    expect(i18n.t("errors.link_blocked")).toBe(
+      "Приложение открывает только защищённые ссылки https://. Эта ссылка не открыта.",
+    );
   });
 
   // ─── The close control (a11y) ───

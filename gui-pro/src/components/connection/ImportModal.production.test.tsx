@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import i18n from "../../shared/i18n";
 import { renderWithProviders } from "../../test/test-utils";
@@ -50,6 +50,13 @@ describe("ImportModal (production)", () => {
     expect(dialog).toHaveAttribute("aria-modal", "true");
     // The accessible name is the h2 referenced by aria-labelledby.
     expect(dialog).toHaveAccessibleName(L.title);
+  });
+
+  // G-39-39b: the import window is where files are dropped, so its portal root opts in to the
+  // document-level drop hook while every other window blocks drops.
+  it("opts in as a file-drop target", () => {
+    setup();
+    expect(document.querySelector("[data-modal-open]")).toHaveAttribute("data-accepts-file-drop");
   });
 
   // Link-format validation: «Импортировать» is disabled for a non-tt:// link and enabled for
@@ -107,6 +114,18 @@ describe("ImportModal (production)", () => {
     await screen.findByText(i18n.t("connection.import.error_invalid_link"));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("names an unsupported subscription link instead of calling it broken", async () => {
+    const user = userEvent.setup();
+    setup({ initialUrl: "tt://?subscription" });
+
+    invokeMock.mockRejectedValueOnce("DEEPLINK_SUBSCRIPTION_UNSUPPORTED");
+
+    await user.click(screen.getByRole("button", { name: L.cta }));
+
+    expect(await screen.findByText(i18n.t("connection.import.error_subscription_link"))).toBeVisible();
+    expect(screen.queryByText(i18n.t("connection.import.error_invalid_link"))).toBeNull();
   });
 
   // Success (added) closes the modal + calls onImported with the destination path.
@@ -327,5 +346,74 @@ describe("ImportModal (production)", () => {
       expect(retryReads).toEqual(["C:/dl/bad1.toml", "C:/dl/bad2.toml"]);
       expect(onImported).toHaveBeenCalled();
     });
+  });
+});
+
+// ─── Phase 37 (37-11, D-18): pinned footer ───────────────────────────────────────────────────
+//
+// The terminal action of each state moves into Modal's footer so it never scrolls away; the choice
+// state has no terminal action, so it keeps the pinned layout with no footer row. The window shows
+// no unsaved note and no close question.
+describe("ImportModal pinned footer (D-18)", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    openMock.mockReset();
+  });
+
+  it("renders the title in the pinned header", () => {
+    setup();
+    expect(within(screen.getByTestId("modal-header")).getByText(L.title)).toBeInTheDocument();
+  });
+
+  it("choice state: pinned layout with no footer row", () => {
+    setup();
+    expect(screen.getByTestId("modal-body")).toBeInTheDocument();
+    expect(screen.queryByTestId("modal-footer")).not.toBeInTheDocument();
+  });
+
+  it("link state: the import button sits in the footer with the same disabled rule", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.click(screen.getByRole("button", { name: new RegExp(L.tileLink) }));
+
+    const footer = screen.getByTestId("modal-footer");
+    const importBtn = within(footer).getByRole("button", { name: L.cta });
+    expect(importBtn).toBeDisabled();
+
+    await user.type(screen.getByRole("textbox"), "tt://abc123");
+    expect(within(screen.getByTestId("modal-footer")).getByRole("button", { name: L.cta })).toBeEnabled();
+  });
+
+  it("link state: the link field stays in the body", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.click(screen.getByRole("button", { name: new RegExp(L.tileLink) }));
+    expect(screen.getByTestId("modal-footer")).not.toContainElement(screen.getByRole("textbox"));
+    expect(screen.getByTestId("modal-body")).toContainElement(screen.getByRole("textbox"));
+  });
+
+  it("partial-result state: «Повторить» sits in the footer", async () => {
+    const user = userEvent.setup();
+    openMock.mockResolvedValueOnce(["C:/dl/ok.toml", "C:/dl/bad.toml"]);
+    invokeMock.mockImplementation((cmd: string, args?: { path?: string }) => {
+      if (cmd === "read_config_file_for_import") {
+        return args!.path === "C:/dl/bad.toml"
+          ? Promise.reject(new Error("read fail"))
+          : Promise.resolve("[endpoint]\nhostname='h'");
+      }
+      if (cmd === "import_config_from_string") return Promise.resolve("C:/app/imported.toml");
+      return Promise.resolve(null);
+    });
+    setup();
+
+    await user.click(screen.getByRole("button", { name: new RegExp(L.tileFile) }));
+    await screen.findByText("bad.toml");
+
+    const retry = within(screen.getByTestId("modal-footer")).getByRole("button", {
+      name: i18n.t("connection.import.retry"),
+    });
+    expect(retry).toBeEnabled();
+    // The failed-files list is body content, not footer content.
+    expect(screen.getByTestId("modal-footer")).not.toContainElement(screen.getByText("bad.toml"));
   });
 });

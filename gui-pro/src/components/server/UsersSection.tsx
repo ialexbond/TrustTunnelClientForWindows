@@ -11,12 +11,13 @@ import { ICON } from "../../shared/ui/iconScale";
 import { Button } from "../../shared/ui/Button";
 import { useConfirm } from "../../shared/ui/useConfirm";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
-import { formatError } from "../../shared/utils/formatError";
+import { errorLogCode, presentError } from "../../shared/utils/presentError";
 import { UserConfigModal } from "./UserConfigModal";
 import { UserModal } from "./UserModal";
 import { parseCertInfo } from "./certUtils";
 import type { ServerState } from "./useServerState";
 import type { ServerTabId } from "../../shared/types";
+import type { RelayForLinks } from "./relayView";
 
 interface Props {
   state: ServerState;
@@ -31,6 +32,8 @@ interface Props {
    * Phase 19 rename: `"utilities"` → `"service"` via shared `ServerTabId`.
    */
   activeServerTab?: ServerTabId;
+  /** Phase 42 (RELAY-03): the relay in front of this server, for the links of the users. */
+  relay?: RelayForLinks;
 }
 
 /**
@@ -47,7 +50,7 @@ interface Props {
  * D-21: Trash disabled when users.length === 1.
  * D-29: Passwords never in activity log payloads.
  */
-export function UsersSection({ state, activeServerTab }: Props) {
+export function UsersSection({ state, activeServerTab, relay }: Props) {
   const { t } = useTranslation();
   const confirm = useConfirm();
   const { log: activityLog } = useActivityLog();
@@ -108,7 +111,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
       // Non-fatal — list continues to render usernames alone.
       activityLog(
         "ERROR",
-        `users.displayname_fetch_failed err=${formatError(err).slice(0, 80)}`,
+        `users.displayname_fetch_failed code=${errorLogCode(err)}`,
       );
     }
   }, [sshParams, activityLog]);
@@ -161,7 +164,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
     // блокируется при каждом клике на таб. Silent refresh меняет
     // serverInfo в background, кэшированные user-rows остаются видимы.
     refs.loadServerInfo(true).catch(() => {
-      /* loadServerInfo sets state.error — UI показывает baner */
+      /* loadServerInfo keeps the rows it has and writes the failure to the activity log */
     });
     void refs.refreshDisplayNames();
     // M-11: fire-and-forget reconcile users-advanced.toml — best-effort
@@ -178,7 +181,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
       .catch((err) => {
         refs.activityLog(
           "ERROR",
-          `users.advanced.reconcile_failed err=${formatError(err).slice(0, 80)}`,
+          `users.advanced.reconcile_failed code=${errorLogCode(err)}`,
         );
       });
   }, [activeServerTab]);
@@ -186,7 +189,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
   // Auto-open UserConfigModal after successful add (same pattern as Phase 14)
   useEffect(() => {
     if (pendingExportUsername) {
-      activityLog("USER", `user.config.modal_opened user=${pendingExportUsername} source=add`);
+      activityLog("USER", `user.config.modal_opened source=add`);
       setConfigModalUsername(pendingExportUsername);
       setPendingExportUsername(null);
     }
@@ -196,7 +199,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
 
   const handleShowConfig = useCallback(
     (user: string) => {
-      activityLog("USER", `user.config.modal_opened user=${user} source=inline_icon`);
+      activityLog("USER", `user.config.modal_opened source=inline_icon`);
       setConfigModalUsername(user);
     },
     [activityLog],
@@ -211,7 +214,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
 
   const handleOpenEdit = useCallback(
     (user: string) => {
-      activityLog("USER", `user.modal.open_edit user=${user}`);
+      activityLog("USER", `user.modal.open_edit`);
       setUserModalMode("edit");
       setEditingUsername(user);
       setUserModalOpen(true);
@@ -224,11 +227,16 @@ export function UsersSection({ state, activeServerTab }: Props) {
   }, []);
 
   const handleUserAdded = useCallback(
-    (username: string, generatedDeeplink: string) => {
+    (username: string, generatedDeeplink: string | null) => {
       addUserToState(username);
+      if (generatedDeeplink === null) {
+        state.pushSuccess(t("sshErrors.addUserNotRestarted"), "error");
+        state.bumpConfigEpoch();
+        return;
+      }
       activityLog(
         "STATE",
-        `user.add_advanced.state_updated user=${username} deeplink_len=${generatedDeeplink.length}`,
+        `user.add_advanced.state_updated deeplink_len=${generatedDeeplink.length}`,
       );
       state.pushSuccess(t("server.users.user_added_advanced", { user: username }));
       // UAT-F01: bump the Configuration-tab refresh signal so the freshly added
@@ -244,7 +252,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
 
   const handleUserUpdated = useCallback(
     (username: string, regeneratedDeeplink: string | null) => {
-      activityLog("STATE", `user.update.state_updated user=${username}`);
+      activityLog("STATE", `user.update.state_updated`);
       // A: display_name may have been changed in Edit → list must reflect it
       // without waiting for a user count change (refreshDisplayNames in the
       // useEffect above is keyed on users.length, which Edit doesn't bump).
@@ -258,7 +266,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
         setConfigModalUsername(username);
         activityLog(
           "USER",
-          `user.config.modal_opened user=${username} source=edit_regenerated`,
+          `user.config.modal_opened source=edit_regenerated`,
         );
       }
     },
@@ -267,60 +275,46 @@ export function UsersSection({ state, activeServerTab }: Props) {
 
   const handleDeleteUser = useCallback(
     async (user: string) => {
-      activityLog("USER", `user.remove.initiated user=${user}`);
+      activityLog("USER", `user.remove.initiated`);
       let actionRan = false;
       const ok = await confirm({
         title: t("server.users.confirm_delete_title"),
         message: t("server.users.confirm_delete_message", { user }),
         variant: "danger",
         confirmText: t("buttons.confirm_delete"),
-        cancelText: t("buttons.cancel"),
         action: async () => {
           actionRan = true;
-          activityLog("USER", `user.remove.confirmed user=${user}`);
+          activityLog("USER", `user.remove.confirmed`);
           setDeleteLoading(true);
           try {
             await invoke("server_remove_user", {
               ...sshParams,
               vpnUsername: user,
             });
-            // FIX-NN: backend `server_remove_user` already runs the
-            // advanced-file cleanup internally. This second invoke is
-            // belt-and-braces for the case where that best-effort write
-            // errored silently. Swallowed — credentials.toml is the
-            // source of truth for "user exists", so a dangling entry in
-            // users-advanced.toml is harmless (next Add overwrites it).
-            //
-            // WR-01 (14.1-REVIEW deep pass): the fire-and-forget was wrapped
-            // in `Promise.resolve(invoke(...)).catch(...)` to defend against
-            // unit-test mocks returning undefined (bare `.catch` would throw
-            // synchronously). Swapped to an async IIFE — `await invoke(...)`
-            // safely handles both real Promises and mock-undefined values,
-            // and the try/catch surfaces SSH write failures via activity log
-            // so the operator sees them instead of silent fire-and-forget.
-            void (async () => {
-              try {
-                await invoke("server_delete_user_advanced", {
-                  ...sshParams,
-                  username: user,
-                });
-              } catch (err) {
-                activityLog(
-                  "ERROR",
-                  `user.advanced.cleanup_failed user=${user} err=${formatError(err)}`,
-                );
-              }
-            })();
             removeUserFromState(user);
             // UAT-F01 (owner clarification): deletion must trigger the SAME
             // live Configuration refresh as add — bump the epoch so the removed
             // user disappears from credentials.toml + rules.toml immediately.
             state.bumpConfigEpoch();
-            activityLog("STATE", `user.remove.completed user=${user}`);
+            activityLog("STATE", `user.remove.completed`);
             state.pushSuccess(t("server.users.user_deleted", { user }));
           } catch (e) {
-            activityLog("ERROR", `user.remove.failed user=${user} err=${formatError(e)}`);
-            setActionResult({ type: "error", message: formatError(e) });
+            // D-29: the log line carries the error code only; the detail is reachable via the copy button.
+            activityLog(
+              "ERROR",
+              `user.remove.failed code=${errorLogCode(e)}`,
+            );
+            // FIX-03 / D-09: the action sentence is shown (a failed delete used to be
+            // silent); the redacted raw text rides along as the copyable detail.
+            const presented = presentError(e, t, "errors.action.delete_user", {
+              secrets: [sshParams.password, sshParams.host, sshParams.user, user],
+            });
+            setActionResult({ type: "error", message: presented.text });
+            state.pushSuccess(
+              presented.text,
+              "error",
+              presented.detail ? { detail: presented.detail } : undefined,
+            );
             throw e;
           } finally {
             setDeleteLoading(false);
@@ -328,7 +322,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
         },
       });
       if (!ok && !actionRan) {
-        activityLog("USER", `user.remove.cancelled user=${user}`);
+        activityLog("USER", `user.remove.cancelled`);
       }
     },
     [activityLog, confirm, t, sshParams, setDeleteLoading, removeUserFromState, setActionResult, state],
@@ -431,7 +425,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
                           if (isLast) {
                             activityLog(
                               "USER",
-                              `user.remove.blocked reason=last-user user=${u}`,
+                              `user.remove.blocked reason=last-user`,
                             );
                             return;
                           }
@@ -484,6 +478,7 @@ export function UsersSection({ state, activeServerTab }: Props) {
         username={configModalUsername}
         sshParams={sshParams}
         preloadedDeeplink={preloadedDeeplink ?? undefined}
+        relay={relay}
         onClose={() => {
           setConfigModalUsername(null);
           setPreloadedDeeplink(null);

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { screen, fireEvent, waitFor } from "@testing-library/react";
+import { screen, fireEvent, waitFor, within, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import i18n from "../../shared/i18n";
@@ -191,7 +191,7 @@ describe("UserConfigModal", () => {
     });
     expect(activityLogSpy).toHaveBeenCalledWith(
       "USER",
-      expect.stringContaining("user.config.link_copied user=swift-fox"),
+      expect.stringContaining("user.config.link_copied"),
     );
   });
 
@@ -218,7 +218,7 @@ describe("UserConfigModal", () => {
     });
     expect(activityLogSpy).toHaveBeenCalledWith(
       "USER",
-      expect.stringContaining("user.config.link_copied user=swift-fox"),
+      expect.stringContaining("user.config.link_copied"),
     );
   });
 
@@ -301,7 +301,7 @@ describe("UserConfigModal", () => {
     await waitFor(() => {
       expect(activityLogSpy).toHaveBeenCalledWith(
         "STATE",
-        expect.stringContaining("user.config.downloaded user=swift-fox"),
+        expect.stringContaining("user.config.downloaded"),
       );
     });
   });
@@ -415,13 +415,13 @@ describe("UserConfigModal", () => {
     // would destroy the ability to grep the log for the failing branch.
     expect(activityLogSpy).toHaveBeenCalledWith(
       "ERROR",
-      "user.config.download_failed err=COPY_SOURCE_OUTSIDE_ROOTS",
+      "user.config.download_failed code=COPY_SOURCE_OUTSIDE_ROOTS",
     );
   });
 
-  it("Download failure with an UNMAPPED backend error still shows it verbatim", async () => {
-    // Fallthrough guarantee: an error the translator does not know keeps today's
-    // behaviour instead of degrading to a blank snackbar or a rendered i18n key.
+  it("Download failure with an UNMAPPED backend error shows the action sentence, never the raw text", async () => {
+    // FIX-03 / D-09: an error no vocabulary knows names the failed action; the raw text
+    // is only available through the copy-details button.
     vi.mocked(invoke).mockImplementation(async (cmd) => {
       if (cmd === "fetch_server_config") return "/tmp/test.toml";
       if (cmd === "copy_file") throw "some unmapped backend failure";
@@ -445,7 +445,12 @@ describe("UserConfigModal", () => {
     );
 
     const snack = await screen.findByRole("alert");
-    expect(snack).toHaveTextContent("some unmapped backend failure");
+    expect(snack).toHaveTextContent(i18n.t("errors.action.download_user_config"));
+    expect(snack).not.toHaveTextContent("some unmapped backend failure");
+    // Presence, not visibility: the snackbar item is still in its enter animation.
+    expect(
+      within(snack).getByRole("button", { name: i18n.t("errors.copy_details") }),
+    ).toBeInTheDocument();
   });
 
   // ─── T-41(a): the save dialog itself refusing to open ─────────────────────────────
@@ -481,20 +486,20 @@ describe("UserConfigModal", () => {
     expect(snack).not.toHaveTextContent("dialog plugin unavailable");
     expect(snack).not.toHaveTextContent("SAVE_DIALOG_FAILED");
 
-    // Same log/display divergence as the other families: the code AND the plugin's own
-    // wording stay in the diagnostic record, so a broken dialog is still greppable.
+    // Same log/display divergence as the other families: the code stays in the
+    // diagnostic record, the plugin's own wording does not (D-29).
     expect(activityLogSpy).toHaveBeenCalledWith(
       "ERROR",
-      "user.config.download_failed err=SAVE_DIALOG_FAILED|dialog plugin unavailable",
+      "user.config.download_failed code=SAVE_DIALOG_FAILED",
     );
   });
 
   // ─── T-41(b): a throw that carries no message at all ──────────────────────────────
   //
   // `formatError` turns a non-Error, non-string throw into the English literal
-  // "Unknown error". It has to STAY English in the log (greppable) and become Russian
-  // in the snackbar — this test pins both halves at once.
-  it("Download failure with no message at all is localized, while the log keeps the English fallback", async () => {
+  // "Unknown error". The log records the fixed UNMAPPED code (D-29) and the snackbar
+  // shows a Russian sentence — this test pins both halves at once.
+  it("Download failure with no message at all is localized, while the log records UNMAPPED", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd) => {
       if (cmd === "fetch_server_config") return "/tmp/test.toml";
       if (cmd === "copy_file") throw { unexpected: true };
@@ -518,13 +523,13 @@ describe("UserConfigModal", () => {
     );
 
     const snack = await screen.findByRole("alert");
-    expect(snack).toHaveTextContent(i18n.t("commonErrors.unknown"));
+    expect(snack).toHaveTextContent(i18n.t("errors.action.download_user_config"));
     expect(snack).toHaveTextContent(/[А-Яа-я]/);
     expect(snack).not.toHaveTextContent("Unknown error");
 
     expect(activityLogSpy).toHaveBeenCalledWith(
       "ERROR",
-      "user.config.download_failed err=Unknown error",
+      "user.config.download_failed code=UNMAPPED",
     );
   });
 
@@ -561,7 +566,7 @@ describe("UserConfigModal", () => {
     // The log still keeps the RAW code — the same log/display divergence the copy family has.
     expect(activityLogSpy).toHaveBeenCalledWith(
       "ERROR",
-      "user.config.download_failed err=SSH_EXPORT_FAILED|2",
+      "user.config.download_failed code=SSH_EXPORT_FAILED",
     );
     // Nothing was staged (the export never got that far), so there is nothing to clean up.
     expect(invoke).not.toHaveBeenCalledWith(
@@ -649,7 +654,7 @@ describe("UserConfigModal", () => {
       // the log for the exact failing branch.
       expect(activityLogSpy).toHaveBeenCalledWith(
         "ERROR",
-        `user.config.download_failed err=${raw}`,
+        `user.config.download_failed code=${raw.split("|")[0]}`,
       );
     });
   }
@@ -788,13 +793,13 @@ describe("UserConfigModal", () => {
     await waitFor(() => {
       expect(activityLogSpy).toHaveBeenCalledWith(
         "ERROR",
-        "user.config.staged_cleanup_failed err=TEMP_CLEANUP_FAILED|os error 32",
+        "user.config.staged_cleanup_failed code=TEMP_CLEANUP_FAILED",
       );
     });
     // The download itself is still recorded as a success…
     expect(activityLogSpy).toHaveBeenCalledWith(
       "STATE",
-      expect.stringContaining("user.config.downloaded user=swift-fox"),
+      expect.stringContaining("user.config.downloaded"),
     );
     // …and the user still sees the SUCCESS snackbar. Asserting its presence (role="status",
     // SnackBar.tsx:214) keeps the absence check below from passing vacuously on a screen that
@@ -842,12 +847,68 @@ describe("UserConfigModal", () => {
       />,
     );
     await waitFor(() => {
-      expect(screen.getByText(/SSH connection failed/i)).toBeInTheDocument();
+      expect(screen.getByText(i18n.t("errors.action.load_user_link"))).toBeVisible();
     });
+    // FIX-03 / D-09: the raw text is not rendered; it rides on the copy button.
+    expect(screen.queryByText(/SSH connection failed/i)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
+    ).toBeVisible();
     const retryBtn = screen.getByRole("button", {
       name: new RegExp(i18n.t("buttons.retry"), "i"),
     });
     expect(retryBtn).toBeInTheDocument();
+  });
+
+  it("FIX-03: a known SSH code in the link fetch shows its SSH translation with a copy button", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+    vi.mocked(invoke).mockRejectedValueOnce("SSH_EXPORT_FAILED|2");
+    render(
+      <UserConfigModal
+        isOpen={true}
+        username="swift-fox"
+        sshParams={mockSshParams}
+        onClose={vi.fn()}
+      />,
+    );
+    const banner = await screen.findByRole("alert");
+    expect(banner).not.toHaveTextContent("SSH_EXPORT_FAILED");
+    expect(banner).not.toHaveTextContent(i18n.t("errors.action.load_user_link"));
+    expect(
+      within(banner).getByRole("button", { name: i18n.t("errors.copy_details") }),
+    ).toBeVisible();
+  });
+
+  it("FIX-03 D-29: the download failure log line is scrubbed of paths", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "fetch_server_config") return "/tmp/test.toml";
+      if (cmd === "copy_file") throw "failed at C:\\Users\\Иван Петров\\AppData\\x.toml";
+      return null;
+    });
+    vi.mocked(save).mockResolvedValueOnce("/home/user/config.toml");
+    render(
+      <UserConfigModal
+        isOpen={true}
+        username="swift-fox"
+        sshParams={mockSshParams}
+        onClose={vi.fn()}
+        _deeplinkOverride="tt://test"
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: new RegExp(i18n.t("server.users.download_config"), "i"),
+      }),
+    );
+    await screen.findByRole("alert");
+    for (const call of activityLogSpy.mock.calls) {
+      for (const arg of call) {
+        if (typeof arg === "string") {
+          expect(arg).not.toContain("Иван");
+          expect(arg).not.toContain("AppData");
+        }
+      }
+    }
   });
 
   it("retries deeplink fetch when retry button clicked", async () => {
@@ -874,6 +935,40 @@ describe("UserConfigModal", () => {
       // 4 total invokes: 2 for initial failed fetch, 2 for successful retry.
       expect(invoke).toHaveBeenCalledTimes(4);
     });
+  });
+
+  // WR-16 (whole-phase review): a Retry reply that arrives after the modal moved to another
+  // user must not put the first user's link (with their credentials) into the QR.
+  it("drops a Retry reply that arrives after the user changed", async () => {
+    let releaseAlice: (link: string) => void = () => {};
+    let aliceCalls = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "server_get_user_advanced") return null;
+      const who = (args as { clientName?: string } | undefined)?.clientName;
+      if (cmd === "server_export_config_deeplink" && who === "alice") {
+        aliceCalls += 1;
+        if (aliceCalls === 1) throw new Error("first fail");
+        return new Promise<string>((resolve) => { releaseAlice = resolve; });
+      }
+      if (cmd === "server_export_config_deeplink" && who === "bob") return "tt://bob-link";
+      return null;
+    });
+    const { rerender } = render(
+      <UserConfigModal isOpen={true} username="alice" sshParams={mockSshParams} onClose={vi.fn()} />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: new RegExp(i18n.t("buttons.retry"), "i") }),
+    );
+    await waitFor(() => expect(aliceCalls).toBe(2));
+    rerender(
+      <UserConfigModal isOpen={true} username="bob" sshParams={mockSshParams} onClose={vi.fn()} />,
+    );
+    expect(await screen.findByTestId("qr-code")).toHaveAttribute("data-value", "tt://bob-link");
+    await act(async () => {
+      releaseAlice("tt://alice-link");
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("qr-code")).toHaveAttribute("data-value", "tt://bob-link");
   });
 
   it("_forceLoading prop displays skeleton loading state (storybook)", () => {
@@ -1093,5 +1188,319 @@ describe("UserConfigModal", () => {
       "server_export_config_deeplink",
       expect.anything(),
     );
+  });
+});
+
+describe("UserConfigModal — D-29 log lines and copied detail (plan 35-23)", () => {
+  const strongSsh = {
+    host: "vpn.example.com",
+    port: 22,
+    user: "operator",
+    password: "Hunter2pw!",
+  };
+  const NAME = "alice-secret";
+  const LEAKY = ["alice-secret", "Hunter2pw!", "vpn.example.com", "leaktail"];
+  let writeText: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    activityLogSpy.mockClear();
+    localStorage.clear();
+    i18n.changeLanguage("ru");
+    writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText, write: vi.fn() } });
+  });
+
+  function loggedLines(): string[] {
+    return activityLogSpy.mock.calls.flatMap((c: unknown[]) =>
+      c.filter((a): a is string => typeof a === "string"),
+    );
+  }
+
+  function expectNoLeak(lines: string[]) {
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      for (const secret of LEAKY) expect(line).not.toContain(secret);
+      expect(line).not.toMatch(/\buser=/);
+    }
+  }
+
+  it("link copy failure logs a code only, no user name or error text", async () => {
+    writeText.mockRejectedValue(new Error("clip denied Hunter2pw! vpn.example.com leaktail"));
+    render(
+      <UserConfigModal
+        isOpen={true}
+        username={NAME}
+        sshParams={strongSsh}
+        onClose={vi.fn()}
+        _deeplinkOverride="tt://test-link"
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: i18n.t("server.users.copy_deeplink_tooltip") }),
+    );
+    await waitFor(() => {
+      expect(loggedLines().some((l) => l.includes("user.config.link_copy_failed"))).toBe(true);
+    });
+    expectNoLeak(loggedLines());
+    expect(loggedLines().some((l) => /user\.config\.link_copy_failed code=[A-Z_]+$/.test(l))).toBe(true);
+  });
+
+  it("QR copy failure logs a code only, no user name or error text", async () => {
+    writeText.mockRejectedValue(new Error("clip denied Hunter2pw! vpn.example.com leaktail"));
+    render(
+      <UserConfigModal
+        isOpen={true}
+        username={NAME}
+        sshParams={strongSsh}
+        onClose={vi.fn()}
+        _deeplinkOverride="tt://test-link"
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("qr-code"));
+    await waitFor(() => {
+      expect(loggedLines().some((l) => l.includes("user.config.qr_copy_failed"))).toBe(true);
+    });
+    expectNoLeak(loggedLines());
+  });
+
+  it("a failed download keeps the user name, error text and typed values out of the log and the copied detail", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "fetch_server_config") {
+        throw new Error("SSH_EXPORT_FAILED|alice-secret Hunter2pw! vpn.example.com leaktail");
+      }
+      return null;
+    });
+    render(
+      <UserConfigModal
+        isOpen={true}
+        username={NAME}
+        sshParams={strongSsh}
+        onClose={vi.fn()}
+        _deeplinkOverride="tt://test-link"
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: new RegExp(i18n.t("server.users.download_config"), "i"),
+      }),
+    );
+    const snack = await screen.findByRole("alert");
+    expectNoLeak(loggedLines());
+    expect(
+      loggedLines().some((l) => l.includes("user.config.download_failed code=SSH_EXPORT_FAILED")),
+    ).toBe(true);
+
+    fireEvent.click(within(snack).getByRole("button", { name: i18n.t("errors.copy_details") }));
+    const copied = String(writeText.mock.calls[0][0]);
+    for (const secret of ["alice-secret", "Hunter2pw!", "vpn.example.com"]) {
+      expect(copied).not.toContain(secret);
+    }
+  });
+
+  it("a failed link load scrubs the copied detail of the typed values", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+    vi.mocked(invoke).mockRejectedValueOnce(
+      new Error("SSH_EXPORT_FAILED|alice-secret Hunter2pw! vpn.example.com leaktail"),
+    );
+    render(
+      <UserConfigModal isOpen={true} username={NAME} sshParams={strongSsh} onClose={vi.fn()} />,
+    );
+    const banner = await screen.findByRole("alert");
+    fireEvent.click(within(banner).getByRole("button", { name: i18n.t("errors.copy_details") }));
+    const copied = String(writeText.mock.calls[0][0]);
+    for (const secret of ["alice-secret", "Hunter2pw!", "vpn.example.com"]) {
+      expect(copied).not.toContain(secret);
+    }
+    expectNoLeak(loggedLines());
+  });
+
+  it("a successful flow logs no user name", async () => {
+    render(
+      <UserConfigModal
+        isOpen={true}
+        username={NAME}
+        sshParams={strongSsh}
+        onClose={vi.fn()}
+        _deeplinkOverride="tt://test-link"
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: i18n.t("server.users.copy_deeplink_tooltip") }),
+    );
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    await waitFor(() => {
+      expect(loggedLines().some((l) => l.includes("user.config.link_copied"))).toBe(true);
+    });
+    expectNoLeak(loggedLines());
+  });
+
+  it("_forceError given a PresentedError renders the sentence and the copy-details button", () => {
+    render(
+      <UserConfigModal
+        isOpen={true}
+        username={NAME}
+        sshParams={strongSsh}
+        onClose={vi.fn()}
+        _forceError={{ text: "Не удалось загрузить ссылку", detail: "SSH_EXPORT_FAILED|***" }}
+      />,
+    );
+    expect(screen.getByText("Не удалось загрузить ссылку")).toBeVisible();
+    expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+  });
+
+  it("_forceError given a plain string renders the sentence only", () => {
+    render(
+      <UserConfigModal
+        isOpen={true}
+        username={NAME}
+        sshParams={strongSsh}
+        onClose={vi.fn()}
+        _forceError="Plain sentence"
+      />,
+    );
+    expect(screen.getByText("Plain sentence")).toBeVisible();
+    expect(screen.queryByRole("button", { name: i18n.t("errors.copy_details") })).toBeNull();
+  });
+});
+
+describe("UserConfigModal — the link through a relay (Phase 42, D-12)", () => {
+  const RELAY = { domain: "relay.example.org", address: "203.0.113.20", port: 443 };
+  const DIRECT = "tt://?direct";
+  const THROUGH = "tt://?through-relay";
+  const qr = () => screen.queryByTestId("qr-code")?.getAttribute("data-value");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  let relayLink: () => unknown;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    void i18n.changeLanguage("ru");
+    Object.assign(navigator, { clipboard: { writeText } });
+    relayLink = () => THROUGH;
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "server_export_config_deeplink") return DIRECT;
+      if (command === "relay_link") return relayLink();
+      if (command === "fetch_server_config") return "C:\\staging\\anna.toml";
+      return null;
+    });
+  });
+
+  const open = (relay?: typeof RELAY | null | "reading") => (
+    <UserConfigModal isOpen username="anna" sshParams={mockSshParams} onClose={vi.fn()} relay={relay} />
+  );
+  const calls = (command: string) => vi.mocked(invoke).mock.calls.filter(([name]) => name === command);
+
+  it("offers both ways, the relay first, and the link follows the choice", async () => {
+    render(open(RELAY));
+    await waitFor(() => expect(qr()).toBe(THROUGH));
+    expect(calls("relay_link")[0][1]).toEqual({ link: DIRECT, ...RELAY });
+    expect(screen.getByRole("radio", { name: "Через релей" })).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("server.users.copy_deeplink_tooltip") }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(THROUGH));
+
+    fireEvent.click(screen.getByRole("radio", { name: "Напрямую" }));
+    expect(qr()).toBe(DIRECT);
+    expect(screen.getByLabelText(i18n.t("server.users.deeplink_aria"))).toHaveValue(DIRECT);
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("server.users.copy_deeplink_tooltip") }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(DIRECT));
+  });
+
+  it("without a relay there is no choice and nothing is asked for", async () => {
+    render(open(null));
+    await waitFor(() => expect(qr()).toBe(DIRECT));
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(calls("relay_link")).toHaveLength(0);
+  });
+
+  it("shows no link before it knows whether there is a relay", async () => {
+    const { rerender } = render(open("reading"));
+    await waitFor(() => expect(calls("server_export_config_deeplink")).toHaveLength(1));
+    await act(async () => {});
+    expect(qr()).toBeUndefined();
+    rerender(open(RELAY));
+    await waitFor(() => expect(qr()).toBe(THROUGH));
+  });
+
+  it("never falls back to the direct link in silence", async () => {
+    relayLink = () => {
+      throw "RELAY_LINK_FAILED";
+    };
+    render(open(RELAY));
+    expect(await screen.findByText("Не удалось составить ссылку через релей.")).toBeVisible();
+    expect(qr()).toBeUndefined();
+    fireEvent.click(screen.getByRole("radio", { name: "Напрямую" }));
+    expect(qr()).toBe(DIRECT);
+  });
+
+  it("the file goes through the relay too, before it is saved, and has a name of its own", async () => {
+    vi.mocked(save).mockResolvedValue("D:\\out.toml");
+    render(open(RELAY));
+    await waitFor(() => expect(qr()).toBe(THROUGH));
+    const download = screen.getByRole("button", { name: i18n.t("server.users.download_config") });
+    fireEvent.click(download);
+    await waitFor(() => expect(calls("delete_staged_temp_file")).toHaveLength(1));
+    expect(calls("relay_config_file")[0][1]).toEqual({ path: "C:\\staging\\anna.toml", ...RELAY });
+    const order = vi.mocked(invoke).mock.calls.map(([name]) => name);
+    expect(order.indexOf("relay_config_file")).toBeLessThan(order.indexOf("copy_file"));
+    expect(vi.mocked(save).mock.calls[0][0]?.defaultPath).toBe("TrustTunnel_anna_relay.toml");
+
+    fireEvent.click(screen.getByRole("radio", { name: "Напрямую" }));
+    fireEvent.click(download);
+    await waitFor(() => expect(calls("copy_file")).toHaveLength(2));
+    expect(calls("relay_config_file")).toHaveLength(1);
+    expect(vi.mocked(save).mock.calls[1][0]?.defaultPath).toBe("TrustTunnel_anna.toml");
+  });
+
+  /** SF3: the main server sees the relay's address, so a limit by address shuts this way. */
+  it("a user limited to an address gets the direct link and is told why", async () => {
+    let rule: unknown = { client_random_prefix: "aabbccdd", cidr: "203.0.113.0/24" };
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "server_get_user_config") return rule;
+      if (command === "server_export_config_deeplink") return DIRECT;
+      return command === "relay_link" ? THROUGH : null;
+    });
+    const { unmount } = render(open(RELAY));
+    await waitFor(() => expect(qr()).toBe(DIRECT));
+    expect(screen.getByRole("radio", { name: "Напрямую" })).toBeChecked();
+    const told = i18n.t("server.service.relay.link.limited");
+    expect(screen.getByText(told)).toBeVisible();
+    // The other way can still be looked at, and the sentence stays where it is.
+    fireEvent.click(screen.getByRole("radio", { name: "Через релей" }));
+    await waitFor(() => expect(qr()).toBe(THROUGH));
+    expect(screen.getByText(told)).toBeVisible();
+    unmount();
+
+    rule = { client_random_prefix: "aabbccdd", cidr: "0.0.0.0/0" };
+    render(open(RELAY));
+    await waitFor(() => expect(qr()).toBe(THROUGH));
+    expect(screen.queryByText(told)).toBeNull();
+  });
+
+  it("a limit that could not be read changes nothing", async () => {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "server_get_user_config") throw "SSH_CONNECT_FAILED";
+      if (command === "server_export_config_deeplink") return DIRECT;
+      return command === "relay_link" ? THROUGH : null;
+    });
+    render(open(RELAY));
+    await waitFor(() => expect(qr()).toBe(THROUGH));
+    expect(screen.getByRole("radio", { name: "Через релей" })).toBeChecked();
+    expect(screen.queryByText(i18n.t("server.service.relay.link.limited"))).toBeNull();
+  });
+
+  it("a file that could not be changed is never saved as the relay's", async () => {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "relay_config_file") throw "RELAY_FILE_FAILED";
+      if (command === "server_export_config_deeplink") return DIRECT;
+      if (command === "relay_link") return THROUGH;
+      return command === "fetch_server_config" ? "C:\\staging\\anna.toml" : null;
+    });
+    render(open(RELAY));
+    await waitFor(() => expect(qr()).toBe(THROUGH));
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("server.users.download_config") }));
+    await waitFor(() => expect(calls("delete_staged_temp_file")).toHaveLength(1));
+    expect(save).not.toHaveBeenCalled();
+    expect(calls("copy_file")).toHaveLength(0);
   });
 });

@@ -165,3 +165,13 @@ export function daysUntil(dateStr: string): number | null {
 // primitive, not a cert concern) so «Подключение» stops reaching into the «Сервер»
 // feature. In-feature callers (CertModal / CertSection / SecuritySection) import it
 // from `shared/lib/pluralRu` directly — no re-export kept here (true relocation).
+
+/**
+ * IN-15: the one expiry ladder for the Overview tile, the Security card and the certificate
+ * modal. Danger at 7 days or less, a warning up to 30 days (owner, 2026-10-25), ok beyond.
+ */
+export function certExpiryTone(daysLeft: number): "ok" | "warning" | "danger" {
+  if (daysLeft <= 7) return "danger";
+  if (daysLeft <= 30) return "warning";
+  return "ok";
+}

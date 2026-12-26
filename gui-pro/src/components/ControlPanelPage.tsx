@@ -13,8 +13,7 @@ interface Props {
    * Phase 19 (UI-SPEC §Block 1) — lift sidecar-update flag to `App` so the
    * bottom TabNavigation can render the dot on «Панель управления».
    *
-   * Receives `sidecarAvailable && !sidecarDismissed` (already collapsed —
-   * caller does not need to apply dismissal logic itself).
+   * The flag is already off when the user has seen the update.
    */
   onSidecarUpdateChange?: (hasUpdate: boolean) => void;
 }

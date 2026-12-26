@@ -259,7 +259,7 @@ describe("ConnectionPanel (production integration)", () => {
     await waitFor(() => expect(callOrder).toEqual(["disconnect", "delete_config"]));
   });
 
-  // #7 (Fable re-review): the self-delete mark must be armed AFTER the disconnect leg completes,
+  // #7 (re-review): the self-delete mark must be armed AFTER the disconnect leg completes,
   // immediately before delete_config — NOT before the disconnect. If it were armed first, a SLOW
   // teardown (up to ~7s: graceful + hard-kill + DNS restore) could outlast the guard's TTL,
   // so the mark would already be gone by the time the fs Remove landed → the watcher would fire a
@@ -648,7 +648,9 @@ describe("ConnectionPanel scroll behavior (IN-45/IN-49)", () => {
       setup();
       await confirmDeleteOfTheOnlyCard(user);
 
-      expect(await screen.findByText("Permission denied")).toBeInTheDocument();
+      // D-09: the failure surfaces as the action sentence; the raw backend text stays off screen.
+      expect(await screen.findByText(i18n.t("errors.action.delete_config"))).toBeInTheDocument();
+      expect(screen.queryByText("Permission denied")).toBeNull();
       expect(screen.queryByText(i18n.t("connection.snackbar.config_already_gone"))).toBeNull();
     });
 
@@ -665,7 +667,360 @@ describe("ConnectionPanel scroll behavior (IN-45/IN-49)", () => {
       await confirmDeleteOfTheOnlyCard(user);
 
       // An unanswered question is not evidence of a deletion — the failure surfaces as before.
-      expect(await screen.findByText(BACKEND_NOT_FOUND)).toBeInTheDocument();
+      expect(await screen.findByText(i18n.t("errors.action.delete_config"))).toBeInTheDocument();
+      expect(screen.queryByText(BACKEND_NOT_FOUND)).toBeNull();
     });
+  });
+});
+
+// 37-12 (Scope of D-16 and D-17): an open connection editor belongs to the profile it was opened
+// for, not to the active server. When failover or the tray moves the active path, the editor must
+// stay open with its draft and must not read or write its profile again.
+describe("ConnectionPanel: an open editor survives the active path moving", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    resetSelfDeleteGuard();
+  });
+
+  afterEach(() => {
+    resetSelfDeleteGuard();
+  });
+
+  it("keeps the editor open with the edited MTU and touches the profile no more after the rerender", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_configs") return Promise.resolve(TWO);
+      if (cmd === "read_client_config") {
+        return Promise.resolve({
+          loglevel: "info",
+          vpn_mode: "general",
+          killswitch_enabled: false,
+          endpoint: {
+            hostname: "de1.example.com",
+            addresses: ["198.51.100.10:443"],
+            upstream_protocol: "http2",
+            username: "swift-fox",
+            password: "",
+            dns_upstreams: ["1.1.1.1"],
+          },
+          listener: { tun: { mtu_size: 1280, change_system_dns: true, included_routes: [], excluded_routes: [] } },
+        });
+      }
+      if (cmd === "ping_config_endpoint") return Promise.resolve({ status: "no-data" });
+      return Promise.resolve(null);
+    });
+    const props = {
+      onImport: vi.fn(),
+      status: "disconnected" as const,
+      onConnect: vi.fn(),
+      onDisconnect: vi.fn().mockResolvedValue(undefined),
+      onSwitchTo: vi.fn(),
+      onReconnect: vi.fn().mockResolvedValue(undefined),
+    };
+    const view = renderWithProviders(<ConnectionPanel {...props} activeConfigPath="C:/app/a.toml" />);
+
+    await screen.findByText("Нидерланды");
+    const actions = screen.getAllByRole("button", { name: i18n.t("connection.card.actions_label") });
+    await user.click(actions[0]);
+    await user.click(within(screen.getByRole("menu")).getByText(i18n.t("connection.card.edit")));
+    const mtu = await screen.findByLabelText(i18n.t("connection.editView.mtu"));
+    await user.clear(mtu);
+    await user.type(mtu, "1400");
+    await user.tab();
+    expect(screen.getByLabelText(i18n.t("connection.editView.mtu"))).toHaveValue("1400");
+
+    const profileCalls = () =>
+      invokeMock.mock.calls.filter((c) => c[0] === "read_client_config" || c[0] === "save_client_config").length;
+    const before = profileCalls();
+
+    // What a failover adoption does to the panel: the active path becomes the other server.
+    view.rerender(<ConnectionPanel {...props} activeConfigPath="C:/app/b.toml" />);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+
+    expect(screen.getByLabelText(i18n.t("connection.editView.mtu"))).toHaveValue("1400");
+    expect(profileCalls()).toBe(before);
+    expect(invokeMock.mock.calls.some((c) => c[0] === "save_client_config")).toBe(false);
+  });
+});
+
+// Owner UAT 2026-12-26: this tab has no StatusPanel, so after the toast was gone nothing said why the
+// connect had failed.
+describe("ConnectionPanel: the reason of a failed connect stays above the list", () => {
+  const TEXT = "Сервер принимает соединение, но по HTTP/2 не отвечает.";
+  const FAILED = { status: "error", activeConfigPath: "C:/app/a.toml", error: TEXT } as const;
+  const enable = () => screen.queryByRole("button", { name: i18n.t("connection.enable_http3") });
+
+  beforeEach(async () => {
+    invokeMock.mockReset();
+    invokeMock.mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "list_configs" ? TWO : cmd === "ping_config_endpoint" ? { status: "no-data" } : null),
+    );
+    await i18n.changeLanguage("ru");
+  });
+
+  it("shows the reason with its ×, and no button where HTTP/3 is no way out", async () => {
+    const onDismissError = vi.fn();
+    setup({ ...FAILED, onTryHttp3: vi.fn(), onDismissError });
+    const block = await screen.findByRole("alert");
+    expect(block).toBeVisible();
+    expect(block).toHaveTextContent(TEXT);
+    expect(enable()).not.toBeInTheDocument();
+    await userEvent.click(within(block).getByRole("button", { name: i18n.t("buttons.close") }));
+    expect(onDismissError).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers HTTP/3 for the active profile", async () => {
+    const onTryHttp3 = vi.fn();
+    setup({ ...FAILED, offersHttp3: true, onTryHttp3 });
+    await screen.findByText("Нидерланды");
+    await userEvent.click(enable()!);
+    expect(onTryHttp3).toHaveBeenCalledWith("C:/app/a.toml");
+  });
+
+  it("locks that button once the connect is on its way", async () => {
+    setup({ ...FAILED, offersHttp3: true, onTryHttp3: vi.fn(), pendingConnectPath: "C:/app/a.toml" });
+    await screen.findByText("Нидерланды");
+    expect(enable()).toBeDisabled();
+  });
+
+  it.each([
+    ["a switch is in flight", { isSwitching: true }],
+    ["the session is connecting", { status: "connecting" }],
+    ["the link is being restored", { status: "recovering" }],
+    ["the password block speaks for this error", { isPasswordMissingError: true }],
+    ["there is no text", { error: null }],
+  ] as const)("shows nothing when %s", async (_label, props) => {
+    setup({ ...FAILED, offersHttp3: true, onTryHttp3: vi.fn(), ...props });
+    await screen.findByText("Нидерланды");
+    expect(screen.queryByText(TEXT)).not.toBeInTheDocument();
+    expect(enable()).not.toBeInTheDocument();
+  });
+});
+
+// D-06 (38-10 review): «Подключение» is the default tab and has no StatusPanel, so a connect refused
+// for a missing password must offer the sentence and «Ввести пароль» here too.
+describe("ConnectionPanel: missing password on the connection tab (D-06)", () => {
+  const PROFILE = {
+    loglevel: "info",
+    vpn_mode: "general",
+    killswitch_enabled: false,
+    endpoint: {
+      hostname: "de1.example.com",
+      addresses: ["198.51.100.10:443"],
+      upstream_protocol: "http2",
+      username: "swift-fox",
+      dns_upstreams: ["1.1.1.1"],
+    },
+    listener: { tun: { mtu_size: 1280, change_system_dns: true, included_routes: [], excluded_routes: [] } },
+  };
+  const sentence = () => i18n.t("errors.profile_password_missing");
+  const enterPassword = () => i18n.t("status.enter_password");
+  const missingCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "endpoint_password_problem");
+
+  function mockMissing(answer: boolean | "changed" | "reject") {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_configs") return Promise.resolve(TWO);
+      if (cmd === "ping_config_endpoint") return Promise.resolve({ status: "no-data" });
+      if (cmd === "read_client_config") return Promise.resolve(PROFILE);
+      if (cmd === "endpoint_password_problem") {
+        if (answer === "reject") return Promise.reject("PROFILE_READ_FAILED|x");
+        if (answer === "changed") return Promise.resolve("profile-endpoint-changed");
+        return Promise.resolve(answer ? "profile-password-missing" : null);
+      }
+      return Promise.resolve(null);
+    });
+  }
+
+  beforeEach(async () => {
+    invokeMock.mockReset();
+    resetSelfDeleteGuard();
+    await i18n.changeLanguage("ru");
+  });
+
+  afterEach(() => {
+    resetSelfDeleteGuard();
+  });
+
+  it("shows the sentence and «Ввести пароль»; the button opens this profile's editor on the password field", async () => {
+    const user = userEvent.setup();
+    mockMissing(true);
+    setup({ status: "error", isPasswordMissingError: true, activeConfigPath: "C:/app/a.toml" });
+
+    const button = await screen.findByRole("button", { name: enterPassword() });
+    expect(screen.getByText(sentence())).toBeVisible();
+    expect(missingCalls()).toEqual([["endpoint_password_problem", { configPath: "C:/app/a.toml" }]]);
+
+    await user.click(button);
+    const dialog = await screen.findByRole("dialog", { name: i18n.t("connection.editView.title") });
+    const field = await within(dialog).findByLabelText(i18n.t("connection.editView.password_aria"));
+    await waitFor(() => expect(field).toBeEnabled());
+    await waitFor(() => expect(field).toHaveFocus());
+    // The editor belongs to the active profile, not the other saved server.
+    expect(invokeMock).toHaveBeenCalledWith("read_client_config", { configPath: "C:/app/a.toml" });
+  });
+
+  it("says that the server was changed outside the app, not that the password is not here", async () => {
+    mockMissing("changed");
+    setup({ status: "error", isPasswordMissingError: true, activeConfigPath: "C:/app/a.toml" });
+
+    expect(await screen.findByRole("button", { name: enterPassword() })).toBeVisible();
+    expect(screen.getByText(i18n.t("errors.profile_endpoint_changed"))).toBeVisible();
+    expect(screen.queryByText(sentence())).not.toBeInTheDocument();
+  });
+
+  // 38-08 review: App's «Ввести пароль» on another tab goes through the handle, not the button.
+  it("openEdit(path, { focus: \"password\" }) through the handle lands on the editable password field", async () => {
+    mockMissing(true);
+    const ref = createRef<ConnectionPanelHandle>();
+    renderWithProviders(
+      <ConnectionPanel
+        ref={ref}
+        onImport={vi.fn()}
+        status="disconnected"
+        activeConfigPath="C:/app/a.toml"
+        onConnect={vi.fn()}
+        onDisconnect={vi.fn().mockResolvedValue(undefined)}
+        onSwitchTo={vi.fn()}
+        onReconnect={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    await screen.findByText("Нидерланды");
+
+    act(() => ref.current!.openEdit("C:/app/b.toml", { focus: "password" }));
+
+    const dialog = await screen.findByRole("dialog", { name: i18n.t("connection.editView.title") });
+    const field = await within(dialog).findByLabelText(i18n.t("connection.editView.password_aria"));
+    await waitFor(() => expect(field).toBeEnabled());
+    await waitFor(() => expect(field).toHaveFocus());
+    expect(invokeMock).toHaveBeenCalledWith("endpoint_password_problem", { configPath: "C:/app/b.toml" });
+  });
+
+  it("reads «Enter password» and the English sentence in English", async () => {
+    await i18n.changeLanguage("en");
+    mockMissing(true);
+    setup({ status: "error", isPasswordMissingError: true, activeConfigPath: "C:/app/a.toml" });
+
+    expect(await screen.findByRole("button", { name: "Enter password" })).toBeVisible();
+    expect(screen.getByText("The password for this connection is not on this computer")).toBeVisible();
+  });
+
+  // Phase-close review: the block must not hang on the language the error was written in.
+  it("keeps the block, in the new language, when the UI language changes while the error is shown", async () => {
+    mockMissing(true);
+    const props = {
+      onImport: vi.fn(),
+      onConnect: vi.fn(),
+      onDisconnect: vi.fn().mockResolvedValue(undefined),
+      onSwitchTo: vi.fn(),
+      onReconnect: vi.fn().mockResolvedValue(undefined),
+      activeConfigPath: "C:/app/a.toml",
+      status: "error" as const,
+      isPasswordMissingError: true,
+    };
+    const view = renderWithProviders(<ConnectionPanel {...props} />);
+    await screen.findByRole("button", { name: enterPassword() });
+
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+    view.rerender(<ConnectionPanel {...props} />);
+
+    expect(await screen.findByRole("button", { name: "Enter password" })).toBeVisible();
+    expect(screen.getByText("The password for this connection is not on this computer")).toBeVisible();
+  });
+
+  it.each([
+    ["the answer is false", "error", false, false],
+    ["the read is rejected", "error", false, "reject"],
+    ["a switch is in flight", "error", true, true],
+    ["the session is connecting", "connecting", false, true],
+  ] as const)("shows nothing when %s", async (_label, status, isSwitching, answer) => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockMissing(answer);
+    setup({ status, isSwitching, isPasswordMissingError: true, activeConfigPath: "C:/app/a.toml" });
+
+    await screen.findByText("Нидерланды");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(screen.queryByRole("button", { name: enterPassword() })).not.toBeInTheDocument();
+    expect(screen.queryByText(sentence())).not.toBeInTheDocument();
+    if (status !== "error" || isSwitching) expect(missingCalls()).toHaveLength(0);
+    // D-29: a rejected read logs nothing.
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  // 38-10 review: the presence question is asked again after the active profile is saved, so the
+  // block leaves once the password is stored instead of staying until a new connect.
+  it("drops the block after the active profile is saved with the password", async () => {
+    const user = userEvent.setup();
+    let saved = false;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "list_configs") return Promise.resolve(TWO);
+      if (cmd === "ping_config_endpoint") return Promise.resolve({ status: "no-data" });
+      if (cmd === "read_client_config") return Promise.resolve(PROFILE);
+      if (cmd === "save_client_config") {
+        saved = true;
+        return Promise.resolve(null);
+      }
+      if (cmd === "endpoint_password_problem") return Promise.resolve(saved ? null : "profile-password-missing");
+      return Promise.resolve(null);
+    });
+    const onConfigSaved = vi.fn();
+    setup({ status: "error", isPasswordMissingError: true, activeConfigPath: "C:/app/a.toml", onConfigSaved });
+
+    await user.click(await screen.findByRole("button", { name: enterPassword() }));
+    const dialog = await screen.findByRole("dialog", { name: i18n.t("connection.editView.title") });
+    const field = await within(dialog).findByLabelText(i18n.t("connection.editView.password_aria"));
+    await waitFor(() => expect(field).toBeEnabled());
+    await user.type(field, "n3w-pass");
+    await user.click(within(screen.getByTestId("modal-footer")).getByRole("button", { name: i18n.t("connection.editView.save") }));
+
+    await waitFor(() => expect(onConfigSaved).toHaveBeenCalledWith("C:/app/a.toml"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: enterPassword() })).not.toBeInTheDocument());
+    expect(screen.queryByText(sentence())).not.toBeInTheDocument();
+    // The panel's read after the save, not a new entry into the error state.
+    expect(missingCalls().slice(-1)[0]).toEqual(["endpoint_password_problem", { configPath: "C:/app/a.toml" }]);
+  });
+
+  // 38-10 review: a profile without a password can fail for another reason; its error is not covered.
+  it("shows nothing for another error even when the password is missing", async () => {
+    mockMissing(true);
+    setup({ status: "error", isPasswordMissingError: false, activeConfigPath: "C:/app/a.toml" });
+
+    await screen.findByText("Нидерланды");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(screen.queryByRole("button", { name: enterPassword() })).not.toBeInTheDocument();
+    expect(screen.queryByText(sentence())).not.toBeInTheDocument();
+    expect(missingCalls()).toHaveLength(0);
+  });
+
+  it("asks once per entry into the error state and drops the block when the error ends", async () => {
+    mockMissing(true);
+    const props = {
+      onImport: vi.fn(),
+      onConnect: vi.fn(),
+      onDisconnect: vi.fn().mockResolvedValue(undefined),
+      onSwitchTo: vi.fn(),
+      onReconnect: vi.fn().mockResolvedValue(undefined),
+      activeConfigPath: "C:/app/a.toml",
+      isPasswordMissingError: true,
+    };
+    const view = renderWithProviders(<ConnectionPanel {...props} status="error" />);
+    await screen.findByRole("button", { name: enterPassword() });
+    view.rerender(<ConnectionPanel {...props} status="error" />);
+    expect(missingCalls()).toHaveLength(1);
+
+    view.rerender(<ConnectionPanel {...props} status="connecting" />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: enterPassword() })).not.toBeInTheDocument());
+
+    view.rerender(<ConnectionPanel {...props} status="error" />);
+    await screen.findByRole("button", { name: enterPassword() });
+    expect(missingCalls()).toHaveLength(2);
   });
 });

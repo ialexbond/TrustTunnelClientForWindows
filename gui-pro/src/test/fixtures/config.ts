@@ -3,9 +3,8 @@ import type { ConfigBundle } from "../../components/server/config/types";
 /**
  * Shared `makeBundle()` config-bundle factory (Phase 3 safety-net, Wave 0).
  *
- * Dedupes the three `MOCK_BUNDLE` literals previously inlined in
- * ConfigurationTab.test.tsx and useTomlConfigState.test.ts (RESEARCH §3
- * stream 3 fixtures note / §4.1). Values are copied verbatim from those
+ * Dedupes the `MOCK_BUNDLE` literals once inlined in the configuration tests
+ * (RESEARCH §3 stream 3 fixtures note / §4.1). Values are copied verbatim from those
  * literals so consumers that switch to this factory get byte-identical data —
  * including the placeholder secret `TOPSECRET123` in credentialsToml, which the
  * D-29 tests assert is NEVER leaked into the activity log.
@@ -15,10 +14,8 @@ import type { ConfigBundle } from "../../components/server/config/types";
  * time rather than silently at runtime.
  *
  * Defaults reproduce the richer ConfigurationTab.test.tsx literal (fully-typed
- * `typed` field + 4-file raw TOML). The useTomlConfigState.test.ts literal used
- * `typed: {}` and a 2-entry rules.toml; those streams pass overrides
- * (`makeBundle({ typed: {...}, rulesToml: "..." })`) to recover their exact
- * shape.
+ * `typed` field + 4-file raw TOML); a test needing another shape passes overrides
+ * (`makeBundle({ typed: {...}, rulesToml: "..." })`).
  */
 export function makeBundle(overrides: Partial<ConfigBundle> = {}): ConfigBundle {
   return {

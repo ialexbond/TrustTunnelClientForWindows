@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, fireEvent, waitFor } from "@testing-library/react";
+import { screen, fireEvent, waitFor, within } from "@testing-library/react";
 import i18n from "../../shared/i18n";
 import { FirewallModal } from "./FirewallModal";
 import type { SecurityState, FirewallStatus, FirewallRule } from "./useSecurityState";
@@ -70,7 +70,6 @@ function buildState(overrides: {
     saveJail: vi.fn().mockResolvedValue(undefined),
     loadF2bLog: vi.fn().mockResolvedValue(undefined),
     installFirewall: vi.fn().mockResolvedValue(undefined),
-    uninstallFirewall: vi.fn().mockResolvedValue(undefined),
     startFirewall: vi.fn().mockResolvedValue(undefined),
     stopFirewall: vi.fn().mockResolvedValue(undefined),
     deleteRule: vi.fn().mockResolvedValue(undefined),
@@ -170,8 +169,8 @@ describe("FirewallModal", () => {
 
   it("renders rules table with allow/deny color coding", async () => {
     const rules: FirewallRule[] = [
-      { number: 1, action: "ALLOW IN", to: "22/tcp", from: "Anywhere", proto: "tcp", comment: "SSH" },
-      { number: 2, action: "DENY IN", to: "23/tcp", from: "Anywhere", proto: "tcp", comment: "" },
+      { number: 1, action: "ALLOW IN", to: "22/tcp", from: "Anywhere", proto: "tcp", comment: "SSH", keeps_ssh: true },
+      { number: 2, action: "DENY IN", to: "23/tcp", from: "Anywhere", proto: "tcp", comment: "", keeps_ssh: false },
     ];
     render(
       <FirewallModal
@@ -237,7 +236,7 @@ describe("FirewallModal", () => {
     // NOTE: uses a NON-SSH port (8080) — the active SSH port (22) is now non-deletable
     // (post-UAT brick fix), so a deletable-rule test must target a different port.
     const rules: FirewallRule[] = [
-      { number: 1, action: "ALLOW IN", to: "8080/tcp", from: "Anywhere", proto: "tcp", comment: "" },
+      { number: 1, action: "ALLOW IN", to: "8080/tcp", from: "Anywhere", proto: "tcp", comment: "", keeps_ssh: false },
     ];
     const state = buildState({ firewall: { installed: true, active: true, rules } });
     render(<FirewallModal isOpen={true} onClose={vi.fn()} state={state} />);
@@ -257,8 +256,8 @@ describe("FirewallModal", () => {
     // out of the server entirely. The 22 row (= current_ssh_port) is disabled; a
     // non-SSH row (8080) stays deletable.
     const rules: FirewallRule[] = [
-      { number: 1, action: "ALLOW IN", to: "22/tcp", from: "Anywhere", proto: "tcp", comment: "SSH (TrustTunnel)" },
-      { number: 2, action: "ALLOW IN", to: "8080/tcp", from: "Anywhere", proto: "tcp", comment: "" },
+      { number: 1, action: "ALLOW IN", to: "22/tcp", from: "Anywhere", proto: "tcp", comment: "SSH (TrustTunnel)", keeps_ssh: true },
+      { number: 2, action: "ALLOW IN", to: "8080/tcp", from: "Anywhere", proto: "tcp", comment: "", keeps_ssh: false },
     ];
     const state = buildState({ firewall: { installed: true, active: true, rules, current_ssh_port: 22 } });
     render(<FirewallModal isOpen={true} onClose={vi.fn()} state={state} />);
@@ -328,5 +327,66 @@ describe("FirewallModal", () => {
     expect(screen.queryByTestId("show-add-form-button")).not.toBeInTheDocument();
     // The footer toggle is still offered, so the user can turn UFW on.
     expect(await screen.findByTestId("ufw-toggle-button")).toBeInTheDocument();
+  });
+});
+
+// Phase 37 (D-18): the window actions live in Modal's pinned footer, so they stay in view
+// while a long rules list scrolls. Same buttons, same handlers; only their region changes.
+describe("FirewallModal pinned footer", () => {
+  it("keeps the enable/disable toggle in the footer and the title in the header", async () => {
+    const state = buildState({ firewall: { installed: true, active: true, rules: [] } });
+    render(<FirewallModal isOpen={true} onClose={vi.fn()} state={state} />);
+
+    const footer = await screen.findByTestId("modal-footer");
+    expect(within(footer).getByTestId("ufw-toggle-button")).toHaveTextContent(
+      i18n.t("server.security.firewall.action_disable"),
+    );
+    expect(within(await screen.findByTestId("modal-header")).getByRole("heading", { level: 2 })).toHaveTextContent(
+      i18n.t("server.security.firewall.modal_title"),
+    );
+    expect(within(screen.getByTestId("modal-body")).queryByTestId("ufw-toggle-button")).not.toBeInTheDocument();
+  });
+
+  it("keeps the install button in the footer when UFW is absent", async () => {
+    const state = buildState({ firewall: { installed: false, active: false, rules: [] } });
+    render(<FirewallModal isOpen={true} onClose={vi.fn()} state={state} />);
+
+    const footer = await screen.findByTestId("modal-footer");
+    expect(within(footer).getByTestId("ufw-toggle-button")).toHaveTextContent(
+      i18n.t("server.security.firewall.action_install"),
+    );
+  });
+
+  it("moves the open add-rule form buttons into the footer with the same handlers", async () => {
+    const state = buildState({
+      firewall: { installed: true, active: true, rules: [] },
+      showAddRule: true,
+      newRule: { port: "8080", proto: "tcp", action: "allow", from: "any", comment: "test" },
+    });
+    render(<FirewallModal isOpen={true} onClose={vi.fn()} state={state} />);
+
+    const footer = await screen.findByTestId("modal-footer");
+    expect(within(screen.getByTestId("add-rule-form")).queryByTestId("add-rule-submit")).not.toBeInTheDocument();
+    fireEvent.click(within(footer).getByTestId("add-rule-cancel"));
+    expect(state.setShowAddRule).toHaveBeenCalledWith(false);
+    fireEvent.click(within(footer).getByTestId("add-rule-submit"));
+    await waitFor(() => expect(state.addRule).toHaveBeenCalled());
+  });
+
+  it("keeps the submit disabled in the footer while the port is empty", async () => {
+    const state = buildState({ firewall: { installed: true, active: true, rules: [] }, showAddRule: true });
+    render(<FirewallModal isOpen={true} onClose={vi.fn()} state={state} />);
+
+    const footer = await screen.findByTestId("modal-footer");
+    expect(within(footer).getByTestId("add-rule-submit")).toBeDisabled();
+  });
+
+  it("scrolls the body, not the panel", async () => {
+    const state = buildState({ firewall: { installed: true, active: true, rules: [] } });
+    render(<FirewallModal isOpen={true} onClose={vi.fn()} state={state} />);
+
+    await screen.findByTestId("modal-footer");
+    expect(screen.getByRole("dialog")).not.toHaveClass("overflow-y-auto");
+    expect(screen.getByTestId("modal-body")).toHaveClass("overflow-y-auto");
   });
 });

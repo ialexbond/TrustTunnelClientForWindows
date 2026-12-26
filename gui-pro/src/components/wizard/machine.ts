@@ -22,14 +22,14 @@
 // (welcome/server/checking/found/uninstalling/endpoint/deploying/fetching/
 // done/error) so the reducer is the SOLE navigation source with NO compatibility
 // shim mapping checking/uninstalling/fetching onto other steps. Dropping those
-// intermediates was the Codex HIGH #8 defect; modelling them here is the fix.
+// intermediates was the dropped-state defect; modelling them here is the fix.
 // `recovery` is added now for slice 3 (its UI wiring lands in 05-03).
 //
 // The `ServerProbe` contract now lives in resolveResume.ts (05-02 finalized it —
 // the full keyed shape mirroring check_server_installation, still NO `configValid`,
 // round-3 LOW D). machine.ts re-exports it so existing importers keep working and
 // the WizardEvent union below can reference it without a duplicate definition
-// (Codex #9 — one consistent contract). The import is type-only, so the
+// (one consistent contract). The import is type-only, so the
 // machine.ts ↔ resolveResume.ts cycle (resolveResume imports `Step` from here) is
 // erased at compile time.
 
@@ -39,7 +39,7 @@ import type { ServerProbe } from "./resolveResume";
 export type { ServerProbe };
 
 // Navigation source of truth. SUPERSET of types.ts:WizardStep (every existing
-// visible state — none dropped, Codex #8) PLUS `recovery` (new, slice 3).
+// visible state — none dropped) PLUS `recovery` (new, slice 3).
 export type Step =
   | "welcome"
   | "server"
@@ -78,7 +78,7 @@ export type WizardEvent =
   | { type: "APPLY_CONFIG" }
   | { type: "DEPLOY" }
   | { type: "DEPLOY_DONE" }
-  // DEPLOY_RETRY_EXHAUSTED (slice 3, D-03 / Codex #6): the bounded silent
+  // DEPLOY_RETRY_EXHAUSTED (slice 3, D-03): the bounded silent
   // whole-deploy retry has run out of attempts on a transient SSH drop. This is
   // DISTINCT from FAIL (which lands on the `error` screen with a retry button): an
   // exhausted retry surfaces the Continue / Start-over recovery fork instead, so the
@@ -114,7 +114,7 @@ type StepTransitions = Partial<Record<WizardEvent["type"], Step>>;
 
 // Encodes today's actual navigation flow:
 //   welcome --NEXT--> server
-//   server  --CHECK--> checking        (the "checking" intermediate, Codex #8)
+//   server --CHECK--> checking (the "checking" intermediate)
 //   server  --SERVER_OK--> endpoint    (not-installed → configure)
 //   checking --SERVER_FOUND--> found   (installed server detected)
 //   found   --FETCH--> fetching        (export an existing user's config)
@@ -134,7 +134,7 @@ export const TRANSITIONS: Record<Step, StepTransitions> = {
   uninstalling: { SERVER_OK: "server" },
   endpoint: { DEPLOY: "deploying" },
   // DEPLOY_RETRY_EXHAUSTED routes the bounded-retry exhaustion to the recovery fork
-  // (D-03 / Codex #6) — NOT to `error`. A normal one-shot deploy FAIL still goes to
+  // (D-03) — NOT to `error`. A normal one-shot deploy FAIL still goes to
   // `error` (handled globally in the reducer); only an EXHAUSTED silent retry lands
   // here, giving the user the Continue / Start-over choice instead of looping.
   deploying: { DEPLOY_DONE: "done", DEPLOY_RETRY_EXHAUSTED: "recovery" },

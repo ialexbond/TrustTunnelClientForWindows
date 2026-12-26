@@ -6,6 +6,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import i18n from "./shared/i18n";
 import App from "./App";
 import { renderWithProviders as render } from "./test/test-utils";
+import { publishUnsaved, registerPeerSave, type PeerResult } from "./shared/utils/saveCoordinator";
 
 // Phase 28 (28-03, OQ-1) — the active-config pointer seam.
 //
@@ -23,27 +24,29 @@ import { renderWithProviders as render } from "./test/test-utils";
 
 // ─── Heavy children are mocked; only App's own wiring is under test ───
 
-vi.mock("recharts", () => ({
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  ResponsiveContainer: ({ children }: any) => <div>{children}</div>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  LineChart: ({ children }: any) => <div>{children}</div>,
-  Line: () => null,
-  XAxis: () => null,
-  YAxis: () => null,
-  Tooltip: () => null,
-  CartesianGrid: () => null,
-  ReferenceLine: () => null,
-}));
-
 vi.mock("./components/SetupWizard", () => ({
   __esModule: true,
   default: () => <div data-testid="setup-wizard">SetupWizard</div>,
 }));
 
-vi.mock("./components/ControlPanelPage", () => ({
-  ControlPanelPage: () => <div data-testid="control-panel-page">ControlPanelPage</div>,
-}));
+// Mount counters (37-12): a failover adoption must not remount the panels that can hold an open editor
+// window (connection editor, user edit window, Fail2ban), or their drafts would be torn down.
+const mounts = { connection: 0, control: 0 };
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let controlPanelProps: any = {};
+vi.mock("./components/ControlPanelPage", async () => {
+  const React = await import("react");
+  return {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ControlPanelPage: (props: any) => {
+      controlPanelProps = props;
+      React.useEffect(() => {
+        mounts.control += 1;
+      }, []);
+      return <div data-testid="control-panel-page">ControlPanelPage</div>;
+    },
+  };
+});
 
 // The panel's `refresh()` is the third half of the adoption (the hero card must follow the
 // pointer), so the double records the calls instead of no-oping them silently.
@@ -58,6 +61,9 @@ vi.mock("./components/connection/ConnectionPanel", async () => {
     ConnectionPanel: React.forwardRef((props: any, ref: any) => {
       // eslint-disable-next-line react-hooks/globals
       connectionPanelProps = props;
+      React.useEffect(() => {
+        mounts.connection += 1;
+      }, []);
       React.useImperativeHandle(
         ref,
         () => ({ reload: () => {}, refresh: () => { refreshCalls.count += 1; } }),
@@ -81,11 +87,6 @@ vi.mock("./components/LogPanel", () => ({
 vi.mock("./components/AboutPanel", () => ({
   __esModule: true,
   default: () => <div data-testid="about-panel">AboutPanel</div>,
-}));
-
-vi.mock("./components/DashboardPanel", () => ({
-  __esModule: true,
-  default: () => <div data-testid="dashboard-panel">DashboardPanel</div>,
 }));
 
 vi.mock("./components/AppSettingsPanel", () => ({
@@ -956,5 +957,616 @@ describe("App — vpn-flow pointer adoption (28-03 / OQ-1)", () => {
 
     expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
     expect(localStorage.getItem("tt_config_path")).toBe(CFG_A);
+  });
+});
+
+// UI-04 / E-03 — «Сохранить и переподключить» requests made while a connect, reconnect or
+// recovery is already in flight must not be dropped (the old guard returned silently) and must not
+// double up: exactly one more reconnect runs once the status is `connected`, otherwise none.
+describe("App — coalesced reconnect requests (UI-04, E-03)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    i18n.changeLanguage("ru");
+    localStorage.clear();
+    listenCallbacks = {};
+    refreshCalls.count = 0;
+    connectionPanelProps = {};
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.mocked(listen).mockImplementation(async (eventName: string, callback: any) => {
+      if (!listenCallbacks[eventName]) listenCallbacks[eventName] = [];
+      listenCallbacks[eventName].push(callback);
+      return () => {};
+    });
+    vi.mocked(getVersion).mockResolvedValue("3.0.0");
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter((c) => c[0] === cmd).length;
+  const emitStatus = async (status: string) => {
+    await act(async () => {
+      emitEvent("vpn-status", { status });
+    });
+  };
+
+  /** A live tunnel on B with the first save-and-reconnect flow started and not yet torn down. */
+  async function startFirstReconnect() {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    vi.mocked(invoke).mockClear();
+    let first: Promise<void> | undefined;
+    await act(async () => {
+      first = connectionPanelProps.onReconnect();
+    });
+    expect(calls("vpn_disconnect")).toBe(1);
+    // Boxed: returning the bare promise from an async function would wait for the teardown.
+    return { first: first as Promise<void> };
+  }
+
+  async function finishFirstReconnect(first: Promise<void>) {
+    await emitStatus("disconnected");
+    await act(async () => {
+      await first;
+    });
+    expect(calls("vpn_connect")).toBe(1);
+  }
+
+  async function finishReconnect(flow: Promise<void>) {
+    await emitStatus("disconnected");
+    await act(async () => {
+      await flow;
+    });
+  }
+
+  it("a request made during the in-flight reconnect is held, then runs once when `connected`", async () => {
+    const { first } = await startFirstReconnect();
+
+    await act(async () => {
+      await connectionPanelProps.onReconnect();
+      await connectionPanelProps.onReconnect();
+    });
+    // Held, not started: still the first teardown only.
+    expect(calls("vpn_disconnect")).toBe(1);
+
+    await finishFirstReconnect(first);
+    await emitStatus("connecting");
+    expect(calls("vpn_disconnect")).toBe(1);
+    await emitStatus("connected");
+
+    // The held request (two clicks, one request) starts exactly one more teardown.
+    expect(calls("vpn_disconnect")).toBe(2);
+    await emitStatus("disconnected");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(calls("vpn_connect")).toBe(2);
+
+    await emitStatus("connecting");
+    await emitStatus("connected");
+    expect(calls("vpn_disconnect")).toBe(2);
+  });
+
+  it("a held request is dropped when the flow ends in `error`", async () => {
+    const { first } = await startFirstReconnect();
+    await act(async () => {
+      await connectionPanelProps.onReconnect();
+    });
+
+    await finishFirstReconnect(first);
+    await emitStatus("error");
+    await emitStatus("connecting");
+    await emitStatus("connected");
+
+    expect(calls("vpn_disconnect")).toBe(1);
+    expect(calls("vpn_connect")).toBe(1);
+  });
+
+  it("a held request is dropped when the flow ends `disconnected`", async () => {
+    const { first } = await startFirstReconnect();
+    await act(async () => {
+      await connectionPanelProps.onReconnect();
+    });
+
+    await finishFirstReconnect(first);
+    await emitStatus("disconnected");
+    await emitStatus("connecting");
+    await emitStatus("connected");
+
+    expect(calls("vpn_disconnect")).toBe(1);
+    expect(calls("vpn_connect")).toBe(1);
+  });
+
+  it("a request made during a backend recovery waits for `connected` and reconnects once", async () => {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    await emitStatus("recovering");
+    vi.mocked(invoke).mockClear();
+
+    await act(async () => {
+      await connectionPanelProps.onReconnect();
+    });
+    expect(calls("vpn_disconnect")).toBe(0);
+
+    await emitStatus("connected");
+
+    expect(calls("vpn_disconnect")).toBe(1);
+  });
+
+  // FE-03 / FE-08: a `before` step runs only when the reconnect really starts, ahead of the teardown.
+  it("a request with a before step runs it ahead of the teardown", async () => {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    vi.mocked(invoke).mockClear();
+    const seen: number[] = [];
+    const before = vi.fn(async () => {
+      seen.push(calls("vpn_disconnect"));
+    });
+
+    let flow: Promise<void> | undefined;
+    await act(async () => {
+      flow = connectionPanelProps.onReconnect(undefined, before);
+    });
+    expect(before).toHaveBeenCalledTimes(1);
+    expect(seen).toEqual([0]);
+    expect(calls("vpn_disconnect")).toBe(1);
+
+    await finishReconnect(flow as Promise<void>);
+  });
+
+  // R3-01: the drop is told to the caller (a rejection with a code), so it can say the setting
+  // applies on the next connect. A resolved promise would look the same as a DNS question still open.
+  it("a request with a before step made during a flow in flight is dropped unrun, never held, and says so", async () => {
+    const { first } = await startFirstReconnect();
+    const before = vi.fn(async () => {});
+
+    let outcome: unknown = "resolved";
+    await act(async () => {
+      await connectionPanelProps.onReconnect(undefined, before).catch((e: unknown) => {
+        outcome = e;
+      });
+    });
+    expect(before).not.toHaveBeenCalled();
+    expect((outcome as Error).message).toBe("RECONNECT_BUSY");
+
+    await finishFirstReconnect(first);
+    await emitStatus("connecting");
+    await emitStatus("connected");
+
+    // Not held: no second teardown, and the step never ran.
+    expect(before).not.toHaveBeenCalled();
+    expect(calls("vpn_disconnect")).toBe(1);
+    expect(calls("vpn_connect")).toBe(1);
+  });
+
+  it("a before step that rejects leaves the session alone: no teardown, no reconnect", async () => {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    vi.mocked(invoke).mockClear();
+    const before = vi.fn(async () => {
+      throw new Error("BEFORE_STEP_FAILED");
+    });
+
+    await act(async () => {
+      // Whether the rejection reaches the caller depends on the DNS gate; the owner of the step
+      // reports its own failure, so it is not asserted here.
+      await connectionPanelProps.onReconnect(undefined, before).catch(() => {});
+    });
+
+    expect(before).toHaveBeenCalledTimes(1);
+    expect(calls("vpn_disconnect")).toBe(0);
+    expect(calls("vpn_connect")).toBe(0);
+  });
+
+  // R2-02: the guard passed, then `before` took long enough for a backend recovery to start. The
+  // recovery owns the session now: no teardown, no second flow, the step's undo runs and a plain
+  // sentence says why nothing happened.
+  it("a before step that outlasts the start of a backend recovery tears nothing down and says so", async () => {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    vi.mocked(invoke).mockClear();
+    let release: () => void = () => {};
+    const undo = vi.fn(async () => {});
+    const before = vi.fn(
+      () =>
+        new Promise<() => Promise<void>>((resolve) => {
+          release = () => resolve(undo);
+        }),
+    );
+
+    let outcome: unknown = "resolved";
+    let flow: Promise<void> | undefined;
+    await act(async () => {
+      flow = connectionPanelProps.onReconnect(undefined, before).catch((e: unknown) => {
+        outcome = e;
+      });
+    });
+    expect(before).toHaveBeenCalledTimes(1);
+    await emitStatus("recovering");
+    await act(async () => {
+      release();
+      await flow;
+    });
+
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(calls("vpn_disconnect")).toBe(0);
+    expect(calls("vpn_connect")).toBe(0);
+    // The DNS-gated path hands no error back (the gate does not wait for the reconnect), which is
+    // why App itself says what happened; a direct path rejects with the code.
+    if (outcome !== "resolved") expect((outcome as Error).message).toBe("RECONNECT_SUPERSEDED");
+    // The snackbar fades in, so presence is asserted (the same as the other App snackbar tests).
+    expect(await screen.findByText(i18n.t("messages.reconnect_superseded"))).toBeInTheDocument();
+  });
+
+  // R3-02: the Tauri `recovering` event can reach the listener just ahead of the reply to `before`,
+  // so the render has not committed it and the render-time mirror still says `connected`. The
+  // backend holds the newer status, so the re-check asks it.
+  it("a before step re-checks the backend status, not only the render-time mirror", async () => {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    const base = twoConfigInvoke();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "check_vpn_status_full") return { status: "recovering", error: null };
+      return base(cmd);
+    });
+    vi.mocked(invoke).mockClear();
+    const undo = vi.fn(async () => {});
+    const before = vi.fn(async () => undo);
+
+    let outcome: unknown = "resolved";
+    await act(async () => {
+      await connectionPanelProps.onReconnect(undefined, before).catch((e: unknown) => {
+        outcome = e;
+      });
+    });
+
+    expect(before).toHaveBeenCalledTimes(1);
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(calls("vpn_disconnect")).toBe(0);
+    expect(calls("vpn_connect")).toBe(0);
+    if (outcome !== "resolved") expect((outcome as Error).message).toBe("RECONNECT_SUPERSEDED");
+    expect(await screen.findByText(i18n.t("messages.reconnect_superseded"))).toBeInTheDocument();
+  });
+
+  it("a before step goes on when the backend status agrees the session is live", async () => {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    const base = twoConfigInvoke();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "check_vpn_status_full") return { status: "connected", error: null };
+      return base(cmd);
+    });
+    vi.mocked(invoke).mockClear();
+    const before = vi.fn(async () => {});
+
+    let flow: Promise<void> | undefined;
+    await act(async () => {
+      flow = connectionPanelProps.onReconnect(undefined, before);
+    });
+
+    expect(calls("vpn_disconnect")).toBe(1);
+    await finishReconnect(flow as Promise<void>);
+  });
+
+  it("a before step goes on when the backend status cannot be read", async () => {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    const base = twoConfigInvoke();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "check_vpn_status_full") throw new Error("ipc down");
+      return base(cmd);
+    });
+    vi.mocked(invoke).mockClear();
+    const before = vi.fn(async () => {});
+
+    let flow: Promise<void> | undefined;
+    await act(async () => {
+      flow = connectionPanelProps.onReconnect(undefined, before);
+    });
+
+    expect(calls("vpn_disconnect")).toBe(1);
+    await finishReconnect(flow as Promise<void>);
+  });
+
+  // R2-01: the client verbose switch announces its restart as the `before` step, so a reconnect the
+  // DNS question cancels must leave that step unrun: no `note_planned_restart`, no teardown.
+  it("a cancelled DNS question leaves the before step unrun: nothing announced, no teardown", async () => {
+    await mountWithPointer(CFG_B);
+    await emitStatus("connected");
+    const base = twoConfigInvoke();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "get_dns_warning") return "no-dns";
+      return base(cmd);
+    });
+    vi.mocked(invoke).mockClear();
+    const before = vi.fn(async () => {
+      await invoke("note_planned_restart", { kind: "client-verbose" });
+    });
+
+    await act(async () => {
+      await connectionPanelProps.onReconnect(undefined, before);
+    });
+    expect(await screen.findByText(i18n.t("dnsWarning.title"))).toBeVisible();
+    await act(async () => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    expect(before).not.toHaveBeenCalled();
+    expect(calls("note_planned_restart")).toBe(0);
+    expect(calls("vpn_disconnect")).toBe(0);
+    expect(calls("vpn_connect")).toBe(0);
+  });
+});
+
+// 37-12 (D-15, E-04, Scope of D-16 and D-17): Routing reloads its rules when the active path moves, so
+// a failover or tray move writes the pending edits first. Routing itself is a double here; a fake
+// coordinator source stands in for it and records which path was active when it was asked to save.
+describe("App — an automatic server change saves Routing first (37-12)", () => {
+  const DIRTY = { dirty: true, affectsTunnel: true, invalid: false } as const;
+  const AUTO_SAVED = "Изменения сохранены автоматически: подключение переключено на другой сервер";
+  const callsTo = (cmd: string) => vi.mocked(invoke).mock.calls.filter((c) => c[0] === cmd).length;
+  let unregister: (() => void) | null = null;
+  let pathAtSave: string[] = [];
+
+  async function emitStatusText(status: string) {
+    await act(async () => {
+      emitEvent("vpn-status", { status });
+    });
+  }
+
+  // A Routing source that is dirty until it saves; "hold" keeps the save open until it is released.
+  function routingSource(opts: { hold?: Promise<void>; fail?: boolean } = {}) {
+    const saver = vi.fn<() => Promise<PeerResult>>(async () => {
+      pathAtSave.push(connectionPanelProps.activeConfigPath);
+      if (opts.hold) await opts.hold;
+      if (opts.fail) return { ok: false, error: new Error("disk full") };
+      publishUnsaved("routing", null);
+      return { ok: true, saved: true };
+    });
+    unregister = registerPeerSave("routing", saver);
+    publishUnsaved("routing", DIRTY);
+    return saver;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    i18n.changeLanguage("ru");
+    localStorage.clear();
+    listenCallbacks = {};
+    refreshCalls.count = 0;
+    connectionPanelProps = {};
+    controlPanelProps = {};
+    pathAtSave = [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.mocked(listen).mockImplementation(async (eventName: string, callback: any) => {
+      if (!listenCallbacks[eventName]) listenCallbacks[eventName] = [];
+      listenCallbacks[eventName].push(callback);
+      return () => {};
+    });
+    vi.mocked(getVersion).mockResolvedValue("3.0.0");
+  });
+
+  afterEach(() => {
+    unregister?.();
+    unregister = null;
+    publishUnsaved("routing", null);
+    vi.useRealTimers();
+  });
+
+  it("a failover connect to another server saves first, then moves the pointer, and never reconnects", async () => {
+    await mountWithActiveA();
+    let release!: () => void;
+    const saver = routingSource({ hold: new Promise<void>((resolve) => (release = resolve)) });
+    vi.mocked(invoke).mockClear();
+
+    await act(async () => {
+      emitEvent("vpn-flow", { action: "connect", origin: "failover", configPath: CFG_B });
+    });
+
+    // The write is running and the active path has not moved yet.
+    expect(saver).toHaveBeenCalledTimes(1);
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
+    expect(localStorage.getItem("tt_config_path")).toBe(CFG_A);
+
+    await act(async () => {
+      release();
+    });
+
+    expect(pathAtSave).toEqual([CFG_A]);
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+    expect(localStorage.getItem("tt_config_path")).toBe(CFG_B);
+    expect(await screen.findByText(AUTO_SAVED)).toBeInTheDocument();
+    // E-04: the walk is already connecting; the save must not start a second connect or teardown.
+    expect(callsTo("vpn_connect")).toBe(0);
+    expect(callsTo("vpn_disconnect")).toBe(0);
+    expect(saver).toHaveBeenCalledTimes(1);
+  });
+
+  it("a tray connect to another server saves first too", async () => {
+    await mountWithActiveA();
+    const saver = routingSource();
+
+    await act(async () => {
+      emitEvent("vpn-flow", { action: "connect", origin: "tray", configPath: CFG_B });
+    });
+
+    expect(saver).toHaveBeenCalledTimes(1);
+    expect(pathAtSave).toEqual([CFG_A]);
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+    expect(await screen.findByText(AUTO_SAVED)).toBeInTheDocument();
+  });
+
+  it("the same event for the already active server saves nothing and says nothing", async () => {
+    await mountWithActiveA();
+    const saver = routingSource();
+
+    await act(async () => {
+      emitEvent("vpn-flow", { action: "connect", origin: "failover", configPath: CFG_A });
+    });
+
+    expect(saver).not.toHaveBeenCalled();
+    expect(screen.queryByText(AUTO_SAVED)).not.toBeInTheDocument();
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
+  });
+
+  it("a failed automatic save still moves the pointer (the tunnel already moved) and shows the error", async () => {
+    await mountWithActiveA();
+    const saver = routingSource({ fail: true });
+
+    await act(async () => {
+      emitEvent("vpn-flow", { action: "connect", origin: "failover", configPath: CFG_B });
+    });
+
+    expect(saver).toHaveBeenCalledTimes(1);
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+    expect(await screen.findByText("Не удалось сохранить настройки")).toBeInTheDocument();
+    expect(screen.queryByText(AUTO_SAVED)).not.toBeInTheDocument();
+  });
+
+  it("handles a disconnect that follows a connect only after the connect adopted its pointer (WR-02)", async () => {
+    await mountWithActiveA();
+    let release!: () => void;
+    routingSource({ hold: new Promise<void>((resolve) => (release = resolve)) });
+    vi.mocked(invoke).mockClear();
+
+    await act(async () => {
+      emitEvent("vpn-flow", { action: "connect", origin: "tray", configPath: CFG_B });
+      emitEvent("vpn-flow", { action: "disconnect", origin: "tray" });
+    });
+    // The connect is still waiting for the save; the disconnect must wait behind it.
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
+
+    await act(async () => {
+      release();
+    });
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+
+    // The disconnect ran last, so it dropped the stamp the connect armed.
+    await act(async () => {
+      emitEvent("vpn-status", { status: "connecting" });
+    });
+    await act(async () => {
+      emitEvent("vpn-status", { status: "connected" });
+    });
+    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("set_last_used", expect.anything());
+  });
+
+  it("adopts the pointer after 3 s even when the save is still running (WR-02)", async () => {
+    await mountWithActiveA();
+    let release!: () => void;
+    const saver = routingSource({ hold: new Promise<void>((resolve) => (release = resolve)) });
+
+    await act(async () => {
+      emitEvent("vpn-flow", { action: "connect", origin: "tray", configPath: CFG_B });
+    });
+    expect(saver).toHaveBeenCalledTimes(1);
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2900);
+    });
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+    expect(localStorage.getItem("tt_config_path")).toBe(CFG_B);
+
+    // The save was not cancelled: it finishes in the background.
+    await act(async () => {
+      release();
+    });
+  });
+
+  it("a failover adoption mounts neither the connection panel nor the control panel again", async () => {
+    await mountWithActiveA();
+    routingSource();
+    const before = { ...mounts };
+
+    await act(async () => {
+      emitEvent("vpn-flow", { action: "connect", origin: "failover", configPath: CFG_B });
+    });
+
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+    expect(mounts).toEqual(before);
+  });
+
+  it("an exported config that changes the active path saves Routing first", async () => {
+    await mountWithActiveA();
+    const saver = routingSource();
+
+    await act(async () => {
+      controlPanelProps.onConfigExported(CFG_B);
+    });
+
+    expect(saver).toHaveBeenCalledTimes(1);
+    expect(pathAtSave).toEqual([CFG_A]);
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_B);
+    // An export switches no connection, so the failover wording would be false here (WR-03).
+    expect(await screen.findByText("Изменения маршрутизации сохранены.")).toBeInTheDocument();
+    expect(screen.queryByText(AUTO_SAVED)).not.toBeInTheDocument();
+  });
+
+  it("a card switch with Routing dirty asks first; cancel starts no connect and keeps the server and the edits", async () => {
+    await mountWithPointer(CFG_A);
+    await emitStatusText("connected");
+    const saver = routingSource();
+    vi.mocked(invoke).mockClear();
+
+    await act(async () => {
+      connectionPanelProps.onSwitchTo(CFG_B);
+    });
+
+    expect(await screen.findByText("Сохранить изменения?")).toBeInTheDocument();
+    expect(callsTo("vpn_connect")).toBe(0);
+    expect(callsTo("vpn_disconnect")).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+
+    expect(saver).not.toHaveBeenCalled();
+    expect(callsTo("vpn_connect")).toBe(0);
+    expect(connectionPanelProps.activeConfigPath).toBe(CFG_A);
+  });
+
+  it("a card switch with Routing dirty and the answer «Сохранить» saves once, then makes exactly one switch", async () => {
+    await mountWithPointer(CFG_A);
+    await emitStatusText("connected");
+    const saver = routingSource();
+    vi.mocked(invoke).mockClear();
+
+    await act(async () => {
+      connectionPanelProps.onSwitchTo(CFG_B);
+    });
+    await screen.findByText("Сохранить изменения?");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    // The save wrote once and started nothing by itself; only the switch the user asked for tears the
+    // live tunnel down, once.
+    expect(saver).toHaveBeenCalledTimes(1);
+    expect(callsTo("vpn_disconnect")).toBe(1);
+    expect(callsTo("vpn_connect")).toBe(0);
+
+    await emitStatusText("disconnected");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    // One reconnect only: a single disconnect and a single connect, to the chosen server.
+    expect(callsTo("vpn_disconnect")).toBe(1);
+    expect(callsTo("vpn_connect")).toBe(1);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("vpn_connect", expect.objectContaining({ configPath: CFG_B }));
+    expect(saver).toHaveBeenCalledTimes(1);
   });
 });

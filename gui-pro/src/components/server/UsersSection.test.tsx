@@ -261,7 +261,7 @@ describe("UsersSection (Phase 14 redesign)", () => {
     await waitFor(() => {
       expect(activityLogSpy).toHaveBeenCalledWith(
         "USER",
-        "user.config.modal_opened user=alice source=inline_icon",
+        "user.config.modal_opened source=inline_icon",
       );
     });
   });
@@ -382,6 +382,92 @@ describe("UsersSection (Phase 14 redesign)", () => {
     });
   });
 
+  // FIX-03 / D-09: a failed delete used to be silent (actionResult is rendered nowhere).
+  it("FIX-03: a failed delete reports the action sentence with a copyable detail, never the raw text", async () => {
+    vi.mocked(invoke).mockRejectedValue(new Error("Error: sudo: a terminal is required"));
+    const pushSuccess = vi.fn();
+    const removeUserFromState = vi.fn();
+    const state = makeState({ pushSuccess, removeUserFromState });
+    render(<UsersSection state={state} />);
+
+    fireEvent.click(
+      screen.getAllByRole("button", { name: i18n.t("server.users.delete_tooltip") })[0],
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: i18n.t("buttons.confirm_delete") }),
+    );
+
+    await waitFor(() => {
+      expect(pushSuccess).toHaveBeenCalledWith(
+        i18n.t("errors.action.delete_user"),
+        "error",
+        { detail: expect.stringContaining("terminal is required") },
+      );
+    });
+    // The visible text is the sentence only.
+    for (const call of pushSuccess.mock.calls) {
+      expect(String(call[0])).not.toContain("terminal is required");
+    }
+    expect(removeUserFromState).not.toHaveBeenCalled();
+    // D-29: the failure log line carries neither the user name nor an unscrubbed path.
+    const failed = activityLogSpy.mock.calls.filter(
+      (c) => typeof c[1] === "string" && c[1].includes("user.remove.failed"),
+    );
+    expect(failed).toHaveLength(1);
+    expect(failed[0][1]).not.toContain("user=");
+  });
+
+  // D-29 (plan 35-23): typed values never reach the log; the copied detail is scrubbed of them.
+  it("D-29: a failed delete leaves no user name, password, host or error text in any log call or in the copied detail", async () => {
+    const SECRETS = ["alice-secret", "Hunter2pw!", "vpn.example.com"];
+    vi.mocked(invoke).mockRejectedValue(
+      new Error("SSH_DELETE_USER_FAILED|alice-secret Hunter2pw! vpn.example.com"),
+    );
+    const pushSuccess = vi.fn();
+    const state = makeState({
+      pushSuccess,
+      serverInfo: {
+        installed: true,
+        version: "1.4.0",
+        serviceActive: true,
+        users: ["alice-secret", "bob"],
+      },
+      sshParams: {
+        host: "vpn.example.com",
+        port: 22,
+        user: "root",
+        password: "Hunter2pw!",
+        keyPath: undefined,
+      },
+    });
+    render(<UsersSection state={state} />);
+
+    fireEvent.click(
+      screen.getAllByRole("button", { name: i18n.t("server.users.delete_tooltip") })[0],
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: i18n.t("buttons.confirm_delete") }),
+    );
+    await waitFor(() => expect(pushSuccess).toHaveBeenCalled());
+
+    const logged = activityLogSpy.mock.calls.flatMap((c: unknown[]) =>
+      c.filter((a): a is string => typeof a === "string"),
+    );
+    expect(logged.length).toBeGreaterThan(0);
+    for (const line of logged) {
+      for (const secret of SECRETS) expect(line).not.toContain(secret);
+    }
+    const failed = logged.filter((l) => l.includes("user.remove.failed"));
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain("code=SSH_DELETE_USER_FAILED");
+    // The display-name fetch fails too (invoke rejects): code only, no error text.
+    const fetchFailed = logged.filter((l) => l.includes("users.displayname_fetch_failed"));
+    for (const l of fetchFailed) expect(l).toMatch(/code=[A-Z_]+$/);
+
+    const options = pushSuccess.mock.calls[0][2] as { detail?: string } | undefined;
+    for (const secret of SECRETS) expect(options?.detail ?? "").not.toContain(secret);
+  });
+
   it("D-22: Cancel ConfirmDialog does NOT invoke server_remove_user", async () => {
     const state = makeState();
     render(<UsersSection state={state} />);
@@ -444,7 +530,7 @@ describe("UsersSection (Phase 14 redesign)", () => {
     // activity log: user.modal.open_edit logged
     expect(activityLogSpy).toHaveBeenCalledWith(
       "USER",
-      expect.stringContaining("user.modal.open_edit user=alice"),
+      expect.stringContaining("user.modal.open_edit"),
     );
   });
 
@@ -465,7 +551,7 @@ describe("UsersSection (Phase 14 redesign)", () => {
     await waitFor(() => {
       expect(activityLogSpy).toHaveBeenCalledWith(
         "USER",
-        expect.stringContaining("user.remove.initiated user=alice"),
+        expect.stringContaining("user.remove.initiated"),
       );
     });
 
@@ -477,13 +563,13 @@ describe("UsersSection (Phase 14 redesign)", () => {
     await waitFor(() => {
       expect(activityLogSpy).toHaveBeenCalledWith(
         "USER",
-        expect.stringContaining("user.remove.confirmed user=alice"),
+        expect.stringContaining("user.remove.confirmed"),
       );
     });
     await waitFor(() => {
       expect(activityLogSpy).toHaveBeenCalledWith(
         "STATE",
-        expect.stringContaining("user.remove.completed user=alice"),
+        expect.stringContaining("user.remove.completed"),
       );
     });
   });
@@ -500,7 +586,7 @@ describe("UsersSection (Phase 14 redesign)", () => {
       expect(activityLogSpy).toHaveBeenCalledWith(
         "USER",
         expect.stringContaining(
-          "user.config.modal_opened user=alice source=inline_icon",
+          "user.config.modal_opened source=inline_icon",
         ),
       );
     });
@@ -733,6 +819,25 @@ describe("UsersSection (Phase 14 redesign)", () => {
       );
     });
     expect(autoOpenLogged).toBe(true);
+  });
+
+  it("a user the server has not read yet is in the list, and the sentence says what to do", async () => {
+    vi.mocked(invoke).mockImplementation((command) =>
+      command === "server_add_user_advanced"
+        ? Promise.reject("ADD_USER_NOT_RESTARTED")
+        : Promise.resolve(null),
+    );
+    const state = makeState();
+    render(<UsersSection state={state} />);
+    fireEvent.click(screen.getByTestId("users-add-btn-bottom"));
+    fireEvent.click(await screen.findByTestId("user-modal-submit"));
+
+    await waitFor(() => {
+      expect(state.pushSuccess).toHaveBeenCalledWith(i18n.t("sshErrors.addUserNotRestarted"), "error");
+    });
+    expect(state.addUserToState).toHaveBeenCalledOnce();
+    expect(state.bumpConfigEpoch).toHaveBeenCalledOnce();
+    expect(activityLogSpy).not.toHaveBeenCalledWith("USER", expect.stringContaining("user.config.modal_opened"));
   });
 
   // ══════════════════════════════════════════════════════

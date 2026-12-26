@@ -1,12 +1,20 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { Loader2, ShieldCheck, AlertTriangle, Check, Copy } from "lucide-react";
+import { Loader2, ShieldCheck, Check, Copy } from "lucide-react";
 import { Button } from "../../shared/ui/Button";
+import { ErrorBanner } from "../../shared/ui/ErrorBanner";
 import { NumberInput } from "../../shared/ui/NumberInput";
 import { cn } from "../../shared/lib/cn";
 import { formatError } from "../../shared/utils/formatError";
+import {
+  errorLogCode,
+  presentError,
+  redactErrorDetail,
+  type PresentedError,
+} from "../../shared/utils/presentError";
 import { formatFingerprintForDisplay } from "../../shared/utils/userAdvanced";
+import { COPY_FAILED_LOG_CODE, copyText } from "../../shared/utils/copyText";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
 
 /** Default TLS port for TrustTunnel endpoints per PROTOCOL.md §2 (443). */
@@ -15,11 +23,11 @@ const DEFAULT_CERT_PORT = 443;
 /**
  * CertificateFingerprintCard — D-6 certificate pinning UI sub-component.
  *
- * Shows inside UserModal «Параметры deeplink» when toggle_pin_cert is ON.
+ * Shows inside UserModal «Параметры ссылки» when toggle_pin_cert is ON.
  *
  * Flow:
  *   1. Rendered when pinCert=true (controlled by parent Toggle).
- *   2. «Загрузить с endpoint» button → invoke server_fetch_endpoint_cert.
+ *   2. «Загрузить с сервера» button → invoke server_fetch_endpoint_cert.
  *   3. On success: shows SHA-256 fingerprint + chain length, stores DER bytes.
  *   4. On error: shows error message + retry button.
  *   5. onFingerprintLoaded(derB64, fingerprint) called when cert loaded.
@@ -76,8 +84,8 @@ export interface CertificateFingerprintCardProps {
   initialIsSystemVerifiable?: boolean;
   /** Storybook: force loading state. */
   _forceLoading?: boolean;
-  /** Storybook: force error state. */
-  _forceError?: string;
+  /** Storybook: force error state (sentence plus the copyable detail). */
+  _forceError?: PresentedError;
   /** Storybook: force loaded fingerprint. */
   _forceFingerprint?: string;
 }
@@ -133,7 +141,7 @@ export function CertificateFingerprintCard({
     return null;
   });
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PresentedError | null>(null);
   // Editable endpoint port (FIX-B): some installations listen on non-443 TLS
   // ports (e.g. 8443 behind a reverse proxy). User can override the default.
   const [portInput, setPortInput] = useState<string>(String(endpointPort));
@@ -189,7 +197,7 @@ export function CertificateFingerprintCard({
   const handleFetch = useCallback(async () => {
     if (_forceLoading) return;
     if (!portValid) {
-      setError(t("server.users.cert_port_invalid"));
+      setError({ text: t("server.users.cert_port_invalid") });
       return;
     }
     // FIX-OO-13: probe TCP-connects to the user's endpoint (sshParams.host)
@@ -204,10 +212,8 @@ export function CertificateFingerprintCard({
     const sniHost = (customSni?.trim() || sshParams.host).trim();
     setLoading(true);
     setError(null);
-    activityLog(
-      "USER",
-      `user.cert.fetch_initiated host=${destinationHost} sni=${sniHost} port=${parsedPort}`,
-    );
+    // D-29: the destination host and the SNI are user-typed values; only the port is logged.
+    activityLog("USER", `user.cert.fetch_initiated port=${parsedPort}`);
     try {
       const result = await invoke<{
         leaf_der_b64?: string;
@@ -228,7 +234,7 @@ export function CertificateFingerprintCard({
       // Defensive null check — backend may return null on transport-level failures
       if (!result || !result.fingerprint_hex || !result.leaf_der_b64) {
         activityLog("ERROR", "user.cert.fetch_failed reason=invalid_response");
-        setError(t("server.users.cert_fetch_error_invalid_response"));
+        setError({ text: t("server.users.cert_fetch_error_invalid_response") });
         return;
       }
 
@@ -250,8 +256,21 @@ export function CertificateFingerprintCard({
       onFingerprintLoaded(cert.derB64, cert.fingerprint, cert.isSystemVerifiable);
     } catch (e) {
       const raw = formatError(e);
-      const lower = raw.toLowerCase();
-      activityLog("ERROR", `user.cert.fetch_failed err=${raw.slice(0, 120)}`);
+      // D-09 / D-29: every typed value is removed by exact value BEFORE the shape passes, so a
+      // password that looks like a drive path or an IPv4 address leaves no fragment. Only the
+      // copyable detail carries the text; the log line carries a code.
+      const secrets = [
+        sshParams.password,
+        sshParams.host,
+        sshParams.user,
+        destinationHost,
+        sniHost,
+      ];
+      const safeRaw = redactErrorDetail(raw, secrets);
+      // IN-10: classify on the scrubbed text, so a typed host or SNI that contains a keyword
+      // such as "timeout" or "network" cannot pick the sentence.
+      const lower = safeRaw.toLowerCase();
+      activityLog("ERROR", `user.cert.fetch_failed code=${errorLogCode(e)}`);
       // Map common error patterns → localized user-friendly messages.
       // Order matters — more specific patterns first so connection-level
       // errors aren't misclassified as TLS handshake failures.
@@ -281,7 +300,14 @@ export function CertificateFingerprintCard({
       } else if (lower.includes("handshake") || lower.includes("tls") || lower.includes("invalid certificate")) {
         key = "server.users.cert_fetch_error_tls_handshake";
       }
-      setError(key === "server.users.cert_fetch_error_generic" ? t(key, { error: raw }) : t(key));
+      if (key === "server.users.cert_fetch_error_generic") {
+        // Unmatched here: a known SSH / path code still gets its own sentence, anything
+        // else gets the generic one. The raw text never reaches the screen.
+        const p = presentError(e, t, key, { secrets });
+        setError({ text: p.text, detail: p.detail });
+      } else {
+        setError({ text: t(key), detail: safeRaw || undefined });
+      }
     } finally {
       setLoading(false);
     }
@@ -299,17 +325,13 @@ export function CertificateFingerprintCard({
   const handleCopyFingerprint = useCallback(
     async (raw: string) => {
       const formatted = formatFingerprintForDisplay(raw);
-      try {
-        await navigator.clipboard.writeText(formatted);
+      if (await copyText(formatted)) {
         setCopied(true);
         activityLog("USER", `user.cert.fingerprint_copied fp_prefix=${raw.slice(0, 8)}`);
         if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
         copyTimeoutRef.current = setTimeout(() => setCopied(false), 2000);
-      } catch (err) {
-        activityLog(
-          "ERROR",
-          `user.cert.fingerprint_copy_failed err=${formatError(err).slice(0, 80)}`,
-        );
+      } else {
+        activityLog("ERROR", `user.cert.fingerprint_copy_failed code=${COPY_FAILED_LOG_CODE}`);
       }
     },
     [activityLog],
@@ -424,18 +446,16 @@ export function CertificateFingerprintCard({
       ) : effectiveError ? (
         <>
           {/* Error state */}
-          <div className="flex items-start gap-2 text-sm text-[var(--color-status-error)]">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-            <span className="break-words">{effectiveError}</span>
-          </div>
+          <ErrorBanner message={effectiveError.text} detail={effectiveError.detail} />
           <div className="flex items-end gap-2">
             <div className="w-24 shrink-0">
-              <label
-                htmlFor="cert-port-retry"
+              {/* NumberInput takes no id and carries the same aria-label, so this caption is visual only. */}
+              <span
+                aria-hidden="true"
                 className="block text-xs mb-1 text-[var(--color-text-secondary)]"
               >
                 {t("server.users.cert_port_label")}
-              </label>
+              </span>
               <NumberInput
                 value={portInput}
                 onChange={handlePortInputChange}
@@ -466,12 +486,13 @@ export function CertificateFingerprintCard({
           </p>
           <div className="flex items-end gap-2">
             <div className="w-24 shrink-0">
-              <label
-                htmlFor="cert-port-idle"
+              {/* NumberInput takes no id and carries the same aria-label, so this caption is visual only. */}
+              <span
+                aria-hidden="true"
                 className="block text-xs mb-1 text-[var(--color-text-secondary)]"
               >
                 {t("server.users.cert_port_label")}
-              </label>
+              </span>
               <NumberInput
                 value={portInput}
                 onChange={handlePortInputChange}

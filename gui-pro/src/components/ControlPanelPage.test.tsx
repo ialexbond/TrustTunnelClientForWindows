@@ -45,7 +45,7 @@ vi.mock("./ServerPanel", () => ({
   },
 }));
 
-// Phase 19 cascade-fix tests — pin latestFromGitHubCP = "1.0.33" deterministically
+// GitHub's newest release is 1.0.33.
 vi.mock("./server/useSidecarVersions", () => ({
   useSidecarVersions: () => ({
     versions: [
@@ -60,25 +60,6 @@ vi.mock("./server/useSidecarVersions", () => ({
     loading: false,
     error: null,
     refresh: vi.fn(),
-  }),
-}));
-
-// Phase 19 cascade-fix tests — stub useUpdateChecker to prevent real GitHub calls
-vi.mock("../shared/hooks/useUpdateChecker", () => ({
-  useUpdateChecker: () => ({
-    checkSidecarForServer: vi.fn(),
-    dismissSidecarUpdate: vi.fn(),
-    updateInfo: {
-      appAvailable: false,
-      sidecarAvailable: false,
-      sidecarCurrentVersion: "",
-      sidecarLatestVersion: "",
-      sidecarLatestTag: "",
-      sidecarDownloadUrl: "",
-      sidecarDismissed: false,
-      sidecarChecking: false,
-      lastChecked: null,
-    },
   }),
 }));
 
@@ -120,7 +101,6 @@ vi.mock("./server/UsersSection", () => ({
 }));
 vi.mock("./server/ConfigurationTab", () => ({
   ConfigurationTab: () => <div data-testid="configuration-tab">ConfigurationTab</div>,
-  configTabDirtyRef: { current: false },
 }));
 vi.mock("./server/SecurityTabSection", () => ({
   SecurityTabSection: () => <div data-testid="security-section">SecurityTabSection</div>,
@@ -652,8 +632,6 @@ describe("in-panel cascade E2E (render-through: real ServerTabs + real OverviewS
         state={makeState({ panelDataLoaded: true } as never)}
         hasSidecarUpdate={updateAvailable}
         sidecarAvailable={updateAvailable}
-        currentVersion="1.0.20"
-        latestVersion="1.0.33"
       />,
     );
   }

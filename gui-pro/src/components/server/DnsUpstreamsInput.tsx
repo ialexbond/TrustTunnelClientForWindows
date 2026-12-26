@@ -35,6 +35,13 @@ function getDnsEntryError(entry: string): string {
   // Reject shell metacharacters (mirrors server-side validate_dns_list)
   if (/[;&|`$(){}[\]<>\\!#^~]/.test(entry)) return "server.users.dns_err_shell_chars";
 
+  // DNS stamp (`sdns://` + base64url, no padding): the client core's DNS library reads it, so a
+  // published resolver stamp can be pasted as is. Only the shape is checked here; a stamp the
+  // core cannot use is reported by the core when it connects.
+  if (/^sdns:\/\//i.test(entry)) {
+    return /^sdns:\/\/[A-Za-z0-9_-]{8,}$/i.test(entry) ? "" : "server.users.dns_err_invalid_stamp";
+  }
+
   // Protocol-prefixed encrypted DNS (DoT / DoH / DoQ), stripped into host(+port) for the shape check.
   const protoMatch = entry.match(/^(tls|https|h3|quic):\/\/(.+)$/i);
   if (protoMatch) {
@@ -126,13 +133,14 @@ export function DnsUpstreamsInput({
       // that legitimately appear in a DNS entry pass through:
       //   - letters / digits (hostnames, IPs)
       //   - dot . dash - colon : slash /  (IP octets, IP:port, DoH path,
-      //     tls:// / https:// / h3:// / quic:// prefixes)
+      //     tls:// / https:// / h3:// / quic:// / sdns:// prefixes)
+      //   - underscore _ (base64url in an sdns:// stamp; dropping it silently changed the stamp)
       //   - newline \n as the between-entry separator
       // Everything else — spaces, tabs, Cyrillic, symbols, emojis — is
       // silently dropped. This matches what the server-side validator
       // would reject anyway but fixes it on keystroke/paste instead of
       // after submit, so the list never contains invisible garbage.
-      const raw = e.target.value.replace(/[^a-zA-Z0-9.\-:/\n]/g, "");
+      const raw = e.target.value.replace(/[^a-zA-Z0-9._\-:/\n]/g, "");
       setDraft(raw); // preserve empty / trailing lines locally
       // Split by newline; non-empty lines flow downstream (validators reject empty).
       const lines = raw.split("\n");
@@ -228,7 +236,10 @@ export function DnsUpstreamsInput({
           data-testid="dns-error"
         >
           {invalidDetails.map(({ entry, errorKey }, i) => (
-            <li key={`${entry}-${i}`}>
+            // A long entry (a stamp, a DoH URL) wraps inside the field's width instead of widening
+            // the editor and showing a horizontal scroll bar. `anywhere` breaks only a run that
+            // does not fit, so the sentence after it still wraps between words.
+            <li key={`${entry}-${i}`} className="[overflow-wrap:anywhere]">
               <span className="font-mono">«{entry}»</span> — {t(errorKey)}
             </li>
           ))}

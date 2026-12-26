@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import type { TFunction } from "i18next";
-import { translatePathError } from "./translatePathError";
+import { translatePathError, lookupPathError } from "./translatePathError";
 import i18n from "../i18n";
 
 // Same mock shape as translateSshError.test.ts: echo the key back, and append the
@@ -39,22 +39,22 @@ describe("translatePathError", () => {
 
   // ─── The copy failure from commands/config.rs::copy_file (plan 25-01) ───
 
-  it("translates COPY_FAILED and passes the detail through as an interpolation value", () => {
+  it("translates COPY_FAILED without interpolating the io detail (it travels via the copy button)", () => {
     expect(translatePathError("COPY_FAILED|Access is denied. (os error 5)", mockT)).toBe(
-      'pathErrors.copyFailed:{"detail":"Access is denied. (os error 5)"}',
+      'pathErrors.copyFailed',
     );
   });
 
-  it("translates COPY_FAILED with an empty detail without producing undefined", () => {
-    expect(translatePathError("COPY_FAILED", mockT)).toBe('pathErrors.copyFailed:{"detail":""}');
+  it("translates COPY_FAILED with no detail without producing undefined", () => {
+    expect(translatePathError("COPY_FAILED", mockT)).toBe('pathErrors.copyFailed');
   });
 
-  it("IN-03: keeps a detail that itself contains a pipe instead of truncating it", () => {
+  it("IN-03: a detail that itself contains a pipe no longer matters to the sentence", () => {
     // The detail is an io string the Rust side does not author, so it can contain anything.
     // `split("|")[1]` kept only the first segment and silently dropped the rest of the very
     // sentence that tells the user what went wrong.
     expect(translatePathError("COPY_FAILED|drive R:\\ | not ready", mockT)).toBe(
-      'pathErrors.copyFailed:{"detail":"drive R:\\\\ | not ready"}',
+      'pathErrors.copyFailed',
     );
   });
 
@@ -131,5 +131,20 @@ describe("translatePathError — resolved through the real RU catalogue", () => 
     expect(msg).toMatch(/[А-Яа-я]/);
     expect(msg).not.toContain("Unknown error");
     expect(msg).not.toMatch(/^commonErrors\./);
+  });
+
+  describe("lookupPathError", () => {
+    it("returns null for an unknown code", () => {
+      expect(lookupPathError("COPY_SOMETHING_NEW|x", mockT)).toBeNull();
+      expect(lookupPathError("plain English failure", mockT)).toBeNull();
+    });
+
+    it("returns the translated string for a known code", () => {
+      expect(lookupPathError("COPY_SOURCE_OUTSIDE_ROOTS", mockT)).toBe("pathErrors.sourceOutsideRoots");
+    });
+
+    it("keeps the wrapper identity for an unknown code (call sites use it as the unrecognised signal)", () => {
+      expect(translatePathError("COPY_SOMETHING_NEW|x", mockT)).toBe("COPY_SOMETHING_NEW|x");
+    });
   });
 });

@@ -286,4 +286,24 @@ describe("CIDRPicker", () => {
     rerender(<CIDRPicker value="10.0.0.0/24" onChange={vi.fn()} onError={onError} />);
     expect(onError).toHaveBeenLastCalledWith("");
   });
+
+  // Phase 37 (37-08): a wrong CIDR is marked on the inputs so Save can point at the field.
+  it("marks the octet inputs aria-invalid and shows the message while the CIDR is invalid", () => {
+    render(<CIDRPicker value="10.0.0.0/99" onChange={vi.fn()} />);
+    for (const input of screen.getAllByRole("textbox")) {
+      expect(input).toHaveAttribute("aria-invalid", "true");
+    }
+    expect(screen.getByText(i18n.t("server.users.cidr_invalid"))).toBeInTheDocument();
+  });
+
+  it("has no aria-invalid for a valid or empty CIDR", () => {
+    const { rerender } = render(<CIDRPicker value="10.0.0.0/24" onChange={vi.fn()} />);
+    for (const input of screen.getAllByRole("textbox")) {
+      expect(input).not.toHaveAttribute("aria-invalid");
+    }
+    rerender(<CIDRPicker value="" onChange={vi.fn()} />);
+    for (const input of screen.getAllByRole("textbox")) {
+      expect(input).not.toHaveAttribute("aria-invalid");
+    }
+  });
 });

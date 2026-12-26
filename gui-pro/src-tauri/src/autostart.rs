@@ -32,15 +32,8 @@
 //!    (`restoreMocks: true` strips a module mock's resolved values — the 28-06 trap), so no test
 //!    could drive the switch. Behind `invoke` it is testable like every other Settings row.
 //!
-//! ## The one leftover, named on purpose
-//!
-//! `tauri-plugin-autostart` is still registered in `lib.rs` and still granted by
-//! `capabilities/default.json`, but **nothing in this crate calls it any more**. Removing it means
-//! touching a Rust dependency, an npm dependency and its lock file, and the capability list — an
-//! architectural change wider than this plan, so it is written down in the phase's
-//! `deferred-items.md` rather than done quietly here. It is inert (no frontend code invokes the
-//! plugin), but it is a second writer of the very `Run` value [`clear_dead_autostart_registry`]
-//! deletes, and that is exactly why it is named here instead of left to be rediscovered.
+//! `tauri-plugin-autostart` is gone since 3.3: it was a second writer of the very `Run` value
+//! [`clear_dead_autostart_registry`] deletes.
 
 use crate::app_settings;
 use crate::logging::log_app;
@@ -149,7 +142,9 @@ pub fn clear_legacy_global_logon_task() {
             Ok(false) => {}
             Err(e) => log_app(
                 "warn",
-                &format!("[autostart] the legacy machine-wide logon task could not be removed: {e}"),
+                &format!(
+                    "[autostart] the legacy machine-wide logon task could not be removed: {e}"
+                ),
             ),
         }
     }

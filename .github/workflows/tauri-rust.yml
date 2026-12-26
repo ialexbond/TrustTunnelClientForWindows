@@ -88,7 +88,8 @@ on:
 jobs:
   rust-quality:
     runs-on: windows-latest
-    if: "!startsWith(github.event.head_commit.message, 'skipci:')"
+    # Private repository: manual runs only (saves Actions minutes); public repository runs as before.
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.repository.private == false) && !startsWith(github.event.head_commit.message, 'skipci:') }}
     defaults:
       run:
         working-directory: gui-pro/src-tauri
@@ -157,6 +158,9 @@ jobs:
         # not to Cargo's library-test executable. Without it TaskDialogIndirect
         # can fail to load before the test harness starts. Only test binaries
         # receive this activation context; the production manifest is unchanged.
+        env:
+          # The tests of the server scripts fail without a bash instead of passing unseen.
+          TT_REQUIRE_BASH: "1"
         run: |
           $buildLog = Join-Path $env:RUNNER_TEMP 'pro-library-test-artifacts.jsonl'
           cargo test --lib --no-run --message-format=json > $buildLog

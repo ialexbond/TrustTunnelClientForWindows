@@ -31,6 +31,18 @@ describe("dedupeConfigsByIdentity", () => {
     expect(out).toHaveLength(1);
   });
 
+  it("keeps two servers without a domain apart, and two files of one of them together", () => {
+    // All of them carry the same stand-in name; only the address tells them apart.
+    const bare = (id: string, display_host: string) =>
+      cfg({ id, host: "trusttunnel.local", display_host, path: `C:/app/${id}.toml` });
+    const out = dedupeConfigsByIdentity([
+      bare("one", "203.0.113.1"),
+      bare("two", "203.0.113.2"),
+      bare("twin", "203.0.113.1"),
+    ]);
+    expect(out.map((c) => c.id)).toEqual(["one", "two"]);
+  });
+
   it("dedups case-insensitively on host and user", () => {
     const a = cfg({ id: "a", host: "DE1.Example.com", user: "Swift-Fox", path: "C:/app/a.toml" });
     const b = cfg({ id: "b", host: "de1.example.com", user: "swift-fox", path: "C:/app/b.toml" });
@@ -114,5 +126,23 @@ describe("dedupeConfigsByIdentity", () => {
     const copy2 = cfg({ id: "copy2", name: "Россия (копия 2)", path: "C:/app/TrustTunnel_swift-fox-backup.toml", order: 1 });
     const out = dedupeConfigsByIdentity([original, copy2]);
     expect(out.map((c) => c.id)).toEqual(["orig", "copy2"]);
+  });
+
+  // 36 WR-02 (manifest review): the failover walk keeps a flagged copy as its own step, so this
+  // collapse must keep it as its own row too (CONTEXT O-5: one identity for the walk and the list).
+  // An imported same-server copy keeps the branded filename (no `-<n>` suffix) and is labelled
+  // «<name> (копия)»; once the owner renames it, neither the filename nor the name carries a marker.
+  // Only the stored `copy` flag still says it is a copy.
+  it("keeps a renamed imported copy as its own row when the stored copy flag is set", () => {
+    const original = cfg({ id: "orig", name: "Россия", path: "C:/app/TrustTunnel_swift-fox.toml", order: 0, last_used: true });
+    const renamed = cfg({ id: "copy", name: "Запасной", path: "C:/app/other.toml", order: 1, copy: true });
+    const out = dedupeConfigsByIdentity([original, renamed]);
+    expect(out.map((c) => c.id)).toEqual(["orig", "copy"]);
+  });
+
+  it("still collapses the same pair when neither row is flagged and nothing marks a copy", () => {
+    const original = cfg({ id: "orig", name: "Россия", path: "C:/app/TrustTunnel_swift-fox.toml", order: 0, last_used: true });
+    const twin = cfg({ id: "twin", name: "Запасной", path: "C:/app/other.toml", order: 1, copy: false });
+    expect(dedupeConfigsByIdentity([original, twin]).map((c) => c.id)).toEqual(["orig"]);
   });
 });

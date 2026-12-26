@@ -9,11 +9,17 @@ import { useConfirm } from "../../shared/ui/useConfirm";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { samePath } from "../../shared/utils/samePath";
 import { dedupeConfigsByIdentity } from "../../shared/utils/dedupeConfigsByIdentity";
+import { AdguardDnsHint } from "./AdguardDnsHint";
 import { ConfigList } from "./ConfigList";
+import { DnsNotice } from "./DnsNotice";
 import { ConfigEditView } from "./ConfigEditView";
 import { ConfigQr } from "./ConfigQr";
 import { ErrorBanner } from "../../shared/ui/ErrorBanner";
-import type { VpnStatus, ReconnectProgress } from "../../shared/types";
+import { Button } from "../../shared/ui/Button";
+import { useEndpointPasswordProblem } from "../../shared/hooks/useEndpointPasswordProblem";
+import { REASON_CODE_I18N } from "../../shared/hooks/vpnEventHelpers";
+import type { VpnStatus, VpnConfig, ReconnectProgress } from "../../shared/types";
+import type { RevertNotice } from "./SwitchFailedNotice";
 
 export interface ConnectionPanelHandle {
   /** Re-fetch the manifest list WITH the loading skeleton (initial/explicit reload). */
@@ -21,6 +27,9 @@ export interface ConnectionPanelHandle {
   /** Re-fetch the manifest list SILENTLY (no skeleton, scroll preserved) — for automatic
    *  refreshes (window focus / the fs-watcher). */
   refresh: () => void;
+  /** Open the edit view of the server stored at `path`. `focus: "password"` moves keyboard focus to
+   *  the password field once it is editable (D-06: the stored password is missing). */
+  openEdit: (path: string, options?: { focus?: "password" }) => void;
 }
 
 interface ConnectionPanelProps {
@@ -57,8 +66,13 @@ interface ConnectionPanelProps {
    * Phase 14 (F6, 14-UAT): the switch-failed-reverted notice — pure pass-through to ConfigList's
    * lead card, where it renders EMBEDDED inside the active card. Set/cleared by App.
    */
-  revertNotice?: string | null;
+  revertNotice?: RevertNotice | null;
   onRevertDismiss?: () => void;
+  /**
+   * «Включить HTTP/3 и подключиться» for the profile at `path`: next to the error above the list,
+   * and in the lead card's notice about a switch that failed.
+   */
+  onTryHttp3?: (path: string) => void;
   /**
    * 12-07: the App-level SINGLE config-list + inactive-ping source. When supplied, this panel reuses
    * its already-dedup'd `configs` + `pings` + reload/refresh/loading instead of running its OWN
@@ -74,6 +88,25 @@ interface ConnectionPanelProps {
    * per-attempt counter is live. Pure pass-through — no panel logic keys on it.
    */
   reconnectProgress?: ReconnectProgress | null;
+  /** The live connection error, already localized. It shows above the list in the error state. */
+  error?: string | null;
+  /** The error is a failure of HTTP/2 alone, so the block offers HTTP/3. */
+  offersHttp3?: boolean;
+  /** The × of that block. */
+  onDismissError?: () => void;
+  /**
+   * D-06: the live connection error is the missing-password refusal. The block shows only then, so
+   * another error is never covered by it. App decides it when the error is set, never by comparing
+   * the stored text with `t` here: that text keeps the language it was written in, so a language
+   * switch while the error is shown would hide the block.
+   */
+  isPasswordMissingError?: boolean;
+  /**
+   * Called with the profile's path after the editor wrote it. App asks the D-06 presence question
+   * again for the active profile, so the strips on the other tabs drop «Ввести пароль» once the
+   * password is saved.
+   */
+  onConfigSaved?: (path: string) => void;
 }
 
 /**
@@ -96,7 +129,7 @@ interface ConnectionPanelProps {
  */
 export const ConnectionPanel = forwardRef<ConnectionPanelHandle, ConnectionPanelProps>(
   function ConnectionPanel(
-    { onImport, status, connectedSince, activeConfigPath, onConnect, onDisconnect, onSwitchTo, onReconnect, isSwitching, pendingConnectPath, revertNotice, onRevertDismiss, source, reconnectProgress },
+    { onImport, status, connectedSince, activeConfigPath, onConnect, onDisconnect, onSwitchTo, onReconnect, isSwitching, pendingConnectPath, revertNotice, onRevertDismiss, onTryHttp3, source, reconnectProgress, error = null, offersHttp3 = false, onDismissError, isPasswordMissingError = false, onConfigSaved },
     ref,
   ) {
     const { t } = useTranslation();
@@ -121,10 +154,6 @@ export const ConnectionPanel = forwardRef<ConnectionPanelHandle, ConnectionPanel
       pendingRevealRef.current = true;
       return reload();
     }, [reload]);
-
-    // The imperative reload() (called by App for import / install) reveals the new card; refresh()
-    // (silent fs-watcher / focus backstop) never moves the scroll.
-    useImperativeHandle(ref, () => ({ reload: reloadAndReveal, refresh }), [reloadAndReveal, refresh]);
 
     // Collapse same-server twins (host+user) into one card before anything renders or pings —
     // a machine upgraded from the old single-config build can hold one server as two physical
@@ -192,16 +221,37 @@ export const ConnectionPanel = forwardRef<ConnectionPanelHandle, ConnectionPanel
     // fade so the modal does not snap shut (Modal lifecycle contract — never unmount before exit).
     const [editConfig, setEditConfig] = useState<ConfigSummary | null>(null);
     const [editOpen, setEditOpen] = useState(false);
+    // Where focus goes in the editor (D-06). Set with the config, so a card's «Изменить» clears it.
+    const [editFocus, setEditFocus] = useState<"password" | undefined>(undefined);
     const editCloseTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-    const openEdit = useCallback((config: ConfigSummary) => {
+    const openEdit = useCallback((config: ConfigSummary, focus?: "password") => {
       if (editCloseTimer.current) clearTimeout(editCloseTimer.current);
       setEditConfig(config);
+      setEditFocus(focus);
       setEditOpen(true);
     }, []);
     const closeEdit = useCallback(() => {
       setEditOpen(false);
       editCloseTimer.current = setTimeout(() => setEditConfig(null), 200);
     }, []);
+
+    // The imperative reload() (called by App for import / install) reveals the new card; refresh()
+    // (silent fs-watcher / focus backstop) never moves the scroll. openEdit(path) is the DNS
+    // warning's «Добавить DNS»: the same edit view the card's «Изменить» opens, found by path
+    // (samePath, so another spelling of the same file still matches). A path the list does not hold
+    // opens nothing.
+    const openEditByPath = useCallback(
+      (path: string, options?: { focus?: "password" }) => {
+        const match = visibleConfigs.find((c) => samePath(c.path, path));
+        if (match) openEdit(match, options?.focus);
+      },
+      [visibleConfigs, openEdit],
+    );
+    useImperativeHandle(
+      ref,
+      () => ({ reload: reloadAndReveal, refresh, openEdit: openEditByPath }),
+      [reloadAndReveal, refresh, openEditByPath],
+    );
 
     // ─── ConfigQr (per-config QR/link transfer modal, Phase 15 D-09) ───
     // Mirrors the ConfigEditView open/close pattern above: `qrOpen` drives the Modal's isOpen
@@ -298,10 +348,33 @@ export const ConnectionPanel = forwardRef<ConnectionPanelHandle, ConnectionPanel
     });
 
     // After a per-config save the card may need a fresh summary (name/host unchanged here,
-    // but a re-read keeps the manifest authoritative).
-    const handleConfigChanged = useCallback(() => {
-      void reload();
-    }, [reload]);
+    // but a re-read keeps the manifest authoritative). A save of the active profile may have stored
+    // its missing password (D-06), so the presence question below is asked again.
+    const [passwordCheck, setPasswordCheck] = useState(0);
+    const handleConfigChanged = useCallback(
+      (saved: VpnConfig) => {
+        void reload();
+        if (samePath(saved.configPath, activeConfigPath)) setPasswordCheck((n) => n + 1);
+        onConfigSaved?.(saved.configPath);
+      },
+      [reload, activeConfigPath, onConfigSaved],
+    );
+
+    // This tab has no StatusPanel (the cards carry the status), and a settled error shows no lead
+    // card: after the toast is gone the list looked as if nothing had happened. So the reason of a
+    // failed connect stays above the list until it is closed or a new connect starts.
+    const settledError = status === "error" && !isSwitching;
+
+    // D-06: a connect refused for a missing password gets its sentence and «Ввести пароль»
+    // here, above the list. Asked once per entry into the settled error state, for the active profile,
+    // and only when that error is the missing-password one: a profile without a password can fail
+    // for another reason (unreadable routing rules, say), and its real cause must stay in view. The
+    // sentence follows the answer, so it also says when the server was changed outside the app.
+    const passwordProblem = useEndpointPasswordProblem(
+      settledError && isPasswordMissingError,
+      activeConfigPath,
+      passwordCheck,
+    );
 
     return (
       <div ref={scrollerRef} className="h-full overflow-y-auto p-[var(--space-4)]">
@@ -317,6 +390,44 @@ export const ConnectionPanel = forwardRef<ConnectionPanelHandle, ConnectionPanel
             onDismiss={banner.dismiss}
             className="mb-[var(--space-3)]"
           />
+        )}
+        {/* G-38-12, CONN-DNS-03: this tab has no StatusPanel, so what the backend says about names is
+            shown here as well. */}
+        <DnsNotice status={status} className="mb-[var(--space-3)]" />
+        <AdguardDnsHint status={status} className="mb-[var(--space-3)]" />
+        {settledError && error && !isPasswordMissingError && (
+          <ErrorBanner
+            variant="error"
+            message={error}
+            action={
+              offersHttp3 && onTryHttp3 ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => onTryHttp3(activeConfigPath)}
+                  disabled={pendingConnectPath != null}
+                >
+                  {t("connection.enable_http3")}
+                </Button>
+              ) : undefined
+            }
+            onDismiss={onDismissError}
+            className="mb-[var(--space-3)]"
+          />
+        )}
+        {/* D-06: the sentence and its way out as one block. It leaves with the error state (a new
+            connect, or the × on another tab's banner), so it carries no dismiss of its own. */}
+        {passwordProblem && (
+          <div className="mb-[var(--space-3)] flex flex-col items-start gap-[var(--space-2)]">
+            <ErrorBanner variant="error" message={t(REASON_CODE_I18N[passwordProblem])} className="w-full" />
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => openEditByPath(activeConfigPath, { focus: "password" })}
+            >
+              {t("status.enter_password")}
+            </Button>
+          </div>
         )}
         <ConfigList
           configs={visibleConfigs}
@@ -343,6 +454,7 @@ export const ConnectionPanel = forwardRef<ConnectionPanelHandle, ConnectionPanel
           pendingConnectPath={pendingConnectPath}
           revertNotice={revertNotice}
           onRevertDismiss={onRevertDismiss}
+          onTryHttp3={onTryHttp3}
           reconnectProgress={reconnectProgress}
         />
         {/* Per-config settings modal — kept MOUNTED while a config is selected so the
@@ -352,6 +464,7 @@ export const ConnectionPanel = forwardRef<ConnectionPanelHandle, ConnectionPanel
             isOpen={editOpen}
             onClose={closeEdit}
             configPath={editConfig.path}
+            configId={editConfig.id}
             configName={editConfig.name}
             isActiveConfig={isLiveActive(editConfig.path)}
             status={status}
@@ -361,6 +474,7 @@ export const ConnectionPanel = forwardRef<ConnectionPanelHandle, ConnectionPanel
             // would fire a competing reconnect). ConfigEditView only acts on isActiveConfig.
             isSwitching={isSwitching}
             fileMissing={editFileMissing}
+            initialFocus={editFocus}
           />
         )}
         {/* Per-config QR/link transfer modal (D-09) — kept MOUNTED while a config is selected

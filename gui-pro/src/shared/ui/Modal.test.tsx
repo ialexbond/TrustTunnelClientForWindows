@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { useRef } from "react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { Modal } from "./Modal";
 
@@ -218,6 +219,22 @@ describe("Modal", () => {
     );
   });
 
+  it("moves focus to initialFocusRef instead of the first focusable when one is given", () => {
+    function WithInitialFocus() {
+      const secondRef = useRef<HTMLButtonElement>(null);
+      return (
+        <Modal isOpen onClose={onClose} showCloseButton initialFocusRef={secondRef}>
+          <button type="button">First action</button>
+          <button type="button" ref={secondRef}>
+            Second action
+          </button>
+        </Modal>
+      );
+    }
+    render(<WithInitialFocus />);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Second action" }));
+  });
+
   it("wraps Tab from the last focusable to the first (focus-trap)", () => {
     render(
       <Modal isOpen onClose={onClose}>
@@ -356,5 +373,333 @@ describe("Modal", () => {
     expect(
       header.compareDocumentPosition(child) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
+  });
+
+  // ── Phase 37 UI-01 / D-18: opt-in pinned layout through the footer prop ──
+
+  // Captured from the component BEFORE the footer prop existed (animation settled, size md, title
+  // given). A modal that does not pass `footer` must keep rendering exactly this.
+  const OLD_PANEL_CLASS =
+    "w-full max-w-md mx-4 bg-[var(--color-bg-surface)] border border-[var(--color-border)] rounded-[var(--radius-lg)] shadow-[var(--shadow-lg)] p-[var(--space-6)] max-h-[calc(100vh-var(--space-8))] overflow-y-auto scroll-visible transition-all duration-200 ease-out opacity-100 scale-100 translate-y-0";
+  const OLD_TITLE_HTML =
+    '<h2 class="text-lg font-semibold mb-[var(--space-4)]" style="color: var(--color-text-primary);">T</h2><p>x</p>';
+
+  const panelOf = (el: HTMLElement) => el.closest("div[class*='max-w']") as HTMLElement;
+
+  describe("pinned layout (footer prop)", () => {
+    let resizeCallbacks: ResizeObserverCallback[] = [];
+
+    beforeEach(() => {
+      resizeCallbacks = [];
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(callback: ResizeObserverCallback) {
+            resizeCallbacks.push(callback);
+          }
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        },
+      );
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("keeps the exact old panel class string and DOM without a footer (showCloseButton false)", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="T">
+          <p>x</p>
+        </Modal>,
+      );
+      const panel = panelOf(screen.getByText("x"));
+      expect(panel.className).toBe(OLD_PANEL_CLASS);
+      expect(panel.innerHTML).toBe(OLD_TITLE_HTML);
+    });
+
+    it("keeps the exact old panel class string with showCloseButton and no footer", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="T" showCloseButton>
+          <p>x</p>
+        </Modal>,
+      );
+      const panel = panelOf(screen.getByText("x"));
+      expect(panel.className).toBe(`${OLD_PANEL_CLASS} relative`);
+      expect(panel.querySelector("[data-testid='modal-footer']")).toBeNull();
+      expect(panel.querySelector("[data-testid='modal-body']")).toBeNull();
+    });
+
+    it("pins header and footer and scrolls only the body when a footer is given", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="T" footer={<button type="button">Save</button>}>
+          <p>x</p>
+        </Modal>,
+      );
+      const panel = panelOf(screen.getByText("x"));
+      expect(panel.className).toContain("flex");
+      expect(panel.className).toContain("flex-col");
+      expect(panel.className).toContain("overflow-hidden");
+      expect(panel.className).toContain("p-0");
+      expect(panel.className).toContain("relative");
+      expect(panel.className).not.toContain("overflow-y-auto");
+      expect(panel.className).not.toContain("p-[var(--space-6)]");
+      // the existing max-height cap still bounds the panel
+      expect(panel.className).toContain("max-h-[calc(100vh-var(--space-8))]");
+
+      const body = screen.getByTestId("modal-body");
+      expect(body.className).toContain("overflow-y-auto");
+      expect(body.className).toContain("min-h-16");
+      expect(body.className).toContain("[scrollbar-gutter:stable]");
+      expect(body).toContainElement(screen.getByText("x"));
+
+      const footer = screen.getByTestId("modal-footer");
+      expect(footer).toContainElement(screen.getByRole("button", { name: "Save" }));
+      expect(footer.className).toContain("shrink-0");
+      expect(footer.className).toContain("justify-end");
+      // footer is a sibling after the body, not inside it and not sticky
+      expect(body.nextElementSibling).toBe(footer);
+      expect(footer.className).not.toContain("sticky");
+    });
+
+    it("keeps the pinned layout but renders no footer region for footer={null}", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="T" footer={null}>
+          <p>x</p>
+        </Modal>,
+      );
+      expect(panelOf(screen.getByText("x")).className).toContain("overflow-hidden");
+      expect(screen.getByTestId("modal-body")).toBeInTheDocument();
+      expect(screen.queryByTestId("modal-footer")).toBeNull();
+    });
+
+    it("puts the title in the header with right padding for the close button when pinned", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="Long title" showCloseButton footer={<span>f</span>}>
+          <p>x</p>
+        </Modal>,
+      );
+      const header = screen.getByTestId("modal-header");
+      const title = screen.getByRole("heading", { name: "Long title" });
+      expect(header).toContainElement(title);
+      expect(title.className).toContain("pr-[var(--space-7)]");
+      expect(title.className).not.toContain("mb-[var(--space-4)]");
+      expect(header.className).toContain("shrink-0");
+    });
+
+    it("keeps mb-[var(--space-4)] on the title when not pinned", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="Plain title">
+          <p>x</p>
+        </Modal>,
+      );
+      const title = screen.getByRole("heading", { name: "Plain title" });
+      expect(title.className).toContain("mb-[var(--space-4)]");
+      expect(title.className).not.toContain("pr-[var(--space-7)]");
+    });
+
+    it("shows the header hairline only after the body has scrolled", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="T" footer={<span>f</span>}>
+          <p>x</p>
+        </Modal>,
+      );
+      const header = screen.getByTestId("modal-header");
+      const body = screen.getByTestId("modal-body");
+      expect(header.className).toContain("border-transparent");
+      fireEvent.scroll(body, { target: { scrollTop: 10 } });
+      expect(header.className).toContain("border-[var(--color-border)]");
+      expect(header.className).not.toContain("border-transparent");
+      fireEvent.scroll(body, { target: { scrollTop: 0 } });
+      expect(header.className).toContain("border-transparent");
+    });
+
+    it("tab order is close, body fields, footer buttons and wraps through the footer", () => {
+      render(
+        <Modal
+          isOpen
+          onClose={onClose}
+          title="T"
+          showCloseButton
+          footer={
+            <>
+              <button type="button">Cancel</button>
+              <button type="button">Save</button>
+            </>
+          }
+        >
+          <input aria-label="one" />
+          <input aria-label="two" />
+        </Modal>,
+      );
+      const close = screen.getByRole("button", { name: /close|закрыть/i });
+      const one = screen.getByLabelText("one");
+      const two = screen.getByLabelText("two");
+      const cancel = screen.getByRole("button", { name: "Cancel" });
+      const save = screen.getByRole("button", { name: "Save" });
+      const order = [close, one, two, cancel, save];
+      for (let i = 0; i < order.length - 1; i++) {
+        expect(order[i].compareDocumentPosition(order[i + 1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      }
+      const panel = panelOf(save);
+      save.focus();
+      fireEvent.keyDown(panel, { key: "Tab" });
+      expect(document.activeElement).toBe(close);
+      fireEvent.keyDown(panel, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(save);
+    });
+
+    it("makes an overflowing body a focusable named region, and only while it overflows", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="T" role="dialog" ariaLabelledby="t-id" footer={<span>f</span>}>
+          <p>x</p>
+        </Modal>,
+      );
+      const body = screen.getByTestId("modal-body");
+      expect(body).not.toHaveAttribute("tabindex");
+      expect(body).not.toHaveAttribute("role");
+
+      Object.defineProperty(body, "scrollHeight", { configurable: true, value: 400 });
+      Object.defineProperty(body, "clientHeight", { configurable: true, value: 200 });
+      act(() => {
+        resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+      });
+      expect(body).toHaveAttribute("tabindex", "0");
+      expect(body).toHaveAttribute("role", "region");
+      expect(body).toHaveAttribute("aria-labelledby", "t-id");
+
+      Object.defineProperty(body, "scrollHeight", { configurable: true, value: 100 });
+      act(() => {
+        resizeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+      });
+      expect(body).not.toHaveAttribute("tabindex");
+    });
+
+    it("names an overflowing body from the title when ariaLabelledby is absent (IN-02)", () => {
+      const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(400);
+      const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(200);
+      render(
+        <Modal isOpen onClose={onClose} title="Process list" footer={<span>f</span>}>
+          <p>x</p>
+        </Modal>,
+      );
+      const body = screen.getByTestId("modal-body");
+      expect(body).toHaveAttribute("tabindex", "0");
+      expect(screen.getByRole("region", { name: "Process list" })).toBe(body);
+      scrollHeight.mockRestore();
+      clientHeight.mockRestore();
+    });
+
+    it("keeps the first control, not the scroll region, as initial focus when the body overflows", () => {
+      // jsdom has no layout: every region reports an overflowing body from the first measurement.
+      const scrollHeight = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(400);
+      const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(200);
+      render(
+        <Modal isOpen onClose={onClose} title="T" role="dialog" ariaLabelledby="t-id" footer={<span>f</span>}>
+          <input aria-label="first" />
+        </Modal>,
+      );
+      expect(screen.getByTestId("modal-body")).toHaveAttribute("tabindex", "0");
+      expect(document.activeElement).toBe(screen.getByLabelText("first"));
+      scrollHeight.mockRestore();
+      clientHeight.mockRestore();
+    });
+
+    it("ignores hidden measuring copies when choosing the focus-trap ends", () => {
+      render(
+        <Modal isOpen onClose={onClose} title="T" showCloseButton footer={<span>f</span>}>
+          <button type="button">Real</button>
+          <div aria-hidden="true">
+            <button type="button" tabIndex={-1}>
+              ghost
+            </button>
+          </div>
+        </Modal>,
+      );
+      const real = screen.getByRole("button", { name: "Real" });
+      const close = screen.getByRole("button", { name: /close|закрыть/i });
+      real.focus();
+      fireEvent.keyDown(panelOf(real), { key: "Tab" });
+      expect(document.activeElement).toBe(close);
+    });
+  });
+
+  // ── Scope of D-16 / D-17 groundwork: Escape reaches only the modal opened last ──
+
+  describe("Escape with stacked modals", () => {
+    it("reaches only the modal opened last, then the one below once it closed", () => {
+      const closeA = vi.fn();
+      const closeB = vi.fn();
+      const Harness = ({ bOpen }: { bOpen: boolean }) => (
+        <>
+          <Modal isOpen onClose={closeA}>
+            <p>A</p>
+          </Modal>
+          <Modal isOpen={bOpen} onClose={closeB}>
+            <p>B</p>
+          </Modal>
+        </>
+      );
+      const { rerender } = render(<Harness bOpen={false} />);
+      // a single open modal behaves as before
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(closeA).toHaveBeenCalledTimes(1);
+
+      closeA.mockClear();
+      rerender(<Harness bOpen />);
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(closeB).toHaveBeenCalledTimes(1);
+      expect(closeA).not.toHaveBeenCalled();
+
+      rerender(<Harness bOpen={false} />);
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(closeA).toHaveBeenCalledTimes(1);
+      expect(closeB).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+// G-39-39b: the open-window marker the file-drop hook reads.
+describe("Modal open-window marker", () => {
+  it("marks the portal root while open and drops the marker once closed", () => {
+    const { rerender } = render(
+      <Modal isOpen onClose={vi.fn()}>
+        <p>content</p>
+      </Modal>
+    );
+    expect(document.querySelectorAll("[data-modal-open]")).toHaveLength(1);
+
+    rerender(
+      <Modal isOpen={false} onClose={vi.fn()}>
+        <p>content</p>
+      </Modal>
+    );
+    expect(document.querySelectorAll("[data-modal-open]")).toHaveLength(0);
+  });
+
+  it("carries no drop opt-in by default", () => {
+    render(
+      <Modal isOpen onClose={vi.fn()}>
+        <p>content</p>
+      </Modal>
+    );
+    expect(document.querySelector("[data-modal-open]")).not.toHaveAttribute("data-accepts-file-drop");
+  });
+
+  it("adds the drop opt-in marker when acceptsFileDrop is set, and only while open", () => {
+    const { rerender } = render(
+      <Modal isOpen acceptsFileDrop onClose={vi.fn()}>
+        <p>content</p>
+      </Modal>
+    );
+    expect(document.querySelector("[data-modal-open]")).toHaveAttribute("data-accepts-file-drop");
+
+    rerender(
+      <Modal isOpen={false} acceptsFileDrop onClose={vi.fn()}>
+        <p>content</p>
+      </Modal>
+    );
+    expect(document.querySelector("[data-accepts-file-drop]")).toBeNull();
   });
 });

@@ -78,7 +78,32 @@ describe("FoundStep", () => {
       });
       render(<FoundStep {...w} />);
       expect(screen.getByText(i18n.t("wizard.found.server_unreachable"))).toBeInTheDocument();
-      expect(screen.getByText("Connection refused")).toBeInTheDocument();
+      // FIX-03: the raw backend text is replaced by a sentence.
+      expect(screen.getByText("Не удалось проверить сервер")).toBeVisible();
+      expect(screen.queryByText("Connection refused")).not.toBeInTheDocument();
+    });
+
+    it("FIX-03: a known SSH code shows its translation without the backend payload", () => {
+      const w = makeWizardState({
+        step: "found",
+        serverInfo: null,
+        checkError: "SSH_CONNECT_FAILED|kex error",
+      });
+      render(<FoundStep {...w} />);
+      expect(screen.getByText(i18n.t("sshErrors.connectFailed"))).toBeVisible();
+      expect(screen.queryByText(/kex error/)).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["SSH_HOST_KEY_NOT_ACCEPTED", "Ключ сервера не подтверждён", "sshErrors.hostKeyNotAccepted"],
+      ["SSH_HOST_KEY_CHANGED", "Ключ сервера изменился", "sshErrors.hostKeyChanged"],
+      ["SSH_KNOWN_HOSTS_UNREADABLE", "Не удалось прочитать ключи серверов", "sshErrors.knownHostsUnreadable"],
+    ])("%s: the heading names the key, and nothing sends the user to check the address", (code, heading, sentence) => {
+      render(<FoundStep {...makeWizardState({ step: "found", serverInfo: null, checkError: code })} />);
+      expect(screen.getByRole("heading", { name: heading })).toBeVisible();
+      expect(screen.getByText(i18n.t(sentence))).toBeVisible();
+      expect(screen.queryByText(i18n.t("wizard.found.server_unreachable"))).toBeNull();
+      expect(screen.queryByText(i18n.t("wizard.found.connection_error_help"))).toBeNull();
     });
 
     it("back button closes the overlay (onClose)", () => {
@@ -282,6 +307,8 @@ describe("FoundStep", () => {
       const buttons = wrapper.querySelectorAll("button");
       const eyeToggle = buttons[buttons.length - 1];
       expect(eyeToggle).toBeTruthy();
+      // WR-06: the add-user password eye is named in Russian, not by an English fallback.
+      expect(eyeToggle).toHaveAccessibleName("Показать пароль");
       fireEvent.click(eyeToggle!);
       expect(passwordInput).toHaveAttribute("type", "text");
     });
@@ -459,6 +486,43 @@ describe("FoundStep", () => {
       expect(msg).not.toHaveTextContent("/opt/trusttunnel");
     });
 
+    it("names a relay before the server goes, and only then", async () => {
+      const relayText = i18n.t("wizard.found.uninstall_relay");
+      const open = async (answer: unknown) => {
+        vi.mocked(invoke).mockImplementation((cmd: string) =>
+          cmd === "relay_get_status" ? Promise.resolve(answer) : Promise.resolve(undefined),
+        );
+        const w = makeWizardState({
+          step: "found",
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          serverInfo: { installed: true, users: ["alice"], version: "1.3.1", serviceActive: true, os: "linux" } as any,
+        });
+        const view = render(<FoundStep {...w} />);
+        fireEvent.click(screen.getByText(i18n.t("wizard.found.delete_tt")));
+        const message = await screen.findByText((text) => text.includes("НЕ трогаем"));
+        const said = message.textContent ?? "";
+        view.unmount();
+        return said;
+      };
+      expect(await open({ state: "on", domain: "relay.example.net" })).toContain(relayText);
+      expect(await open({ state: "unfinished" })).toContain(relayText);
+      expect(await open({ state: "off" })).not.toContain(relayText);
+      expect(invokeMock).toHaveBeenCalledWith("relay_get_status", expect.objectContaining({ look: false }));
+    });
+
+    it("asks before the uninstall even when nobody knows about a relay", async () => {
+      vi.mocked(invoke).mockRejectedValue(new Error("SSH_CONNECT_FAILED"));
+      const w = makeWizardState({
+        step: "found",
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        serverInfo: { installed: true, users: ["alice"], version: "1.3.1", serviceActive: true, os: "linux" } as any,
+      });
+      render(<FoundStep {...w} />);
+      fireEvent.click(screen.getByText(i18n.t("wizard.found.delete_tt")));
+      expect(await screen.findByText(i18n.t("wizard.found.confirm_uninstall_title"))).toBeVisible();
+      vi.mocked(invoke).mockResolvedValue(undefined);
+    });
+
     it("confirm uninstall dialog closes without action when cancelled", async () => {
       const handleUninstall = vi.fn();
       const w = makeWizardState({
@@ -628,6 +692,26 @@ describe("FoundStep", () => {
       expect(
         await screen.findByText(i18n.t("server.users.user_added", { user: "charlie" })),
       ).toBeInTheDocument();
+    });
+
+    it("says why a user was not added or deleted, and does not call it done", async () => {
+      const w = makeWizardState({
+        step: "found",
+        serverInfo: { installed: true, users: ["alice", "bob"], version: "1.5.0", serviceActive: true },
+        newUsername: "charlie",
+        newPassword: "pass123",
+        handleAddUser: vi.fn().mockResolvedValue({ text: "not added" }),
+        handleDeleteUser: vi.fn().mockResolvedValue({ text: "not deleted" }),
+      });
+      render(<FoundStep {...w} />);
+      fireEvent.click(screen.getByText(i18n.t("wizard.found.add_btn")));
+      expect(await screen.findByText("not added")).toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("server.users.user_added", { user: "charlie" }))).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("wizard.found.delete_aria", { user: "alice" }) }));
+      fireEvent.click(await screen.findByRole("button", { name: i18n.t("buttons.confirm_delete") }));
+      expect(await screen.findByText("not deleted")).toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("server.users.user_deleted", { user: "alice" }))).toBeNull();
     });
   });
 

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { NumberInput } from "./NumberInput";
 import { Select } from "./Select";
+import { FieldError } from "./FieldError";
 import { cn } from "../lib/cn";
 import { parseCidr, formatCidr, describeCidr, isValidCidr } from "../utils/cidr";
 
@@ -270,6 +271,10 @@ export function CIDRPicker({
     [],
   );
 
+  // The whole value is wrong (for example a restored "10.0.0.0/99"): mark the inputs and say why, so a
+  // Save that points at the field has something to show. The same test feeds onError.
+  const invalid = value !== "" && !isValidCidr(value);
+
   // Helper text resolution: prop > key from describeCidr (if it's a key) > describeCidr literal
   const autoHelper = useMemo(() => {
     if (helperText !== undefined) return helperText;
@@ -323,6 +328,7 @@ export function CIDRPicker({
             min={0}
             max={255}
             maxLength={3}
+            invalid={invalid}
             disabled={disabled}
             onPaste={handleOctetPaste}
             onKeyDown={handleOctetKeyDown(0)}
@@ -340,6 +346,7 @@ export function CIDRPicker({
             min={0}
             max={255}
             maxLength={3}
+            invalid={invalid}
             disabled={disabled}
             onPaste={handleOctetPaste}
             onKeyDown={handleOctetKeyDown(1)}
@@ -357,6 +364,7 @@ export function CIDRPicker({
             min={0}
             max={255}
             maxLength={3}
+            invalid={invalid}
             disabled={disabled}
             onPaste={handleOctetPaste}
             onKeyDown={handleOctetKeyDown(2)}
@@ -374,6 +382,7 @@ export function CIDRPicker({
             min={0}
             max={255}
             maxLength={3}
+            invalid={invalid}
             disabled={disabled}
             onPaste={handleOctetPaste}
             onKeyDown={handleOctetKeyDown(3)}
@@ -401,8 +410,10 @@ export function CIDRPicker({
           />
         </div>
       </div>
-      {autoHelper && (
-        <p className="text-xs mt-1.5 text-[var(--color-text-muted)]">{autoHelper}</p>
+      {invalid ? (
+        <FieldError className="mt-1.5">{t("server.users.cidr_invalid")}</FieldError>
+      ) : (
+        autoHelper && <p className="text-xs mt-1.5 text-[var(--color-text-muted)]">{autoHelper}</p>
       )}
     </div>
   );

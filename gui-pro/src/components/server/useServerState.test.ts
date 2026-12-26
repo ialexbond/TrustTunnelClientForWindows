@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
-import { renderHook, act } from "@testing-library/react";
+import { renderHook, act, screen, fireEvent } from "@testing-library/react";
+import i18n from "../../shared/i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { useServerState, type ServerInfo, type ServerPanelProps } from "./useServerState";
 import { hookWrapper as wrapper } from "../../test/test-utils";
@@ -27,12 +28,17 @@ const fakeServerInfo: ServerInfo = {
   users: ["alice", "bob"],
 };
 
+/** Every `write_activity_log` payload the hook emitted, in call order. */
+const activityLines = () =>
+  mockInvoke.mock.calls
+    .filter((c) => c[0] === "write_activity_log")
+    .map((c) => c[1] as { tag: string; message: string; details?: string | null });
+
 function setupInvokeForLoad(info: ServerInfo = fakeServerInfo) {
   mockInvoke.mockImplementation(async (cmd: string) => {
     if (cmd === "check_server_installation") return info;
     if (cmd === "server_get_config") return "config-data";
     if (cmd === "server_get_cert_info") return { cn: "test" };
-    if (cmd === "server_get_available_versions") return ["1.4.0", "1.3.0"];
     return null;
   });
 }
@@ -83,7 +89,6 @@ describe("useServerState", () => {
   it("sets translated error when loadServerInfo fails (after the R-6 retry budget)", async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "check_server_installation") throw "SSH_TIMEOUT|10.0.0.1";
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -112,7 +117,6 @@ describe("useServerState", () => {
       }
       if (cmd === "server_get_config") return "config-data";
       if (cmd === "server_get_cert_info") return { cn: "test" };
-      if (cmd === "server_get_available_versions") return ["1.4.0"];
       return null;
     });
 
@@ -146,7 +150,6 @@ describe("useServerState", () => {
       }
       if (cmd === "server_get_config") return "config-data";
       if (cmd === "server_get_cert_info") return { cn: "test" };
-      if (cmd === "server_get_available_versions") return ["1.4.0"];
       return null;
     });
 
@@ -157,6 +160,66 @@ describe("useServerState", () => {
     expect(calls).toBe(2); // broadened: generic transient → one fresh retry
     expect(result.current.serverInfo).toEqual(fakeServerInfo);
     expect(result.current.error).toBe("");
+  });
+
+  it("a panel that was left does not log in to the server again", async () => {
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") {
+        calls += 1;
+        throw "SSH_TIMEOUT|10.0.0.1:22";
+      }
+      return null;
+    });
+    vi.useFakeTimers();
+    try {
+      const { unmount } = renderHook(() => useServerState(baseProps), { wrapper });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls).toBe(1);
+      unmount();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(calls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a read that ends after the panel was left writes nothing: no server refused anything", async () => {
+    let end: (error: string) => void = () => {};
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "check_server_installation" ? new Promise((_, reject) => { end = reject; }) : null,
+    );
+    const { unmount } = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => { expect(mockInvoke).toHaveBeenCalledWith("check_server_installation", expect.anything()); });
+    unmount();
+    end("SSH_CONNECTION_CLOSED");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(activityLines().map((l) => l.message)).toEqual(["panel.load.start"]);
+  });
+
+  it("a silent refresh that failed leaves the panel as it is and one line in the log", async () => {
+    let answers = true;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") {
+        if (answers) return fakeServerInfo;
+        throw "SSH_PASSWORD_REJECTED";
+      }
+      if (cmd === "server_get_config") return "config-data";
+      if (cmd === "server_get_cert_info") return { cn: "test" };
+      return null;
+    });
+    const { result } = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => { expect(result.current.loading).toBe(false); });
+    answers = false;
+    await act(async () => { await result.current.loadServerInfo(true); });
+
+    expect(result.current.serverInfo).toEqual(fakeServerInfo);
+    expect(result.current.error).toBe("");
+    const failed = activityLines().filter((l) => l.message.startsWith("panel.load.failed"));
+    expect(failed).toHaveLength(1);
+    expect(failed[0].message).toMatch(
+      /^panel\.load\.failed silent=true dur=\d+ms code=SSH_PASSWORD_REJECTED class=refusal$/,
+    );
   });
 
   // G-32-12 amended this test. It used to throw SSH_AUTH_FAILED and assert the probe
@@ -172,7 +235,6 @@ describe("useServerState", () => {
         calls += 1;
         throw "SSH_TIMEOUT|10.0.0.1"; // fails on every attempt
       }
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -194,7 +256,6 @@ describe("useServerState", () => {
         throw "HOST_KEY_CHANGED|10.0.0.1";
       }
       if (cmd === "forget_ssh_host_key") return null;
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -203,9 +264,10 @@ describe("useServerState", () => {
     await vi.waitFor(() => { expect(result.current.loading).toBe(false); });
 
     // A changed host key short-circuits the retry loop (thrown immediately) → it is NEVER
-    // probed the full 3-attempt budget; the reset flow (forget_ssh_host_key) runs instead.
+    // probed the full 3-attempt budget. D-12: the panel never forgets the key by itself.
     expect(calls).toBeLessThan(3);
-    expect(mockInvoke).toHaveBeenCalledWith("forget_ssh_host_key", expect.anything());
+    expect(mockInvoke).not.toHaveBeenCalledWith("forget_ssh_host_key", expect.anything());
+    expect(result.current.hostKeyProblem).toBe("hostKeyChanged");
     expect(result.current.error).toBeTruthy();
     expect(result.current.serverInfo).toBeNull();
   });
@@ -226,12 +288,6 @@ describe("useServerState", () => {
   // this app installs fail2ban on that very server.
   // ══════════════════════════════════════════════════
 
-  /** Every `write_activity_log` payload the hook emitted, in call order. */
-  const activityLines = () =>
-    mockInvoke.mock.calls
-      .filter((c) => c[0] === "write_activity_log")
-      .map((c) => c[1] as { tag: string; message: string; details?: string | null });
-
   it("recovers a probe whose transport was cut mid-handshake (SSH_AUTH_ERROR is a broken pipe, not a rejected password)", async () => {
     // ssh/mod.rs emits SSH_AUTH_ERROR when the `authenticate_*` CALL ITSELF errors —
     // the exchange was cut off, the server never refused. This is the route-flip
@@ -246,7 +302,6 @@ describe("useServerState", () => {
       }
       if (cmd === "server_get_config") return "config-data";
       if (cmd === "server_get_cert_info") return { cn: "test" };
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -269,7 +324,6 @@ describe("useServerState", () => {
       }
       if (cmd === "server_get_config") return "config-data";
       if (cmd === "server_get_cert_info") return { cn: "test" };
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -295,7 +349,6 @@ describe("useServerState", () => {
         calls += 1;
         throw "SSH_PASSWORD_REJECTED";
       }
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -326,7 +379,6 @@ describe("useServerState", () => {
           calls += 1;
           throw code;
         }
-        if (cmd === "server_get_available_versions") return [];
         return null;
       });
 
@@ -349,7 +401,6 @@ describe("useServerState", () => {
         // russh message could ever hand us.
         throw `SSH_AUTH_ERROR|authentication with password ${baseProps.sshPassword} failed`;
       }
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -391,7 +442,6 @@ describe("useServerState", () => {
         return "config-data";
       }
       if (cmd === "server_get_cert_info") return { cn: "test" };
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -417,7 +467,6 @@ describe("useServerState", () => {
         throw "SSH_READ_CONFIG_FAILED";
       }
       if (cmd === "server_get_cert_info") return { cn: "test" };
-      if (cmd === "server_get_available_versions") return [];
       return null;
     });
 
@@ -452,10 +501,7 @@ describe("useServerState", () => {
 
   it("does not invoke when host or password is empty", async () => {
     const propsNoPass = { ...baseProps, sshPassword: "", sshKeyPath: undefined };
-    mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "server_get_available_versions") return [];
-      return null;
-    });
+    mockInvoke.mockResolvedValue(null);
 
     renderHook(() => useServerState(propsNoPass), { wrapper });
 
@@ -697,6 +743,29 @@ describe("useServerState", () => {
     expect(result.current.usersKnown).toBe(true);
   });
 
+  it("a relay is not asked for the settings and the certificate of the VPN that is not in use", async () => {
+    setupInvokeForLoad({
+      installed: true,
+      version: "1.4.0",
+      serviceActive: false,
+      users: [],
+      relay: { active: true, port: 443, targets: [{ address: "203.0.113.5", answers: true }] },
+    });
+
+    const { result } = renderHook(() => useServerState(baseProps), { wrapper });
+
+    await vi.waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
+
+    expect(result.current.usersKnown).toBe(true);
+    expect(result.current.serverInfo?.relay?.active).toBe(true);
+    const asked = mockInvoke.mock.calls.map(([cmd]) => cmd);
+    expect(asked).not.toContain("server_get_config");
+    expect(asked).not.toContain("server_get_cert_info");
+    expect(asked.filter((cmd) => cmd === "check_server_installation")).toHaveLength(1);
+  });
+
   it("fires EXACTLY ONE confirming silent re-probe on an empty installed load; a now-populated re-probe sets usersKnown", async () => {
     vi.useFakeTimers();
     let checkCalls = 0;
@@ -710,7 +779,6 @@ describe("useServerState", () => {
       }
       if (cmd === "server_get_config") return "config-data";
       if (cmd === "server_get_cert_info") return { cn: "test" };
-      if (cmd === "server_get_available_versions") return ["1.4.0"];
       return null;
     });
 
@@ -744,7 +812,6 @@ describe("useServerState", () => {
       }
       if (cmd === "server_get_config") return "config-data";
       if (cmd === "server_get_cert_info") return { cn: "test" };
-      if (cmd === "server_get_available_versions") return ["1.4.0"];
       return null;
     });
 
@@ -803,4 +870,324 @@ describe("useServerState", () => {
 
     vi.useRealTimers();
   });
+});
+
+// ─── FIX-03 (D-09): server actions and the panel load speak Russian only ───
+
+describe("useServerState — error presentation (FIX-03)", () => {
+  const RAW_ACTION = "systemctl: Failed to restart trusttunnel.service: Unit not found";
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("ru");
+    vi.clearAllMocks();
+    mockInvoke.mockResolvedValue(null);
+  });
+
+  async function mountLoaded() {
+    setupInvokeForLoad();
+    const hook = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => {
+      expect(hook.result.current.loading).toBe(false);
+    });
+    return hook;
+  }
+
+  const activityLines = () =>
+    mockInvoke.mock.calls
+      .filter((c) => c[0] === "write_activity_log")
+      .map((c) => JSON.stringify(c[1]));
+
+  it("a failed action with unknown text shows the action sentence and a copy button, never the raw text", async () => {
+    const { result } = await mountLoaded();
+
+    await act(async () => {
+      await result.current.runAction("restart_service", async () => {
+        throw RAW_ACTION;
+      });
+    });
+
+    expect(result.current.actionResult).toEqual({
+      type: "error",
+      message: "Не удалось выполнить действие с сервером",
+    });
+    expect(screen.getByText("Не удалось выполнить действие с сервером")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeInTheDocument();
+    expect(screen.queryByText(/trusttunnel\.service/)).not.toBeInTheDocument();
+  });
+
+  it("a failed action with an SSH code shows the SSH translation", async () => {
+    const { result } = await mountLoaded();
+
+    await act(async () => {
+      await result.current.runAction("restart_service", async () => {
+        throw "SSH_SERVICE_RESTART_FAILED";
+      });
+    });
+
+    expect(result.current.actionResult?.message).toBe(i18n.t("sshErrors.serviceRestartFailed"));
+  });
+
+  it("D-29: the typed SSH password reaches neither the activity log nor the screen from a failed action", async () => {
+    const { result } = await mountLoaded();
+
+    await act(async () => {
+      await result.current.runAction("restart_service", async () => {
+        throw `sudo: authentication failed for ${baseProps.sshPassword}`;
+      });
+    });
+
+    const lines = activityLines();
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.join(" ")).not.toContain(baseProps.sshPassword);
+    expect(document.body.textContent).not.toContain(baseProps.sshPassword);
+  });
+
+  it("D-29: the typed host and SSH user are removed from the copied detail of a failed action", async () => {
+    const typed = { host: "vpn-host.example.net", sshUser: "deploy_user", sshPassword: "Sup3r-Secret-Pw" };
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    setupInvokeForLoad();
+    const hook = renderHook(() => useServerState({ ...baseProps, ...typed }), { wrapper });
+    await vi.waitFor(() => {
+      expect(hook.result.current.loading).toBe(false);
+    });
+
+    await act(async () => {
+      await hook.result.current.runAction("restart_service", async () => {
+        throw `sudo: ${typed.sshUser}@${typed.host} rejected ${typed.sshPassword}: unit masked`;
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalled();
+    });
+    const copied = String(writeText.mock.calls[0][0]);
+    // The unmatched remainder proves the detail was kept and only the typed values were removed.
+    expect(copied).toContain("unit masked");
+    for (const value of Object.values(typed)) {
+      expect(copied).not.toContain(value);
+    }
+  });
+
+  it("a load failure with unknown text stores the presented sentence, never the raw text", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") throw "kex: algorithm negotiation failed";
+      return null;
+    });
+
+    const { result } = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    }, { timeout: 8000 });
+
+    expect(result.current.error).toBe("Не удалось подключиться к серверу");
+    expect(result.current.error).not.toContain("kex");
+  }, 10000);
+
+  it("a changed host key is flagged and never forgotten by the panel (D-12)", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") throw "HOST_KEY_CHANGED|10.0.0.1";
+      if (cmd === "forget_ssh_host_key") return null;
+      return null;
+    });
+
+    const { result } = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
+
+    expect(mockInvoke).not.toHaveBeenCalledWith("forget_ssh_host_key", expect.anything());
+    expect(result.current.hostKeyProblem).toBe("hostKeyChanged");
+    expect(result.current.error).toBe("Не удалось подключиться к серверу");
+  });
+
+  it("an unknown server key is flagged the same way, and an ordinary failure is not", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") throw "SSH_CONNECT_FAILED|Unknown server key";
+      return null;
+    });
+    const first = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => { expect(first.result.current.loading).toBe(false); });
+    expect(first.result.current.hostKeyProblem).toBe("hostKeyChanged");
+    expect(mockInvoke).not.toHaveBeenCalledWith("forget_ssh_host_key", expect.anything());
+    first.unmount();
+
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") throw "SSH_AUTH_FAILED|x";
+      return null;
+    });
+    const second = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => { expect(second.result.current.loading).toBe(false); }, { timeout: 8000 });
+    expect(second.result.current.error).toBeTruthy();
+    expect(second.result.current.hostKeyProblem).toBeNull();
+  }, 12000);
+
+  it.each([
+    ["SSH_PASSWORD_REJECTED", "sshErrors.passwordRejected"],
+    ["SSH_KEY_REENTER_REQUIRED|stored", "sshErrors.keyReenterRequiredStored"],
+    ["SSH_ROOT_REQUIRED", "sshErrors.rootRequired"],
+  ])("a login the server refused is told apart from a server that is off (%s)", async (code, words) => {
+    let refuse = true;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd !== "check_server_installation") return null;
+      if (refuse) throw code;
+      return { installed: false, version: "", serviceActive: false, users: [] };
+    });
+    const { result } = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => { expect(result.current.loading).toBe(false); });
+    expect(result.current.loginRefusal).toBe(i18n.t(words));
+    refuse = false;
+    await act(async () => { await result.current.loadServerInfo(); });
+    expect(result.current.loginRefusal).toBe("");
+  });
+
+  it("a cut connection and a key problem are no refused login", async () => {
+    for (const code of ["SSH_TIMEOUT", "SSH_AUTH_ERROR", "SSH_HOST_KEY_NOT_ACCEPTED"]) {
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "check_server_installation") throw code;
+        return null;
+      });
+      const { result, unmount } = renderHook(() => useServerState(baseProps), { wrapper });
+      await vi.waitFor(() => { expect(result.current.loading).toBe(false); }, { timeout: 8000 });
+      expect(result.current.error).toBeTruthy();
+      expect(result.current.loginRefusal).toBe("");
+      unmount();
+    }
+  }, 20000);
+
+  it("a new key the user did not confirm is asked once and is not flagged as changed", async () => {
+    let checks = 0;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") {
+        checks += 1;
+        throw "SSH_HOST_KEY_NOT_ACCEPTED";
+      }
+      return null;
+    });
+    const { result } = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => { expect(result.current.loading).toBe(false); });
+    expect(checks).toBe(1);
+    expect(result.current.hostKeyProblem).toBe("hostKeyNotAccepted");
+    expect(result.current.error).toBe(i18n.t("sshErrors.hostKeyNotAccepted"));
+
+    // The next load forgets it before it has an answer of its own.
+    mockInvoke.mockImplementation(() => new Promise(() => {}));
+    act(() => { void result.current.loadServerInfo(); });
+    expect(result.current.hostKeyProblem).toBeNull();
+  });
+
+  it("a file of server keys that cannot be read is not reported as an unreachable server", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") throw "SSH_KNOWN_HOSTS_UNREADABLE";
+      return null;
+    });
+    const { result } = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => { expect(result.current.loading).toBe(false); }, { timeout: 5000 });
+    expect(result.current.hostKeyProblem).toBe("hostKeysUnreadable");
+  });
+
+  it("a retry clears the problem with the key and a successful load keeps it clear", async () => {
+    let fail = true;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") {
+        if (fail) throw "HOST_KEY_CHANGED|10.0.0.1";
+        return { installed: false, version: "", serviceActive: false, users: [] };
+      }
+      return null;
+    });
+    const { result } = renderHook(() => useServerState(baseProps), { wrapper });
+    await vi.waitFor(() => { expect(result.current.hostKeyProblem).toBe("hostKeyChanged"); });
+    fail = false;
+    await act(async () => { await result.current.loadServerInfo(); });
+    expect(result.current.hostKeyProblem).toBeNull();
+    expect(result.current.error).toBe("");
+  });
+});
+
+// ─── D-29 / WR-19 / WR-20: the panel load lines carry a code and a class, never text ───
+
+describe("useServerState — panel load log lines (D-29)", () => {
+  const typed = {
+    ...baseProps,
+    host: "vpn.example.com",
+    sshUser: "admin",
+    sshPassword: "Hunter2pw!",
+  };
+  const RAW =
+    "SSH_CONNECT_FAILED|ssh: admin@vpn.example.com: auth with password Hunter2pw! failed at C:\\Users\\Иван\\key";
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("ru");
+    vi.clearAllMocks();
+    mockInvoke.mockResolvedValue(null);
+  });
+
+  const sink = () =>
+    mockInvoke.mock.calls
+      .filter((c) => c[0] === "write_activity_log")
+      .map((c) => c[1] as { tag: string; message: string; details?: string });
+
+  async function loadWith(error: string, props = typed) {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") throw error;
+      return null;
+    });
+    const hook = renderHook(() => useServerState(props), { wrapper });
+    await vi.waitFor(() => { expect(hook.result.current.loading).toBe(false); }, { timeout: 12000 });
+    return hook;
+  }
+
+  it("panel.load.start carries no host", async () => {
+    await loadWith(RAW);
+    const start = sink().find((l) => l.message.startsWith("panel.load.start"));
+    expect(start?.message).toBe("panel.load.start");
+  }, 15000);
+
+  it("a transport failure logs exactly its duration, code and class, none of the backend text", async () => {
+    await loadWith(RAW);
+
+    const failed = sink().filter((l) => l.message.startsWith("panel.load.failed"));
+    expect(failed).toHaveLength(1);
+    expect(failed[0].message).toMatch(/^panel\.load\.failed dur=\d+ms code=SSH_CONNECT_FAILED class=transport$/);
+    for (const line of sink()) {
+      const text = JSON.stringify(line);
+      for (const leak of ["admin", "vpn.example.com", "Hunter2pw!", "Иван", "raw="]) {
+        expect(text).not.toContain(leak);
+      }
+    }
+  }, 15000);
+
+  it("a rejected password logs class=refusal", async () => {
+    await loadWith("SSH_PASSWORD_REJECTED");
+    const failed = sink().find((l) => l.message.startsWith("panel.load.failed"));
+    expect(failed?.message).toMatch(/ code=SSH_PASSWORD_REJECTED class=refusal$/);
+  }, 15000);
+
+  it("a text without a code logs code=UNMAPPED class=unknown", async () => {
+    await loadWith("kex: algorithm negotiation failed for admin@vpn.example.com");
+    const failed = sink().find((l) => l.message.startsWith("panel.load.failed"));
+    expect(failed?.message).toMatch(/ code=UNMAPPED class=unknown$/);
+    expect(JSON.stringify(sink())).not.toContain("kex");
+  }, 15000);
+
+  it("the visible sentence is unchanged and the host-key branch only flags, never forgets", async () => {
+    const generic = await loadWith("kex: algorithm negotiation failed");
+    expect(generic.result.current.error).toBe("Не удалось подключиться к серверу");
+    generic.unmount();
+
+    vi.clearAllMocks();
+    mockInvoke.mockResolvedValue(null);
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "check_server_installation") throw "HOST_KEY_CHANGED|vpn.example.com";
+      if (cmd === "forget_ssh_host_key") return null;
+      return null;
+    });
+    const hook = renderHook(() => useServerState(typed), { wrapper });
+    await vi.waitFor(() => { expect(hook.result.current.loading).toBe(false); });
+    expect(mockInvoke).not.toHaveBeenCalledWith("forget_ssh_host_key", expect.anything());
+    expect(hook.result.current.hostKeyProblem).toBe("hostKeyChanged");
+    const failed = sink().find((l) => l.message.startsWith("panel.load.failed"));
+    expect(failed?.message).toMatch(/ code=HOST_KEY_CHANGED class=hostKey$/);
+  }, 20000);
 });

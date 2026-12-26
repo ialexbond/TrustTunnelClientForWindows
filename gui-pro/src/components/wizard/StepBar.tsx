@@ -45,8 +45,7 @@ export function StepBar({ step }: StepBarProps) {
   const currentIdx = stepNumbers.findIndex((s) => s.key === mapped);
 
   // Softened per D-03 / D-05: the loud numbered 1-2-3-4 circles are replaced with the
-  // calm dot indicator from welcome/WelcomeDotIndicator.tsx so the wizard reads as one
-  // family with the onboarding tour. The `total` is computed from stepNumbers.length.
+  // calm dot indicator. The `total` is computed from stepNumbers.length.
   return (
     <div
       role="group"
@@ -59,7 +58,7 @@ export function StepBar({ step }: StepBarProps) {
         const dotColor =
           isActive || isPast ? "var(--color-accent-interactive)" : "var(--color-border)";
         // The connector PRECEDING the active dot is also lit accent — the "путь пройден"
-        // metaphor from WelcomeDotIndicator (i <= currentIdx).
+        // metaphor (i <= currentIdx).
         const connectorColor =
           i <= currentIdx ? "var(--color-accent-interactive)" : "var(--color-border)";
         return (

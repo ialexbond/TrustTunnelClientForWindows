@@ -6,20 +6,22 @@ import { CardHeader } from "../../shared/ui/Card";
 import { Button } from "../../shared/ui/Button";
 import { useConfirm } from "../../shared/ui/useConfirm";
 import { UninstallDialog } from "./UninstallDialog";
+import type { PresentedError } from "../../shared/utils/presentError";
 import type { ServerState } from "./useServerState";
 
 interface Props {
   state: ServerState;
+  /** Phase 42: this server has a relay (see UninstallDialog). */
+  hasRelay?: boolean;
 }
 
-export function DangerZoneSection({ state }: Props) {
+export function DangerZoneSection({ state, hasRelay }: Props) {
   const { t } = useTranslation();
   const confirm = useConfirm();
   const {
     uninstallLoading,
     setUninstallLoading,
     sshParams,
-    onClearConfig: _onClearConfig,
     setActionResult,
     serverInfo,
     actionLoading,
@@ -42,7 +44,6 @@ export function DangerZoneSection({ state }: Props) {
       // CTA-01 (09-24): action-verb label instead of the generic «Подтвердить»
       // so the destructive button names the consequence it triggers.
       confirmText: t("server.danger.stop_confirm_btn"),
-      cancelText: t("buttons.cancel"),
     });
     if (!ok) return;
     await runAction(
@@ -69,11 +70,12 @@ export function DangerZoneSection({ state }: Props) {
     state.pushSuccess(t("server.danger.uninstalled", "TrustTunnel удалён"));
   };
 
-  const handleUninstallError = (message: string) => {
-    // R-11 (fix-all-paths): surface the (already translated) failure in the snackbar
-    // so a failed uninstall is never silent.
-    setActionResult({ type: "error", message });
-    state.pushSuccess(message, "error");
+  const handleUninstallError = (err: PresentedError) => {
+    // R-11 (fix-all-paths): surface the presented failure in the snackbar so a failed
+    // uninstall is never silent; the raw text rides along as copyable detail only.
+    setActionResult({ type: "error", message: err.text });
+    if (err.detail) state.pushSuccess(err.text, "error", { detail: err.detail });
+    else state.pushSuccess(err.text, "error");
   };
 
   return (
@@ -143,6 +145,7 @@ export function DangerZoneSection({ state }: Props) {
         onSuccess={handleUninstallSuccess}
         onError={handleUninstallError}
         onLoadingChange={setUninstallLoading}
+        hasRelay={hasRelay}
       />
     </>
   );

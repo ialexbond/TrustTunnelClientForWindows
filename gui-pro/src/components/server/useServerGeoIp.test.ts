@@ -13,6 +13,8 @@ const mockGeo: GeoIpInfo = {
 
 const CACHE_KEY = "tt_geoip_10.0.0.1";
 
+const SSH = { host: "10.0.0.1", port: 22, user: "root", password: "pw", keyPath: undefined };
+
 describe("useServerGeoIp", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -30,7 +32,7 @@ describe("useServerGeoIp", () => {
     );
 
     const { result } = renderHook(() =>
-      useServerGeoIp({ host: "10.0.0.1" }),
+      useServerGeoIp(SSH),
     );
 
     expect(result.current.geo).toEqual(mockGeo);
@@ -42,16 +44,15 @@ describe("useServerGeoIp", () => {
     mockInvoke.mockResolvedValue(mockGeo as never);
 
     const { result } = renderHook(() =>
-      useServerGeoIp({ host: "10.0.0.1" }),
+      useServerGeoIp(SSH),
     );
 
     await vi.waitFor(() => {
       expect(result.current.geo).toEqual(mockGeo);
     });
 
-    expect(mockInvoke).toHaveBeenCalledWith("get_server_geoip", {
-      host: "10.0.0.1",
-    });
+    // The server asks for itself, so the call goes over SSH.
+    expect(mockInvoke).toHaveBeenCalledWith("get_server_geoip", SSH);
 
     const stored = localStorage.getItem(CACHE_KEY);
     expect(stored).not.toBeNull();
@@ -81,7 +82,7 @@ describe("useServerGeoIp", () => {
     mockInvoke.mockResolvedValue(mockGeo as never);
 
     const { result } = renderHook(() =>
-      useServerGeoIp({ host: "10.0.0.1" }),
+      useServerGeoIp(SSH),
     );
 
     await vi.waitFor(() => {
@@ -98,11 +99,11 @@ describe("useServerGeoIp", () => {
   });
 
   // ─── D-14: Partial data on invoke error ───
-  it("returns null geo on invoke error, sets error string", async () => {
+  it("returns null geo on invoke error, sets the error code", async () => {
     mockInvoke.mockRejectedValue("GEOIP_TIMEOUT");
 
     const { result } = renderHook(() =>
-      useServerGeoIp({ host: "10.0.0.1" }),
+      useServerGeoIp(SSH),
     );
 
     await vi.waitFor(() => {
@@ -114,13 +115,27 @@ describe("useServerGeoIp", () => {
     expect(String(result.current.error)).toContain("GEOIP_TIMEOUT");
   });
 
+  it("keeps only a stable code in the error state, never the typed host or user", async () => {
+    mockInvoke.mockRejectedValue("SSH_CONNECT_FAILED|admin@vpn.example.com");
+
+    const { result } = renderHook(() =>
+      useServerGeoIp(SSH),
+    );
+
+    await vi.waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
+
+    expect(result.current.error).toBe("SSH_CONNECT_FAILED");
+  });
+
   // ─── Pitfall 5: Corrupt JSON в localStorage ───
   it("corrupt localStorage JSON is treated as cache miss (refetches)", async () => {
     localStorage.setItem(CACHE_KEY, "not-valid-json{");
     mockInvoke.mockResolvedValue(mockGeo as never);
 
     const { result } = renderHook(() =>
-      useServerGeoIp({ host: "10.0.0.1" }),
+      useServerGeoIp(SSH),
     );
 
     await vi.waitFor(() => {

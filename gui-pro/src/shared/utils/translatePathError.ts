@@ -42,16 +42,9 @@ import { SAVE_DIALOG_FAILED } from "./saveFileDialog";
  * blocks (log ones included) rely on; only its fallback string is now recognised
  * and localized on the way out, here at the presentation boundary.
  */
-export function translatePathError(error: unknown, t: TFunction): string {
+export function lookupPathError(error: unknown, t: TFunction): string | null {
   const raw = formatError(error);
   const code = raw.split("|")[0];
-  // IN-03: the detail is EVERYTHING after the first separator, not `split("|")[1]`. The Rust
-  // side formats `CODE|{io error}` with an io string it does not control, so a detail that
-  // itself contains a `|` was silently truncated at the pipe and the user lost the tail of the
-  // very sentence that tells them what went wrong. Slicing past the code keeps it whole.
-  // When there is no separator at all, `slice` runs past the end and yields "" — the same
-  // empty-detail behaviour the previous `parts[1] || ""` produced.
-  const detail = raw.slice(code.length + 1);
 
   switch (code) {
     // ─── Source-side refusals (security, not bugs) ───
@@ -67,11 +60,11 @@ export function translatePathError(error: unknown, t: TFunction): string {
       return t("pathErrors.sourceUnresolvable");
 
     // ─── The copy itself failed (disk full, destination locked, ACL) ───
-    // The only case with a detail worth surfacing: it names WHY the write failed,
-    // which is what the user has to act on. Rendered as React text content, never
-    // as HTML, so the backend-controlled tail cannot inject markup (T-25-02-03).
+    // The io detail names WHY the write failed, but it is no longer interpolated into the
+    // sentence (D-09): it can quote a path or an account name. It reaches the user only
+    // through the «Скопировать подробности» button, after redaction.
     case "COPY_FAILED":
-      return t("pathErrors.copyFailed", { detail });
+      return t("pathErrors.copyFailed");
 
     // ─── The save dialog never even opened (T-41a) ───
     // Carries the plugin's own English sentence as the detail; the user-facing copy
@@ -101,8 +94,15 @@ export function translatePathError(error: unknown, t: TFunction): string {
           `[translatePathError] Unknown path error code: ${code}, raw: ${raw}`,
         );
       }
-      // Fallthrough keeps today's behaviour for everything unmapped — better a raw
-      // string than a blank snackbar or a rendered i18n key.
-      return raw;
+      return null;
   }
+}
+
+/**
+ * Legacy wrapper kept for call sites that use identity with the input as the
+ * «unrecognised» signal (UserConfigModal, useSecurityState). New code goes through
+ * `presentError`, which never shows raw text.
+ */
+export function translatePathError(error: unknown, t: TFunction): string {
+  return lookupPathError(error, t) ?? formatError(error);
 }

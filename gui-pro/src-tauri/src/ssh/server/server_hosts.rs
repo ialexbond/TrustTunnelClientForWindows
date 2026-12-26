@@ -100,21 +100,14 @@ pub async fn update_hosts_allowed_sni(
 
     // Write back via UUID-randomized heredoc (S-04).
     let delim = format!("HOSTS_TOML_EOF_{}", uuid::Uuid::new_v4().simple());
-    let cmd = format!(
-        "{sudo}tee {dir}/hosts.toml > /dev/null << '{delim}'\n{new_content}\n{delim}"
-    );
+    let cmd =
+        format!("{sudo}tee {dir}/hosts.toml > /dev/null << '{delim}'\n{new_content}\n{delim}");
     let (_, code) = exec_command(handle, app, &cmd).await?;
     if code != 0 {
         return Err(format!("HOSTS_TOML_WRITE_FAILED|code={code}"));
     }
 
-    // Restart sidecar to apply (--no-block prevents SSH channel hang).
-    let _ = exec_command(
-        handle,
-        app,
-        &format!("{sudo}systemctl --no-block restart trusttunnel"),
-    )
-    .await;
+    let _ = super::super::restart::restart_endpoint(handle, sudo).await;
     Ok(())
 }
 
@@ -135,8 +128,7 @@ allowed_sni = ["y.example.com"]
     #[test]
     fn update_hosts_in_toml_replaces_allowed_sni() {
         let new_list = vec!["fresh.example.com".to_string()];
-        let updated =
-            update_hosts_in_toml(SAMPLE_HOSTS_TOML, "a.example.com", &new_list).unwrap();
+        let updated = update_hosts_in_toml(SAMPLE_HOSTS_TOML, "a.example.com", &new_list).unwrap();
         assert!(updated.contains("fresh.example.com"));
         assert!(!updated.contains("cdn1.example.com"));
         assert!(!updated.contains("cdn2.example.com"));
@@ -147,12 +139,9 @@ allowed_sni = ["y.example.com"]
 
     #[test]
     fn update_hosts_in_toml_preserves_comments() {
-        let updated = update_hosts_in_toml(
-            SAMPLE_HOSTS_TOML,
-            "a.example.com",
-            &["new.com".to_string()],
-        )
-        .unwrap();
+        let updated =
+            update_hosts_in_toml(SAMPLE_HOSTS_TOML, "a.example.com", &["new.com".to_string()])
+                .unwrap();
         assert!(
             updated.contains("# server hosts"),
             "comment must survive roundtrip; got:\n{updated}"
@@ -188,8 +177,7 @@ allowed_sni = ["y.example.com"]
 
     #[test]
     fn update_hosts_in_toml_allows_empty_list() {
-        let updated =
-            update_hosts_in_toml(SAMPLE_HOSTS_TOML, "a.example.com", &[]).unwrap();
+        let updated = update_hosts_in_toml(SAMPLE_HOSTS_TOML, "a.example.com", &[]).unwrap();
         assert!(updated.contains("a.example.com"));
         assert!(
             updated.contains("allowed_sni = []"),

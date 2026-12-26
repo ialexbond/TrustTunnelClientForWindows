@@ -70,8 +70,6 @@ describe("useUpdateProgress", () => {
     expect(result.current.state.percent).toBe(0);
     expect(result.current.state.currentStep).toBe(0);
     expect(result.current.state.errorCode).toBeNull();
-    expect(result.current.state.errorMessage).toBeNull();
-    expect(result.current.state.cancelling).toBe(false);
   });
 
   it("startUpdate transitions phase to 'active' immediately", async () => {
@@ -131,6 +129,35 @@ describe("useUpdateProgress", () => {
     expect(result.current.state.percent).toBe(90);
   });
 
+  it("the bar never goes back when the first steps run again", async () => {
+    invokeMock.mockImplementation(() => new Promise(() => {}));
+    const { result } = renderHook(() => useUpdateProgress());
+    await waitFor(() => expect(listeners.has("update-protocol-step")).toBe(true));
+    const start = () =>
+      act(() => {
+        void result.current.startUpdate(
+          { host: "1.1.1.1", port: 22, user: "root", password: "x" },
+          "1.0.33"
+        );
+      });
+    const told = (step: string, percent: number) =>
+      act(() => {
+        listeners.get("update-protocol-step")!({
+          payload: { step, status: "running", percent, message: "" },
+        });
+      });
+
+    start();
+    told("verify", 90);
+    told("backup", 30);
+    expect(result.current.state).toMatchObject({ currentStep: 3, percent: 90 });
+
+    // The next change begins from nothing.
+    start();
+    told("backup", 30);
+    expect(result.current.state).toMatchObject({ currentStep: 1, percent: 30 });
+  });
+
   it("complete event with status=completed transitions to 'success'", async () => {
     invokeMock.mockResolvedValueOnce(undefined);
     const { result } = renderHook(() => useUpdateProgress());
@@ -177,41 +204,17 @@ describe("useUpdateProgress", () => {
           step: "complete",
           status: "failed",
           percent: 100,
-          message: "complete.rolled_back",
+          message: "UPDATE_ROLLED_BACK",
         },
       });
     });
     expect(result.current.state.phase).toBe("error");
-    expect(result.current.state.errorMessage).toBe("complete.rolled_back");
-    // WR-01 (10.1 review): the EVENT-driven failure now also sets errorCode (so the
-    // modal's onError fires + cancelled-vs-error copy can be classified). With no
-    // separate code field on the payload, the message doubles as the code.
-    expect(result.current.state.errorCode).toBe("complete.rolled_back");
-  });
-
-  it("WR-01: a backend-emitted UPDATE_CANCELLED failure is recognised as a cancel via errorCode", async () => {
-    invokeMock.mockImplementation(() => new Promise(() => {}));
-    const { result } = renderHook(() => useUpdateProgress());
-    await waitFor(() =>
-      expect(listeners.has("update-protocol-step")).toBe(true)
-    );
-    act(() => {
-      void result.current.startUpdate(
-        { host: "1.1.1.1", port: 22, user: "root", password: "x" },
-        "1.0.33"
-      );
-    });
-    act(() => {
-      listeners.get("update-protocol-step")!({
-        payload: { step: "complete", status: "failed", percent: 100, message: "UPDATE_CANCELLED" },
-      });
-    });
-    expect(result.current.state.phase).toBe("error");
-    expect(result.current.state.errorCode).toBe("UPDATE_CANCELLED");
+    // WR-01 (10.1 review): the event carries the code, the window picks its words by it.
+    expect(result.current.state.errorCode).toBe("UPDATE_ROLLED_BACK");
   });
 
   it("invoke reject transitions to 'error' с errorCode", async () => {
-    invokeMock.mockRejectedValueOnce("UPDATE_VERIFY_TIMEOUT");
+    invokeMock.mockRejectedValueOnce("UPDATE_ROLLED_BACK");
     const { result } = renderHook(() => useUpdateProgress());
     await waitFor(() =>
       expect(listeners.has("update-protocol-step")).toBe(true)
@@ -224,31 +227,7 @@ describe("useUpdateProgress", () => {
       );
     });
     expect(result.current.state.phase).toBe("error");
-    expect(result.current.state.errorCode).toBe("UPDATE_VERIFY_TIMEOUT");
-  });
-
-  it("cancelUpdate sets cancelling=true и invokes cancel_update_sidecar", async () => {
-    invokeMock.mockImplementation(() => new Promise(() => {}));
-    const { result } = renderHook(() => useUpdateProgress());
-    await waitFor(() =>
-      expect(listeners.has("update-protocol-step")).toBe(true)
-    );
-    act(() => {
-      void result.current.startUpdate(
-        { host: "1.1.1.1", port: 22, user: "root", password: "x" },
-        "1.0.33"
-      );
-    });
-
-    invokeMock.mockResolvedValueOnce(undefined); // for cancel_update_sidecar
-    await act(async () => {
-      await result.current.cancelUpdate();
-    });
-    expect(result.current.state.cancelling).toBe(true);
-    expect(invokeMock).toHaveBeenCalledWith(
-      "cancel_update_sidecar",
-      undefined
-    );
+    expect(result.current.state.errorCode).toBe("UPDATE_ROLLED_BACK");
   });
 
   it("D-29 spy: invoke reject does NOT leak sshPassword в console.warn", async () => {

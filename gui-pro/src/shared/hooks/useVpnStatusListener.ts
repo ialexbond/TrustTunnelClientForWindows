@@ -18,7 +18,7 @@ interface UseVpnStatusListenerParams {
   pushSuccess?: (msg: string, type?: "success" | "error") => void;
   setReconnectProgress?: React.Dispatch<React.SetStateAction<ReconnectProgress | null>>;
   manualReconnectActiveRef?: React.MutableRefObject<boolean>;
-  onSettled?: (terminalStatus: "connected" | "error") => void;
+  onSettled?: (terminalStatus: "connected" | "error", error?: string) => void;
   switchSupersededRef?: React.MutableRefObject<boolean>;
   seamlessSwitchActiveRef?: React.MutableRefObject<boolean>;
   // F7 (Phase 17 review): the shared teardown-settled latch. Armed (`!== null`) while a manual
@@ -28,7 +28,7 @@ interface UseVpnStatusListenerParams {
   // This listener is registered BEFORE the reconnect-completion listener (which nulls the ref),
   // so the read here sees it still armed — the same ordering as the pre-extraction inline body.
   reconnectResolve?: React.MutableRefObject<(() => void) | null>;
-  // BUG-A2 (17-uat, Fable F1): set by App's handleUserCancel when the user cancels an IN-FLIGHT
+  // BUG-A2 (17-uat, F1): set by App's handleUserCancel when the user cancels an IN-FLIGHT
   // connect/recovery. The reducer reads it as the `connectCancelled` guard to route the distinct
   // «Подключение отменено» toast on the terminal `disconnected` edge (NOT prev-based — prev is
   // `disconnecting` there), and CONSUMES it via `consume-connect-cancelled` (this listener clears the
@@ -71,7 +71,7 @@ export function useVpnStatusListener({
     // resolves, unlisten immediately.
     let cancelled = false;
     let resolvedUnlisten: (() => void) | null = null;
-    const unlistenStatus = listen<{ status: VpnStatus; error?: string; attempt?: number; max?: number; failover?: boolean; server?: string }>(
+    const unlistenStatus = listen<{ status: VpnStatus; error?: string; attempt?: number; max?: number; failover?: boolean; server?: string; http2_retry?: boolean; pause_secs?: number }>(
       "vpn-status",
       (event) => {
         // AUDIT-2026-06-11 #14: mark BEFORE any processing — from this moment the mount snapshot
@@ -89,13 +89,16 @@ export function useVpnStatusListener({
         //
         // `failover` rides along and says what the two numbers MEAN — retries of one server, or a
         // position in the queue of servers. It is carried, never interpreted here; the sentence is
-        // StatusPanel's job.
+        // StatusPanel's job. `http2_retry` is carried the same way: a bool that is true only on an
+        // HTTP/2 attempt, and false when the event omits it so every existing label is unchanged.
         if (event.payload.status === "reconnecting" && typeof event.payload.attempt === "number" && typeof event.payload.max === "number") {
           setReconnectProgress?.({
             attempt: event.payload.attempt,
             max: event.payload.max,
             failover: event.payload.failover === true,
             server: event.payload.server ?? null,
+            http2_retry: event.payload.http2_retry === true,
+            pause_secs: event.payload.pause_secs,
           });
         } else if (
           event.payload.status === "connected" ||
@@ -192,8 +195,12 @@ export function useVpnStatusListener({
         // guard on purpose (broadening the guard risks swallowing a real terminal disconnect —
         // AUDIT #8 stuck-on-yellow). A bare `disconnected` is the switch's TRANSIENT teardown, not
         // a settle, so it deliberately does NOT fire onSettled.
-        if (event.payload.status === "connected" || event.payload.status === "error") {
-          onSettled?.(event.payload.status);
+        // The reason goes along as the backend sent it: a failed switch ends in a notice on the
+        // restored server's card, long after this event's own error text is gone.
+        if (event.payload.status === "connected") {
+          onSettled?.("connected");
+        } else if (event.payload.status === "error") {
+          onSettled?.("error", event.payload.error);
         }
         if (event.payload.error) {
           // Localize a stable reason code (e.g. `connect-timeout`) to a friendly message; non-code

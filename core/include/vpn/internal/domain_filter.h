@@ -40,14 +40,24 @@ enum DomainFilterMatchStatus {
 struct DomainFilterMatchResult {
     DomainFilterMatchStatus status;
     std::optional<std::string> domain;
+    /// The status depends on a name read from the per-address tag cache, not on the address alone. The tunnel
+    /// may then read the name of a new connection instead of trusting the cached one.
+    bool name_from_cache = false;
 };
 
 class DomainFilter {
 public:
     static constexpr size_t DEFAULT_CACHE_SIZE = 512;
     static constexpr std::chrono::seconds DEFAULT_TAG_TTL{60};
+    // Long enough for a call that opens new media flows minutes after the page loaded.
+    static constexpr std::chrono::seconds DEFAULT_HOST_NAME_TTL{600};
+    // A direct hint made from a short home-DNS TTL must still be there when the browser connects.
+    static constexpr std::chrono::seconds MIN_DIRECT_SUSPECT_TTL{300};
 
     DomainFilter();
+    /// The TTLs are a test seam; production code uses the default constructor.
+    DomainFilter(std::chrono::seconds host_name_ttl, std::chrono::seconds min_suspect_ttl,
+            std::chrono::seconds tag_ttl = DEFAULT_TAG_TTL);
     ~DomainFilter();
 
     DomainFilter(const DomainFilter &) = delete;
@@ -96,6 +106,23 @@ public:
     void add_exclusion_suspect(const SocketAddress &addr, std::chrono::seconds ttl);
 
     /**
+     * The name the program used for this server when that name's route is direct in the current mode.
+     * A resumed QUIC stream (short-header packets, no Initial) follows it. Nothing is returned for an unknown
+     * owner, a server without a remembered name, one reached under names with different routes, and a name
+     * whose route goes through the VPN.
+     * @param addr server address (the port is ignored)
+     * @param app program name
+     */
+    [[nodiscard]] std::optional<std::string> known_direct_host(const SocketAddress &addr, const std::string &app) const;
+
+    /**
+     * Whether the rules route some domain through the VPN while the rest of the sites may go direct: a
+     * default-route override or an explicit VPN domain in the general mode, an exclusion domain in the selective
+     * mode.
+     */
+    [[nodiscard]] bool has_vpn_domain_rules() const;
+
+    /**
      * Get list of the DNS-resolvable exclusions
      */
     [[nodiscard]] std::vector<std::string_view> get_resolvable_exclusions() const;
@@ -128,9 +155,26 @@ private:
     std::unique_ptr<DomainFilter> m_explicit_defaults;
     [[nodiscard]] std::optional<size_t> matched_domain_length(std::string_view domain) const;
     [[nodiscard]] std::optional<DomainFilterMatchStatus> match_explicit_domain(std::string_view domain) const;
-    ag::LruTimeoutCache<ag::SockAddrTag, std::string> m_resolved_tags{DEFAULT_CACHE_SIZE, DEFAULT_TAG_TTL};
+    ag::LruTimeoutCache<ag::SockAddrTag, std::string> m_resolved_tags;
     ag::LruTimeoutCache<SocketAddress, uint8_t> m_exclusion_suspects{DEFAULT_CACHE_SIZE, DEFAULT_TAG_TTL};
+    // The name a program used for a server, keyed by the address without its port and the program.
+    // Lets the program's nameless flows to the same server (call media on a non-scannable port)
+    // follow the site's rule instead of the conservative tunnel default.
+    struct ResolvedHost {
+        // Empty once the program reached that server under names with different routes (the conflict marker).
+        std::string name;
+        // When the conflict marker was first written. The cache re-arms its timeout on every read, so the
+        // marker's own age has to live here, or traffic that keeps flowing would keep the marker forever.
+        std::chrono::steady_clock::time_point conflict_since{};
+    };
+    // Mutable: reading an expired conflict marker erases it so that reads stop refreshing it.
+    mutable ag::LruTimeoutCache<ag::SockAddrTag, ResolvedHost> m_resolved_hosts;
     ag::Logger m_log{"DOMAIN_FILTER"};
+    std::chrono::seconds m_host_name_ttl;
+    std::chrono::seconds m_min_suspect_ttl;
+
+    [[nodiscard]] std::optional<std::string> host_name(const SocketAddress &addr_no_port, const std::string &app) const;
+    [[nodiscard]] bool conflict_expired(const ResolvedHost &host) const;
 
     static ParseResult parse_entry(std::string_view entry);
 };

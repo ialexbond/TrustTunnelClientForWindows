@@ -149,3 +149,56 @@ describe("DnsUpstreamsInput", () => {
     expect(onError).toHaveBeenLastCalledWith(true);
   });
 });
+
+// ─── sdns:// stamps (owner check, 2026-11-14: a published stamp was refused) ───
+
+const CLOUDFLARE_STAMP =
+  "sdns://AgcAAAAAAAAABzEuMC4wLjEAEmRucy5jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5";
+
+describe("DnsUpstreamsInput: sdns:// stamps", () => {
+  beforeEach(() => {
+    i18n.changeLanguage("ru");
+  });
+
+  it("accepts a published resolver stamp", () => {
+    expect(isValidDnsEntry(CLOUDFLARE_STAMP)).toBe(true);
+  });
+
+  it("accepts a stamp that carries base64url '-' and '_'", () => {
+    expect(isValidDnsEntry("sdns://AQcAAAAAAAAA_-x9ZmJ3Z2h0")).toBe(true);
+  });
+
+  it("refuses a stamp with no payload or with characters outside base64url", () => {
+    expect(isValidDnsEntry("sdns://")).toBe(false);
+    expect(isValidDnsEntry("sdns://abc")).toBe(false);
+    expect(isValidDnsEntry("sdns://AgcAAAAAAA+AAAA")).toBe(false);
+    expect(isValidDnsEntry("sdns://AgcAAAAAAAAA=")).toBe(false);
+  });
+
+  it("keeps the underscore of a pasted stamp", () => {
+    const onChange = vi.fn();
+    render(<DnsUpstreamsInput value={[]} onChange={onChange} />);
+    fireEvent.change(screen.getByTestId("dns-upstreams-textarea"), {
+      target: { value: "sdns://AQcAAAAAAAAA_-x9ZmJ3Z2h0" },
+    });
+    expect(onChange).toHaveBeenLastCalledWith(["sdns://AQcAAAAAAAAA_-x9ZmJ3Z2h0"]);
+  });
+
+  it("names a broken stamp as a stamp, not as a bad host name", () => {
+    render(<DnsUpstreamsInput value={["sdns://abc"]} onChange={vi.fn()} />);
+    expect(screen.getByTestId("dns-error")).toHaveTextContent("Неверная DNS-метка sdns://");
+  });
+
+  it("wraps a long invalid entry inside the field instead of widening it", () => {
+    render(<DnsUpstreamsInput value={[`${CLOUDFLARE_STAMP}+`]} onChange={vi.fn()} />);
+    const item = screen.getByTestId("dns-error").querySelector("li");
+    expect(item).toHaveClass("[overflow-wrap:anywhere]");
+  });
+
+  it("has the stamp sentence in both languages", () => {
+    for (const lang of ["ru", "en"] as const) {
+      const key = "server.users.dns_err_invalid_stamp";
+      expect(i18n.getFixedT(lang)(key), lang).not.toBe(key);
+    }
+  });
+});

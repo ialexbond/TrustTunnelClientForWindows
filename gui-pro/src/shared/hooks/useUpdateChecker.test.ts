@@ -3,19 +3,11 @@ import { renderHook, act, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { useUpdateChecker } from "./useUpdateChecker";
-import type { UpdateCheckerSshParams } from "./useUpdateChecker";
+import hookSource from "./useUpdateChecker.ts?raw";
 
-// Test SSH params — реальные пароли НЕ используются (Tauri invoke мокается).
-// Эти значения только для проверки что hook передаёт их в invoke('check_sidecar_version')
-// в правильном camelCase shape (Plan 18-03 contract).
-const SSH_PARAMS: UpdateCheckerSshParams = {
-  host: "203.0.113.10",
-  port: 22,
-  user: "root",
-  password: "test-passwd",
-  keyPath: undefined,
-  keyData: undefined,
-};
+// 40-17 (E-06): the hold flag is flipped per test; the real store is covered by useVpnHeld.test.
+const heldState = vi.hoisted(() => ({ held: false }));
+vi.mock("./useVpnHeld", () => ({ useVpnHeld: () => ({ held: heldState.held }) }));
 
 // Phase 30: the app check is `invoke("check_app_update_info")`, not a webview fetch.
 // This is the command's wire shape — snake_case, as Tauri serializes the Rust struct.
@@ -30,16 +22,6 @@ const APP_UPDATE_AVAILABLE = {
   sha256: "",
 };
 
-const SIDECAR_INFO_AVAILABLE = {
-  current_version: "1.0.32",
-  latest_version: "1.0.33",
-  latest_tag: "v1.0.33",
-  available: true,
-  asset_download_url:
-    "https://github.com/TrustTunnel/TrustTunnel/releases/download/v1.0.33/trusttunnel-v1.0.33-linux-x86_64.tar.gz",
-  asset_size_bytes: 10485760,
-};
-
 /**
  * What a mocked command should do this test.
  *
@@ -47,8 +29,7 @@ const SIDECAR_INFO_AVAILABLE = {
  * `mockImplementation` in `beforeEach` reads it. That is the house shape (GeoDataStatus.test.tsx)
  * and it is deliberate: `vite.config.ts` sets `restoreMocks: true`, so a resolved value pinned in a
  * top-level `vi.mock` factory does not survive to the next test — Phase 28 lost a debugging cycle
- * to exactly that. It also lets one `invoke` mock serve two commands, which matters now that the
- * app check and the sidecar check both go through `invoke`.
+ * to exactly that.
  */
 type Outcome = { resolve: unknown } | { reject: unknown };
 
@@ -60,21 +41,18 @@ function settle(outcome: Outcome): Promise<unknown> {
 
 describe("useUpdateChecker", () => {
   let appOutcome: Outcome;
-  let sidecarOutcome: Outcome;
 
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
     vi.clearAllMocks();
+    heldState.held = false;
     // Default app version stub — может перезаписываться в отдельных тестах
     vi.mocked(getVersion).mockResolvedValue("3.0.0");
-    // Defaults: the app check succeeds and finds 3.0.0 → 3.0.1; the sidecar check is
-    // never called unless a test calls it.
+    // Default: the app check succeeds and finds 3.0.0 → 3.0.1.
     appOutcome = { resolve: APP_UPDATE_AVAILABLE };
-    sidecarOutcome = { resolve: SIDECAR_INFO_AVAILABLE };
     vi.mocked(invoke).mockImplementation((cmd: string) => {
       if (cmd === "check_app_update_info") return settle(appOutcome);
-      if (cmd === "check_sidecar_version") return settle(sidecarOutcome);
       return Promise.reject(new Error(`unexpected command: ${cmd}`));
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     }) as any;
@@ -89,11 +67,7 @@ describe("useUpdateChecker", () => {
     return vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "check_app_update_info").length;
   }
 
-  // ─── Backwards-compat (Blocker #3) ───
-
-  it("no_arg_invocation_preserves_app_check — hook не crash'ит когда sshParams === undefined", async () => {
-    // CRITICAL: existing call site App.tsx:81 `useUpdateChecker()` без args
-    // MUST продолжать работать (PLAN-REVIEW Blocker #3 fix).
+  it("starts empty and then finds the update", async () => {
     const { result } = renderHook(() => useUpdateChecker());
 
     // Initial state — все поля заданы (нет undefined access ошибок)
@@ -101,10 +75,7 @@ describe("useUpdateChecker", () => {
     expect(result.current.updateInfo.appAvailable).toBe(false);
     expect(result.current.updateInfo.checkError).toBeNull();
     expect(result.current.checkForUpdates).toBeInstanceOf(Function);
-    expect(result.current.checkSidecarForServer).toBeInstanceOf(Function);
-    expect(result.current.dismissSidecarUpdate).toBeInstanceOf(Function);
 
-    // App update detection работает без sshParams
     await waitFor(() => {
       expect(result.current.updateInfo.appAvailable).toBe(true);
     });
@@ -133,134 +104,6 @@ describe("useUpdateChecker", () => {
     await waitFor(() => {
       expect(result.current.updateInfo.sha256).toBe("a".repeat(64));
     });
-  });
-
-  // ─── App + sidecar independence ───
-
-  it("App available + sidecar НЕ checked separately — appAvailable=true + sidecarAvailable=false initially", async () => {
-    const { result } = renderHook(() => useUpdateChecker());
-
-    await waitFor(() => {
-      expect(result.current.updateInfo.appAvailable).toBe(true);
-    });
-
-    // Sidecar НЕ проверялся (нет sshParams) → sidecarAvailable остаётся false
-    expect(result.current.updateInfo.sidecarAvailable).toBe(false);
-    expect(result.current.updateInfo.sidecarCurrentVersion).toBe("");
-    expect(result.current.updateInfo.sidecarLatestVersion).toBe("");
-  });
-
-  // ─── Sidecar detection ───
-
-  it("checkSidecarForServer(params) invokes Tauri command с правильными args", async () => {
-    const { result } = renderHook(() => useUpdateChecker());
-
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-
-    expect(invoke).toHaveBeenCalledWith("check_sidecar_version", {
-      host: "203.0.113.10",
-      port: 22,
-      user: "root",
-      password: "test-passwd",
-      keyPath: null,
-      keyData: null,
-    });
-  });
-
-  it("успешный sidecar check → sidecarAvailable=true когда backend возвращает available=true", async () => {
-    const { result } = renderHook(() => useUpdateChecker());
-
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-
-    expect(result.current.updateInfo.sidecarAvailable).toBe(true);
-    expect(result.current.updateInfo.sidecarCurrentVersion).toBe("1.0.32");
-    expect(result.current.updateInfo.sidecarLatestVersion).toBe("1.0.33");
-    expect(result.current.updateInfo.sidecarLatestTag).toBe("v1.0.33");
-    expect(result.current.updateInfo.sidecarDownloadUrl).toContain(
-      "trusttunnel-v1.0.33-linux-x86_64.tar.gz",
-    );
-    expect(result.current.updateInfo.sidecarChecking).toBe(false);
-  });
-
-  // ─── Per-session dismissal (UAT-2, owner 6.8 — per-launch nudge) ───
-
-  it("sidecarDismissed=true когда tt_dismissed_update_<version> существует в sessionStorage", async () => {
-    sessionStorage.setItem("tt_dismissed_update_1.0.33", "true");
-
-    const { result } = renderHook(() => useUpdateChecker());
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-
-    expect(result.current.updateInfo.sidecarAvailable).toBe(true);
-    expect(result.current.updateInfo.sidecarDismissed).toBe(true);
-  });
-
-  it("новая версия (1.0.34) → sidecarDismissed=false (per-version scope, REQ-18-UPDATE-FLOW-02)", async () => {
-    // Пользователь dismissed v1.0.33; сервер обновился до v1.0.34
-    sessionStorage.setItem("tt_dismissed_update_1.0.33", "true");
-    sidecarOutcome = {
-      resolve: { ...SIDECAR_INFO_AVAILABLE, latest_version: "1.0.34", latest_tag: "v1.0.34" },
-    };
-
-    const { result } = renderHook(() => useUpdateChecker());
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-
-    // tt_dismissed_update_1.0.34 НЕ существует → автоматически not-dismissed
-    expect(result.current.updateInfo.sidecarLatestVersion).toBe("1.0.34");
-    expect(result.current.updateInfo.sidecarDismissed).toBe(false);
-  });
-
-  it("fresh session (no flag) → sidecarDismissed=false пока update доступен (UAT-2 per-launch nudge)", async () => {
-    // UAT-2 / owner 6.8: dismiss-флаг живёт в sessionStorage, поэтому новый
-    // запуск приложения (свежая сессия, флага нет) снова показывает точку,
-    // даже если update тот же. Свежая сессия = пустой sessionStorage.
-    const { result } = renderHook(() => useUpdateChecker());
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-
-    expect(result.current.updateInfo.sidecarAvailable).toBe(true);
-    expect(result.current.updateInfo.sidecarDismissed).toBe(false);
-  });
-
-  it("стейл localStorage-флаг прошлой версии НЕ глушит точку (только sessionStorage учитывается, UAT-2)", async () => {
-    // Регрессия: до UAT-2 dismiss писался в localStorage (постоянно). После
-    // перехода на sessionStorage старый постоянный флаг в localStorage не
-    // должен подавлять точку — читаем ТОЛЬКО sessionStorage.
-    localStorage.setItem("tt_dismissed_update_1.0.33", "true");
-
-    const { result } = renderHook(() => useUpdateChecker());
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-
-    expect(result.current.updateInfo.sidecarAvailable).toBe(true);
-    expect(result.current.updateInfo.sidecarDismissed).toBe(false);
-  });
-
-  it("dismissSidecarUpdate(version) пишет sessionStorage (не localStorage) + flips state", async () => {
-    const { result } = renderHook(() => useUpdateChecker());
-
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-    expect(result.current.updateInfo.sidecarDismissed).toBe(false);
-
-    act(() => {
-      result.current.dismissSidecarUpdate("1.0.33");
-    });
-
-    // Per-launch scope: флаг в sessionStorage, НЕ в localStorage (UAT-2 / 6.8)
-    expect(sessionStorage.getItem("tt_dismissed_update_1.0.33")).toBe("true");
-    expect(localStorage.getItem("tt_dismissed_update_1.0.33")).toBeNull();
-    expect(result.current.updateInfo.sidecarDismissed).toBe(true);
   });
 
   // ─── The app-check error channel (Phase 30 / ABOUT-01) ───
@@ -355,24 +198,6 @@ describe("useUpdateChecker", () => {
     warnSpy.mockRestore();
   });
 
-  it("OBL-1e: неудачный sidecar check НЕ пишет checkError (две разные дорожки обновления)", async () => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    sidecarOutcome = { reject: "UPDATE_CHECK_FAILED" };
-
-    const { result } = renderHook(() => useUpdateChecker());
-    await waitFor(() => {
-      expect(result.current.updateInfo.checking).toBe(false);
-    });
-
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-
-    expect(result.current.updateInfo.sidecarAvailable).toBe(false);
-    expect(result.current.updateInfo.checkError).toBeNull();
-    warnSpy.mockRestore();
-  });
-
   it("две наложившиеся проверки успокаиваются: checking=false и никогда checkError+available вместе", async () => {
     // EDGE concurrency (a)+(b): whatever order the two settle in, the hook must not
     // come to rest asserting both "an update is available" and "the check failed".
@@ -448,31 +273,6 @@ describe("useUpdateChecker", () => {
     warnSpy.mockRestore();
   });
 
-  // ─── Silent fail (D-2.x) — sidecar track only ───
-
-  it("Sidecar invoke rejects → silent fail, sidecarAvailable=false, no exception", async () => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    sidecarOutcome = { reject: "UPDATE_CHECK_FAILED" };
-
-    const { result } = renderHook(() => useUpdateChecker());
-
-    // Promise не rejected, hook не throw
-    await act(async () => {
-      await expect(
-        result.current.checkSidecarForServer(SSH_PARAMS),
-      ).resolves.toBeUndefined();
-    });
-
-    expect(result.current.updateInfo.sidecarAvailable).toBe(false);
-    expect(result.current.updateInfo.sidecarChecking).toBe(false);
-    expect(warnSpy).toHaveBeenCalledWith(
-      "Sidecar update check failed:",
-      "UPDATE_CHECK_FAILED",
-    );
-
-    warnSpy.mockRestore();
-  });
-
   // ─── localStorage timestamp ───
 
   it("tt_last_update_check пишется при успешном app check", async () => {
@@ -486,22 +286,6 @@ describe("useUpdateChecker", () => {
     expect(stored).not.toBeNull();
     // ISO-8601 формат — простой sanity check
     expect(stored).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
-  });
-
-  it("tt_last_update_check пишется при успешном sidecar check", async () => {
-    const { result } = renderHook(() => useUpdateChecker());
-
-    // Очищаем после initial app check (который тоже пишет timestamp)
-    await waitFor(() => {
-      expect(result.current.updateInfo.lastChecked).not.toBeNull();
-    });
-    localStorage.removeItem("tt_last_update_check");
-
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
-    });
-
-    expect(localStorage.getItem("tt_last_update_check")).not.toBeNull();
   });
 
   // ─── Polling cadence (REQ-18-UPDATE-DETECTION-03) ───
@@ -539,24 +323,79 @@ describe("useUpdateChecker", () => {
     expect(result.current.updateInfo.available).toBe(true);
   });
 
-  // ─── D-29 invariant ───
+  // ─── E-06: quiet while the Kill Switch hold is on ───
 
-  it("D-29: hook НЕ пишет password в console.warn (silent fail logs только error code)", async () => {
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    sidecarOutcome = { reject: "UPDATE_CHECK_FAILED" };
+  describe("while the Kill Switch hold is on (E-06)", () => {
+    it("held at mount: no automatic check, no error, nothing checking", async () => {
+      heldState.held = true;
+      vi.useFakeTimers();
 
-    const { result } = renderHook(() => useUpdateChecker());
+      const { result } = renderHook(() => useUpdateChecker());
+      await vi.runOnlyPendingTimersAsync();
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
 
-    await act(async () => {
-      await result.current.checkSidecarForServer(SSH_PARAMS);
+      expect(appCheckCalls()).toBe(0);
+      expect(result.current.updateInfo.checking).toBe(false);
+      expect(result.current.updateInfo.checkError).toBeNull();
     });
 
-    // Ни один console.warn call не должен содержать password
-    const allCalls = warnSpy.mock.calls.flat().map((arg) => String(arg));
-    for (const call of allCalls) {
-      expect(call).not.toContain("test-passwd");
-    }
+    it("the hold ends: exactly one deferred silent check runs, and no more on later renders", async () => {
+      heldState.held = true;
+      const { rerender } = renderHook(() => useUpdateChecker());
+      await act(async () => {});
+      expect(appCheckCalls()).toBe(0);
 
-    warnSpy.mockRestore();
+      heldState.held = false;
+      rerender();
+      await waitFor(() => expect(appCheckCalls()).toBe(1));
+
+      rerender();
+      await act(async () => {});
+      expect(appCheckCalls()).toBe(1);
+    });
+
+    it("never held: behaviour is unchanged (one call at startup)", async () => {
+      const { rerender } = renderHook(() => useUpdateChecker());
+      await waitFor(() => expect(appCheckCalls()).toBe(1));
+      rerender();
+      await act(async () => {});
+      expect(appCheckCalls()).toBe(1);
+    });
+
+    it("a check the user starts by hand still runs during the hold", async () => {
+      heldState.held = true;
+      const { result } = renderHook(() => useUpdateChecker());
+      await act(async () => {});
+      expect(appCheckCalls()).toBe(0);
+
+      await act(async () => {
+        await result.current.checkForUpdates();
+      });
+
+      expect(appCheckCalls()).toBe(1);
+    });
+
+    it("nothing was skipped during the hold: the free edge triggers no extra check", async () => {
+      const { rerender } = renderHook(() => useUpdateChecker());
+      await waitFor(() => expect(appCheckCalls()).toBe(1));
+
+      heldState.held = true;
+      rerender();
+      heldState.held = false;
+      rerender();
+      await act(async () => {});
+
+      expect(appCheckCalls()).toBe(1);
+    });
+  });
+});
+
+describe("useUpdateChecker source comments (40-21)", () => {
+  it("keeps the hold-deferral comment in English (CLAUDE.md: code comments are English)", () => {
+    const from = hookSource.indexOf("40-17 (E-06)");
+    const to = hookSource.indexOf("const { held } = useVpnHeld();");
+    expect(from).toBeGreaterThan(-1);
+    expect(to).toBeGreaterThan(from);
+    expect(hookSource.slice(from, to)).not.toMatch(/[А-Яа-яЁё]/);
   });
 });

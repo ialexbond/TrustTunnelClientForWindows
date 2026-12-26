@@ -11,6 +11,7 @@
 #include <openssl/x509v3.h>
 
 #include "vpn/trusttunnel/config.h"
+#include "vpn/utils.h"
 
 #include "net/os_tunnel.h"
 #include "net/tls.h"
@@ -431,4 +432,95 @@ TEST(WindowsIpv6ProtectionTest, RepeatedPreparationIsIdempotent) {
     const auto twice = once.with_windows_ipv6_protection(true);
     EXPECT_EQ(twice.included_routes, once.included_routes);
     EXPECT_EQ(twice.excluded_routes, once.excluded_routes);
+}
+
+// The rule can hide names that only the router knows, so nobody gets it without asking for it
+TEST(OutsideDnsConfigTest, IsBlockedOnlyOnRequest) {
+    for (auto [line, expected] : {std::pair{"", false}, std::pair{"block_outside_dns = false\n", false},
+                 std::pair{"block_outside_dns = true\n", true}}) {
+        auto config = config_with_rule_file("exclusions_file", unused_rule_path());
+        config.erase("exclusions_file");
+        config.insert_or_assign("listener",
+                std::move(toml::parse(std::string{"[tun]\nbound_if = \"Ethernet\"\nincluded_routes = []\n"} + line)).table());
+        auto result = TrustTunnelConfig::build_config(config);
+        ASSERT_TRUE(result.has_value()) << line;
+        EXPECT_EQ(std::get<TrustTunnelConfig::TunListener>(result->listener).block_outside_dns, expected) << line;
+    }
+}
+
+// The hold core is the only caller that asks for `connect_retry = "recovery"`: a fresh core that never
+// connected then waits in recovery with its block instead of exiting after five attempts.
+static std::optional<TrustTunnelConfig> build_with_connect_retry(const toml::node *value) {
+    auto config = config_with_rule_file("exclusions_file", unused_rule_path());
+    config.erase("exclusions_file");
+    if (value != nullptr) {
+        config.insert_or_assign("connect_retry", *value);
+    }
+    return TrustTunnelConfig::build_config(config);
+}
+
+static std::optional<TrustTunnelConfig> build_with_connect_retry_string(std::string_view value) {
+    const toml::value<std::string> node{std::string(value)};
+    return build_with_connect_retry(&node);
+}
+
+TEST(ConnectRetryConfigTest, AbsentKeyKeepsAttempts) {
+    auto result = build_with_connect_retry(nullptr);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->connect_retry, TrustTunnelConfig::ConnectRetry::ATTEMPTS);
+    const VpnConnectRetryInfo info = TrustTunnelConfig::connect_retry_info(result->connect_retry);
+    EXPECT_EQ(info.policy, VPN_CRP_SEVERAL_ATTEMPTS);
+    EXPECT_EQ(info.attempts_num, 0);
+}
+
+TEST(ConnectRetryConfigTest, RecoveryValueSelectsFallIntoRecovery) {
+    auto result = build_with_connect_retry_string("recovery");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->connect_retry, TrustTunnelConfig::ConnectRetry::RECOVERY);
+    EXPECT_EQ(TrustTunnelConfig::connect_retry_info(result->connect_retry).policy, VPN_CRP_FALL_INTO_RECOVERY);
+}
+
+TEST(ConnectRetryConfigTest, AttemptsValueKeepsAttempts) {
+    auto result = build_with_connect_retry_string("attempts");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->connect_retry, TrustTunnelConfig::ConnectRetry::ATTEMPTS);
+}
+
+TEST(ConnectRetryConfigTest, UnknownValueRefusesStartup) {
+    for (auto value : {"forever", "RECOVERY", ""}) {
+        EXPECT_FALSE(build_with_connect_retry_string(value).has_value()) << '"' << value << '"';
+    }
+}
+
+TEST(ConnectRetryConfigTest, NonStringValueRefusesStartup) {
+    const toml::value<int64_t> number{5};
+    const toml::value<bool> flag{true};
+    EXPECT_FALSE(build_with_connect_retry(&number).has_value());
+    EXPECT_FALSE(build_with_connect_retry(&flag).has_value());
+}
+
+// R-12: a relay entry of the profile starts with a leading pipe marker. The endpoint exclusion loop in
+// the client resolves each entry with exactly this call; if the raw entry resolves to nothing, the loop
+// returns no listener for every relay profile in TUN mode. RFC 5737 addresses and a 1 s timeout only.
+TEST(RelayExclusionTest, RawRelayEntryDoesNotParseAsAnAddress) {
+    EXPECT_TRUE(ag::resolve_endpoint_address("|192.0.2.1:443", 1).empty());
+    EXPECT_EQ(ag::resolve_endpoint_address("192.0.2.1:443", 1).size(), 1u);
+}
+
+// The defect above is confirmed, so the exclusion loop resolves the entry without the marker.
+TEST(RelayExclusionTest, MarkerIsStrippedForTheExclusionList) {
+    EXPECT_EQ(TrustTunnelConfig::endpoint_exclusion_address("|192.0.2.1:443"), "192.0.2.1:443");
+    EXPECT_EQ(ag::resolve_endpoint_address(
+                      std::string(TrustTunnelConfig::endpoint_exclusion_address("|192.0.2.1:443")).c_str(), 1)
+                      .size(),
+            1u);
+}
+
+TEST(RelayExclusionTest, PlainEndpointIsUnchanged) {
+    EXPECT_EQ(TrustTunnelConfig::endpoint_exclusion_address("192.0.2.10:443"), "192.0.2.10:443");
+    EXPECT_EQ(TrustTunnelConfig::endpoint_exclusion_address("[2001:db8::1]:443"), "[2001:db8::1]:443");
+}
+
+TEST(RelayExclusionTest, OnlyOneMarkerIsStripped) {
+    EXPECT_EQ(TrustTunnelConfig::endpoint_exclusion_address("||x"), "|x");
 }

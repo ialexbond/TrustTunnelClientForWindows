@@ -238,7 +238,7 @@ describe("useVpnEvents", () => {
   });
 
   it("F-9: a check_vpn_status_full snapshot of 'disconnecting' sets status disconnecting (not disconnected)", async () => {
-    // F-9 (Fable-5): a window mounting mid-teardown (the 3.4 Disconnecting transient can be in flight
+    // F-9: a window mounting mid-teardown (the 3.4 Disconnecting transient can be in flight
     // up to ~7s under 3.2) must render «Отключение» from the snapshot, NOT collapse to the
     // disconnected else-branch (which briefly lied "disconnected" until the real Disconnected landed).
     const { setStatus, setConnectedSince, params } = makeParams();
@@ -399,6 +399,7 @@ describe("useVpnEvents", () => {
       max: 3,
       failover: false,
       server: null,
+      http2_retry: false,
     });
   });
 
@@ -429,6 +430,7 @@ describe("useVpnEvents", () => {
       max: 4,
       failover: true,
       server: null,
+      http2_retry: false,
     });
   });
 
@@ -461,6 +463,39 @@ describe("useVpnEvents", () => {
       max: 4,
       failover: true,
       server: "NL Hip Hosting",
+      http2_retry: false,
+    });
+  });
+
+  it("carries the http2_retry flag so the HTTP/2 attempt gets its own label", async () => {
+    // D-07 / D-08: the backend marks the one HTTP/2 attempt with a bool. An event without the
+    // field must read false, so every existing label stays exactly as it was.
+    const setReconnectProgress = vi.fn();
+    const { params } = makeParams();
+
+    await act(async () => {
+      renderHook(() => useVpnEvents({ ...params, setReconnectProgress }));
+    });
+    setReconnectProgress.mockClear();
+
+    await act(async () => {
+      emitEvent("vpn-status", {
+        status: "reconnecting" as VpnStatus,
+        error: null,
+        attempt: 1,
+        max: 1,
+        failover: true,
+        server: "NL Hip Hosting",
+        http2_retry: true,
+      });
+    });
+
+    expect(setReconnectProgress).toHaveBeenCalledWith({
+      attempt: 1,
+      max: 1,
+      failover: true,
+      server: "NL Hip Hosting",
+      http2_retry: true,
     });
   });
 
@@ -988,7 +1023,7 @@ describe("useVpnEvents", () => {
     expect(resolved).toBe("disconnected");
   });
 
-  // ─── F-7 (Fable-5): a user-superseded switch shows the NEUTRAL disconnect snack, not red ───
+  // ─── F-7: a user-superseded switch shows the NEUTRAL disconnect snack, not red ───
   // The snackbar logic lives INSIDE the setStatus updater, so — like the no-dwell guard test above —
   // we drive the updater with prev = "connecting" (the switch's destination connect) to exercise the
   // connecting→disconnected branch (a mocked setStatus does not run the updater itself).
@@ -1064,7 +1099,7 @@ describe("useVpnEvents", () => {
     );
 
     it("connecting → disconnected with NO error and NO cancel flag shows neutral «VPN отключён» (backend settle, F1/F5)", async () => {
-      // Fable F1/F5: WITHOUT the explicit connectCancelledRef flag a connecting → disconnected (no
+      // F1/F5: WITHOUT the explicit connectCancelledRef flag a connecting → disconnected (no
       // error) edge is a BACKEND settle (e.g. sidecar-exit-0), NOT a user cancel — it shows the neutral
       // «VPN отключён», never a false «Подключение отменено» and never the red «Connection failed».
       const { setStatus, pushSuccess, params } = makeParams();
@@ -1085,7 +1120,7 @@ describe("useVpnEvents", () => {
     });
 
     it("disconnected WITH the connectCancelledRef flag shows «Подключение отменено» + CONSUMES the flag (F1 real button path)", async () => {
-      // Fable F1: the REAL button path. handleUserCancel sets connectCancelledRef, then handleDisconnect
+      // F1: the REAL button path. handleUserCancel sets connectCancelledRef, then handleDisconnect
       // sets `disconnecting` optimistically, so the terminal edge arrives with prev="disconnecting". The
       // FLAG (not prev) carries the cancel → «Подключение отменено», and the listener CONSUMES the ref.
       const { setStatus, pushSuccess, params } = makeParams();
@@ -1415,6 +1450,8 @@ describe("useVpnEvents", () => {
       });
 
       expect(onSettled).toHaveBeenCalledTimes(1);
+      // The code itself, not the sentence: the notice about a failed switch chooses its own words.
+      expect(onSettled).toHaveBeenCalledWith("error", "sidecar-exit");
     });
 
     it("does NOT fire onSettled on a NON-terminal edge (connecting / reconnecting / recovering / disconnected)", async () => {

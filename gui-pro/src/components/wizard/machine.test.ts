@@ -98,7 +98,7 @@ describe("wizard machine reducer", () => {
     }
   });
 
-  // ─── 6. Codex #8 — no dropped state: WizardStep ⊆ Step ─────────────
+  // ─── 6. no dropped state: WizardStep ⊆ Step ─────────────
   it("every WizardStep literal is a valid machine Step (type-level + runtime)", () => {
     const allWizardSteps: WizardStep[] = [
       "welcome", "server", "checking", "found", "uninstalling",
@@ -142,7 +142,7 @@ describe("wizard machine reducer", () => {
       expect(s.step).toBe("deploying");
     });
 
-    it("deploying --DEPLOY_RETRY_EXHAUSTED--> recovery (bounded-retry exhaustion, D-03 / Codex #6)", () => {
+    it("deploying --DEPLOY_RETRY_EXHAUSTED--> recovery (bounded-retry exhaustion, D-03)", () => {
       // An exhausted silent whole-deploy retry surfaces the recovery fork, NOT the
       // error screen — the user gets Continue / Start over instead of looping.
       const s = reducer({ step: "deploying" }, { type: "DEPLOY_RETRY_EXHAUSTED" });

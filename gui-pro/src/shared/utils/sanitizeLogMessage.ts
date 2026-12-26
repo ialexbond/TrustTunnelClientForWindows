@@ -44,7 +44,7 @@ const REDACTED = "[redacted]";
  * Built as a single source-string so we can recompile per call (regex /g state
  * is stateful and `sanitizeLogMessage` may run concurrently across renders).
  */
-const CREDENTIAL_KEY = "(?:[a-z]*_?)?password";
+const CREDENTIAL_KEY = "(?:[a-z]*_?)?(?:passw(?:or)?d|pwd)";
 // Separator between the key and the secret value. Handles:
 //   - direct assignment:  `password=`, `password:` (any spacing)
 //   - JSON key close:      `"password":`  (optional closing quote)
@@ -76,15 +76,12 @@ function buildRedactor(): RegExp {
 /**
  * Strip credential-shaped substrings WITHOUT truncating.
  *
- * Split out of `sanitizeLogMessage` for G-32-12. `panel.load.failed` in
- * useServerState logs the RAW backend error on purpose (G-07: translateSshError
- * reclassifies transport failures as «неверный пароль», so the raw string is the
- * only honest record of what actually happened) and budgets 300 characters for
- * it. Routing that line through `sanitizeLogMessage` would have clamped it to
- * MAX_LOG_LEN=80 and gutted the diagnosis the line exists to provide. The
- * redaction contract is what matters there, not the truncation, so the two are
- * now separable — `sanitizeLogMessage` still composes both and its contract is
- * unchanged.
+ * Credential-shape redaction without the log-line cap. `redactErrorDetail`
+ * (presentError.ts) builds the copied error detail from it, where the whole
+ * redacted text is wanted. `sanitizeLogMessage` composes it with the
+ * MAX_LOG_LEN cap and its contract is unchanged. No activity-log line carries
+ * a backend error tail (D-29), so nothing logs the output of this function
+ * directly.
  */
 export function redactCredentialShapes(raw: string): string {
   if (typeof raw !== "string" || raw.length === 0) return "";
@@ -117,6 +114,38 @@ export function redactSecretValue(raw: string, secret: string | undefined | null
 }
 
 /**
+ * Replace every occurrence of every KNOWN secret with the redaction marker (WR-15).
+ *
+ * The list form of `redactSecretValue` for a screen that holds several typed values
+ * (password, host, user name). Entries that are not strings or are shorter than 3
+ * characters are ignored, duplicates are collapsed, and the rest are applied longest
+ * first: with `abc` and `abcdef` in the list, `x abcdef y` loses the whole `abcdef` and no
+ * `def` is left behind. An absent list returns the text unchanged.
+ *
+ * IN-27: matching ignores case (a server echoes a host as `VPN.Example.NET`) and each value is
+ * also removed in its JSON-escaped form (an error body quotes a password as `pa\"ss`). Removing
+ * a case variant of a password costs nothing. Values under 3 characters stay a known limit.
+ */
+export function redactSecretValues(
+  raw: string,
+  secrets: ReadonlyArray<string | null | undefined> | undefined,
+): string {
+  if (typeof raw !== "string" || raw.length === 0) return "";
+  if (!secrets || secrets.length === 0) return raw;
+  const variants = new Set<string>();
+  for (const s of secrets) {
+    if (typeof s !== "string" || s.length < 3) continue;
+    variants.add(s);
+    variants.add(JSON.stringify(s).slice(1, -1));
+  }
+  let out = raw;
+  for (const v of [...variants].sort((a, b) => b.length - a.length)) {
+    out = out.replace(new RegExp(v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), REDACTED);
+  }
+  return out;
+}
+
+/**
  * Strip credential-shaped substrings and truncate. Stable contract — see file
  * header. Non-secret messages pass through unchanged (truncated only if over
  * MAX_LOG_LEN).
@@ -126,7 +155,10 @@ export function sanitizeLogMessage(raw: string): string {
 
   const redacted = redactCredentialShapes(raw);
 
-  return redacted.length > MAX_LOG_LEN
-    ? redacted.slice(0, MAX_LOG_LEN)
-    : redacted;
+  if (redacted.length <= MAX_LOG_LEN) return redacted;
+  // Step back one unit when the cut would split a surrogate pair, so the log never gets
+  // a lone high surrogate (it would render as a replacement character).
+  const last = redacted.charCodeAt(MAX_LOG_LEN - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? MAX_LOG_LEN - 1 : MAX_LOG_LEN;
+  return redacted.slice(0, end);
 }

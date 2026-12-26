@@ -1,0 +1,195 @@
+Subject: Read a ClientHello that comes in several TLS records
+
+diff --git a/lib/src/tls_listener.rs b/lib/src/tls_listener.rs
+index 8ff1efa..95cd68f 100644
+--- a/lib/src/tls_listener.rs
++++ b/lib/src/tls_listener.rs
+@@ -6,7 +6,10 @@ use std::io;
+ use std::pin::Pin;
+ use std::sync::Arc;
+ use std::task::{Context, Poll};
+-use tls_parser::{parse_tls_plaintext, TlsMessage};
++use tls_parser::{
++    parse_tls_message_handshake, parse_tls_raw_record, TlsHandshakeType, TlsMessage,
++    TlsMessageHandshake,
++};
+ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+ use tokio::net::TcpStream;
+ use tokio_rustls::server::TlsStream;
+@@ -19,6 +22,11 @@ pub(crate) struct TlsAcceptor {
+     client_random: Option<Vec<u8>>,
+ }
+ 
++/// The type and the major version
++const HANDSHAKE_RECORD: [u8; 2] = [0x16, 3];
++/// `rustls` refuses a longer message as soon as it sees the length, so there is nothing to wait for
++const MAX_HANDSHAKE_LEN: usize = 0xffff;
++
+ impl TlsListener {
+     pub fn new() -> Self {
+         Self {}
+@@ -67,39 +75,55 @@ impl TlsListener {
+         Ok((PrebufferedTcpStream::new(prebuffer, stream), client_random))
+     }
+ 
+-    fn extract_client_random(data: &[u8]) -> ClientRandomExtraction {
+-        // Parse TLS plaintext record
+-        match parse_tls_plaintext(data) {
+-            Ok((_, plaintext)) => {
+-                // Look for handshake messages
+-                for message in &plaintext.msg {
+-                    if let TlsMessage::Handshake(handshake) = message {
+-                        // Check if this is a ClientHello handshake
+-                        if matches!(handshake, tls_parser::TlsMessageHandshake::ClientHello(..)) {
+-                            // Extract the ClientHello data
+-                            if let tls_parser::TlsMessageHandshake::ClientHello(client_hello) =
+-                                handshake
+-                            {
+-                                if client_hello.random.len() >= 32 {
+-                                    let client_random = client_hello.random[..32].to_vec();
+-
+-                                    return ClientRandomExtraction::Found(client_random);
+-                                }
+-                            }
+-                        }
+-                    }
++    fn extract_client_random(mut data: &[u8]) -> ClientRandomExtraction {
++        // A client may put the ClientHello into several TLS records
++        let mut message = Vec::new();
++        loop {
++            // `rustls` does not wait for the rest of anything else either
++            if data.iter().zip(HANDSHAKE_RECORD).any(|(x, y)| *x != y) {
++                return ClientRandomExtraction::NotFound;
++            }
++            match parse_tls_raw_record(data) {
++                Ok((rest, record)) if !record.data.is_empty() => {
++                    message.extend_from_slice(record.data);
++                    data = rest;
++                }
++                Ok(_) => return ClientRandomExtraction::NotFound,
++                Err(tls_parser::Err::Incomplete(_)) => return ClientRandomExtraction::NeedMoreData,
++                Err(e) => {
++                    log::debug!("Failed to parse TLS record: {:?}", e);
++                    return ClientRandomExtraction::NotFound;
+                 }
+-                ClientRandomExtraction::NotFound
+             }
+-            Err(tls_parser::Err::Incomplete(_)) => ClientRandomExtraction::NeedMoreData,
+-            Err(e) => {
+-                log::debug!("Failed to parse TLS plaintext: {:?}", e);
+-                ClientRandomExtraction::NotFound
++
++            if message[0] != u8::from(TlsHandshakeType::ClientHello) {
++                return ClientRandomExtraction::NotFound;
++            }
++            let Some(length) = message.get(1..4) else {
++                continue;
++            };
++            let length = length.iter().fold(0, |sum, x| (sum << 8) | usize::from(*x));
++            if length > MAX_HANDSHAKE_LEN {
++                return ClientRandomExtraction::NotFound;
+             }
++            if message.len() < 4 + length {
++                continue;
++            }
++            return match parse_tls_message_handshake(&message) {
++                Ok((_, TlsMessage::Handshake(TlsMessageHandshake::ClientHello(hello)))) => {
++                    ClientRandomExtraction::Found(hello.random.to_vec())
++                }
++                Ok(_) => ClientRandomExtraction::NotFound,
++                Err(e) => {
++                    log::debug!("Failed to parse TLS handshake message: {:?}", e);
++                    ClientRandomExtraction::NotFound
++                }
++            };
+         }
+     }
+ }
+ 
++#[derive(Debug, PartialEq)]
+ enum ClientRandomExtraction {
+     Found(Vec<u8>),
+     NeedMoreData,
+@@ -223,3 +247,82 @@ impl TlsAcceptor {
+         self.inner.into_stream(tls_config).await
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{ClientRandomExtraction, TlsListener};
++
++    const RANDOM: [u8; 32] = [0xab; 32];
++
++    fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
++        let mut out = vec![kind, 3, 1];
++        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
++        out.extend_from_slice(payload);
++        out
++    }
++
++    fn client_hello() -> Vec<u8> {
++        let mut body = vec![3, 3];
++        body.extend_from_slice(&RANDOM);
++        body.push(0); // no session
++        body.extend_from_slice(&[0, 2, 0x13, 0x01]); // one cipher suite
++        body.extend_from_slice(&[1, 0]); // no compression
++        body.extend_from_slice(&[0, 5, 0x2a, 0x2a, 0, 1, 0]); // one extension
++        let mut message = vec![1, 0, 0, body.len() as u8];
++        message.extend_from_slice(&body);
++        message
++    }
++
++    #[test]
++    fn client_random_is_found_in_any_number_of_records() {
++        let hello = client_hello();
++        let found = ClientRandomExtraction::Found(RANDOM.to_vec());
++        assert_eq!(
++            TlsListener::extract_client_random(&record(22, &hello)),
++            found
++        );
++
++        for cut in 1..hello.len() {
++            let mut data = record(22, &hello[..cut]);
++            data.extend(record(22, &hello[cut..]));
++            assert_eq!(TlsListener::extract_client_random(&data), found, "{cut}");
++            for len in 0..data.len() {
++                assert_eq!(
++                    TlsListener::extract_client_random(&data[..len]),
++                    ClientRandomExtraction::NeedMoreData,
++                    "{cut} {len}"
++                );
++            }
++        }
++
++        let single_bytes: Vec<u8> = hello.iter().flat_map(|x| record(22, &[*x])).collect();
++        assert_eq!(TlsListener::extract_client_random(&single_bytes), found);
++    }
++
++    #[test]
++    fn other_data_has_no_client_random() {
++        let hello = client_hello();
++        let mut server_hello = hello.clone();
++        server_hello[0] = 2;
++        let mut broken = hello.clone();
++        broken[38] = 0xff; // the session is longer than the message
++        let mut mixed = record(22, &hello[..20]);
++        mixed.extend(record(21, &hello[20..]));
++        for data in [
++            record(21, &hello),
++            record(22, &server_hello),
++            record(22, &broken),
++            record(22, &[1, 1, 0, 0, 0]), // too long
++            record(22, &[]),
++            mixed,
++            b"GET / HTTP/1.1\r\n\r\n".to_vec(),
++            vec![21],
++            vec![22, 5],
++        ] {
++            assert_eq!(
++                TlsListener::extract_client_random(&data),
++                ClientRandomExtraction::NotFound
++            );
++        }
++    }
++}

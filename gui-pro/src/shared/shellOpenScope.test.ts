@@ -13,7 +13,7 @@ import tauriConfSource from "../../src-tauri/tauri.conf.json?raw";
  * from `tauri.conf.json > plugins > shell > open` (`config.rs` `ShellAllowlistOpen`), compiles it
  * into a regex, wraps it in `^…$` and refuses any argument that does not match
  * (`scope.rs::Scope::open`). The capability entry decides WHETHER the command exists; this string
- * decides WHAT it will accept. The app has carried a custom value here since the phase that made
+ * decides WHAT it will accept. Until phase 35 the app carried a custom drive-path value here, added when it made
  * «открыть папку» work, so the scope was never absent.
  *
  * It was, however, wider than the app needs, and these tests are what keeps it narrow. They are
@@ -22,7 +22,12 @@ import tauriConfSource from "../../src-tauri/tauri.conf.json?raw";
  * itself passes for any pattern at all.
  */
 
-/** The plugin surrounds the configured string with `^…$` before matching. Mirror that exactly. */
+/**
+ * The plugin surrounds the configured string with `^…$` before matching. Mirror that exactly.
+ * The Rust `regex` crate reads a leading `(?i)` as "ignore case"; JavaScript has no such inline
+ * flag, so it becomes the `i` flag here. The Rust twin of this test (`config_folder.rs`,
+ * `shell_open_scope_allows_only_https`) compiles the exact string with the plugin's own crate.
+ */
 function shellOpenScope(): RegExp {
   const conf = JSON.parse(tauriConfSource) as {
     plugins?: { shell?: { open?: unknown } };
@@ -32,9 +37,11 @@ function shellOpenScope(): RegExp {
     typeof open,
     "plugins.shell.open must be a validation REGEX string. `true` means the plugin's own default " +
       "scope (mailto/tel/https), and removing the key altogether means the same — either way the " +
-      "drive-path arm the folder button needs disappears and the two schemes below come back.",
+      "mailto: and tel: come back.",
   ).toBe("string");
-  return new RegExp(`^${open as string}$`);
+  const ignoreCase = (open as string).startsWith("(?i)");
+  const body = ignoreCase ? (open as string).slice("(?i)".length) : (open as string);
+  return new RegExp(`^${body}$`, ignoreCase ? "i" : "");
 }
 
 describe("shell open scope (tauri.conf.json > plugins > shell > open)", () => {
@@ -66,18 +73,28 @@ describe("shell open scope (tauri.conf.json > plugins > shell > open)", () => {
     expect(scope.test("https://example.com/release-notes")).toBe(true);
   });
 
-  it("пропускает отчёт замера — он бывает и по http (BenchmarkModal.tsx)", () => {
-    // NOT tightened to https. `parser.ts`'s REPORT_LINK_RE is `/Report Link:\s+(https?:\/\/\S+\.svg)/i`
-    // — the measurement script emits whichever the report host used, and refusing http here would
-    // silently break a working button to защитить от нечего. Handing an http URL to the system
-    // browser is not the OS-handler risk this scope is about.
-    expect(scope.test("http://www.speedtest.net/result/12345678.svg")).toBe(true);
+  it("пропускает отчёт замера по https и не пропускает по http (BenchmarkModal.tsx)", () => {
+    // D-02: only https passes the final gate. A measurement report may still carry an http link;
+    // the notice for that case belongs to the link callers (D-03).
     expect(scope.test("https://www.speedtest.net/result/12345678.svg")).toBe(true);
+    expect(scope.test("http://www.speedtest.net/result/12345678.svg")).toBe(false);
   });
 
-  it("пропускает путь к папке конфигурации (ConfigEditView.tsx — «Открыть папку»)", () => {
-    expect(scope.test("C:\\Users\\tester\\AppData\\Roaming\\TrustTunnel")).toBe(true);
-    expect(scope.test("C:/Users/tester/AppData/Roaming/TrustTunnel")).toBe(true);
+  it("пропускает схему в любом регистре", () => {
+    expect(scope.test("HTTPS://example.org/a")).toBe(true);
+  });
+
+  it("НЕ пропускает путь к папке: «Открыть папку» идёт через команду Rust по id подключения", () => {
+    // D-01 / D-02: the webview can no longer ask the shell plugin to open a local path.
+    expect(scope.test("C:\\Users\\tester\\AppData\\Roaming\\TrustTunnel")).toBe(false);
+    expect(scope.test("C:/Users/tester/AppData/Roaming/TrustTunnel")).toBe(false);
+  });
+
+  it("НЕ пропускает пробельные символы вокруг и внутри адреса (E-04)", () => {
+    expect(scope.test(" https://example.com")).toBe(false);
+    expect(scope.test("https://example.com ")).toBe(false);
+    expect(scope.test("https://example.com\n")).toBe(false);
+    expect(scope.test("https://a\nC:\\x")).toBe(false);
   });
 
   // ─── What the narrowing removed, and what was never allowed ───

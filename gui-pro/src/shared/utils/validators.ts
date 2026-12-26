@@ -18,21 +18,57 @@
  */
 
 const LOG_LEVELS = new Set(["", "trace", "debug", "info", "warn", "error"]);
-const AUTH_STATUS_CODES = new Set([405, 407]);
+
+/**
+ * The status codes the server may answer a request without a password with (CAM-01), in the
+ * order the wizard chooser shows them. One list for the chooser, the draft loader and
+ * `validateAuthStatusCode`, so a code cannot be offered that the validator then refuses.
+ */
+export const NON_CONNECT_AUTH_CODES = [404, 403, 405, 407] as const;
+export type NonConnectAuthCode = (typeof NON_CONNECT_AUTH_CODES)[number];
+
+const AUTH_STATUS_CODES: ReadonlySet<number> = new Set(NON_CONNECT_AUTH_CODES);
+
+/** True for a number that is exactly one of the whitelisted codes (a string "404" is not). */
+export function isNonConnectAuthCode(v: unknown): v is NonConnectAuthCode {
+  return typeof v === "number" && AUTH_STATUS_CODES.has(v);
+}
 
 const SHELL_METACHARS = /['"`$;|&(){}<>\n\r]/;
 
-/** listen_address: "IPv4:port" or "[IPv6]:port" — no shell metachars, max 64 chars. */
+const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const IPV4_WITH_PORT = new RegExp(`^${IPV4_OCTET}(?:\\.${IPV4_OCTET}){3}:(\\d{1,5})$`);
+const IPV6_WITH_PORT = /^\[([0-9A-Fa-f:.]+)\]:(\d{1,5})$/;
+
+/** An IPv6 literal the URL parser accepts (the textual forms Rust's `Ipv6Addr` parses). */
+function isIpv6Literal(s: string): boolean {
+  try {
+    return new URL(`http://[${s}]/`).hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * listen_address, whitelist-first (WR-24, SAFETY-01): "IPv4:port" (no leading zeros) or
+ * "[IPv6]:port", port 1-65535, max 64 chars. The fixture
+ * `src-tauri/tests/fixtures/listen_addresses.json` keeps this and sanitize.rs in step.
+ */
 export function validateListenAddress(v: string): string {
   if (!v) return "server.config.error_listen_address_empty";
   if (v.length > 64) return "server.config.error_listen_address_too_long";
-  if (SHELL_METACHARS.test(v)) return "server.config.error_listen_address_invalid";
-  // Format check: must contain `:` and a numeric port at the end.
-  // Accepts both IPv4:port and [IPv6]:port — `:NNN` suffix is the discriminator.
-  const portMatch = v.match(/:(\d+)$/);
-  if (!portMatch) return "server.config.error_listen_address_format";
-  const port = parseInt(portMatch[1], 10);
-  if (port < 1 || port > 65535) return "server.config.error_port_range";
+  let port: string | undefined = IPV4_WITH_PORT.exec(v)?.[1];
+  if (port === undefined) {
+    const v6 = IPV6_WITH_PORT.exec(v);
+    if (v6 && isIpv6Literal(v6[1])) port = v6[2];
+  }
+  if (port === undefined) {
+    return SHELL_METACHARS.test(v)
+      ? "server.config.error_listen_address_invalid"
+      : "server.config.error_listen_address_format";
+  }
+  const n = Number(port);
+  if (n < 1 || n > 65535) return "server.config.error_port_range";
   return "";
 }
 
@@ -51,7 +87,7 @@ export function validateUrlPath(v: string): string {
   return "";
 }
 
-/** auth_failure_status_code: 405 or 407 only (per upstream CONFIGURATION.md). */
+/** (non_connect_)auth_failure_status_code: 403, 404, 405 or 407 only (mirrors sanitize.rs::validate_auth_status_code). */
 export function validateAuthStatusCode(code: number): string {
   if (AUTH_STATUS_CODES.has(code)) return "";
   return "server.config.error_auth_status_code";

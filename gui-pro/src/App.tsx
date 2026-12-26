@@ -1,13 +1,14 @@
-import { useState, useRef, useMemo, useCallback, useEffect, type CSSProperties } from "react";
-import { open } from "@tauri-apps/plugin-shell";
+import { useState, useRef, useMemo, useCallback, useEffect, type CSSProperties, type Dispatch, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { TitleBar } from "./components/layout/TitleBar";
 import { TabNavigation } from "./components/layout/TabNavigation";
+import { UnsavedChangesHost } from "./components/layout/UnsavedChangesHost";
 import { WindowControls } from "./components/layout/WindowControls";
 import StatusPanel from "./components/StatusPanel";
 import LogPanel from "./components/LogPanel";
 import { ControlPanelPage } from "./components/ControlPanelPage";
+import { ControlPanelShownProvider } from "./shared/context/ControlPanelShownContext";
 import SetupWizard from "./components/SetupWizard";
 import {
   ConnectionPanel as MultiConfigConnectionPanel,
@@ -18,59 +19,55 @@ import AboutPanel from "./components/AboutPanel";
 import AppSettingsPanel from "./components/AppSettingsPanel";
 import { VPN_FLOW_EVENT, type VpnFlowEvent } from "./shared/ipc/events";
 import { PanelErrorBoundary } from "./shared/ui/PanelErrorBoundary";
-import { VpnProvider } from "./shared/context/VpnContext";
+import { VpnProvider, RECONNECT_BUSY, RECONNECT_SUPERSEDED, type ReconnectBefore } from "./shared/context/VpnContext";
 import { useKeyboardShortcuts } from "./shared/hooks/useKeyboardShortcuts";
 import { useTheme } from "./shared/hooks/useTheme";
 import { useLanguage } from "./shared/hooks/useLanguage";
 import { useVpnEvents } from "./shared/hooks/useVpnEvents";
+import { isHttp2AloneError, isProfilePasswordMissingError } from "./shared/hooks/vpnEventHelpers";
 import { useSnackBar } from "./shared/ui/SnackBarContext";
 import { useUpdateChecker } from "./shared/hooks/useUpdateChecker";
+import { useUpdateInstallFailureNotice } from "./components/update/useUpdateInstallFailureNotice";
 import { useVpnActions } from "./shared/hooks/useVpnActions";
 import { useFileDrop } from "./shared/hooks/useFileDrop";
 import { useHostKeyVerification } from "./shared/hooks/useHostKeyVerification";
 import { useDeepLinkImport } from "./shared/hooks/useDeepLinkImport";
+import { unsavedBarState, useUnsavedChanges } from "./shared/hooks/useUnsavedChanges";
 import { useConfigLifecycle } from "./shared/hooks/useConfigLifecycle";
 import { useAutoConnect } from "./shared/hooks/useAutoConnect";
 import { useConfigPingSource } from "./shared/hooks/useConfigPingSource";
+import { useDnsWarningGate } from "./shared/hooks/useDnsWarningGate";
+import { useQuitGuard } from "./shared/hooks/useQuitGuard";
+import { useServerSwitchGuard } from "./shared/hooks/useServerSwitchGuard";
 import { useTabPersistence } from "./shared/hooks/useTabPersistence";
+import { useActivityLog } from "./shared/hooks/useActivityLog";
 import { useActivityLogStartup } from "./shared/hooks/useActivityLogStartup";
+import { useSecretMigrationNotice } from "./shared/hooks/useSecretMigrationNotice";
+import { useImportSitesNotice } from "./shared/hooks/useImportSitesNotice";
 import { useAppShellActions } from "./shared/hooks/useAppShellActions";
 import { useTrayNavigate } from "./shared/hooks/useTrayNavigate";
 import { useNavigateToTab } from "./shared/hooks/useNavigateToTab";
+import { placeFocus } from "./shared/hooks/usePointerPresence";
 import { runViewTransition } from "./shared/utils/viewTransition";
 import { samePath } from "./shared/utils/samePath";
+import { useOpenExternalLink } from "./shared/utils/openExternalLink";
 import { DropOverlay } from "./shared/ui/DropOverlay";
 import { ConfirmDialog, ConfirmDialogProvider } from "./shared/ui";
 import { ImportModal, type SeededPartial } from "./components/connection/ImportModal";
+import { DnsWarningDialog } from "./components/connection/DnsWarningDialog";
+import type { RevertNotice } from "./components/connection/SwitchFailedNotice";
 import { shouldActivateConfig } from "./components/wizard/shouldActivateConfig";
-import { WelcomeTour } from "./components/welcome/WelcomeTour";
+import { WelcomeTour, type WelcomeTourIntent } from "./components/welcome/WelcomeTour";
 import { useWelcomeTour } from "./shared/hooks/useWelcomeTour";
 import { Terminal, X } from "lucide-react";
 import type { AppTab, VpnStatus, VpnConfig, LogEntry, ReconnectProgress } from "./shared/types";
-
-// Phase 13 (13-12): the Rust `PingResult` discriminated union (serde tag = "status", kebab-case) —
-// the SAME shape useAutoConnect / usePerConfigPing consume. Declared locally (a structural subset,
-// same pattern as useAutoConnect's own copy) so App.tsx does not grow a cross-hook type import for
-// the manual connect-time fresh probe below.
-type PingResult =
-  | { status: "ok"; ms: number }
-  | { status: "unreachable" }
-  | { status: "no-data" };
-
-// Phase 13 (13-12): SHORT fresh-probe timeout for the MANUAL connect/switch plate ping — the same
-// bound the LAUNCH auto-connect uses (useAutoConnect's LAUNCH_PING_TIMEOUT_MS = 1500). The probe is
-// AWAITED before the connect fires (see pushPendingConnectPing), so it must stay tight: on a
-// slow/unreachable endpoint the manual connect is delayed by at most this before an honest
-// null («—») is pushed. (usePerConfigPing's background sweep uses 3s; this path is
-// latency-sensitive, so it mirrors the launch path's tighter bound.)
-const MANUAL_PING_TIMEOUT_MS = 1500;
 
 // Phase 14 (FAB-02 / D-14): the SWITCH SETTLE BACKSTOP. After B's process spawns (switchTo resolves
 // ok:true) performSwitch waits for the REAL terminal `vpn-status` edge — `connected` (success) or
 // `error` (silent revert). But a spawned B can wedge without emitting EITHER (a stuck connect that
 // never terminates). This timer bounds each wait tick.
 const SWITCH_SETTLE_TIMEOUT_MS = 15_000;
-// F-1 (Fable-5 review): with 3.8 delay-green a HEALTHY B on http3 honestly stays «Подключение» for
+// F-1 (review): with 3.8 delay-green a HEALTHY B on http3 honestly stays «Подключение» for
 // ~30-55s (real traffic-readiness — the delayed `connected` edge), far past the old flat 15s. So the
 // backstop is now status-AWARE and RE-ARMS: a 15s tick with the Rust status STILL "connecting" means
 // B is alive + warming (connected/error both flip the status AND resolve the park), so we keep the
@@ -80,6 +77,31 @@ const SWITCH_SETTLE_TIMEOUT_MS = 15_000;
 // resort. Before F-1 the flat 15s timed out every slow-warmup switch → phantom revert into an
 // R8-active session (red «уже запущено») → green landing on the WRONG active card.
 const SWITCH_SETTLE_MAX_TICKS = 5;
+
+// Stable arrays: TabNavigation receives a new prop value only when the dot really changes.
+const ROUTING_DOT_TABS = ["routing"] as const;
+const NO_DOT_TABS: readonly ("connection" | "routing")[] = [];
+
+/**
+ * Longest an automatic server change waits for the Routing save before it adopts the new active
+ * pointer (WR-02). The tray announces a connect while it still holds the lifecycle lock for the
+ * whole connect body, and the save's policy resolve takes the same lock, so an unbounded wait would
+ * hold the pointer behind the connect. The save itself is not cancelled: it finishes in the
+ * background and reports through the guard's own snackbar.
+ */
+const AUTOMATIC_SWITCH_SAVE_LIMIT_MS = 3000;
+
+/** Resolves when `work` settles or after `limitMs`, whichever comes first. Never rejects. */
+function settleWithin(work: Promise<unknown>, limitMs: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, limitMs);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    work.then(done, done);
+  });
+}
 
 function App() {
   // ─── Theme & Language ───
@@ -110,12 +132,45 @@ function App() {
     const savedLevel = localStorage.getItem("tt_log_level") || "info";
     return { configPath: savedPath, logLevel: savedLevel };
   });
-  const [error, setError] = useState<string | null>(null);
+  // The error as the user reads it (already localized), plus what the app can offer for it: the
+  // D-06 «Ввести пароль», or HTTP/3 when only HTTP/2 failed. Both flags are decided when the error
+  // is set, in the language the text was written in, so switching the UI language while the error is
+  // shown cannot take the way out away. Every setter goes through `setError`, which keeps all parts
+  // in step.
+  const [errorState, setErrorState] = useState<{
+    text: string | null;
+    isPasswordMissing: boolean;
+    offersHttp3: boolean;
+  }>({ text: null, isPasswordMissing: false, offersHttp3: false });
+  const error = errorState.text;
+  const setError = useCallback<Dispatch<SetStateAction<string | null>>>(
+    (next) => {
+      setErrorState((prev) => {
+        const text = typeof next === "function" ? next(prev.text) : next;
+        if (text === prev.text) return prev;
+        return {
+          text,
+          isPasswordMissing: isProfilePasswordMissingError(text, i18n),
+          offersHttp3: isHttp2AloneError(text, i18n),
+        };
+      });
+    },
+    [i18n],
+  );
   // 02-20: per-attempt «Попытка N/3» reconnect progress, surfaced by useVpnEvents from
   // the vpn-status payload (server-lost auto-retry only). Lifted here so StatusPanel can
   // render the counter; null whenever no per-attempt retry is live.
   const [reconnectProgress, setReconnectProgress] = useState<ReconnectProgress | null>(null);
   const [vpnMode, setVpnMode] = useState<string>("general");
+  // D-12: while the user is on another tab, the Routing tab carries a dot when its edits wait for a
+  // choice. Only Routing: the Connection tab never shows it and the server «Конфигурация» view is read-only.
+  const unsavedSnapshot = useUnsavedChanges();
+  const unsavedTabs =
+    activeTab !== "routing" &&
+    unsavedBarState(unsavedSnapshot, status) !== "hidden" &&
+    unsavedSnapshot.sources.includes("routing")
+      ? ROUTING_DOT_TABS
+      : NO_DOT_TABS;
   // vpnLogs is the live vpn-log stream collected by useVpnEvents (setVpnLogs).
   // Previously prefixed `_vpnLogs` (collected-but-unused) because LogPanel was
   // not rendered anywhere. It is now surfaced through the in-window LogPanel
@@ -126,6 +181,23 @@ function App() {
   // approach (a separate `open_log_window` webview) froze the whole app; an
   // in-window panel structurally cannot block the main window's event loop.
   const [showLogs, setShowLogs] = useState(false);
+  // The overlay covers every tab, so a tab the user picks closes it: the click used to change the
+  // tab underneath and look dead.
+  // The same goes for a tour that was opened again from «О программе».
+  const [manualWelcomeTour, setManualWelcomeTour] = useState(false);
+  const tourOpenerRef = useRef<HTMLElement | null>(null);
+  const goToTab = useCallback((tab: AppTab) => {
+    setManualWelcomeTour(false);
+    tourOpenerRef.current = null;
+    setActiveTab(tab);
+  }, []);
+  const pickTab = useCallback(
+    (tab: string) => {
+      setShowLogs(false);
+      goToTab(tab as AppTab);
+    },
+    [goToTab],
+  );
   const [connectedSince, setConnectedSince] = useState<Date | null>(() => {
     const saved = localStorage.getItem("tt_connected_since");
     return saved ? new Date(saved) : null;
@@ -194,62 +266,64 @@ function App() {
   const [deepLinkUrl, setDeepLinkUrl] = useState<string | null>(null);
 
   // ─── Welcome onboarding tour (Phase 18, REQ-18-ONBOARDING-01..04) ───
-  // First-run пользователи (нет `tt_welcome_completed` И нет
-  // `tt_ssh_last_host`) видят 3-step intro overlay. Existing users (хотя бы
-  // одно SSH-подключение делалось) пропускают тур автоматически — Pitfall 8
-  // mitigation. `tt_ssh_last_host` capturedшаредно на mount чтобы переход
-  // в connection flow после welcome не «перезакрыл» тур.
+  // A new user (no `tt_welcome_completed`) sees the tour once. Whoever has logged in to a server
+  // before or has a config is not interrupted by it — Pitfall 8. The login is read once, on mount.
   const { completed: welcomeCompleted, complete: completeWelcome } = useWelcomeTour();
-  const hasExistingCredentials = useMemo(
-    () => Boolean(localStorage.getItem("tt_ssh_last_host")),
-    [],
-  );
+  const loggedInBefore = useMemo(() => Boolean(localStorage.getItem("tt_ssh_last_host")), []);
+  // A config answers the tour's question for good, also one that the program found by itself (the
+  // servers moved over from an older version come without the browser's storage). Deleting it later
+  // must not bring the tour up.
+  useEffect(() => {
+    if (config.configPath) completeWelcome();
+  }, [completeWelcome, config.configPath]);
   // Manual re-trigger of the welcome tour (About → «Приветственный тур»). The
   // auto-show path above stays gated on the existing-user auto-skip (a configured
   // user is not interrupted on startup); this lets such a user explicitly re-open
   // the tour at any time. Signalled via a window CustomEvent so AboutPanel —
   // rendered deep in the shell — doesn't prop-drill the trigger up to this overlay.
-  const [manualWelcomeTour, setManualWelcomeTour] = useState(false);
   useEffect(() => {
-    const onShow = () => setManualWelcomeTour(true);
+    const onShow = () => {
+      tourOpenerRef.current = document.activeElement as HTMLElement | null;
+      setManualWelcomeTour(true);
+    };
     window.addEventListener("tt-show-welcome-tour", onShow);
     return () => window.removeEventListener("tt-show-welcome-tour", onShow);
   }, []);
-  const showWelcomeTour = manualWelcomeTour || (!welcomeCompleted && !hasExistingCredentials);
-  // Intent-based completion: 'start' → navigate by config presence, 'skip' (X corner)
-  // → stay where we are. WelcomeTour hook сам пишет localStorage; здесь только
-  // re-render + conditional navigate.
-  //
-  // C-21 / D-17 (round-2 audit fix): раньше 'start' ВСЕГДА вёл на вкладку
-  // «Подключение». Но first-run пользователь без конфига там упирается в
-  // no-config EmptyState, который отправляет его ОБРАТНО в «Панель управления» —
-  // петля. Теперь без конфига 'start' ведёт прямо на «Панель управления» (там
-  // живёт connect/install-вход ServerPanel), чтобы заявление D-01 «установка
-  // начинается из онбординга» стало буквально верным. С уже имеющимся конфигом
-  // по-прежнему ведём на «Подключение».
+  const endWelcomeTour = useCallback(() => {
+    setManualWelcomeTour(false);
+    completeWelcome();
+  }, [completeWelcome]);
+  // The last step of the tour is a choice, and every answer opens the place where it is done.
+  const focusServerAddressRef = useRef(false);
   const handleWelcomeComplete = useCallback(
-    (intent: "skip" | "start") => {
-      // Close the manually-opened tour too (no-op when it was auto-shown).
-      setManualWelcomeTour(false);
-      completeWelcome();
-      if (intent === "start") {
-        setActiveTab(config.configPath ? "connection" : "control");
+    (intent: WelcomeTourIntent) => {
+      endWelcomeTour();
+      setShowLogs(false);
+      if (intent !== "close") tourOpenerRef.current = null;
+      if (intent === "import") {
+        setActiveTab("connection");
+        setSeededPartial(null);
+        setImportOpen(true);
+      } else if (intent === "control") {
+        focusServerAddressRef.current = true;
+        setActiveTab("control");
+      } else if (intent === "look") {
+        setActiveTab("connection");
       }
     },
-    [completeWelcome, config.configPath],
+    [endWelcomeTour],
   );
 
   // ─── External integrations ───
   const { updateInfo, checkForUpdates } = useUpdateChecker();
+  // 38-16: the last in-app update did not install (a program file was in use); said once.
+  useUpdateInstallFailureNotice();
 
   // ─── Phase 19 (UI-SPEC §Block 1) — sidecar-update lifted from ControlPanelPage.
   //
-  // The ControlPanelPage owns SSH credentials and runs Stage 2 detection via
-  // `useUpdateChecker(sshParams).checkSidecarForServer(...)`. It lifts the
-  // resulting flag here via `onSidecarUpdateChange` so the bottom
-  // TabNavigation can render the dot on «Панель управления». Per-version
-  // dismissal is honoured by the child (`sidecarAvailable && !sidecarDismissed`
-  // → caller propagates only the net visibility).
+  // `useSidecarUpdateCascade` there knows the server's version and lifts one flag here (already
+  // off when the user has seen the update), so the bottom TabNavigation can render the dot on
+  // «Панель управления».
   const [hasSidecarUpdate, setHasSidecarUpdate] = useState(false);
 
   // App-level update flag derives from the Stage 1 `useUpdateChecker()` call
@@ -265,7 +339,7 @@ function App() {
   // surface and PRE-FILL the modal — the URL is never auto-imported. Validation
   // happens in the backend `decode_deeplink` boundary when the user clicks
   // «Импортировать», so a malformed link cannot silently write a config.
-  const { pendingUrl: deepLinkPendingUrl, consume: consumeDeepLink } = useDeepLinkImport();
+  const { pendingUrl: deepLinkPendingUrl, consume: consumeDeepLink, checked: linkChecked } = useDeepLinkImport();
   useEffect(() => {
     if (!deepLinkPendingUrl) return;
     // This effect is the legitimate "react to an external system" case: a deep-link
@@ -280,7 +354,7 @@ function App() {
     // Deliberate sync setState in an effect: synchronizing shell state with an external
     // deep-link arrival; bounded to one run per distinct URL (consume() clears the source).
     // (The react-hooks/set-state-in-effect disable that used to sit here became UNUSED after
-    // Fable-A: the rule's compiler-based analysis no longer reports this effect once the
+    // the rule's compiler-based analysis no longer reports this effect once the
     // guarded connect handlers below entered the component — eslint then flags the stale
     // directive itself under --max-warnings 0, so it had to go.)
     setDeepLinkUrl(deepLinkPendingUrl);
@@ -340,19 +414,26 @@ function App() {
   // a tray disconnect during a backend auto-reconnect must land as a real
   // terminal «Отключено», not be swallowed (UI used to stick on «Переподключение»).
   const manualReconnectActiveRef = useRef(false);
-  // Fable-A review #1/#2: SYNCHRONOUS in-flight guard over the MANUAL connect initiators
-  // (handleConnectActive / handleConnectConfig / handleReconnectGuarded). The 13-12 fix made those
-  // paths `await pushPendingConnectPing(...)` BEFORE connecting; on the slow path that await spans a
-  // ≤1500ms fresh probe during which NOTHING sets status — the «Подключить» button and the
-  // Ctrl-connect shortcut gate (both keyed on status === "disconnected") stay live. A second
-  // activation in that window ran a FULL second connect: it either hit the Rust R8 guard («VPN is
-  // already running» → FE flipped to "error" over a live tunnel) or, in the tighter race, two
-  // vpn_connect calls both passed the guard.is_none() pre-flight window and spawned TWO sidecars
-  // (leaking the first killswitch-owning process). A plain ref — NOT React state — because the guard
-  // must flip synchronously within the same event-handler tick (state commits a render later, which
-  // is exactly the window being closed). Set true before the first await of every manual initiator,
+  // review #1/#2: SYNCHRONOUS in-flight guard over the MANUAL connect initiators
+  // (handleConnectActive / handleConnectConfig / handleReconnectGuarded). Between the click and the
+  // render that shows `connecting` the «Подключить» button and the Ctrl-connect shortcut gate (both
+  // keyed on status === "disconnected") stay live. A second activation in that window ran a FULL
+  // second connect: it either hit the Rust R8 guard («VPN is already running» → FE flipped to "error"
+  // over a live tunnel) or, in the tighter race, two vpn_connect calls both passed the
+  // guard.is_none() pre-flight window and spawned TWO sidecars (leaking the first killswitch-owning
+  // process). A plain ref — NOT React state — because the guard must flip synchronously within the
+  // same event-handler tick (state commits a render later, which is exactly the window being closed).
+  // Set true before the first await of every manual initiator,
   // released in a `finally` so a failed/rejected connect never wedges the button.
   const connectInFlightRef = useRef(false);
+  // UI-04 / E-03: a «Сохранить и переподключить» request made while a connect, reconnect or
+  // recovery was already in flight. handleReconnectGuarded used to return silently in that window,
+  // so a save made right after a reconnect started was never applied to the running tunnel. It now
+  // records the request here (a flag, not a counter: any number of clicks is ONE request) and the
+  // effect after handleReconnectGuarded runs it once the flow has ended and the status is
+  // `connected`, or drops it when the flow ended `disconnected` / `error` (the next connect reads
+  // the saved files anyway).
+  const reconnectPendingRef = useRef(false);
   // Phase 14 (D-07/D-12): FE-only «a seamless A→B switch is in flight» flag. It is REACT STATE
   // (not a ref like connectInFlightRef) precisely because it DRIVES RENDER — it is OR'd into
   // ConfigList's leadIsLive gate so the frosted hero stays mounted + hoisted through the transient
@@ -362,24 +443,21 @@ function App() {
   // round-trip, notify decider, and tray buckets stay UNTOUCHED. Set synchronously in the switch
   // handlers BEFORE runViewTransition (Pitfall 1) and cleared in their `finally`.
   const [isSwitching, setIsSwitching] = useState(false);
-  // F28 (14-UAT round 3): the path of the config whose connect was just INITIATED by a click, held only
-  // for the window BEFORE the live status becomes `connecting`. On a fresh connect that window is filled
-  // by the awaited pre-connect ping probe (up to ~1.5s on a slow/unreachable server), during which the
-  // card still showed the idle «Подключить» with nothing locked — the owner felt it as a hang. The target
-  // card reads this to show an INSTANT spinner + disabled primary on click, and the whole list locks
-  // (ConfigList OR's it into listLocked); it is set synchronously at the connect initiators (BELOW the
-  // in-flight guards, ABOVE runViewTransition — Pitfall 1) and cleared in their `finally`, so the spinner
-  // can never hang past a settled/failed connect. Does NOT fight the honest-delay-green — it only covers
-  // the pre-`connecting` gap; the existing status spinner takes over once `connecting` lands.
+  // F28 (14-UAT round 3): the path of the config whose connect flow is running. The target card reads it
+  // to show a spinner + disabled primary from the click on, and the whole list locks (ConfigList OR's it
+  // into listLocked); it is set synchronously at the connect initiators (BELOW the in-flight guards,
+  // ABOVE runViewTransition — Pitfall 1) and cleared in their `finally`, so the spinner can never hang
+  // past a settled/failed connect. Does NOT fight the honest-delay-green: the status spinner takes over
+  // once `connecting` lands.
   const [pendingConnectPath, setPendingConnectPath] = useState<string | null>(null);
   // Phase 14 (14-04, D-05): the calm NON-ALARMING revert notice shown when a switch to B fails and
-  // the app silently returns to the previous server A. It renders as `ErrorBanner variant="info"`
-  // (NEVER the red error banner — reverting to a working A is not a failure state), carries only A's
-  // DISPLAY NAME (D-29 — never the .toml path/password), and is dismissible + transient (Open Q3 —
-  // `switch-failed-reverted` is a transient outcome, not a persistent new state). Cleared on dismiss
-  // and whenever a fresh switch/connect starts (so a stale «остались на A» never lingers over a later
-  // successful switch).
-  const [revertNotice, setRevertNotice] = useState<string | null>(null);
+  // the app silently returns to the previous server A. It renders as `SwitchFailedNotice` in the info
+  // tone (NEVER the red error banner — reverting to a working A is not a failure state), shows only
+  // the DISPLAY NAMES of both servers and why B failed (D-29 — never the .toml path/password), and is
+  // dismissible + transient (Open Q3 — `switch-failed-reverted` is a transient outcome, not a
+  // persistent new state). Cleared on dismiss, whenever a fresh switch/connect starts and when A's
+  // session ends (so a stale «остались на A» never lingers over a later successful switch).
+  const [revertNotice, setRevertNotice] = useState<RevertNotice | null>(null);
   // F30 (14-UAT round 3): the calm «…восстановлено» revert notice must appear at the MOMENT A is
   // ACTUALLY reconnected («Подключено») — NOT when `switchTo(A)` merely spawns A. `switchTo` resolves on
   // the vpn_connect SPAWN-ACCEPT (FAB-02), while A is still «Подключение», so the old code set the notice
@@ -390,7 +468,7 @@ function App() {
   // reassurance never shows over a red error. Tightens WR-02 (the notice now tracks the true connected
   // edge, not the spawn-accept). New connect/switch initiators clear the ref so a stale A-notice never
   // lands on a DIFFERENT server's connect.
-  const pendingRevertNoticeRef = useRef<string | null>(null);
+  const pendingRevertNoticeRef = useRef<RevertNotice | null>(null);
   useEffect(() => {
     if (status === "connected") {
       // A actually reconnected → commit the staged calm notice (once).
@@ -408,6 +486,9 @@ function App() {
       // different server.
       pendingRevertNoticeRef.current = null;
     }
+    // A notice already on screen belongs to A's session. Once that one is over, the next connect,
+    // to A or to any other server, must not bring it back.
+    if (status === "error" || status === "disconnected") setRevertNotice(null);
   }, [status]);
   // Phase 14 (WR-03): a LIVE ref mirroring the current active config path, updated EVERY render (the
   // same pattern as useVpnEvents' statusRef). performSwitch reads `previousPath` from THIS ref, not
@@ -427,6 +508,25 @@ function App() {
   // handler's closure lagged a render.
   const statusRef = useRef(status);
   statusRef.current = status;
+  // R2-02: a stable reader of the live status for useVpnActions (a new function each render would
+  // rebuild every handler that depends on it).
+  // R3-02: `statusRef` is written during render, and a continuation after an awaited call runs before
+  // React commits the render of a status event that arrived just ahead of that call's reply. So the
+  // backend is asked too: it sets its status before it emits the event, so it is never older than
+  // the listener. When it says the session is not up, that wins; when it agrees, or cannot be read,
+  // the mirror answers (it can only be stricter, which at worst asks the user to press again).
+  const readLiveStatus = useCallback(async (): Promise<VpnStatus> => {
+    try {
+      const snapshot = await invoke<{ status?: VpnStatus } | null>("check_vpn_status_full");
+      const fromBackend = snapshot?.status;
+      if (typeof fromBackend === "string" && fromBackend !== "connected" && fromBackend !== "connecting") {
+        return fromBackend;
+      }
+    } catch {
+      // Not readable: the mirror below is the answer.
+    }
+    return statusRef.current;
+  }, []);
   // F17 (14-UAT round 2): a LIVE ref mirroring isSwitching (same render-time pattern as statusRef) so
   // the useVpnEvents listener closure can read the whole-switch-window flag SYNCHRONOUSLY, and a Rust
   // mirror so notify::maybe_fire suppresses the phantom «Отключено» plate across the whole
@@ -440,6 +540,7 @@ function App() {
     void invoke("set_seamless_switch_active", { active: isSwitching }).catch(() => {});
   }, [isSwitching]);
   const pushSuccess = useSnackBar();
+  const openExternalLink = useOpenExternalLink();
 
   // Phase 14 (FAB-02): the switch's TERMINAL-EDGE settle resolver. `switchTo` resolves when B's
   // process SPAWNS (vpn_connect accepted), NOT when B actually reaches `connected` — a spawned B
@@ -448,9 +549,11 @@ function App() {
   // the vpn-status listener resolve it on the real terminal edge: `connected` → success,
   // `error` → revert. Held in a ref (not state) so the listener resolves it without a re-render and
   // performSwitch reads the live resolver. Cleared once resolved so a stale settle never fires.
-  const switchSettleRef = useRef<((terminalStatus: "connected" | "error" | "external") => void) | null>(null);
+  const switchSettleRef = useRef<
+    ((terminalStatus: "connected" | "error" | "external", reason?: string) => void) | null
+  >(null);
 
-  // Phase 14 (F-7, Fable-5): set when a switch is SUPERSEDED by a genuine user disconnect (a tray
+  // Phase 14 (F-7): set when a switch is SUPERSEDED by a genuine user disconnect (a tray
   // «Отключить» mid-switch, or vpn_connect bailing spawned:false). Rust then writes a
   // connecting → disconnected edge that useVpnEvents would otherwise map to the RED «Connection
   // failed» snackbar — but this was a user-intended disconnect. The connecting→disconnected snack arm
@@ -475,9 +578,10 @@ function App() {
   // both come before routing resolve, spawn result and handshake, so stamping there would let an
   // unreachable server become the manifest marker.
   //
-  // What the marker governs, and so what this rule protects: the list order
-  // (`last_used DESC, order ASC`) and the tray's choice after a relaunch (its stored pointer starts
-  // empty, so the marker decides). It does NOT govern the launch auto-connect whenever the app-level
+  // What the marker governs, and so what this rule protects: which server the live lift in
+  // «Подключение» treats as the last used one (the list itself is the manifest order and never
+  // moves) and the tray's choice after a relaunch (its stored pointer starts empty, so the marker
+  // decides). It does NOT govern the launch auto-connect whenever the app-level
   // pointer (`tt_config_path`) is set and still listed: useAutoConnect follows that pointer (WR-05),
   // and a failed fresh connect leaves the pointer on the config it tried. So the edge-only stamp
   // keeps a failed connect from moving the marker; it does not keep that config from being the
@@ -504,13 +608,13 @@ function App() {
     if (samePath(pendingLastUsedStampRef.current, path)) pendingLastUsedStampRef.current = null;
   }, []);
 
-  // BUG-A2 (17-uat, Fable F1): set by handleUserCancel when the user presses «Отмена» on an IN-FLIGHT
+  // BUG-A2 (17-uat, F1): set by handleUserCancel when the user presses «Отмена» on an IN-FLIGHT
   // connect/recovery. The status reducer reads it (via useVpnEvents guards) to route «Подключение
   // отменено» on the terminal `disconnected` edge and CONSUMES it there (and on connected/error, so a
   // cancel that races past the disconnect can never mislabel a LATER disconnect). It MUST be an explicit
   // flag, NOT prev-based: handleDisconnect optimistically sets `disconnecting` BEFORE vpn_disconnect, so
   // by the terminal `disconnected` edge `prev` is already `disconnecting` — a prev-based cancel test is
-  // unreachable from every real button (Fable F1). A ref (not state) — read synchronously in the event
+  // unreachable from every real button (F1). A ref (not state) — read synchronously in the event
   // listener, no render needed.
   const connectCancelledRef = useRef(false);
 
@@ -526,11 +630,11 @@ function App() {
   //      re-enabled as dead buttons mid-revert. Clearing only when the guard is free preserves the
   //      TRUE abandoned-promise case this backstop was built for (a dropped chain that never hit its
   //      finally leaves connectInFlightRef false → this still releases the lock).
-  const onSwitchSettle = useCallback((terminalStatus: "connected" | "error") => {
+  const onSwitchSettle = useCallback((terminalStatus: "connected" | "error", reason?: string) => {
     const resolve = switchSettleRef.current;
     if (resolve) {
       switchSettleRef.current = null;
-      resolve(terminalStatus);
+      resolve(terminalStatus, reason);
     }
     // FAB-03: only the abandoned-promise case (guard already released) clears here.
     if (!connectInFlightRef.current) setIsSwitching(false);
@@ -543,7 +647,7 @@ function App() {
   // disconnect and flash the phantom «остались на A» notice). Also clears any pending revert notice.
   const onExternalDisconnect = useCallback(() => {
     const resolve = switchSettleRef.current;
-    // F-7 / R2-3 (Fable-5 re-review): only a switch actually IN FLIGHT (park armed) can be
+    // F-7 / R2-3 (re-review): only a switch actually IN FLIGHT (park armed) can be
     // superseded — mark the flag ONLY then. A plain tray disconnect with no park must NOT set it,
     // else the flag leaks and later mutes a genuine NON-switch (hero-button) connect failure's red
     // «Connection failed» snack (there is no consumer on the plain connected→disconnecting→disconnected
@@ -576,156 +680,60 @@ function App() {
   // ─── App-level config-list + inactive-ping source (Phase 12, 12-07) ───
   // The SINGLE App-level config-list + inactive-ping source (T-12-14: exactly one ping loop). It is
   // passed down to ConnectionPanel as `source` (so the cards reuse it instead of running their own
-  // loop) AND it produces the priority-ordered candidate list the auto-switch engine (below)
-  // consumes. Declared ABOVE useVpnActions because pushPendingConnectPing (next) reads it and is
-  // now ALSO threaded INTO useVpnActions for the save-and-reconnect ping push (Fable-A review #3).
+  // loop).
   // F23 (14-UAT round 2): `status` gates the active-config probe exclusion — the selected config is
   // probed directly while DISCONNECTED (so its pre-connect RTT fills the cache + shows on the card),
   // and excluded/substituted only while the tunnel is up.
   const configPingSource = useConfigPingSource(config.configPath, status);
-  // F29: pull the STABLE seed callback out as a plain identifier — `useConfigPingSource` returns a fresh
-  // object each render, so referencing it as `configPingSource.seedRetainedPing(...)` (a method call) would
-  // make exhaustive-deps demand the whole object as a dep (recreating callbacks every render). The
-  // function itself is a `useCallback([])`, so this local is stable.
-  const seedRetainedPing = configPingSource.seedRetainedPing;
-  // G-19-PING v2: same stable-identifier treatment for the frozen-band reader — the D-05 revert reads
-  // A's honest last-known ping from the live ref (not a lagging `pings` snapshot / a killswitch-blocked
-  // probe). It is a `useCallback([])` inside the hook, so this local is stable.
-  const getRetainedPing = configPingSource.getRetainedPing;
 
-  // Phase 13 (13-08b, reworked 13-12): push the connect-time PING the notification plate shows,
-  // RIGHT BEFORE a manual connect/switch. Two-tier source, mirroring the LAUNCH path's fresh probe
-  // (useAutoConnect, 13-09 Fix 1):
-  //   - FAST PATH: the config's last-known reachability ping from the SINGLE App-level
-  //     `usePerConfigPing` map (measured while the config was still INACTIVE — the map never pings
-  //     the active one). A numeric `valueMs` (green/yellow/red band) is pushed synchronously.
-  //   - SLOW PATH (13-12 owner-UAT fix): a non-numeric band (timeout / no-data / measuring) or a
-  //     target ABSENT from the map does NOT mean the endpoint is down — the last 15s background
-  //     sweep may have timed out or simply not landed yet. The old code pushed null here, so a
-  //     manual connect/switch to a perfectly reachable server rendered «—» while the SAME server
-  //     showed a real number on the launch auto-connect (asymmetric ping supply). Now we run the
-  //     SAME fresh `ping_config_endpoint` probe the launch path runs — the target is still
-  //     DISCONNECTED at this point, so the probe reads a real number — and push ok→ms, else null.
-  // The result promise is AWAITED by every caller BEFORE the connect/switch fires: on a DIRECT
-  // connect (disconnected state → no teardown) vpn_connect follows almost immediately, so a
-  // fire-and-forget probe would land its push AFTER the Rust Connected edge already peeked
-  // `pending_connect_ping` (→ still «—»). A bare number|null crosses — no config content /
-  // password (D-29). Every invoke is caught, so a non-Tauri / test env never rejects the connect.
-  const pushPendingConnectPing = useCallback(
-    async (path: string): Promise<void> => {
-      // Phase 13 (13-10 / §B): explicitly stamp origin=Manual right before EVERY manual connect/switch,
-      // alongside the ping push. FIX for the origin-leak mislabel: `pending_connect_origin` is a single
-      // shared AppState cell. A launch AutoConnectLaunch origin whose Connected is observed only via the
-      // mount snapshot is never consumed, so it survived into the NEXT connect — and the manual connect
-      // path (unlike useAutoConnect → AutoConnectLaunch, and now the Rust failover walk → AutoSwitch,
-      // both of which stamp their own origin) never set its
-      // own origin, so it read the STALE cell and mislabelled itself «Автоподключение при запуске». By
-      // asserting Manual here (this callback fires at every manual connect/switch site, right before the
-      // connect), a stale origin can never leak into a manual connect: every initiator now sets its own
-      // origin (manual→Manual, launch→AutoConnectLaunch, switch→AutoSwitch). This is a FE belt only — the
-      // Rust origin CONSUME logic is untouched. A bare enum crosses (no config content / password — D-29).
-      // No-op-safe .catch so a non-Tauri / test env (invoke unmocked) never rejects the connect path.
-      void invoke("set_pending_connect_origin", { origin: "manual" }).catch(() => {});
-
-      const match = configPingSource.configs.find((c) => samePath(c.path, path));
-      const ping = match ? configPingSource.pings[match.id] : undefined;
-      // FAST PATH: `valueMs` is set only when the band is a numeric quality (green/yellow/red) —
-      // push it fire-and-forget (no probe, no await cost; the shipped 13-08b ordering — push IPC
-      // posted before vpn_connect — is proven adequate in the field for this path).
-      if (typeof ping?.valueMs === "number") {
-        void invoke("set_pending_connect_ping", { ms: ping.valueMs }).catch(() => {});
-        return;
-      }
-      // SLOW PATH: fresh reachability probe of the still-disconnected target, exact same invoke
-      // shape + result handling as useAutoConnect's launch probe. On any non-`ok` result — or a
-      // throw (older backend / unmocked test invoke) — push null so the plate honestly reads «—»
-      // and the connect is never blocked or rejected. (No initializer: both the try and the catch
-      // assign, and eslint's no-useless-assignment rejects a dead `= null` up front.)
-      let ms: number | null;
-      try {
-        const result = await invoke<PingResult>("ping_config_endpoint", {
-          configPath: path,
-          timeoutMs: MANUAL_PING_TIMEOUT_MS,
-        });
-        ms = result.status === "ok" ? result.ms : null;
-      } catch {
-        ms = null;
-      }
-      // Awaited (unlike the fast path): the probe already cost a round-trip, and the callers'
-      // await must cover the push itself so the Rust Connected edge cannot outrun it.
-      await invoke("set_pending_connect_ping", { ms }).catch(() => {});
-      // F29 (fix-all-paths): a MANUAL connect right after launch (before the background probe loop has a
-      // warm reading) hits THIS slow path too. Seed the freeze cache with this honest direct measurement
-      // so the connected card shows the real ping — same fix as the autostart path (useAutoConnect). The
-      // FAST PATH above needs no seed (the value is already in the cache). null → no seed (honest «—»).
-      // Fable R (MAJOR): but this callback ALSO runs on a manual «Переключиться» from a LIVE tunnel (A→B),
-      // where the tunnel A is still up when the probe runs — so `ping_config_endpoint(B)` rides tunnel A
-      // and returns THROUGH-TUNNEL garbage (586/207/2000 ms, the F24 noise). Seeding that would freeze B on
-      // a fake number for the whole session — exactly what F26 forbids. So gate the seed on a genuinely
-      // pre-connect status (disconnected/error): only then is the probe a real DIRECT measurement. The
-      // plate push above is unaffected (it is transient, consumed on one connect edge — 13-12).
-      const preConnect = statusRef.current === "disconnected" || statusRef.current === "error";
-      if (ms !== null && preConnect) seedRetainedPing(path, ms);
+  // D-17 (plan 36-16): a connect the user starts in this window, to a server whose profile has Kill
+  // Switch on and no DNS, first shows a warning (the router's DNS filter would be bypassed). The
+  // tray, the launch connect and a failover landing never come through here: they connect without a
+  // window and say it on the plate (plan 36-14). A LIVE ref mirrors the list so the two handlers
+  // below can resolve a path to a manifest id without taking the list as a dependency (the same
+  // reason as `configsRef`, declared further down).
+  const dnsGateConfigsRef = useRef(configPingSource.configs);
+  dnsGateConfigsRef.current = configPingSource.configs;
+  // «Добавить DNS» opens that server's edit view, where the DNS field is.
+  const handleAddDns = useCallback((id: string) => {
+    const match = dnsGateConfigsRef.current.find((c) => c.id === id);
+    if (match) connectionPanelRef.current?.openEdit(match.path);
+  }, []);
+  // D-06: «Ввести пароль» under the error banner. Same editor the DNS gate opens, on the password
+  // field. The panel stays mounted behind the other tabs, so the handle is live when the tab changes.
+  const handleEnterPassword = useCallback((path: string) => {
+    setActiveTab("connection");
+    connectionPanelRef.current?.openEdit(path, { focus: "password" });
+  }, []);
+  // D-06: a save of the active profile may have stored its missing password. The strips ask again
+  // (the Routing one stays mounted behind its tab), so «Ввести пароль» leaves without a new connect.
+  const [passwordCheckKey, setPasswordCheckKey] = useState(0);
+  const handleConfigSaved = useCallback(
+    (path: string) => {
+      if (samePath(path, config.configPath)) setPasswordCheckKey((n) => n + 1);
     },
-    [configPingSource.configs, configPingSource.pings, seedRetainedPing],
+    [config.configPath],
   );
-
-  // BUG-B (17-uat) B1: the POST-TEARDOWN variant of pushPendingConnectPing — pushes the notification
-  // plate ping AND seeds the ACTIVE card's freeze cache from the SAME single probe. It is called by the
-  // useVpnActions teardown paths (handleReconnect + switchTo) at the ONE moment the destination endpoint
-  // is genuinely INACTIVE: AFTER `teardownSettled`/the reconnect teardown-wait, BEFORE the new
-  // vpn_connect. In that window the tunnel is DOWN, so the probe is an HONEST DIRECT measurement — unlike
-  // the pre-teardown push a manual A→B switch used to make (which rode tunnel A and read through-tunnel
-  // garbage, F24/F26). Because it is only ever called post-teardown, it seeds UNCONDITIONALLY on an ok
-  // reading — no `preConnect` status gate (the App status is still optimistically `reconnecting`/`connecting`
-  // there, so the gate in pushPendingConnectPing would wrongly skip the seed — that gate exists to block a
-  // PRE-teardown switch probe, which this variant never runs). Result: connect, switch, and
-  // save-and-reconnect ALL seed lastGoodByPath[dest] with a direct pre-connect number, so the active card
-  // shows the same honest value the notification shows on every path — never «● —» (unless genuinely
-  // unreachable → honest no-data). A bare number|null crosses (no config content / password — D-29).
-  const pushPendingConnectPingSeeded = useCallback(
-    async (path: string): Promise<void> => {
-      // Stamp origin=Manual (same belt as pushPendingConnectPing — both are manual initiators).
-      void invoke("set_pending_connect_origin", { origin: "manual" }).catch(() => {});
-
-      // FAST PATH: a cached numeric band from the App-level ping map (measured while the config was
-      // INACTIVE — the map never pings the active one) is already an honest direct value. Push it AND
-      // seed the freeze cache from it (so the active card resolves it while connected).
-      const match = configPingSource.configs.find((c) => samePath(c.path, path));
-      const ping = match ? configPingSource.pings[match.id] : undefined;
-      if (typeof ping?.valueMs === "number") {
-        void invoke("set_pending_connect_ping", { ms: ping.valueMs }).catch(() => {});
-        seedRetainedPing(path, ping.valueMs);
-        return;
-      }
-      // SLOW PATH: one fresh direct probe of the now-inactive destination. Match the MANUAL/LAUNCH
-      // 1500ms bound so it can never block/fail the (re)connect. On any non-ok result or throw: seed
-      // nothing (honest no-data) and proceed with a null push (the plate reads «—»).
-      let ms: number | null;
-      try {
-        const result = await invoke<PingResult>("ping_config_endpoint", {
-          configPath: path,
-          timeoutMs: MANUAL_PING_TIMEOUT_MS,
-        });
-        ms = result.status === "ok" ? result.ms : null;
-      } catch {
-        ms = null;
-      }
-      await invoke("set_pending_connect_ping", { ms }).catch(() => {});
-      // Post-teardown ⇒ the reading is an honest DIRECT measurement ⇒ seed unconditionally on ok. The
-      // probe MUST NOT block/fail the connect, so this is fire-and-forget beyond the awaited push above.
-      if (ms !== null) seedRetainedPing(path, ms);
-    },
-    [configPingSource.configs, configPingSource.pings, seedRetainedPing],
-  );
+  const { gateConnect, dialogProps: dnsWarningDialogProps } = useDnsWarningGate({ onAddDns: handleAddDns });
+  // Phase 37 (D-15): Routing reloads its rules when the active config path changes, so edits still
+  // pending at that moment would be lost. A card switch the user chose asks first; a failover or tray
+  // move that already happened saves them (saveBeforeAutomaticSwitch, see the vpn-flow listener).
+  const {
+    requestSwitch: requestServerSwitch,
+    saveBeforeAutomaticSwitch,
+    dialog: serverSwitchDialog,
+  } = useServerSwitchGuard({ status, activeConfigPath: config.configPath, samePath });
+  // Read through a ref by the vpn-flow listener, whose effect must not re-register when the guard's
+  // callbacks change (a listener that is momentarily absent loses a failover announcement).
+  const saveBeforeAutomaticSwitchRef = useRef(saveBeforeAutomaticSwitch);
+  saveBeforeAutomaticSwitchRef.current = saveBeforeAutomaticSwitch;
+  // Phase 37 (D-16): the tray «Выход» asks here when an open editor, or Routing with the VPN on, holds edits.
+  const { dialog: quitDialog } = useQuitGuard({ status });
 
   // ─── VPN Actions ───
   // IN-32: moved ABOVE useConfigLifecycle so the lifecycle hook can receive handleDisconnect —
   // when the ACTIVE config file is deleted externally (file manager) while connected, the tunnel
   // must be torn down. (useVpnActions only depends on state + the refs above, so the move is safe.)
-  // Fable-A review #3: pushPendingConnectPing is threaded in so handleReconnect («Сохранить и
-  // переподключить») pushes the SAME ping+origin every other connect initiator pushes — it was the
-  // only path reaching vpn_connect without it, so its «Подключено» plate deterministically read «—».
   const { handleConnect, handleDisconnect, handleReconnect, switchTo, markLastUsed } = useVpnActions({
     config,
     status,
@@ -734,14 +742,12 @@ function App() {
     i18n,
     reconnectResolve,
     manualReconnectActiveRef,
-    pushPendingConnectPing,
-    // BUG-B (17-uat) B1: the post-teardown probe+push+SEED for the switch + save-and-reconnect paths, so
-    // the switched-to active card shows the same honest pre-connect number the notification shows.
-    pushPendingConnectPingSeeded,
     // WR-01: the shared connect (status-panel «Подключить», Ctrl+Shift+C, and the last leg of
     // save-and-reconnect) arms the pending «last used» stamp at the moment it starts connecting.
     armLastUsedStamp,
     dropLastUsedStamp,
+    // R2-02: read again after an awaited `before` step, which can outlast a status change.
+    liveStatus: readLiveStatus,
   });
 
   // Phase 14 (CR-02, FAB-05): the SWITCH-GATED disconnect wrapper. A switch (or revert) legitimately
@@ -784,12 +790,12 @@ function App() {
   // (ConfigCard/StatusPanel) is aligned to only offer a LIVE cancel in the reconnectResolve-null states
   // (connecting/recovering) so this handler is never a dead-but-shown button.
   //
-  // Fable F6 (cheap insurance): handleReconnect arms reconnectResolve AFTER its vpn_disconnect, so
+  // F6 (cheap insurance): handleReconnect arms reconnectResolve AFTER its vpn_disconnect, so
   // there is a brief window in the save-and-reconnect teardown where reconnectResolve is still null but
   // a cancel would race the shared latch. manualReconnectActiveRef is raised SYNCHRONOUSLY at the very
   // start of handleReconnect (before its first await), so adding it to the gate closes that window too.
   //
-  // Fable F1: a CANCEL must be distinguished from a genuine live-tunnel «Отключить» by an EXPLICIT
+  // F1: a CANCEL must be distinguished from a genuine live-tunnel «Отключить» by an EXPLICIT
   // one-shot flag — NOT by the reducer's `prev` (handleDisconnect sets `disconnecting` first, so prev is
   // never connecting/recovering at the terminal edge). Set connectCancelledRef ONLY when aborting an
   // IN-FLIGHT connect/recovery (statusRef connecting/recovering); a connected «Отключить» leaves it
@@ -812,7 +818,16 @@ function App() {
   }, [isSwitching, handleDisconnect]);
 
   // ─── Shell hooks (Phase 12.5 decomposition) ───
-  useConfigLifecycle({
+  // The error is cleared in the backend, so it leaves every window and the tray. «Подключение» has no
+  // StatusPanel, whose own × does the same.
+  const handleDismissError = useCallback(() => {
+    setError(null);
+    void invoke("clear_vpn_error").catch(() => {
+      // Backend unavailable: the block is gone from this window already.
+    });
+  }, [setError]);
+
+  const { checked: configChecked } = useConfigLifecycle({
     config,
     setConfig,
     setVpnMode,
@@ -827,11 +842,33 @@ function App() {
     // FAB-05: pass the GUARDED disconnect — an external delete of the active config while a switch is
     // in flight must NOT fire an ungated teardown that races the swap (the guard makes it inert).
     onDisconnect: handleDisconnectGuarded,
+    onActiveGone: handleDismissError,
     // FAB-05: while a switch is in flight, the fs-watcher must NOT wipe config.configPath — the
     // active pointer is mid-transition to B, and blanking it would strand the swap (and unmount the
     // hero). The lifecycle hook skips the wipe (and defers the delete side-effects) while switching.
     isSwitching,
   });
+
+  // The import window goes first: a clicked tt:// link opens it at the very first start too, and the
+  // tour comes back only when nothing was imported there. Whether there is a link or a config is
+  // known a moment after the window is drawn; until then its place stays empty, or the tour would
+  // flash up and go.
+  const firstRun = !importOpen && !welcomeCompleted && !loggedInBefore && !config.configPath;
+  const startKnown = linkChecked && configChecked && !deepLinkPendingUrl;
+  const showWelcomeTour = (manualWelcomeTour && !importOpen) || (firstRun && startKnown);
+  const welcomeTourPending = firstRun && !showWelcomeTour;
+  useEffect(() => {
+    if (showWelcomeTour) return;
+    if (focusServerAddressRef.current) {
+      // The login form of the panel puts the cursor into the address by itself, but it did so under
+      // the tour, where nothing can take the focus.
+      focusServerAddressRef.current = false;
+      placeFocus(document.querySelector<HTMLInputElement>("#tabpanel-control [data-server-address]"));
+    } else {
+      placeFocus(tourOpenerRef.current);
+    }
+    tourOpenerRef.current = null;
+  }, [showWelcomeTour, activeTab]);
   // G-32-8: `notify` is the SnackBar push. Auto-connect uses it for exactly one outcome — it was
   // switched on and the manifest names no server to aim at — which is the only stand-down the user
   // cannot deduce from what they see. Every other outcome goes to activity.log only.
@@ -840,7 +877,6 @@ function App() {
     status,
     setStatus,
     setError,
-    seedConfigPing: seedRetainedPing,
     notify: pushSuccess,
     // WR-01: the launch connect arms the same pending stamp every other window connect uses.
     armLastUsedStamp,
@@ -864,32 +900,25 @@ function App() {
   // App.tsx at all: `useAppSettings` mirrors it into `app_settings.json` (28-01) because the Rust
   // monitor runs with no window open and cannot read localStorage.
 
-  // Phase 13 (13-08b / 13-12): the ACTIVE-config connect (status-panel «Подключить», keyboard
-  // shortcut, About/Connection panels) goes through `handleConnect`, which connects
-  // `config.configPath`. Wrap it so it FIRST pushes that config's connect-time ping — AWAITED
-  // (13-12): a direct connect has NO teardown window, so vpn_connect fires immediately after; an
-  // un-awaited slow-path probe would land its push AFTER the Rust Connected edge already read the
-  // cell (→ «—»). pushPendingConnectPing never rejects, so the await cannot break the connect.
-  // Fable-A review #1/#2: guarded by connectInFlightRef — a second activation while the probe (or
-  // the connect itself) is in flight is a NO-OP instead of a second vpn_connect. The guard flips
-  // synchronously BEFORE the first await and is released in `finally`, so a rejected/failed connect
-  // can never wedge the button.
-  const handleConnectActive = useCallback(async (): Promise<void> => {
+  // The ACTIVE-config connect (status-panel «Подключить», keyboard shortcut, About/Connection panels)
+  // goes through `handleConnect`, which connects `config.configPath`.
+  // review #1/#2: guarded by connectInFlightRef — a second activation while the connect itself is in
+  // flight is a NO-OP instead of a second vpn_connect. The guard flips synchronously BEFORE the first
+  // await and is released in `finally`, so a rejected/failed connect can never wedge the button.
+  const connectActiveNow = useCallback(async (): Promise<void> => {
     if (connectInFlightRef.current) return;
     connectInFlightRef.current = true;
-    // F28: instant click feedback (same as performSwitch) — the status-panel connect / Ctrl-shortcut path
-    // also awaits the pre-connect probe before status flips to connecting. Cleared in finally.
+    // F28: instant click feedback (same as performSwitch). Cleared in finally.
     setPendingConnectPath(config.configPath || null);
     // F30: a fresh manual connect is not a revert — drop any staged revert notice.
     pendingRevertNoticeRef.current = null;
-    // Fable F2: clear any STALE switch-superseded flag before a fresh connect. A cancelled fresh connect
+    // F2: clear any STALE switch-superseded flag before a fresh connect. A cancelled fresh connect
     // that Rust bailed as superseded (performSwitch set switchSupersededRef=true) leaves the flag armed —
     // its consumer (the connecting→disconnected supersede arm) never fires because handleUserCancel sets
     // `disconnecting` first, so the flag would survive and mute the NEXT genuine connect failure's red
     // snackbar. performSwitch already clears on entry; do the same here so no non-switch initiator leaks it.
     switchSupersededRef.current = false;
     try {
-      if (config.configPath) await pushPendingConnectPing(config.configPath);
       // WR-01: `handleConnect` arms the pending «last used» stamp itself (see `armLastUsedStamp`
       // in the useVpnActions call above), so this connect follows the same rule as a card's fresh
       // connect without a second writer here.
@@ -898,13 +927,25 @@ function App() {
       connectInFlightRef.current = false;
       setPendingConnectPath(null);
     }
-  }, [config.configPath, pushPendingConnectPing, handleConnect]);
+  }, [config.configPath, handleConnect]);
 
-  // Fable-A review #1/#2/#3: the guarded save-and-reconnect («Сохранить и переподключить») — the
-  // third MANUAL connect initiator under the same connectInFlightRef. handleReconnect now awaits
-  // its own pushPendingConnectPing (threaded into useVpnActions) after the teardown, so it too has
-  // an in-flight window a second activation must not re-enter. Every consumer (VpnContext /
-  // ConnectionPanel / RoutingPanel) gets THIS wrapper, never the raw handleReconnect.
+  // The status-panel «Подключить», Ctrl+Shift+C and the other window entries of the active config go
+  // through the DNS warning first (D-17). No match in the list (no manifest id) connects as before.
+  const handleConnectActive = useCallback(async (): Promise<void> => {
+    if (connectInFlightRef.current) return;
+    const match = config.configPath
+      ? dnsGateConfigsRef.current.find((c) => samePath(c.path, config.configPath))
+      : undefined;
+    if (!match) return connectActiveNow();
+    await gateConnect(match.id, match.name, () => {
+      void connectActiveNow();
+    });
+  }, [config.configPath, connectActiveNow, gateConnect]);
+
+  // review #1/#2/#3: the guarded save-and-reconnect («Сохранить и переподключить») — the
+  // third MANUAL connect initiator under the same connectInFlightRef. handleReconnect awaits the
+  // teardown, so it too has an in-flight window a second activation must not re-enter. Every consumer
+  // (VpnContext / ConnectionPanel / RoutingPanel) gets THIS wrapper, never the raw handleReconnect.
   //
   // F6 (17-review): raise `pendingConnectPath` for the SAME span the in-flight guard holds
   // (connectInFlightRef). Without it, the reconnect's `reconnecting`→`connecting` status made the
@@ -915,11 +956,41 @@ function App() {
   // cancel that cannot work. It is released in the SAME finally as connectInFlightRef, so the moment
   // the guard drops (the final connect leg, where a cancel WOULD tear the connect down) the genuine
   // live «Отмена» returns — the working cancel is deliberately NOT weakened, only the dead window is.
-  const handleReconnectGuarded = useCallback(async (): Promise<void> => {
-    if (connectInFlightRef.current) return;
+  //
+  // D-17 (T-36-32 / T-36-35): the reconnect is a window connect too, so it asks about DNS first.
+  // The question comes BEFORE any teardown: «Добавить DNS» and Esc leave the saved files and the live
+  // session exactly as they are, and only «Подключить всё равно» (or no warning) starts the
+  // disconnect→connect. The warning reads the profile as saved, which is why the edit view calls this
+  // after the write. `reconnectNow` is the ungated body; nothing but the gate below calls it.
+  //
+  // D-18: `between` is the optional server-side step the server panel runs while the session is
+  // down (the endpoint restart of the verbose-journal switch). A request that carries a step is
+  // never held: a held request would run the restart later, at a moment the user no longer sees,
+  // so a busy flow drops it unrun and the caller learns that from its own step not having run.
+  //
+  // FE-03 / FE-08: `before` is the step that must change something only when the reconnect really
+  // starts (the planned-restart announcement). It runs once the flow is certain to start, ahead of the
+  // teardown. A request that carries it is never held either: a held one would run later without it.
+  const reconnectNow = useCallback(async (between?: () => Promise<void>, before?: ReconnectBefore): Promise<void> => {
+    // UI-04 / E-03: hold the request instead of dropping it. A backend recovery counts as a flow in
+    // flight too: it is not under connectInFlightRef, and the raw handleReconnect ignores a status
+    // other than connected / connecting.
+    if (
+      connectInFlightRef.current ||
+      statusRef.current === "recovering" ||
+      statusRef.current === "reconnecting"
+    ) {
+      if (!between && !before) {
+        reconnectPendingRef.current = true;
+        return;
+      }
+      // R3-01: a request with a step is dropped unrun, and the caller is told, so it can say that
+      // its setting applies on the next connect instead of closing in silence.
+      throw new Error(RECONNECT_BUSY);
+    }
     connectInFlightRef.current = true;
     setPendingConnectPath(config.configPath || null);
-    // Fable F2: clear any stale switch-superseded flag before the save-and-reconnect (same reason as
+    // F2: clear any stale switch-superseded flag before the save-and-reconnect (same reason as
     // handleConnectActive — a leaked flag would mute this reconnect's own failure snackbar).
     switchSupersededRef.current = false;
     try {
@@ -928,12 +999,62 @@ function App() {
       // the teardown's own `disconnected` edge drop the stamp before the reconnect begins: that
       // edge is normally held back by the manual-reconnect guard, but the guard is read when the
       // status updater runs, which can be after the reconnect flow has already released it.
-      await handleReconnect();
+      await handleReconnect(between, before);
+    } catch (e) {
+      // R2-02: the session moved on while `before` ran (a backend recovery started), so nothing was
+      // torn down. Said here, because the DNS-gated path hands no error back to the caller.
+      if (e instanceof Error && e.message === RECONNECT_SUPERSEDED) {
+        pushSuccess(i18n.t("messages.reconnect_superseded"), "error");
+      }
+      throw e;
     } finally {
       connectInFlightRef.current = false;
       setPendingConnectPath(null);
     }
-  }, [handleReconnect, config.configPath]);
+  }, [handleReconnect, config.configPath, pushSuccess, i18n]);
+
+  const handleReconnectGuarded = useCallback(async (between?: () => Promise<void>, before?: ReconnectBefore): Promise<void> => {
+    // A flow already in flight holds the request (UI-04 / E-03) without asking: the question is asked
+    // when the held request runs, so it is never asked twice for one save.
+    if (
+      connectInFlightRef.current ||
+      statusRef.current === "recovering" ||
+      statusRef.current === "reconnecting"
+    ) {
+      return reconnectNow(between, before);
+    }
+    // D-18: a reconnect that only carries a server-side step changes nothing in the saved profile,
+    // so the DNS question about the profile does not apply. It also has to be awaited as one flow:
+    // the gate starts the reconnect without waiting for it, which would hide the step's error.
+    if (between) return reconnectNow(between, before);
+    const match = config.configPath
+      ? dnsGateConfigsRef.current.find((c) => samePath(c.path, config.configPath))
+      : undefined;
+    if (!match) return reconnectNow(undefined, before);
+    await gateConnect(match.id, match.name, () => {
+      // The gate does not wait for the reconnect, so a `before` that refuses has no caller to tell:
+      // its owner reports its own failure. «Отмена» in the gate leaves `before` unrun.
+      void reconnectNow(undefined, before).catch(() => {});
+    });
+  }, [config.configPath, reconnectNow, gateConnect]);
+
+  // UI-04 / E-03: run or drop the held reconnect request once no connect flow is in flight. The
+  // flows clear connectInFlightRef / pendingConnectPath / isSwitching in a `finally`, which
+  // re-renders and re-runs this effect, so the end of a flow is seen even when the status was
+  // already `connected`. While the status is still `connecting` / `recovering` nothing happens
+  // yet. `disconnected` / `error` clear the request: the flow failed or the user left, and the
+  // next connect reads the files that were just saved. Exactly one reconnect runs for any number
+  // of held requests: the flag is cleared before the call.
+  useEffect(() => {
+    if (!reconnectPendingRef.current) return;
+    if (connectInFlightRef.current || isSwitching) return;
+    if (status === "connected") {
+      reconnectPendingRef.current = false;
+      void handleReconnectGuarded();
+    } else if (status === "disconnected" || status === "error") {
+      reconnectPendingRef.current = false;
+    }
+  }, [status, pendingConnectPath, isSwitching, handleReconnectGuarded]);
 
   // Phase 14 (14-04, D-05/D-05-impl): the SHARED revert-to-previous — the silent return to the
   // previous server A when a switch to B fails. Both the manual switch (handleConnectConfig) and the
@@ -945,19 +1066,24 @@ function App() {
   //   2. reconnects A through the EXISTING switchTo/vpn_connect path (NO new Rust command — D-07),
   //      which also re-marks A as last-used on success (Pitfall 6 — so next-boot auto-connect targets
   //      A, not the failed B);
-  //   3. shows a calm `ErrorBanner variant="info"` «Не удалось переключиться, остались на «A»» — the
-  //      banner interpolates ONLY A's DISPLAY NAME (D-29 — never the .toml path/password).
+  //   3. shows a calm notice «Не удалось переключиться на «B»» with the reason of B's failure and the
+  //      fact that A is back. It shows ONLY DISPLAY NAMES (D-29 — never the .toml path/password).
   // If the A-reconnect ALSO fails, switchTo lands the status honestly on `error` (a red STATUS badge
   // is legitimate — A genuinely can't connect); we do NOT recurse/loop (Pitfall 3), and the info
   // notice still tells the user we tried to return them to A. The revert is naturally bounded by the
   // switchTo result (well under the 60s connect-timeout watchdog — D-14).
   const revertToPrevious = useCallback(
-    async (previousPath: string, bStillLive: boolean): Promise<void> => {
+    async (
+      previousPath: string,
+      bStillLive: boolean,
+      failed: { path: string; reason: string | null },
+    ): Promise<void> => {
       if (!previousPath) return;
-      // Resolve A's friendly display name for the notice (D-29 — name only, never the path). Fall
-      // back to a generic «предыдущий сервер» if the manifest entry can't be found.
-      const prevConfig = configPingSource.configs.find((c) => samePath(c.path, previousPath));
-      const prevName = prevConfig?.name || i18n.t("connection.revert.fallback_name");
+      // Resolve the friendly display names for the notice (D-29 — names only, never the path). Fall
+      // back to a generic «предыдущий сервер» if A's manifest entry can't be found.
+      const nameOf = (path: string) => configPingSource.configs.find((c) => samePath(c.path, path))?.name;
+      const prevName = nameOf(previousPath) || i18n.t("connection.revert.fallback_name");
+      const failedName = nameOf(failed.path) || null;
 
       // 1. Re-point the active pointer back to A (view-transitioned glide, like the forward promote).
       runViewTransition(() => {
@@ -973,71 +1099,38 @@ function App() {
       // disconnect REJECTED (transient lock error) the revert would abort without ever reconnecting
       // A. skipTeardown goes straight to vpn_connect(A) — the revert always starts from a settled
       // error/disconnected state, so this is safe.
-      // F-1 (Fable-5) — DEFENSIVE: the normal revert entry (an `error` terminal edge) has B already
+      // F-1 — DEFENSIVE: the normal revert entry (an `error` terminal edge) has B already
       // settled, so skipTeardown is right. But the last-resort re-park ceiling can fire while B is
       // STILL «Подключение» (a wedged-but-alive B), and a skipTeardown vpn_connect(A) into that
       // R8-active session returns "VPN is already running" (red flash) instead of reverting. So skip
       // the teardown ONLY when B has genuinely settled; if B is still live, tear it down first.
-      // R2-2 (Fable-5 re-review): `bStillLive` is derived by the CALLER from the park OUTCOME — NOT a
+      // R2-2 (re-review): `bStillLive` is derived by the CALLER from the park OUTCOME — NOT a
       // `statusRef` re-read here. On the common `error` edge this continuation runs as a microtask
       // BEFORE React commits the error render, so a re-read would still see the pre-error "connecting"
       // and force a spurious 5s F-4-silenced teardown on every failed switch. The outcome is
       // authoritative: `error` ⇒ settled ⇒ skipTeardown; only a ceiling `timeout` that saw B still
       // live (read fresh in the tick's own macrotask) tears B down first.
-      const willSkipTeardown = !bStillLive;
+      const revertResult = await switchTo(previousPath, { skipTeardown: !bStillLive });
 
-      // G-19-PING (owner UAT): the revert reconnects A, but nothing pushed A's connect-time ping, so A's
-      // terminal «Подключено» plate + active card fell to «—» (the "восстанавливает подключение к
-      // предыдущему конфигу и не отображает ping"). revertToPrevious was the last path reaching vpn_connect
-      // without a ping push.
-      //
-      // v2 (the WORKING fix — v1 still showed «—»): PRIMARY source is A's LIVE frozen pre-connect band from
-      // the freeze-cache ref (`getRetainedPing`) — the SAME honest number A showed while it was connected
-      // seconds ago. v1 called `pushPendingConnectPingSeeded`, which (a) reads a `pings` snapshot a callback
-      // closed over — it lags one render behind during the synchronous switch+revert — and (b) on a miss
-      // runs a FRESH direct probe of A, which FAILS through the just-failed B's still-active killswitch → it
-      // pushed `null` → «—». Reading the ref is immune to both: no closure snapshot, no probe. Re-seeding
-      // the same value bumps seedVersion so A's reconnected card re-derives and shows it. Stamp origin=Manual
-      // like every other manual initiator. Push AWAITED so the cell is filled before the Rust Connected edge
-      // peeks it. D-29: a bare number crosses, never config content.
-      //   - Fallback (A has NO retained band at all — e.g. it never connected/probed this session): keep the
-      //     v1 behaviour — probe on the skipTeardown path (A is settled/inactive), or defer to switchTo's
-      //     post-teardown `seedAfterTeardown` on the rare wedged-B path (probing A while B is up rides tunnel
-      //     B → F24/F26 garbage).
-      const retainedMs = getRetainedPing(previousPath);
-      if (retainedMs !== null) {
-        void invoke("set_pending_connect_origin", { origin: "manual" }).catch(() => {});
-        await invoke("set_pending_connect_ping", { ms: retainedMs }).catch(() => {});
-        seedRetainedPing(previousPath, retainedMs);
-      } else if (willSkipTeardown && pushPendingConnectPingSeeded) {
-        try {
-          await pushPendingConnectPingSeeded(previousPath);
-        } catch {
-          // A probe/push/seed failure must not block the revert — proceed to switchTo(A).
-        }
-      }
-      const revertResult = await switchTo(previousPath, {
-        skipTeardown: willSkipTeardown,
-        seedAfterTeardown: !willSkipTeardown,
-      });
-
-      // 3. WR-02 + F30: STAGE the calm blue «остались на A» info notice; the status effect commits it
+      // 3. WR-02 + F30: STAGE the calm info notice; the status effect commits it
       // only on A's real `connected` edge (never during the amber «Подключение», and never at all if A
       // ALSO fails — the effect drops the staged notice on `error`/`disconnected`, so a calm
       // blue reassurance can never show on top of a red «Ошибка», nor before A is truly back). `ok` here
       // means A's vpn_connect was ACCEPTED (spawn) — necessary but not sufficient; the effect waits for
-      // the terminal `connected`. variant=info is NEVER the red banner (D-05); name only (D-29).
+      // the terminal `connected`. The info tone is NEVER the red banner (D-05).
       if (revertResult.ok) {
-        pendingRevertNoticeRef.current = i18n.t("connection.revert.body", { name: prevName });
+        pendingRevertNoticeRef.current = {
+          failedName,
+          failedPath: failed.path,
+          name: prevName,
+          reason: failed.reason,
+        };
       }
     },
     [
       switchTo,
       configPingSource.configs,
       i18n,
-      pushPendingConnectPingSeeded,
-      getRetainedPing,
-      seedRetainedPing,
     ],
   );
 
@@ -1061,29 +1154,26 @@ function App() {
   //       (Pitfall 1: runViewTransition uses flushSync, so a flag set AFTER it misses the captured
   //       frame and the frosted hero flickers one frame down to a resting row).
   //   (d) promotes the active pointer to B inside a View Transition + writes tt_config_path.
-  //   (e) awaits pushPendingConnectPing ONLY for the manual path (pushPing:true) — the connect-time
-  //       plate ping; the auto-switch path (pushPing:false) keeps its prior behavior (AutoSwitch origin
-  //       is stamped inside switchTo's seam, not here).
-  //   (f) FAB-01: REFUSES the switch (early no-op) while status ∈ {reconnecting, recovering} — a
+  //   (e) FAB-01: REFUSES the switch (early no-op) while status ∈ {reconnecting, recovering} — a
   //       switch there would race the Rust reconnect supervisor's respawn_sidecar (silent
   //       wrong-server / double-spawn). Read from the LIVE statusRef.
-  //   (g) FAB-02: awaits switchTo(path) for the SPAWN-ACCEPT, then parks on the REAL terminal
+  //   (f) FAB-02: awaits switchTo(path) for the SPAWN-ACCEPT, then parks on the REAL terminal
   //       `vpn-status` edge (connected → success + stamp last-used; error/timeout → silent revert).
   //       That is a REAL switch. A fresh connect has no park: it stamps on the same `connected`
   //       edge through `pendingLastUsedStampRef` instead. No connect started here stamps on accept.
   //       switchTo resolving ok:true only means B's PROCESS spawned — a spawned B can still die
   //       never-connected, so the revert must fire on the terminal edge, not on switchTo's return.
-  //   (h) clears connectInFlightRef + isSwitching in `finally` — atomically AFTER the whole
+  //   (g) clears connectInFlightRef + isSwitching in `finally` — atomically AFTER the whole
   //       switch+revert settles, so the amber lock + hero stay held through the entire revert leg
   //       (FAB-03: the onSettled defensive clear no longer releases the lock while the guard is held).
   //   Returns { accepted } so the auto-switch caller can keep its breach counter on a refused/no-op
   //   tick (FAB-06) — a swallowed verdict must not reset the breach + arm the cooldown.
   const performSwitch = useCallback(
-    async ({ path, pushPing }: { path: string; pushPing: boolean }): Promise<{ accepted: boolean }> => {
+    async (path: string): Promise<{ accepted: boolean }> => {
       // (a) the synchronous in-flight guard — a second switch/connect (manual OR auto) while this one
       // is in flight is a NO-OP. Flipped BEFORE the first await; released in `finally`.
       if (connectInFlightRef.current) return { accepted: false };
-      // (f) FAB-01: refuse a switch while the backend reconnect supervisor is running. A manual
+      // (e) FAB-01: refuse a switch while the backend reconnect supervisor is running. A manual
       // «Переключиться» (or an auto-switch tick) landing during `reconnecting`/`recovering` races the
       // Rust respawn_sidecar — worst case the UI reads B while traffic still flows through A. Read the
       // LIVE status ref so the refusal is never one render stale. The cards are ALSO visibly locked in
@@ -1094,9 +1184,8 @@ function App() {
       }
       connectInFlightRef.current = true;
       // F28: INSTANT click feedback. Flag the target card so it shows a spinner + disabled primary and the
-      // whole list locks, RIGHT NOW — before the awaited pre-connect ping probe (below) that otherwise
-      // leaves the card looking idle for up to ~1.5s. Set below the refusal guards (a refused call must not
-      // touch it) and above runViewTransition (Pitfall 1 — a set after flushSync skips a frame). Cleared in
+      // whole list locks, RIGHT NOW. Set below the refusal guards (a refused call must not touch it) and
+      // above runViewTransition (Pitfall 1 — a set after flushSync skips a frame). Cleared in
       // `finally` for every exit (success / error / supersede / throw), so the spinner can never hang.
       setPendingConnectPath(path || null);
       // (b) capture A from the LIVE ref, not a memoized closure (WR-03).
@@ -1130,21 +1219,7 @@ function App() {
           });
           localStorage.setItem("tt_config_path", path);
         }
-        // (e) manual path only: push the selected config's connect-time ping. AWAITED (13-12) so a
-        // slow-path probe's push lands before the Rust Connected edge peeks the cell. The auto path
-        // skips it (AutoSwitch stamps its own origin inside switchTo's seam).
-        // BUG-B (17-uat) B1: split by whether a teardown will run. A DIRECT connect (no live tunnel →
-        // isRealSwitch false, switchTo does NO teardown) probes HONESTLY here BEFORE switchTo (the
-        // endpoint is already inactive) and pushPendingConnectPing seeds it (preConnect gate true). A
-        // REAL switch (isRealSwitch → switchTo tears A down first) must NOT probe here — tunnel A is
-        // still up, so a probe of B would ride A and read through-tunnel garbage (F24/F26), and seeding
-        // that is exactly what F26 forbids. Instead switchTo runs the SEEDED probe+push POST-teardown
-        // (seedAfterTeardown), where B is genuinely inactive → the notification AND the active card get
-        // the same honest number (the fix for the switched-to card showing «● —»).
-        if (pushPing && path && !isRealSwitch) {
-          await pushPendingConnectPing(path);
-        }
-        // (g) FAB-02: run the switch for the SPAWN-ACCEPT. stampLastUsed:false for EVERY connect this
+        // (f) FAB-02: run the switch for the SPAWN-ACCEPT. stampLastUsed:false for EVERY connect this
         // helper starts — a vpn_connect accept only means B's PROCESS spawned; we must NOT stamp a
         // not-yet-connected (possibly-failing) B as last-used, or a failed connect would move the
         // manifest marker (list order, the tray's choice after a relaunch). We stamp only after the
@@ -1156,14 +1231,9 @@ function App() {
         //     finds it; a refused or superseded spawn clears it below.
         // (Before WR-02 a fresh connect stamped on accept like the pre-Phase-14 plain connect; that
         // left the window less strict than the tray connect and than a switch.)
-        // BUG-B (17-uat) B1: seedAfterTeardown is passed for the MANUAL real switch (pushPing && a
-        // teardown will run) so switchTo probes+pushes+seeds the destination once, post-teardown.
         if (!isRealSwitch && path) pendingLastUsedStampRef.current = path;
-        const result = await switchTo(path, {
-          stampLastUsed: false,
-          seedAfterTeardown: pushPing && isRealSwitch,
-        });
-        // F28 (Fable NIT): clear the instant-feedback flag the moment switchTo returns — by now the live
+        const result = await switchTo(path, { stampLastUsed: false });
+        // F28 (NIT): clear the instant-feedback flag the moment switchTo returns — by now the live
         // status has flipped to `connecting`, so the card's status face (or the amber `switching` face on
         // a real switch) drives it. This stops a FAILED target from spinning `connectPending` through the
         // whole revert/reconnect leg (it becomes a resting card again on revert). The `finally` still
@@ -1188,7 +1258,7 @@ function App() {
           // switchTo already failed at spawn-accept (teardown reject / connect throw). A real switch
           // reverts to A; a fresh connect has NO A to revert to — switchTo already set status=error.
           // R2-2: B settled to error at spawn-accept ⇒ skipTeardown (bStillLive=false).
-          if (isRealSwitch) await revertToPrevious(previousPath, false);
+          if (isRealSwitch) await revertToPrevious(previousPath, false, { path, reason: result.reason ?? null });
           return { accepted: true };
         }
         if (!isRealSwitch) {
@@ -1206,17 +1276,21 @@ function App() {
         // R2-2: B's liveness at the deciding TIMEOUT tick, captured with a fresh macrotask statusRef
         // read (not a stale microtask read in the settle continuation). Only consulted for a `timeout`.
         let timeoutBStillLive = false;
-        const terminal = await new Promise<"connected" | "error" | "timeout" | "external">((resolve) => {
+        // `reason` is why B failed, as the backend sent it; the revert notice shows it.
+        const { terminal, reason } = await new Promise<{
+          terminal: "connected" | "error" | "timeout" | "external";
+          reason: string | null;
+        }>((resolve) => {
           // Wrap the resolver so the D-14 timer is CLEARED the moment the terminal edge (or the
           // timeout itself) settles — a dangling setTimeout would otherwise fire long after the
           // switch is done (and, under fake timers in tests, pollute a later test's timeline).
           // 3.6 F-TRAY: "external" is resolved by the vpn-flow tray-disconnect listener (not by the
           // vpn-status terminal edge) → abort the switch without a revert.
-          const settle = (outcome: "connected" | "error" | "timeout" | "external") => {
+          const settle = (outcome: "connected" | "error" | "timeout" | "external", why?: string) => {
             if (settleTimer !== undefined) clearTimeout(settleTimer);
             settleTimer = undefined;
             switchSettleRef.current = null;
-            resolve(outcome);
+            resolve({ terminal: outcome, reason: why ?? null });
           };
           switchSettleRef.current = settle;
           // F-1: the backstop RE-ARMS while B is still «Подключение» (3.8 delay-green — a healthy
@@ -1237,7 +1311,7 @@ function App() {
                 // ceiling timeout with B still "connecting" ⇒ B is live ⇒ tear it down first.
                 timeoutBStillLive =
                   statusRef.current === "connecting" || statusRef.current === "connected";
-                settle("timeout");
+                settle("timeout", "connect-timeout");
               }
             }, SWITCH_SETTLE_TIMEOUT_MS);
           };
@@ -1257,11 +1331,11 @@ function App() {
           // R2-2: `error` ⇒ B already settled ⇒ skipTeardown (instant A-reconnect, no false 5s
           // «Отключение»); only a ceiling `timeout` that saw B still live tears B down first.
           const bStillLive = terminal === "timeout" ? timeoutBStillLive : false;
-          await revertToPrevious(previousPath, bStillLive);
+          await revertToPrevious(previousPath, bStillLive, { path, reason });
         }
         return { accepted: true };
       } finally {
-        // (h) release the guard + amber flag atomically when the switch (and any revert) has fully
+        // (g) release the guard + amber flag atomically when the switch (and any revert) has fully
         // settled — held through the ENTIRE revert leg so the hero stays frosted-amber the whole time.
         switchSettleRef.current = null;
         connectInFlightRef.current = false;
@@ -1272,25 +1346,32 @@ function App() {
         setPendingConnectPath(null);
       }
     },
-    [switchTo, pushPendingConnectPing, revertToPrevious, markLastUsed],
+    [switchTo, revertToPrevious, markLastUsed],
   );
 
-  // Plan 28-09: `handleAutoSwitch` stood here — a thin `performSwitch({ pushPing: false })` wrapper
-  // whose ONLY caller was the deleted `useAutoSwitch` engine. It went with it. `performSwitch` and
-  // every manual initiator (card tap, keyboard shortcut, status-panel button) are untouched; the
-  // Rust failover walk does not route through `performSwitch` at all — it respawns the sidecar
-  // itself and tells this window afterwards on the `vpn-flow` channel (28-03).
+  // Plan 28-09: `handleAutoSwitch` stood here — a thin `performSwitch` wrapper whose ONLY caller was
+  // the deleted `useAutoSwitch` engine. It went with it. `performSwitch` and every manual initiator
+  // (card tap, keyboard shortcut, status-panel button) are untouched; the Rust failover walk does not
+  // route through `performSwitch` at all — it respawns the sidecar itself and tells this window
+  // afterwards on the `vpn-flow` channel (28-03).
 
   useTabPersistence({ activeTab, config, status, connectedSince });
   useActivityLogStartup();
+  const { log: activityLog } = useActivityLog();
+  // D-05: one calm warning per start when saved passwords could not be moved into the protected store.
+  useSecretMigrationNotice(pushSuccess);
+  useImportSitesNotice(pushSuccess);
 
   // C-26: no-config tray «Подключиться» emits a `tray-navigate` event; route the
   // user to the install entry («Панель управления» — ServerPanel's connect/install
   // surface) instead of leaving them on a silent blank/last tab.
   useTrayNavigate(
-    useCallback((target: "install") => {
-      if (target === "install") setActiveTab("control");
-    }, []),
+    useCallback(
+      (target: "install") => {
+        if (target === "install") goToTab("control");
+      },
+      [goToTab],
+    ),
   );
 
   // Phase 13 (13-09, Fix 2): clicking the connection notification plate's BODY restores the main
@@ -1301,9 +1382,12 @@ function App() {
   // then emits this. The × close path does NOT emit (it only hides the plate), so a dismiss never
   // navigates. Only the known "connection" id is honoured — anything else is ignored.
   useNavigateToTab(
-    useCallback((tab: string) => {
-      if (tab === "connection") setActiveTab("connection");
-    }, []),
+    useCallback(
+      (tab: string) => {
+        if (tab === "connection") goToTab("connection");
+      },
+      [goToTab],
+    ),
   );
 
   // 3.6 F-TRAY (F10/F11): the tray executes connect/disconnect in Rust (so it works even if the
@@ -1328,7 +1412,7 @@ function App() {
   // failover one. Any other origin still early-returns (T-28-11): the payload steers app state,
   // so an unrecognised sender adopts nothing, and `VpnFlowOrigin` makes the accepted set a
   // compile-time closed union rather than a pair of string literals.
-  // FB-02 (Fable-5 Phase-28 review): a LIVE ref mirroring the config list, read synchronously by
+  // FB-02 (Phase-28 review): a LIVE ref mirroring the config list, read synchronously by
   // the listener closure below. Same render-time mirror pattern as `statusRef` /
   // `seamlessSwitchActiveRef` above, and for the same reason: putting `configPingSource.configs`
   // in the effect's dependency array would tear down and re-register the `vpn-flow` listener on
@@ -1366,10 +1450,20 @@ function App() {
     localStorage.setItem("tt_config_path", match.path);
   }, [configPingSource.configs, config.configPath]);
 
+  // `vpn-flow` events are handled one at a time, in arrival order (WR-02). The connect handler
+  // awaits a save, so without the queue a later `disconnect` would run first and the connect would
+  // then arm a pending last-used stamp for a connection that is already gone. The queue lives in a
+  // ref so it survives the listener being registered again.
+  const vpnFlowQueueRef = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
+    const inOrder =
+      (handler: (event: { payload: VpnFlowEvent }) => Promise<void>) =>
+      (event: { payload: VpnFlowEvent }) => {
+        vpnFlowQueueRef.current = vpnFlowQueueRef.current.then(() => handler(event)).catch(() => {});
+      };
     const unlistenPromise = listen<VpnFlowEvent>(
       VPN_FLOW_EVENT,
-      (event) => {
+      inOrder(async (event) => {
         const { action, origin, configPath } = event.payload || {};
         if (origin !== "tray" && origin !== "failover") return;
         if (action === "disconnect") {
@@ -1377,6 +1471,21 @@ function App() {
           pendingLastUsedStampRef.current = null;
           onExternalDisconnect();
         } else if (action === "connect" && configPath) {
+          // The notice is about the server before this one, as in `performSwitch`.
+          setRevertNotice(null);
+          pendingRevertNoticeRef.current = null;
+          // Phase 37 (D-15, E-04): Routing reloads its rules when the active path moves, so edits still
+          // pending are written first. saveAll only: the walk (or the tray) is already connecting, and
+          // a reconnect from here would tear that connection down again. The move happens either way
+          // (the tunnel already switched); a failed save is shown and Routing then reloads from disk.
+          // Open editor windows (connection editor, user edit window, Fail2ban) are left alone on
+          // purpose: nothing here saves, closes or remounts them, so their drafts survive the move.
+          if (!samePath(configPath, activeConfigPathRef.current)) {
+            await settleWithin(
+              saveBeforeAutomaticSwitchRef.current(origin).catch(() => false),
+              AUTOMATIC_SWITCH_SAVE_LIMIT_MS,
+            );
+          }
           setConfig((prev) => ({ ...prev, configPath }));
           localStorage.setItem("tt_config_path", configPath);
           // WR-06 (28-REVIEW) — the FRONTEND sibling of blocker CR-01. CR-01 fixed the BACKEND's
@@ -1386,8 +1495,9 @@ function App() {
           //
           // What breaks without it: the walk moves A→C and this window adopts C for the session,
           // but the manifest still records A. Two consequences, both real:
-          //   1. `list_configs` sorts `last_used DESC, order ASC` (commands/manifest.rs), so the
-          //      dead A keeps the top of the «Подключение» list while the app runs on C.
+          //   1. The manifest still marks A as the last used server, so any consumer of the marker
+          //      (the tray, the launch target) keeps pointing at the dead A while the app runs on C.
+          //      The «Подключение» list is manifest order, and its live lift is display-only.
           //   2. `useAutoConnect` resolves its launch target from the manifest marker, preferring
           //      the app-level pointer only when that pointer is usable (the WR-05 reconciliation:
           //      `tt_config_path` set AND still listed in the manifest). Whenever it is not —
@@ -1446,7 +1556,7 @@ function App() {
             );
           }
         }
-      },
+      }),
     );
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
@@ -1502,17 +1612,68 @@ function App() {
   // the active-config pointer still points at the user's intended config (matching the old
   // connect path, which also set the path before awaiting).
   // Phase 14 (CR-01 / IN-03): the MANUAL switch/connect (a card's «Переключиться» / «Подключить» on
-  // the «Подключение» tab) is now a thin wrapper over the shared performSwitch (pushPing:true — the
-  // manual path pushes the connect-time plate ping BEFORE the connect). All of the guard + lifecycle
+  // the «Подключение» tab) is a thin wrapper over performSwitch. All of the guard + lifecycle
   // (synchronous connectInFlightRef, isSwitching set-before-runViewTransition + finally-clear, the
   // View Transition promote, and the D-05 revert-on-failure) now lives in performSwitch, so the manual
   // and auto paths cannot drift. A manual «Подключить» with no live tunnel also passes here; the amber
   // face only shows on the LIVE lead card, so a cold connect (no prior hero) reads as a normal connect.
+  //
+  // D-17: every connect of a chosen profile goes through the DNS warning first (plan 36-16). A path
+  // with no manifest id connects as before.
+  const connectPastDnsWarning = useCallback(
+    (path: string, proceed: () => void): void => {
+      const match = connectInFlightRef.current
+        ? undefined
+        : dnsGateConfigsRef.current.find((c) => samePath(c.path, path));
+      if (!match) {
+        proceed();
+        return;
+      }
+      void gateConnect(match.id, match.name, proceed);
+    },
+    [gateConnect],
+  );
+  // This ONE handler is behind a card's «Подключить» and «Переключиться».
   const handleConnectConfig = useCallback(
-    (path: string) => performSwitch({ path, pushPing: true }),
-    [performSwitch],
+    (path: string): void =>
+      connectPastDnsWarning(path, () => {
+        void performSwitch(path);
+      }),
+    [connectPastDnsWarning, performSwitch],
   );
 
+  // «Включить HTTP/3 и подключиться»: the way out next to a failure of HTTP/2 alone. The protocol is
+  // the user's choice (PROJECT.md, 2026-10-28), so the app never makes this step by itself. The
+  // profile is written last, when both questions before a connect are answered: a cancelled one
+  // leaves it as it was. HTTP/2 is not lost, the core falls back to it from an HTTP/3 profile.
+  const enableHttp3AndConnect = useCallback(
+    async (path: string): Promise<void> => {
+      if (connectInFlightRef.current) return;
+      // A question can stay open while the connection drops. `performSwitch` refuses then, and a
+      // profile that is already changed would say nothing about it.
+      if (statusRef.current === "reconnecting" || statusRef.current === "recovering") {
+        pushSuccess(i18n.t("errors.wait_for_reconnect"), "error");
+        return;
+      }
+      try {
+        await invoke("save_client_config", {
+          configPath: path,
+          config: { endpoint: { upstream_protocol: "http3" } },
+        });
+      } catch {
+        pushSuccess(i18n.t("errors.action.save_settings"), "error");
+        return;
+      }
+      activityLog("USER", "connection.http3_enabled source=failure_notice", "App");
+      await performSwitch(path);
+    },
+    [performSwitch, pushSuccess, i18n, activityLog],
+  );
+  const handleTryHttp3 = useCallback(
+    (path: string): void =>
+      requestServerSwitch(path, () => connectPastDnsWarning(path, () => void enableHttp3AndConnect(path))),
+    [requestServerSwitch, connectPastDnsWarning, enableHttp3AndConnect],
+  );
   // ─── Shell action callbacks ───
   // Phase 11: handleClearConfig (the old single-config "remove config" action wired into
   // the legacy ConnectionPanel) is no longer surfaced — config removal moves to the
@@ -1553,8 +1714,11 @@ function App() {
       // of whether it was promoted to active.
       connectionPanelRef.current?.reload();
       setConnectionKey((k) => k + 1);
+      // The welcome tour ends with the question where a config comes from. One that was dropped on
+      // the tour or came with a clicked link has answered it.
+      endWelcomeTour();
     },
-    [config.configPath, status],
+    [config.configPath, endWelcomeTour, status],
   );
 
   // Drag-drop config import: promote (guarded) + show the «Подключение» tab so the user sees
@@ -1596,7 +1760,7 @@ function App() {
       if (status === "connected") handleDisconnect();
       else if (status === "disconnected" && config.configPath) handleConnectActive();
     }, [status, config.configPath, handleConnectActive, handleDisconnect, isSwitching]),
-    onNavigate: setActiveTab as (page: string) => void,
+    onNavigate: pickTab,
     onToggleTheme: toggleTheme,
     onToggleLanguage: toggleLanguage,
   });
@@ -1615,7 +1779,8 @@ function App() {
     isBusy: importLoading,
     // IN-16: gate the accepted drop format per tab («Подключение» → .toml only, «Маршрутизация»
     // → .json only) so the overlay label is truthful and a wrong-tab file is rejected clearly.
-    activeTab,
+    // The welcome tour takes what «Подключение» takes, whatever tab lies under it.
+    activeTab: showWelcomeTour ? "connection" : activeTab,
   });
 
   const hasConfig = !!config.configPath;
@@ -1647,8 +1812,9 @@ function App() {
   );
 
   // IN-11 (06-review): the tabpanels stay MOUNTED (hidden via opacity/visibility, not
-  // unmounted), and statusPanelNode is consumed by three of them (Connection / Settings /
-  // About). StatusPanel runs a per-instance 1s uptime ticker (UptimeCounter) while
+  // unmounted), and statusPanelNode is consumed by three of them (Settings / About, and the
+  // Control Panel for a live error — 19-01). «Подключение» takes none: its cards carry the status,
+  // and it shows its own D-06 missing-password block. StatusPanel runs a per-instance 1s uptime ticker (UptimeCounter) while
   // connected, so sharing one node across three mounted panels spun up THREE concurrent
   // tickers. Each consumer below takes the node ONLY when its own tab is active
   // (statusPanelFor), so exactly one StatusPanel — and one ticker — is ever live. Uptime is
@@ -1668,12 +1834,20 @@ function App() {
       // teardown (reconnectResolve armed) so it can never resolve the shared latch early.
       onDisconnect={handleUserCancel}
       reconnectProgress={reconnectProgress}
-      // F28 (fix-all-paths): the StatusPanel «Подключить» (Settings/About tabs) also awaits the
-      // pre-connect probe via handleConnectActive — show the instant spinner here too.
+      // F28 (fix-all-paths): the StatusPanel «Подключить» (Settings/About tabs) shows the instant
+      // spinner too.
       connectPending={pendingConnectPath != null}
       // BUG-A2 (17-uat): thread the FE-only switching flag so the live «Отмена» is hidden during a
       // seamless switch's `connecting` leg (where handleUserCancel is inert) — no dead button.
       switching={isSwitching}
+      // 36-15 (D-15): the saved servers, so the exhausted-walk notice names the ones it tried.
+      configs={configPingSource.configs}
+      // D-06: the active profile's path (read at click time) and the «Ввести пароль» handler.
+      activeConfigPath={config.configPath}
+      onEnterPassword={handleEnterPassword}
+      passwordCheckKey={passwordCheckKey}
+      offersHttp3={errorState.offersHttp3}
+      onTryHttp3={handleTryHttp3}
     />
   ) : null;
   const statusPanelFor = (tab: AppTab) => (activeTab === tab ? statusPanelNode : null);
@@ -1685,22 +1859,6 @@ function App() {
       className="h-screen flex flex-col"
       style={{ backgroundColor: "var(--color-bg-primary)", color: "var(--color-text-primary)" }}
     >
-      {/* IN-15: gate the window-level drop overlay OFF while the import modal is open — the
-          modal renders its OWN drop overlay (App.tsx ImportModal isDragging), so without this
-          gate BOTH overlays mounted at once (one bleeding through the other) when a file was
-          dragged over the open «Добавить конфиг» modal. */}
-      <DropOverlay
-        isDragging={isDragging && !importOpen}
-        // IN-16: tab-aware hint so the overlay matches what the tab accepts — «Подключение» a
-        // config (.toml), «Маршрутизация» routing rules (.json). Replaces the legacy
-        // dual-format hint («.toml — конфиг VPN, .json — правила маршрутизации»).
-        hint={
-          activeTab === "routing"
-            ? i18n.t("drop.overlay_hint_routing")
-            : i18n.t("drop.overlay_hint_config")
-        }
-      />
-
       {/* Title bar — brand + logs toggle + window controls.
           The logs button lands in the title bar's right-side controls slot
           (which excludes the drag region), BEFORE WindowControls. It toggles
@@ -1735,6 +1893,7 @@ function App() {
 
       {/* Content area */}
       <div
+        inert={showWelcomeTour || welcomeTourPending}
         className="flex-1 min-h-0 overflow-hidden relative"
         style={{
           maxWidth: 1000,
@@ -1766,28 +1925,36 @@ function App() {
               clear_vpn_error → gray tray, identical to the other tabs. */}
           {statusPanelFor("control")}
           <PanelErrorBoundary onNavigateHome={() => setActiveTab("control")} panelName="Control Panel">
-            <ControlPanelPage
-              key={controlKey}
-              onConfigExported={(path) => {
-                setConfig((prev) => ({ ...prev, configPath: path }));
-                localStorage.setItem("tt_config_path", path);
-                setConnectionKey((k) => k + 1);
-              }}
-              onSwitchToSetup={() => {
-                // Remount wizard so it picks up freshly-written localStorage step/mode.
-                setWizardKey((k) => k + 1);
-                // UAT (06-uat fix 9): record the launching tab so the overlay is only
-                // visible here — a background install no longer covers other tabs.
-                setWizardLaunchTab("control");
-                // Activate the wizard overlay (UAT 2026-05-20: «Установить»
-                // must actually launch the install flow, not just nav-noop).
-                setWizardActive(true);
-              }}
-              onNavigateToSettings={() => {
-                setActiveTab("settings");
-              }}
-              onSidecarUpdateChange={setHasSidecarUpdate}
-            />
+            <ControlPanelShownProvider value={activeTab === "control"}>
+              <ControlPanelPage
+                key={controlKey}
+                onConfigExported={(path) => {
+                  void (async () => {
+                    // Same reason as the vpn-flow adoption: Routing reloads on a path change (D-15).
+                    if (!samePath(path, activeConfigPathRef.current)) {
+                      await saveBeforeAutomaticSwitch("export").catch(() => false);
+                    }
+                    setConfig((prev) => ({ ...prev, configPath: path }));
+                    localStorage.setItem("tt_config_path", path);
+                    setConnectionKey((k) => k + 1);
+                  })();
+                }}
+                onSwitchToSetup={() => {
+                  // Remount wizard so it picks up freshly-written localStorage step/mode.
+                  setWizardKey((k) => k + 1);
+                  // UAT (06-uat fix 9): record the launching tab so the overlay is only
+                  // visible here — a background install no longer covers other tabs.
+                  setWizardLaunchTab("control");
+                  // Activate the wizard overlay (UAT 2026-05-20: «Установить»
+                  // must actually launch the install flow, not just nav-noop).
+                  setWizardActive(true);
+                }}
+                onNavigateToSettings={() => {
+                  setActiveTab("settings");
+                }}
+                onSidecarUpdateChange={setHasSidecarUpdate}
+              />
+            </ControlPanelShownProvider>
           </PanelErrorBoundary>
         </div>
 
@@ -1826,13 +1993,13 @@ function App() {
               // was missing since Phase 11 — the card slot + Storybook existed, the data did not).
               connectedSince={connectedSince}
               activeConfigPath={config.configPath}
-              onConnect={handleConnectConfig}
+              onConnect={(path) => requestServerSwitch(path, () => handleConnectConfig(path))}
               // BUG-A2 (17-uat): the lead card's «Отключить»/«Отмена» uses the race-safe user cancel.
               // ConfigList already locks the card via `locked={isSwitching}`; this handler is the logic
               // half — gated on the reconnectResolve latch so a plain connect's «Отмена» works while a
               // switch/save-and-reconnect teardown cancel stays inert (never resolves the shared latch).
               onDisconnect={handleUserCancel}
-              onSwitchTo={handleConnectConfig}
+              onSwitchTo={(path) => requestServerSwitch(path, () => handleConnectConfig(path))}
               onReconnect={handleReconnectGuarded}
               // Phase 14 (D-12): thread the FE-only switching flag so ConfigList can OR it into the
               // leadIsLive gate — the frosted hero survives the transient teardown `disconnected`.
@@ -1843,6 +2010,7 @@ function App() {
               // (via ConfigList→ConfigCard), not as a floating window-level banner.
               revertNotice={revertNotice}
               onRevertDismiss={() => setRevertNotice(null)}
+              onTryHttp3={handleTryHttp3}
               // 12-07: reuse the App-level single config-list + ping source (one inactive-ping loop
               // shared with the auto-switch engine — no rival loop, T-12-14).
               source={configPingSource}
@@ -1850,6 +2018,13 @@ function App() {
               // «Переподключение · Попытка N из M» (the backend already emits attempt/max; StatusPanel
               // rendered it but the redesigned Connection tab surface is the ConfigList lead card).
               reconnectProgress={reconnectProgress}
+              // The reason of a failed connect stays above the list until it is closed or a new
+              // connect starts. D-06: the missing-password block stands in for it for that error.
+              error={error}
+              offersHttp3={errorState.offersHttp3}
+              onDismissError={handleDismissError}
+              isPasswordMissingError={errorState.isPasswordMissing}
+              onConfigSaved={handleConfigSaved}
             />
             {/* Production ImportModal (Phase 11, Plan 04) — the SINGLE point through which a
                 config is added (two tiles / link / drag, errors-in-modal, host+user
@@ -1929,11 +2104,16 @@ function App() {
               onDisconnect={handleUserCancel}
               onReconnect={handleReconnectGuarded}
               onVpnModeChange={setVpnMode}
-              // Fable F4: thread the switch/pending flags so the Routing tab's own StatusPanel hides a
+              // F4: thread the switch/pending flags so the Routing tab's own StatusPanel hides a
               // dead live «Отмена» during a switch's connecting leg and keeps its branches mutually
               // exclusive during the switch's transient disconnected window (matches the shell StatusPanel).
               isSwitching={isSwitching}
               connectPending={pendingConnectPath != null}
+              // D-06: the Routing strip's «Ввести пароль» goes to the same editor field.
+              onEnterPassword={handleEnterPassword}
+              passwordCheckKey={passwordCheckKey}
+              offersHttp3={errorState.offersHttp3}
+              onTryHttp3={handleTryHttp3}
             />
           </PanelErrorBoundary>
         </div>
@@ -1996,17 +2176,21 @@ function App() {
             updateInfo={updateInfo}
             onCheckUpdates={() => checkForUpdates(false)}
             onOpenDownload={() => {
-              if (updateInfo.downloadUrl) open(updateInfo.downloadUrl);
+              if (updateInfo.downloadUrl) void openExternalLink(updateInfo.downloadUrl);
             }}
           />
         </div>
+
+        {/* The one unsaved-changes bar (Phase 37). After the tab panels so it floats over the content
+            column; the tab strip below stays outside it. */}
+        <UnsavedChangesHost activeTab={activeTab} status={status} onReconnect={handleReconnectGuarded} />
       </div>
 
       {/* Bottom tab navigation — wrapped in same maxWidth as content area so it aligns with the rest of the UI.
           F1 (14-UAT): `view-transition-name: bottom-nav` gives the nav its own snapshot group during a
           config-switch View Transition; index.css forces that group's z-index above the card groups so a
           promoted card gliding up never paints OVER the bottom nav mid-switch.
-          F25 (14-UAT round 3, Fable-confirmed): z-index alone was NOT enough — a `view-transition-name`
+          F25 (14-UAT round 3, review-confirmed): z-index alone was NOT enough — a `view-transition-name`
           element is snapshotted WITHOUT its ancestors' paint, and neither this wrapper nor TabNavigation
           nor its buttons paint an opaque background (the dark bar behind the nav comes from the ROOT div's
           --color-bg-primary, which goes into the ROOT snapshot BELOW the cards). So the `bottom-nav`
@@ -2015,30 +2199,56 @@ function App() {
           --color-bg-primary ON this vt-named element (a visual no-op live — the nav already sits on that
           colour — but it makes the snapshot opaque so "on top" actually occludes). Needs BOTH halves:
           the z-index rule (the sticky hero has z-10 → could legally paint above) AND this opaque bg. */}
-      <div style={{ maxWidth: 1000, width: "100%", margin: "0 auto", flexShrink: 0, backgroundColor: "var(--color-bg-primary)", viewTransitionName: "bottom-nav" } as CSSProperties}>
+      <div
+        inert={showWelcomeTour || welcomeTourPending}
+        style={{ maxWidth: 1000, width: "100%", margin: "0 auto", flexShrink: 0, backgroundColor: "var(--color-bg-primary)", viewTransitionName: "bottom-nav" } as CSSProperties}
+      >
         <TabNavigation
           activeTab={activeTab}
-          onTabChange={(tab) => setActiveTab(tab)}
+          onTabChange={pickTab}
           hasAppUpdate={hasAppUpdate}
           hasSidecarUpdate={hasSidecarUpdate}
           // INSTALL-LOCK (16-12): lock tab switching while the wizard is deploying
           // /uninstalling so unrelated nav can't disrupt a running install.
           locked={wizardActive && wizardBusy}
+          unsavedTabs={unsavedTabs}
         />
       </div>
     </div>
 
-    {/* Welcome onboarding tour — full-screen overlay для first-run users
-        (Phase 18, REQ-18-ONBOARDING-01..04). Mount ДО wizardActive: если
-        оба бы оказались true (теоретически только когда пользователь
-        вручную почистил localStorage сразу после install), Welcome
-        первичен — пользователь увидит intro потом продолжит к шеллу.
-        `onComplete` дёргает hook'овский complete() (уже сохранён в
-        localStorage) — `welcomeCompleted` обновится на следующем render
-        и overlay unmount-ится. */}
-    {showWelcomeTour && (
-      <WelcomeTour onComplete={handleWelcomeComplete} />
+    {/* The welcome tour covers everything below the title bar, the tab bar too, and while it is up the
+        content under it is inert. The log overlay may lie over it, so another step closes that. */}
+    {welcomeTourPending && (
+      <div
+        data-testid="welcome-tour-pending"
+        className="fixed inset-x-0 bottom-0 top-[32px] z-[var(--z-modal)] bg-[var(--color-bg-primary)]"
+      />
     )}
+    {showWelcomeTour && (
+      <WelcomeTour
+        replay={manualWelcomeTour}
+        covered={showLogs}
+        onComplete={handleWelcomeComplete}
+        onNavigate={() => setShowLogs(false)}
+      />
+    )}
+
+    {/* IN-15: gate the window-level drop overlay OFF while the import modal is open — the
+        modal renders its OWN drop overlay (App.tsx ImportModal isDragging), so without this
+        gate BOTH overlays mounted at once (one bleeding through the other) when a file was
+        dragged over the open «Добавить конфиг» modal. It stands behind the tour in the tree,
+        because both have the same z-index and a file may be dropped on the tour. */}
+    <DropOverlay
+      isDragging={isDragging && !importOpen}
+      // IN-16: tab-aware hint so the overlay matches what the tab accepts — «Подключение» a
+      // config (.toml), «Маршрутизация» routing rules (.json). Replaces the legacy
+      // dual-format hint («.toml — конфиг VPN, .json — правила маршрутизации»).
+      hint={
+        activeTab === "routing" && !showWelcomeTour
+          ? i18n.t("drop.overlay_hint_routing")
+          : i18n.t("drop.overlay_hint_config")
+      }
+    />
 
     {/* Setup wizard — overlay activated by «Установить» on the not-installed
         screen. Reads `trusttunnel_wizard` localStorage for initial step/mode
@@ -2203,6 +2413,10 @@ function App() {
         </div>
       </div>
     )}
+
+    <DnsWarningDialog {...dnsWarningDialogProps} />
+    {serverSwitchDialog}
+    {quitDialog}
 
     <ConfirmDialog
       isOpen={hostKeyPending !== null}

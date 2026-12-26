@@ -37,30 +37,12 @@ interface ServerPanelProps {
    */
   onPanelRetry?: () => void;
   /**
-   * Phase 19 (UI-SPEC §Block 2+3) cascade — sidecar update info sourced from
-   * `useUpdateChecker(sshParams)` in `ControlPanelPage`. Forwards to
-   * `ServerTabs` so OverviewSection Card #8 + ServiceTabSection Block 4 +
-   * the «Сервис» pill dot all share a single source of truth.
-   *
-   * `hasSidecarUpdate` is the net visibility (`sidecarAvailable &&
-   * !sidecarDismissed` collapsed by the parent). The remaining three carry
-   * raw `useUpdateChecker` fields needed by `ProtocolUpdateSection`'s
-   * frozen contract (Plan 19-03).
+   * The marks of a server update, from `useSidecarUpdateCascade`: `hasSidecarUpdate` is the dot
+   * on the «Сервис» tab (off once the user has been there), `sidecarAvailable` the arrow on
+   * Overview Card #8.
    */
   hasSidecarUpdate?: boolean;
-  currentVersion?: string;
   sidecarAvailable?: boolean;
-  latestVersion?: string;
-  /**
-   * Phase 19 cascade fix — fired after `ProtocolUpdateSection` successfully
-   * runs `update_sidecar`. Parent (`ControlPanelPage`) re-invokes
-   * `checkSidecarForServer` so `useUpdateChecker.sidecarCurrentVersion`
-   * picks up the live post-update value via SSH — without this callback the
-   * cached pre-update version sticks and all cascade indicators
-   * (Overview Card #8 ArrowUp, bottom-tab dots, ServerTabs dot, Badge)
-   * keep reflecting the stale comparison.
-   */
-  onSidecarUpdateApplied?: () => void;
   /**
    * Auto-dismiss дотлет точки на bottom-tab «Панель управления» когда
    * пользователь добрался до Service tab. Один-shot signal — после первого
@@ -70,14 +52,10 @@ interface ServerPanelProps {
    */
   onSidecarUpdateSeen?: () => void;
   /**
-   * Phase 19-06 cascade fix — emits `state.serverInfo.version` on mount
-   * + every change. Lifts the single source of truth up to ControlPanelPage
-   * so the Card #8 ArrowUpCircle, bottom-tab pill dot, and ServerTabs
-   * pill dot stop depending on a parallel SSH probe that could fall stale
-   * after an in-session sidecar downgrade. See
-   * `.planning/milestones/v3.0-phases/19-utilities-service-rename-update-section/19-DIAGNOSIS-card8-arrow.md`.
+   * Phase 19-06: what the panel's own probe says about the server, on mount and on every change:
+   * the version it runs, and the versions the app can install there without asking GitHub.
    */
-  onServerInfoVersionChange?: (version: string) => void;
+  onServerInfoVersionChange?: (version: string, shipped: string[]) => void;
 }
 
 // ═══════════════════════════════════════════════════════
@@ -89,15 +67,13 @@ export function ServerPanel(props: ServerPanelProps) {
   const state = useServerState(props);
   const { onPanelReady, onServerInfoVersionChange } = props;
 
-  // Phase 19-06 cascade fix — lift state.serverInfo.version to ControlPanelPage.
-  // Fires on mount and every time state.serverInfo.version changes (e.g. after
-  // ServiceTabSection.handleAppliedWithRefresh calls state.loadServerInfo(true)
-  // post-update). ControlPanelPage uses the lifted value to derive
-  // localSidecarAvailable (the single source of truth for ArrowUpCircle,
-  // bottom-tab dot, ServerTabs pill dot).
+  // Lift what the probe says to `useSidecarUpdateCascade`, also after an update has been applied.
+  // The VPN that may still lie on a relay is not in use: nothing to update there.
+  const { version, shippedVersions, relay } = state.serverInfo ?? {};
+  const isRelay = !!relay;
   useEffect(() => {
-    onServerInfoVersionChange?.(state.serverInfo?.version ?? "");
-  }, [state.serverInfo?.version, onServerInfoVersionChange]);
+    onServerInfoVersionChange?.(isRelay ? "" : version ?? "", isRelay ? [] : shippedVersions ?? []);
+  }, [version, shippedVersions, isRelay, onServerInfoVersionChange]);
 
   // Signal to parent when panel data is loaded (for skeleton dismissal).
   //
@@ -166,6 +142,10 @@ export function ServerPanel(props: ServerPanelProps) {
               void state.loadServerInfo();
             }}
             onDisconnect={state.onDisconnect}
+            hostKeyProblem={state.hostKeyProblem}
+            loginRefusal={state.loginRefusal}
+            host={state.host}
+            port={Number.isNaN(state.sshParams.port) ? null : state.sshParams.port}
           />
         </div>
       </div>
@@ -173,7 +153,8 @@ export function ServerPanel(props: ServerPanelProps) {
   }
 
   // ─── Not installed ───
-  if (!state.serverInfo.installed) {
+  // Not on a relay: an install there would fight for the relay's port.
+  if (!state.serverInfo.installed && !isRelay) {
     return (
       <div className="flex-1 flex items-center justify-center p-6">
         <div className="max-w-sm w-full text-center space-y-4">
@@ -202,9 +183,10 @@ export function ServerPanel(props: ServerPanelProps) {
                   const obj = existing ? JSON.parse(existing) : {};
                   obj.host = state.host;
                   obj.port = state.sshParams.port.toString();
+                  // No password: the wizard takes it from the protected store, where the panel put it.
                   obj.sshUser = state.sshParams.user;
-                  obj.sshPassword = state.sshParams.password || "";
-                  if (state.sshParams.keyPath) obj.sshKeyPath = state.sshParams.keyPath;
+                  // Always written: the key of an earlier server would be tried on this one.
+                  obj.sshKeyPath = state.sshParams.keyPath ?? "";
                   // UAT (06-uat fix 3): the persisted blob is REUSED for the NEXT install on
                   // this server. The earlier fix only dropped domain/email/vpnUsername + the
                   // provided-cert paths — but the ADVANCED settings (the 407/405 chooser),
@@ -212,7 +194,8 @@ export function ServerPanel(props: ServerPanelProps) {
                   // drops the FULL endpoint+advanced key set and resets certType to the default,
                   // so a fresh install starts blank: each cleared key falls back to its
                   // useWizardState loadSaved default on the fresh mount
-                  // (authFailureStatusCode→407, vpnUsername→"" regenerates).
+                  // (nonConnectAuthFailureStatusCode→404 with the CONNECT code fixed at 407,
+                  // vpnUsername→"" regenerates).
                   // NOTE (06-uat install-wizard slimming): the old Metrics/SOCKS5/Allow-private/ICMP
                   // settings, and the reverse-proxy / camouflage settings, were removed from the
                   // wizard entirely, so they are no longer in this clear set.
@@ -301,10 +284,7 @@ export function ServerPanel(props: ServerPanelProps) {
     <ServerTabs
       state={state}
       hasSidecarUpdate={props.hasSidecarUpdate}
-      currentVersion={props.currentVersion}
       sidecarAvailable={props.sidecarAvailable}
-      latestVersion={props.latestVersion}
-      onSidecarUpdateApplied={props.onSidecarUpdateApplied}
       onSidecarUpdateSeen={props.onSidecarUpdateSeen}
     />
   );

@@ -5,13 +5,14 @@ import { Tooltip } from "../../shared/ui/Tooltip";
 import { ActionInput } from "../../shared/ui/ActionInput";
 import { ActionPasswordInput } from "../../shared/ui/ActionPasswordInput";
 import { generateUsername, generatePassword } from "../../shared/utils/credentialGenerator";
+import type { PresentedError } from "../../shared/utils/presentError";
 import type { WizardState } from "./useWizardState";
 
 interface AddUserFormProps {
   w: WizardState;
-  // Receives the name of the user that was just added, so the caller can show a
-  // parameterized snackbar (server.users.user_added has a {{user}} placeholder).
-  onUserAdded: (username: string) => void;
+  // Receives the name of the user, so the caller can show a parameterized snackbar
+  // (server.users.user_added has a {{user}} placeholder), and the failure if there was one.
+  onUserAdded: (username: string, failure: PresentedError | null) => void;
 }
 
 export function AddUserForm({ w, onUserAdded }: AddUserFormProps) {
@@ -55,6 +56,8 @@ export function AddUserForm({ w, onUserAdded }: AddUserFormProps) {
           onChange={(e) => w.setNewPassword(e.target.value)}
           disabled={w.addingUser}
           showLockIcon={false}
+          showPasswordAriaLabel={t("common.show_password")}
+          hidePasswordAriaLabel={t("common.hide_password")}
           actions={[
             <Tooltip key="gen" text={t("common.generate_password")}>
               <button
@@ -76,8 +79,7 @@ export function AddUserForm({ w, onUserAdded }: AddUserFormProps) {
             // Capture the name BEFORE awaiting: handleAddUser clears newUsername on
             // success, so reading it afterwards would yield "".
             const added = w.newUsername.trim();
-            await w.handleAddUser();
-            onUserAdded(added);
+            onUserAdded(added, await w.handleAddUser());
           }}
           disabled={w.addingUser || !w.newUsername.trim() || !w.newPassword.trim() || !!w.serverInfo?.users?.includes(w.newUsername.trim())}
           loading={w.addingUser}

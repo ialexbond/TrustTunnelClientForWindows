@@ -35,7 +35,7 @@ enum VpnConnectionState {
 };
 
 enum VpnConnectionFlags {
-    /// Set until the first packet from a client is received
+    /// Set until the first client packet is forwarded to a real upstream
     CONNF_FIRST_PACKET,
     /// Connection is routed to the target host directly unconditionally
     CONNF_FORCIBLY_BYPASSED,
@@ -56,6 +56,8 @@ enum VpnConnectionFlags {
     CONNF_MONITOR_STATS,
     /// Connection info is being reported to the client
     CONNF_CONN_INFO_SENT,
+    /// The client tried to identify the owning program and could not; kept for the deferred suspect path
+    CONNF_OWNER_UNKNOWN,
 };
 
 class ClientListener;

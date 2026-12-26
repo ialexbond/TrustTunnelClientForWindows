@@ -1,0 +1,10 @@
+[
+  {
+    "id": "447ff810-39fb-43e4-899c-793e6ed537de",
+    "started_at": "2026-12-25T15:49:17Z",
+    "ended_at": "2026-12-25T15:49:17Z",
+    "duration_secs": null,
+    "server_host": "vpn.example.com",
+    "status": "disconnected"
+  }
+]

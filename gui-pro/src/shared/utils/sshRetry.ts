@@ -48,11 +48,18 @@ const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "SSH_KEY_REJECTED",
   "SSH_KEY_LOAD_FAILED",
   "SSH_KEY_REENTER_REQUIRED",
+  "SSH_PASSWORD_LOGIN_OFF",
+  "SSH_ANOTHER_LOGIN_REQUIRED",
+  "SSH_ROOT_REQUIRED",
   "SSH_INVALID_HOST",
   "SSH_INVALID_USER",
   "SSH_INVALID_AUTH_METHOD",
   // A cancel is a deliberate human decision, not a failure to recover from.
   "SSH_DEPLOY_CANCELLED",
+  // So is a new server key the user did not confirm: a retry would open the question again.
+  "SSH_HOST_KEY_NOT_ACCEPTED",
+  // And so is leaving the server: a retry would log in to it again.
+  "SSH_CONNECTION_CLOSED",
 ]);
 
 /** The pipe broke. Re-running the operation on a fresh connection can succeed. */
@@ -103,6 +110,25 @@ export function classifySshFailure(raw: unknown): SshFailureClass {
   if (REFUSAL_CODES.has(code)) return "refusal";
   if (TRANSPORT_CODES.has(code)) return "transport";
   return "unknown";
+}
+
+/**
+ * Why a connection stopped at the server key: the pinned key differs, a new one was not confirmed,
+ * or the file with the pinned keys cannot be read. The value is the name of its texts under
+ * `server.unavailable`.
+ */
+export type HostKeyProblem = "hostKeyChanged" | "hostKeyNotAccepted" | "hostKeysUnreadable";
+
+export function hostKeyProblem(raw: unknown): HostKeyProblem | null {
+  if (classifySshFailure(raw) === "hostKey") return "hostKeyChanged";
+  switch (sshErrorCode(raw)) {
+    case "SSH_HOST_KEY_NOT_ACCEPTED":
+      return "hostKeyNotAccepted";
+    case "SSH_KNOWN_HOSTS_UNREADABLE":
+      return "hostKeysUnreadable";
+    default:
+      return null;
+  }
 }
 
 export interface SshRetryReport {

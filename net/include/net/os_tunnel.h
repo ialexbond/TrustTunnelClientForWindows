@@ -81,6 +81,11 @@ struct VpnWinTunnelSettings {
      * If enabled, Wintun's ring buffer will be larger.
      */
     bool zerocopy;
+    /**
+     * If `true`, the resolver of Windows gets no answer from the DNS servers of other adapters.
+     * Without `dns_servers` it has no effect: the tunnel's adapter would have no server to ask.
+     */
+    bool block_outside_dns;
 };
 #endif
 
@@ -172,6 +177,14 @@ public:
 
     /** Get result of setup system DNS */
     virtual bool get_system_dns_setup_success() const = 0;
+
+    /**
+     * Would the system send an IPv6 packet into this tunnel that carries the address of another adapter? On Windows
+     * that is weak host send, read at the call. `false` also when nobody can tell.
+     */
+    virtual bool takes_foreign_ipv6() const {
+        return false;
+    }
 
 #ifdef _WIN32
 

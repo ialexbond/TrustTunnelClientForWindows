@@ -19,7 +19,6 @@ export interface ConfirmOptions {
   message: string;
   variant?: "danger" | "warning";
   confirmText?: string;
-  cancelText?: string;
   /**
    * Phase 14 (FAB-05): disable the confirm button while the dialog is open (Cancel stays enabled).
    * Static per call — used when the action is unsafe at open time. A switch that STARTS while the
@@ -200,7 +199,6 @@ export function ConfirmDialogProvider({ children }: { children: ReactNode }) {
           message={displayed.message}
           variant={displayed.variant}
           confirmLabel={displayed.confirmText}
-          cancelLabel={displayed.cancelText}
           confirmDisabled={displayed.confirmDisabled}
           loading={actionRunning}
           onConfirm={handleConfirm}

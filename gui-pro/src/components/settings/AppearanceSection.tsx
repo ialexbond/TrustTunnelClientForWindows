@@ -80,7 +80,7 @@ export function AppearanceSection({ theme, onThemeChange, language, onLanguageCh
       title={t("settings.app.appearance_title")}
       // This was the ONE card on the tab with no caption, which made it read as unfinished beside
       // the three that have one. It names what the card holds — the two rows below it — in the same
-      // voice as its siblings («Поведение при запуске приложения», «Автоматическое подключение и
+      // voice as its siblings («Запуск, защита DNS и логи», «Автоматическое подключение и
       // уведомления»): a short noun phrase, no verb, no full stop.
       description={t("settings.app.appearance_description")}
     >

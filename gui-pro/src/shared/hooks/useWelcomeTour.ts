@@ -1,9 +1,9 @@
 import { useCallback, useState } from "react";
 
 /**
- * Phase 18 — Welcome onboarding tour state hook (single-purpose localStorage encapsulation).
+ * Welcome onboarding tour state hook (single-purpose localStorage encapsulation).
  *
- * Хранит флаг прохождения 3-step welcome-тура в `localStorage` под ключом
+ * Хранит флаг прохождения приветственного тура в `localStorage` под ключом
  * `tt_welcome_completed`. Значение строковое — `"true"` означает «тур завершён или
  * пропущен, больше не показывать». Любое другое значение (или отсутствие ключа)
  * трактуется как `completed === false`, и `App.tsx` смонтирует overlay.
@@ -14,7 +14,7 @@ import { useCallback, useState } from "react";
  * @example
  * ```tsx
  * const { completed, complete } = useWelcomeTour();
- * if (!completed) return <WelcomeTour onComplete={complete} />;
+ * // completed === false: показать <WelcomeTour>, при выборе на последнем шаге вызвать complete()
  * ```
  *
  * @returns `completed` — boolean; true если тур уже пройден/пропущен.

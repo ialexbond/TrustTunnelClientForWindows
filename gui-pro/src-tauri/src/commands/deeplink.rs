@@ -14,13 +14,13 @@ pub async fn decode_deeplink(url: String) -> Result<String, String> {
     // ── 1. Try upstream binary decoder first ──────────────────────
     //    trusttunnel_deeplink::decode handles tt:// and tt://? schemes
     if let Ok(config) = trusttunnel_deeplink::decode(trimmed) {
-        let endpoint = endpoint_from_deeplink_config(config)
-            .map_err(|e| format!("Failed to convert deeplink config: {e}"))?;
-        let endpoint_toml =
-            toml::to_string(&endpoint).map_err(|e| format!("Failed to serialize endpoint: {e}"))?;
+        let endpoint_toml = endpoint_toml_from_config(config)?;
 
         // Wrap [endpoint] block into a full client config
-        return Ok(crate::ssh::build_client_config(&endpoint_toml, "Imported from deeplink"));
+        return Ok(crate::ssh::build_client_config(
+            &endpoint_toml,
+            "Imported from deeplink",
+        ));
     }
 
     // ── 2. Fallback: base64-encoded TOML ─────────────────────────
@@ -81,14 +81,41 @@ pub async fn decode_deeplink(url: String) -> Result<String, String> {
     let re_encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
     let synthetic_uri = format!("tt://?{re_encoded}");
     if let Ok(config) = trusttunnel_deeplink::decode(&synthetic_uri) {
-        let endpoint = endpoint_from_deeplink_config(config)
-            .map_err(|e| format!("Failed to convert deeplink config: {e}"))?;
-        let endpoint_toml =
-            toml::to_string(&endpoint).map_err(|e| format!("Failed to serialize endpoint: {e}"))?;
-        return Ok(crate::ssh::build_client_config(&endpoint_toml, "Imported from deeplink"));
+        let endpoint_toml = endpoint_toml_from_config(config)?;
+        return Ok(crate::ssh::build_client_config(
+            &endpoint_toml,
+            "Imported from deeplink",
+        ));
     }
 
     Err("Could not parse deeplink: unrecognized format".into())
+}
+
+/// Error code for a subscription link (format version 2). The frontend maps it to its own sentence.
+pub(crate) const DEEPLINK_SUBSCRIPTION_UNSUPPORTED: &str = "DEEPLINK_SUBSCRIPTION_UNSUPPORTED";
+
+/// Turn a decoded link into the `[endpoint]` TOML of a client config.
+///
+/// Since TrustTunnel 1.3.1 a link may carry only a subscription URL: `validate()` then skips the
+/// hostname, address and credential checks, and the reverse map would save an empty endpoint while
+/// dropping the URL (which can embed credentials). The app does not fetch subscriptions, so such a
+/// link is refused, and so is any link that still lacks a field a connection needs.
+pub(super) fn endpoint_toml_from_config(
+    config: trusttunnel_deeplink::DeepLinkConfig,
+) -> Result<String, String> {
+    if config.subscription_url.is_some() {
+        return Err(DEEPLINK_SUBSCRIPTION_UNSUPPORTED.into());
+    }
+    let endpoint = endpoint_from_deeplink_config(config)
+        .map_err(|e| format!("Failed to convert deeplink config: {e}"))?;
+    if endpoint.hostname.is_empty()
+        || endpoint.addresses.is_empty()
+        || endpoint.username.is_empty()
+        || endpoint.password.is_empty()
+    {
+        return Err("Could not parse deeplink: missing connection fields".into());
+    }
+    toml::to_string(&endpoint).map_err(|e| format!("Failed to serialize endpoint: {e}"))
 }
 
 /// Shared shape-check (WR-05 + WR-06): is `content` a TrustTunnel client config?
@@ -159,6 +186,7 @@ pub async fn read_config_file_for_import(path: String) -> Result<String, String>
 /// produced `content`; this command never auto-connects. Returns the destination file path.
 #[tauri::command]
 pub async fn import_config_from_string(
+    app: tauri::AppHandle,
     content: String,
     source: String,
     // The source file's ORIGINAL filename (drag-drop / «Из файла»), so the stored config keeps
@@ -166,17 +194,27 @@ pub async fn import_config_from_string(
     // one (the country-code prefix lives only in the filename). `None` for clipboard/deeplink
     // (no filename) → fall back to the content-derived branded stem (unchanged behaviour).
     original_file_name: Option<String>,
-    // Phase 19 UAT: best-effort country code so a content-derived import (link/clipboard, which has NO
-    // source filename) gets the UNIFIED «[<CC>_]TrustTunnel_<login>.toml» name every other add-path
-    // uses. Usually `None` from the FE → the backend derives it via GeoIP of the endpoint IP below.
-    country_code: Option<String>,
+) -> Result<String, String> {
+    let path = import_profile_text(&content, &source, original_file_name.as_deref())?;
+    if crate::commands::config::take_over(&content).sites_left_out {
+        crate::commands::config::tell_sites_left_out(&app);
+    }
+    Ok(path)
+}
+
+/// The body of [`import_config_from_string`], also for the profile of a relay the app has just set
+/// up itself. Returns the path of the new profile.
+pub(crate) fn import_profile_text(
+    content: &str,
+    source: &str,
+    original_file_name: Option<&str>,
 ) -> Result<String, String> {
     // WR-06: parsing as TOML is NOT enough — the clipboard import path is
     // UNTRUSTED, and any valid-TOML paste would otherwise be written verbatim as
     // the active config and then fail opaquely at connect time. Require the same
     // client-config shape (a non-empty `[endpoint]` table) the deeplink fallback
     // (WR-05) and `save_client_config` require, via the shared helper.
-    if !is_trusttunnel_client_config(&content) {
+    if !is_trusttunnel_client_config(content) {
         return Err("Config is missing the [endpoint] section".into());
     }
 
@@ -186,24 +224,6 @@ pub async fn import_config_from_string(
 
     use crate::commands::manifest;
 
-    // Phase 19 UAT: unify the imported .toml filename with «[<CC>_]TrustTunnel_<login>». Only the
-    // content-derived path (no source filename) lacked the country prefix. Derive it BEST-EFFORT via
-    // GeoIP of the endpoint's REAL IP (addresses[0]) — the same source deploy/Users feed into the
-    // branded name — OUTSIDE the manifest lock. A provided country_code wins; a source filename or a
-    // GeoIP failure → None → unchanged behaviour. D-29: only the endpoint host is sent to GeoIP.
-    let country: Option<String> = match (&country_code, &original_file_name) {
-        (Some(c), _) => Some(c.clone()),
-        (None, None) => match manifest::geoip_host_from_content(&content) {
-            Some(host) => crate::commands::geoip::get_server_geoip(host)
-                .await
-                .ok()
-                .map(|g| g.country_code)
-                .filter(|c| !c.is_empty()),
-            None => None,
-        },
-        _ => None, // a source filename is used verbatim (already branded) — no GeoIP needed
-    };
-
     // PP-2 (16-PERF-AUDIT §m-2): run the ENTIRE import — ghost-prune → duplicate decision →
     // unique-name allocation → atomic `.toml` write → manifest append — under ONE hold of
     // MANIFEST_LOCK inside `import_config_under_lock`. The pre-PP-2 path made the duplicate DECISION
@@ -212,7 +232,7 @@ pub async fn import_config_from_string(
     // held lock closes that TOCTOU window: the second caller checks only after the first's write is
     // committed, so it lands as a «(копия)». D-13 «add as copy» + atomic write (PP-1) preserved.
     let (dest_str, was_copy) =
-        manifest::import_config_under_lock(&config_dir, &content, original_file_name.as_deref(), country.as_deref())?;
+        manifest::import_config_under_lock(&config_dir, content, original_file_name)?;
 
     // D-29: log ONLY the source label + destination path — NEVER `content` (it carries the user's
     // host/username/secret). The copy-vs-original distinction is neutral metadata, safe to log.
@@ -242,10 +262,9 @@ fn urlencoding_decode_bytes(input: &str) -> Vec<u8> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(
-                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
-                16,
-            ) {
+            if let Ok(b) =
+                u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""), 16)
+            {
                 out.push(b);
                 i += 3;
                 continue;
@@ -264,7 +283,7 @@ fn urlencoding_decode_bytes(input: &str) -> Vec<u8> {
 /// section.
 #[cfg(test)]
 fn import_under_lock(dir: &std::path::Path, content: &str) -> Result<(String, bool), String> {
-    crate::commands::manifest::import_config_under_lock(dir, content, None, None)
+    crate::commands::manifest::import_config_under_lock(dir, content, None)
 }
 
 #[cfg(test)]
@@ -302,6 +321,37 @@ mod tests {
             result.is_err(),
             "tt:// with an unparseable payload must be rejected at decode"
         );
+    }
+
+    // A TrustTunnel 1.3.1 subscription-only link decodes without a hostname or credentials; it must
+    // be refused with its own code instead of being saved as an empty endpoint, and the refusal must
+    // not echo the URL (it can embed credentials).
+    #[tokio::test]
+    async fn rejects_subscription_only_link() {
+        let config = trusttunnel_deeplink::DeepLinkConfig {
+            hostname: None,
+            addresses: vec![],
+            username: None,
+            password: None,
+            client_random_prefix: None,
+            client_random_auth_key: None,
+            tls_profile: None,
+            custom_sni: None,
+            has_ipv6: true,
+            skip_verification: false,
+            certificate: None,
+            upstream_protocol: trusttunnel_deeplink::Protocol::Http2,
+            anti_dpi: false,
+            name: None,
+            dns_upstreams: vec![],
+            subscription_url: Some("https://user:secret@sub.example/feed".into()),
+        };
+        let link = trusttunnel_deeplink::encode(&config).expect("subscription-only link encodes");
+        let err = decode_deeplink(link)
+            .await
+            .expect_err("subscription link must be refused");
+        assert_eq!(err, DEEPLINK_SUBSCRIPTION_UNSUPPORTED);
+        assert!(!err.contains("secret"));
     }
 
     // WR-04 regression: read_config_file_for_import is callable from ANY frontend JS, so
@@ -392,7 +442,10 @@ mod tests {
         // Valid TOML, but NOT a client config — no [endpoint] table. The old
         // substring sniff would have accepted this because it mentions "username".
         let blob = "title = \"hello\"\nusername = \"someone\"\n[server]\nport = 8080\n";
-        assert!(toml::from_str::<toml::Value>(blob).is_ok(), "fixture must be valid TOML");
+        assert!(
+            toml::from_str::<toml::Value>(blob).is_ok(),
+            "fixture must be valid TOML"
+        );
         assert!(
             !is_trusttunnel_client_config(blob),
             "random valid TOML mentioning 'username' must be rejected"
@@ -403,12 +456,18 @@ mod tests {
     fn shape_check_rejects_empty_endpoint_table() {
         // An [endpoint] header with no keys is not a usable config.
         let blob = "loglevel = \"info\"\n[endpoint]\n";
-        assert!(!is_trusttunnel_client_config(blob), "empty [endpoint] must be rejected");
+        assert!(
+            !is_trusttunnel_client_config(blob),
+            "empty [endpoint] must be rejected"
+        );
     }
 
     #[test]
     fn shape_check_rejects_non_toml() {
-        assert!(!is_trusttunnel_client_config("not = = toml ]["), "garbage must be rejected");
+        assert!(
+            !is_trusttunnel_client_config("not = = toml ]["),
+            "garbage must be rejected"
+        );
     }
 
     #[test]
@@ -431,7 +490,7 @@ mod tests {
     #[tokio::test]
     async fn import_rejects_valid_toml_without_endpoint() {
         let blob = "title = \"random\"\n[whatever]\nx = 1\n".to_string();
-        let result = import_config_from_string(blob, "clipboard-toml".into(), None, None).await;
+        let result = import_profile_text(&blob, "clipboard-toml", None);
         assert!(
             result.is_err(),
             "valid TOML without an [endpoint] table must be rejected at import"
@@ -451,9 +510,7 @@ mod tests {
     fn sample(content_name: &str, host: &str, user: &str, password: &str) -> String {
         // The exact shape build_client_config produces — a non-empty [endpoint] table.
         crate::ssh::build_client_config(
-            &format!(
-                "hostname = \"{host}\"\nusername = \"{user}\"\npassword = \"{password}\"\n"
-            ),
+            &format!("hostname = \"{host}\"\nusername = \"{user}\"\npassword = \"{password}\"\n"),
             content_name,
         )
         // Inject a top-level `name` so the import stem is branded (mirrors a real config).
@@ -483,15 +540,13 @@ mod tests {
         let b = sample("Netherlands", "nl.example.com", "user-b", "SECRET-B");
 
         // First import: no dup → unique file + append.
-        let stem_a = manifest::import_stem_from_content(&a, None);
-        let dest_a = manifest::unique_import_path(&dir, &stem_a);
-        std::fs::write(&dest_a, &a).unwrap();
+        let stem_a = manifest::import_stem_from_content(&a);
+        let dest_a = manifest::create_unique_import(&dir, &stem_a, a.as_bytes()).unwrap();
         manifest::append_config_to_manifest(&dir, &dest_a.to_string_lossy()).unwrap();
 
         // Second import: a DIFFERENT host+user → unique file + append (no overwrite).
-        let stem_b = manifest::import_stem_from_content(&b, None);
-        let dest_b = manifest::unique_import_path(&dir, &stem_b);
-        std::fs::write(&dest_b, &b).unwrap();
+        let stem_b = manifest::import_stem_from_content(&b);
+        let dest_b = manifest::create_unique_import(&dir, &stem_b, b.as_bytes()).unwrap();
         manifest::append_config_to_manifest(&dir, &dest_b.to_string_lossy()).unwrap();
 
         assert_ne!(dest_a, dest_b, "two imports must write two DISTINCT files");
@@ -510,15 +565,17 @@ mod tests {
         let dir = tmpdir();
         let first = sample("First", "dup.example.com", "same-user", "SECRET-1");
 
-        let stem = manifest::import_stem_from_content(&first, None);
-        let dest = manifest::unique_import_path(&dir, &stem);
-        std::fs::write(&dest, &first).unwrap();
+        let stem = manifest::import_stem_from_content(&first);
+        let dest = manifest::create_unique_import(&dir, &stem, first.as_bytes()).unwrap();
         manifest::append_config_to_manifest(&dir, &dest.to_string_lossy()).unwrap();
 
         // A SECOND config with the same (host, user) is a duplicate.
         let incoming = sample("Second", "dup.example.com", "same-user", "SECRET-2");
         let (host, user) = manifest::host_user_from_content(&incoming);
-        assert_eq!((host.as_str(), user.as_str()), ("dup.example.com", "same-user"));
+        assert_eq!(
+            (host.as_str(), user.as_str()),
+            ("dup.example.com", "same-user")
+        );
         let found = manifest::find_duplicate_by_host_user(&dir, &host, &user);
         assert!(found.is_some(), "host+user collision must be detectable");
 

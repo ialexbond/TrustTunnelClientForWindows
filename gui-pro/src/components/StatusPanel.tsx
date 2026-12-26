@@ -9,6 +9,16 @@ import { ErrorBanner } from "../shared/ui/ErrorBanner";
 import { UptimeCounter } from "../shared/ui/UptimeCounter";
 import { statusBadgeVariant } from "../shared/lib/statusBadgeVariant";
 import { reconnectLabel } from "../shared/utils/reconnectLabel";
+import type { ConfigSummary } from "../shared/hooks/useConfigList";
+import { useEndpointPasswordProblem } from "../shared/hooks/useEndpointPasswordProblem";
+import type { WalkReport } from "../shared/utils/walkReport";
+import { FailoverExhaustedNotice } from "./connection/FailoverExhaustedNotice";
+import { DropNotice } from "./connection/DropNotice";
+import { AdguardDnsHint } from "./connection/AdguardDnsHint";
+import { DnsNotice } from "./connection/DnsNotice";
+import { HeldNotice } from "./connection/HeldNotice";
+import { heldView, useVpnHeld } from "../shared/hooks/useVpnHeld";
+import { useAdguardWait } from "../shared/hooks/useAdguardWait";
 
 interface StatusPanelProps {
   status: VpnStatus;
@@ -21,8 +31,8 @@ interface StatusPanelProps {
   // null whenever no counter is live.
   reconnectProgress?: ReconnectProgress | null;
   /**
-   * F28 (14-UAT round 3): a connect was just clicked and is in its pre-`connecting` window (awaited
-   * pre-connect probe). The «Подключить» button shows an instant spinner so the click on THIS surface
+   * F28 (14-UAT round 3): a connect was just clicked and is in its pre-`connecting` window. The
+   * «Подключить» button shows an instant spinner so the click on THIS surface
    * (Settings/About tabs render StatusPanel) is not a silent no-op either. Cleared by App.
    */
   connectPending?: boolean;
@@ -34,6 +44,26 @@ interface StatusPanelProps {
    * don't wire it), it defaults false — a plain connecting/recovering still shows the live cancel.
    */
   switching?: boolean;
+  /**
+   * The saved servers, to name the ones an exhausted failover walk tried (D-15). When absent the
+   * notice still renders; every tried server then reads «Удалённый сервер».
+   */
+  configs?: ConfigSummary[];
+  /**
+   * D-06: the active profile's config path. With `onEnterPassword` it lets the settled error state
+   * ask the backend whether that profile's password is missing on this computer. Both are optional:
+   * the dashboard passes neither (it never shows an error). The shell strip and the Routing tab pass
+   * both; the «Подключение» tab has no StatusPanel and offers the same button above its list.
+   */
+  activeConfigPath?: string | null;
+  /** D-06: «Ввести пароль» — open the connection editor for this profile on its password field. */
+  onEnterPassword?: (path: string) => void;
+  /** D-06: changes after the active profile was saved, so the presence question is asked again. */
+  passwordCheckKey?: number;
+  /** The error is a failure of HTTP/2 alone, so the banner offers HTTP/3 for the active profile. */
+  offersHttp3?: boolean;
+  /** «Включить HTTP/3 и подключиться» for the profile at `path`. */
+  onTryHttp3?: (path: string) => void;
 }
 
 // UptimeCounter moved to shared/ui/UptimeCounter.tsx (imported above) so the connected lead
@@ -42,6 +72,8 @@ interface StatusPanelProps {
 // statusBadgeVariant moved to shared/lib/statusBadgeVariant.ts (imported above) so the
 // Phase-11 ConfigCard lead card reuses the EXACT SAME mapping without StatusPanel having to
 // export a non-component (which would break react-refresh). The colour logic is unchanged.
+
+const NO_CONFIGS: ConfigSummary[] = [];
 
 function StatusPanel({
   status,
@@ -52,9 +84,61 @@ function StatusPanel({
   reconnectProgress = null,
   connectPending = false,
   switching = false,
+  configs = NO_CONFIGS,
+  activeConfigPath = null,
+  onEnterPassword,
+  passwordCheckKey = 0,
+  offersHttp3 = false,
+  onTryHttp3,
 }: StatusPanelProps) {
   const { t } = useTranslation();
   const [errorDismissed, setErrorDismissed] = useState(false);
+  const [walkReport, setWalkReport] = useState<WalkReport | null>(null);
+
+  // 40-14 (S1, D-12): while the Kill Switch holds the internet closed and the app is already trying
+  // to get the link back, the panel says so and offers one way out. `heldView` ignores a stale flag
+  // on any other status.
+  const { held } = useVpnHeld();
+  const waitsForAdguard = useAdguardWait(status);
+  const showHeld = heldView(held, status);
+  // «Отключить» was pressed during this hold; reset while rendering when the layout turns off (React's
+  // «state from a changed prop» pattern) so a later hold starts with a fresh enabled button.
+  const [heldPressPending, setHeldPressPending] = useState(false);
+  if (!showHeld && heldPressPending) setHeldPressPending(false);
+
+  // E-10: the exhausted-walk notice (and its «Повторить») belongs to the settled error state only.
+  // A session that is connecting, live, reconnecting, recovering, disconnecting or being switched
+  // is not exhausted, whatever report the backend still holds.
+  const inSettledError = status === "error" && !switching;
+
+  // Read the walk report once per entry into the settled error state. The state is set in the
+  // promise callback; a read that fails leaves the plain error banner in place. Leaving the state
+  // drops the report so a later error never shows a stale one.
+  useEffect(() => {
+    if (!inSettledError) return;
+    let cancelled = false;
+    invoke<WalkReport | null>("get_failover_walk_report")
+      .then((report) => {
+        if (!cancelled) setWalkReport(report ?? null);
+      })
+      .catch(() => {
+        // The report is an extra; without it the plain banner still tells the user what failed.
+      });
+    return () => {
+      cancelled = true;
+      setWalkReport(null);
+    };
+  }, [inSettledError]);
+
+  // D-06: the same read-once-per-entry shape. The hook asks the backend command
+  // `endpoint_password_problem` for the active profile. The answer is only a code, no path or
+  // secret comes back. A rejection leaves the button hidden: the error text alone is still true.
+  const canOfferPassword = inSettledError && !!activeConfigPath && !!onEnterPassword;
+  // true only after the backend said for certain that the active profile has no password to use.
+  const passwordMissing =
+    useEndpointPasswordProblem(canOfferPassword, activeConfigPath, passwordCheckKey) !== null;
+
+  const showExhaustedNotice = inSettledError && walkReport?.exhausted === true && !errorDismissed;
 
   // Where a LIVE «Отмена» may be OFFERED — kept aligned with where the App's race-safe
   // `handleUserCancel` actually WORKS, so this is never a dead button and never a hidden live one.
@@ -151,7 +235,7 @@ function StatusPanel({
     status === "recovering"
       ? t("status.recovering_detail")
       : status === "connecting"
-        ? t("status.connecting_detail")
+        ? t(waitsForAdguard ? "status.adguard_wait" : "status.connecting_detail")
         : null;
 
   return (
@@ -161,7 +245,10 @@ function StatusPanel({
     >
       <div className="px-[var(--space-4)] flex items-center justify-between min-h-[52px] py-[var(--space-1)]">
         <div className="flex items-center gap-[var(--space-3)] min-w-0">
-          <StatusBadge variant={statusBadgeVariant(status)} label={statusLabel} />
+          <StatusBadge
+            variant={showHeld ? "connecting" : statusBadgeVariant(status)}
+            label={showHeld ? t("status.held_short") : statusLabel}
+          />
 
           {isConnected && connectedSince && (
             <div className="flex items-center gap-[var(--space-1)] text-xs font-mono tabular-nums text-[var(--color-text-muted)]">
@@ -173,10 +260,13 @@ function StatusPanel({
           {/* 02-20: descriptive sub-text + «Попытка N/N» counter (recovering /
               server-lost reconnecting). Truncates so a long line never pushes the
               toggle button off the row. */}
-          {(statusDetail || reconnectProgress) && (
+          {(showHeld || statusDetail || reconnectProgress) && (
             <div className="flex flex-col min-w-0 text-xs leading-tight text-[var(--color-text-muted)]">
-              {statusDetail && <span className="truncate">{statusDetail}</span>}
-              {status === "reconnecting" && reconnectProgress && (
+              {/* 40-14: while held, the line says why nothing works; neither the recovering text nor the
+                  attempt counter shows (the internet is closed on purpose). */}
+              {showHeld && <span className="truncate">{t("status.held_detail")}</span>}
+              {!showHeld && statusDetail && <span className="truncate">{statusDetail}</span>}
+              {!showHeld && status === "reconnecting" && reconnectProgress && (
                 <span className="tabular-nums">
                   {/* The sentence is chosen by `reconnectLabel`, shared with ConfigCard — see that
                       file for why the same two integers need interpreting, and why the choice must
@@ -192,12 +282,34 @@ function StatusPanel({
         </div>
 
         <div className="shrink-0">
-          {/* Fable F3: gate on `!switching`. During a seamless switch the status transiently passes
+          {/* F3: gate on `!switching`. During a seamless switch the status transiently passes
               through `connected` (A still live during B's teardown / A reconnected on revert) — without
               this gate the `connected` «Отключить» AND the `switching` inert spinner below would BOTH
               render (two buttons). The switch owns the control face (the inert spinner); the disconnect
               button hides. Mirrors the other branches' `!switching` gates (all mutually exclusive). */}
-          {status === "connected" && !switching && (
+          {/* 40-14 (D-14): the way out of a hold. It comes first, needs no confirmation and is blocked
+              only by its own press until the held layout ends. */}
+          {showHeld && (
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => {
+                setHeldPressPending(true);
+                onDisconnect();
+              }}
+              loading={heldPressPending}
+              disabled={heldPressPending}
+              aria-label={t("buttons.disconnect")}
+              // The icon goes through the `icon` prop so `loading` swaps it for the spinner; a child
+              // icon stayed next to the spinner and widened the button by one icon on press. The
+              // fixed width keeps the 14 -> 16 px swap from moving the wrapper.
+              icon={<Power className="w-3.5 h-3.5" />}
+              className="min-w-[9rem] justify-center"
+            >
+              {t("buttons.disconnect")}
+            </Button>
+          )}
+          {!showHeld && status === "connected" && !switching && (
             <Button variant="danger" size="sm" onClick={onDisconnect} aria-label={t("buttons.disconnect")}>
               <Power className="w-3.5 h-3.5" />
               {t("buttons.disconnect")}
@@ -208,7 +320,7 @@ function StatusPanel({
               vpn_disconnect). `showLiveCancel` is computed above so the show-condition and the
               inert spinner below are mutually exclusive BY CONSTRUCTION rather than by two
               conditions a later edit could let overlap. */}
-          {showLiveCancel && (
+          {!showHeld && showLiveCancel && (
             <Button variant="ghost" size="sm" onClick={onDisconnect}>
               <Power className="w-3.5 h-3.5" />
               {t("buttons.cancel")}
@@ -218,15 +330,15 @@ function StatusPanel({
               save-and-reconnect whose latch makes the handler inert, and a seamless `switching`
               leg. The F28 pre-`connecting` instant feedback is NOT here — it lives on the connect
               button's `loading={connectPending}` for the error/disconnected status (below). */}
-          {showInertSpinner && (
+          {!showHeld && showInertSpinner && (
             <Button variant="ghost" size="sm" disabled loading>
               {statusLabel}
             </Button>
           )}
-          {(status === "error" || status === "disconnected") && !switching && (
-            // F28: instant spinner while the click's pre-connect probe runs, before status→connecting.
-            // Fable F3: gate on `!switching`. A seamless switch transiently passes through `disconnected`
-            // (the ~1.5s post-teardown probe window) — without this gate the connect button AND the
+          {!showHeld && (status === "error" || status === "disconnected") && !switching && (
+            // F28: instant spinner from the click on, before status→connecting.
+            // F3: gate on `!switching`. A seamless switch transiently passes through `disconnected`
+            // (between the teardown and the new connect) — without this gate the connect button AND the
             // `switching` inert spinner above would BOTH render (two buttons). The switch owns the face.
             <Button variant="ghost" size="sm" onClick={onConnect} loading={connectPending}>
               {t("buttons.connect")}
@@ -235,10 +347,41 @@ function StatusPanel({
         </div>
       </div>
 
-      {error && !errorDismissed && (
+      {!showHeld && showExhaustedNotice && walkReport && (
+        <FailoverExhaustedNotice
+          report={walkReport}
+          configs={configs}
+          onDismiss={handleDismiss}
+          className="mx-[var(--space-4)] mb-[var(--space-2)]"
+        />
+      )}
+
+      {/* One persistent banner at a time: the drop notice yields to the exhausted-walk notice. */}
+      {!showHeld && !showExhaustedNotice && <DropNotice className="mx-[var(--space-4)] mb-[var(--space-2)]" />}
+
+      {/* 40-14 (D-13): while held, the Wi-Fi hint is the only banner; the others return after the hold. */}
+      {showHeld && <HeldNotice className="mx-[var(--space-4)] mb-[var(--space-2)]" />}
+
+      {/* G-38-12: Connected stays, the words say that names do not resolve. */}
+      <DnsNotice status={status} className="mx-[var(--space-4)] mb-[var(--space-2)]" />
+      <AdguardDnsHint status={status} className="mx-[var(--space-4)] mb-[var(--space-2)]" />
+
+      {!showHeld && error && !errorDismissed && !showExhaustedNotice && (
         <ErrorBanner
           variant="error"
           message={error}
+          action={
+            inSettledError && offersHttp3 && activeConfigPath && onTryHttp3 ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onTryHttp3(activeConfigPath)}
+                disabled={connectPending}
+              >
+                {t("connection.enable_http3")}
+              </Button>
+            ) : undefined
+          }
           // F2: offer the dismiss (X) in EVERY banner state. `status === "error"` is the
           // authoritative dismiss (routes through `clear_vpn_error` so it clears across
           // windows + the snapshot). `recovering`/`reconnecting` carry a system message
@@ -255,6 +398,22 @@ function StatusPanel({
           className="mx-[var(--space-4)] mb-[var(--space-2)]"
         />
       )}
+
+      {/* D-06: directly under the banner, so the sentence and its way out read as one block. Shown
+          only while the banner is, for a definite «пароль не найден» in the settled error state. */}
+      {!showHeld &&
+        error &&
+        !errorDismissed &&
+        !showExhaustedNotice &&
+        canOfferPassword &&
+        passwordMissing &&
+        activeConfigPath && (
+          <div className="mx-[var(--space-4)] mb-[var(--space-2)]">
+            <Button variant="secondary" size="sm" onClick={() => onEnterPassword?.(activeConfigPath)}>
+              {t("status.enter_password")}
+            </Button>
+          </div>
+        )}
     </div>
   );
 }

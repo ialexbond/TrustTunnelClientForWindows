@@ -64,7 +64,7 @@ pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
 /// `sidecar::TRAFFIC_READINESS_CAP` = 45s on http3 — the 3.8 delay-green). A flat 15s window
 /// counted every still-warming respawn as a FAILED attempt, and the NEXT attempt killed the
 /// warming child — so auto-reconnect became STRUCTURALLY unable to succeed on a slow-warmup
-/// protocol (Fable-5 F-2). `respawn_and_wait` now polls until the child CONNECTS, the child DIES,
+/// protocol (F-2). `respawn_and_wait` now polls until the child CONNECTS, the child DIES,
 /// or the status goes terminal, and only falls back to this ceiling for a WEDGED-but-alive child.
 /// It must EXCEED the traffic-readiness cap (so a slow warmup can finish) yet stay sub-minute (so
 /// one hung try can't stall the bounded sequence). The early-exit keeps the real common case short.
@@ -75,14 +75,59 @@ pub const RECONNECT_ATTEMPT_WINDOW: Duration = Duration::from_secs(55);
 /// tolerant bound from CONTEXT.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long ONE candidate of the automatic failover walk may stay silent before the walk moves on
+/// (FAIL-07, D-05). The owner chose 5 s over 10 s on 2026-10-25 and accepts the trade: a slow but
+/// healthy server on a lossy network can be skipped. Without it a dead server costs ~29 s, which is
+/// the core's own 5 location pings of 5 s each.
+///
+/// The clock starts at the core's endpoint-contact start marker (`sidecar::is_connect_start_line`),
+/// never at the process spawn, so local setup (previous-core cleanup, routing prep, process boot,
+/// DNS resolve) is not counted (E-08). Once the server ANSWERED (the handshake line) this limit no
+/// longer applies at all and only the existing traffic-readiness rule governs the warm-up (E-09).
+///
+/// Walk steps only (D-06): a manual connect keeps `CONNECT_TIMEOUT` and the single-server reconnect
+/// loop keeps `RECONNECT_MAX_ATTEMPTS` within `RECONNECT_ATTEMPT_WINDOW`; neither may read this.
+pub const FAILOVER_FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+/// What the first-answer rule says about the candidate being tried right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstAnswer {
+    /// Keep waiting: the clock has not started, the limit has not passed, or the server answered.
+    Wait,
+    /// The server stayed silent for the whole limit: treat the candidate as dead.
+    Expired,
+}
+
+/// The 5 s verdict (FAIL-07). `since_contact_start` is the time since the core logged its
+/// endpoint-contact start marker, `None` while no marker was seen; `answered` is whether the
+/// handshake line was seen.
+///
+/// `answered` wins over everything, including a handshake seen on the same poll as the start marker
+/// or before it (E-09). `None` is `Wait` so the existing 55 s backstop stays the only limit when the
+/// marker never shows up (E-08, no new failure mode). Otherwise `elapsed >= limit` is `Expired`;
+/// `Duration` arithmetic is exact, so there is no rounding at the boundary.
+pub fn first_answer_verdict(
+    since_contact_start: Option<Duration>,
+    answered: bool,
+    limit: Duration,
+) -> FirstAnswer {
+    if answered {
+        return FirstAnswer::Wait;
+    }
+    match since_contact_start {
+        Some(elapsed) if elapsed >= limit => FirstAnswer::Expired,
+        _ => FirstAnswer::Wait,
+    }
+}
+
 /// If a freshly-respawned sidecar dies sooner than this, the supervisor counts
 /// the failure *immediately* instead of sleeping the full
-/// `RECONNECT_ATTEMPT_WINDOW` (Gemini fast-fail blindspot). Covers the
+/// `RECONNECT_ATTEMPT_WINDOW` (fast-fail blindspot). Covers the
 /// binary-missing / instant-crash case where waiting the full window would just
 /// waste time before the inevitable retry.
 pub const FAST_FAIL_GRACE: Duration = Duration::from_secs(2);
 
-/// Per-edition PID-file basename (Gemini HIGH isolation, D-07).
+/// Per-edition PID-file basename (isolation, D-07).
 ///
 /// Pro and Light must NEVER share `.sidecar.pid`: if they did, one edition's
 /// stale-cleanup (kill-by-saved-PID) could kill the *other* edition's live VPN
@@ -113,7 +158,7 @@ pub const SIDECAR_EXIT_REASON: &str = "sidecar-exit";
 // ---------------------------------------------------------------------------
 // AUD-08 / D-04 — the core's own precise reason, parsed from its `Error: <code> <text>`
 // line (`sidecar::core_exit_error_reason`) by a FIXED set of `VpnErrorCode` values
-// (`core/include/vpn/vpn.h`). Values match the paired v1.1.11 core, including its
+// (`core/include/vpn/vpn.h`). Values match the paired v1.3.0 core, including its
 // inserted certificate-time error. Every other code (including 0/1/4) that we do not
 // name) falls back to `SIDECAR_EXIT_REASON` — never a passthrough of the number or the
 // core's own text (D-09/D-29).
@@ -123,15 +168,27 @@ pub const SIDECAR_EXIT_REASON: &str = "sidecar-exit";
 /// (10) — both mean the server could not be reached. Maps to `errors.core_server_unreachable`.
 pub const CORE_SERVER_UNREACHABLE_REASON: &str = "core-server-unreachable";
 
+/// The same failure of a first connect that tried HTTP/2 alone
+/// (`session_override::name_the_protocol`).
+pub const CORE_SERVER_UNREACHABLE_HTTP2_REASON: &str = "core-server-unreachable-http2";
+
+/// The same again, with a server that takes the TCP connection and then answers nothing. An address
+/// that does not exist, a closed port and a stopped server look otherwise.
+pub const CORE_SERVER_SILENT_HTTP2_REASON: &str = "core-server-silent-http2";
+
 /// `VpnErrorCode::AUTH_REQUIRED` (5). Maps to `errors.auth_required` (reuses the
 /// existing auth text — same failure the user already knows this message for).
 pub const CORE_AUTH_FAILED_REASON: &str = "core-auth-failed";
+
+/// What the reader of the core's log writes as the reason when the server asks for another login or
+/// password (`sidecar::fatal_marker_error`). A phrase from before the codes; the window knows it.
+pub const AUTHORIZATION_FAILED_PHRASE: &str = "Authorization failed";
 
 /// `VpnErrorCode::CERTIFICATE_VERIFICATION_FAILED` (7). Maps to
 /// `errors.core_certificate_failed`.
 pub const CORE_CERTIFICATE_FAILED_REASON: &str = "core-certificate-failed";
 
-/// The paired v1.1.11 core's `VPN_EC_CERTIFICATE_NOT_YET_VALID` (8).
+/// The paired v1.3.0 core's `VPN_EC_CERTIFICATE_NOT_YET_VALID` (8).
 /// Retrying cannot repair the computer clock or the server certificate.
 pub const CORE_CERTIFICATE_NOT_YET_VALID_REASON: &str = "core-certificate-not-yet-valid";
 
@@ -244,7 +301,9 @@ pub fn adapter_failure_outcome(
     } else if retries_used >= ADAPTER_RETRY_MAX_ATTEMPTS {
         AdapterFailureOutcome::Exhausted
     } else {
-        AdapterFailureOutcome::Retry { attempt: retries_used + 1 }
+        AdapterFailureOutcome::Retry {
+            attempt: retries_used + 1,
+        }
     }
 }
 
@@ -289,7 +348,11 @@ pub fn adapter_restart_failure_reason(rules_unreadable: bool) -> &'static str {
 /// A ledger written for an older connection counts as zero: the budget is per connect, and only a
 /// user connect (which bumps the generation) starts a new one.
 pub fn adapter_retries_used(ledger: (u64, u32), live_generation: u64) -> u32 {
-    if ledger.0 == live_generation { ledger.1 } else { 0 }
+    if ledger.0 == live_generation {
+        ledger.1
+    } else {
+        0
+    }
 }
 
 /// May the scheduled adapter retry restart the core right now? Checked before the retry is
@@ -315,6 +378,63 @@ pub fn adapter_retry_may_respawn(
         && !transient_intent
         && !durable_intent
         && status == VpnStatus::Connecting
+}
+
+/// CORE-H3-02: how long a first connect waits, after the core chose its endpoint (the server
+/// answered the core's ping), for the core to report the session open before the app restarts it.
+///
+/// A first connect can hang this way: the server finishes the handshake and opens the tunnel, then
+/// no packet of the client reaches it again, and «Подключение...» holds until the 45 s cap gives
+/// up. The client's last packet leaves at the moment its TUN listener comes up (the listener is
+/// started without waiting for the session), and connecting again works. A working core reports
+/// the session 20-300 ms after its endpoint choice, so 5 s keeps a wide margin for slow links
+/// while a hang costs seconds, not the cap.
+pub const HANDSHAKE_STALL_LIMIT: Duration = Duration::from_secs(5);
+
+/// How many times ONE connect restarts a core that stalled after its endpoint answered: two
+/// restarts, three core starts in all. The last core then keeps the ordinary timeouts, so a server
+/// that is merely slow still gets its full window. Keyed by connection generation like the adapter
+/// budget, so it can never loop. Pinned by `handshake_stall_budget_is_small_and_inside_the_timeout`.
+pub const HANDSHAKE_STALL_MAX_RESTARTS: u32 = 2;
+
+/// The stall watch's decision once `HANDSHAKE_STALL_LIMIT` has passed for one core (CORE-H3-02):
+/// `Some(restart number)` to restart it now, `None` to leave it alone.
+///
+/// Restart only while the restart still owns the session (`may_respawn`, the same rule as the
+/// adapter retry: current generation, no disconnect intent, a FIRST connect in «Подключение»), the
+/// watched core is the newest one, it has not reported the session, and this connect's budget
+/// (`ledger`, keyed by generation) has a restart left. Pure so the whole table is tested.
+pub fn handshake_stall_restart(
+    may_respawn: bool,
+    core_is_newest: bool,
+    session_reported: bool,
+    ledger: (u64, u32),
+    live_generation: u64,
+) -> Option<u32> {
+    // Same generation-keyed ledger rule as the adapter budget.
+    let used = adapter_retries_used(ledger, live_generation);
+    if may_respawn && core_is_newest && !session_reported && used < HANDSHAKE_STALL_MAX_RESTARTS {
+        Some(used + 1)
+    } else {
+        None
+    }
+}
+
+/// CONN-DNS-03: how many times ONE connect restarts a core whose traffic flows while no name is
+/// answered and AdGuard runs. Once: the user's own cure, connecting again, works or it does not.
+pub const SILENT_NAMES_MAX_RESTARTS: u32 = 1;
+
+/// The gate's decision on silent names next to AdGuard (CONN-DNS-03): `Some(restart number)` to
+/// restart the core inside this connect. The same ownership rule as the stall watch, with a budget
+/// of its own.
+pub fn silent_names_restart(
+    may_respawn: bool,
+    core_is_newest: bool,
+    ledger: (u64, u32),
+    live_generation: u64,
+) -> Option<u32> {
+    let used = adapter_retries_used(ledger, live_generation);
+    (may_respawn && core_is_newest && used < SILENT_NAMES_MAX_RESTARTS).then_some(used + 1)
 }
 
 /// Has the reconnect supervisor's loop used up its share of core starts on the WinTUN adapter
@@ -499,9 +619,11 @@ pub(crate) fn record_data_root_on_startup() -> DataRootRecordOutcome {
     let outcome = write_data_root_record(&data_root, exe_dir.as_deref());
 
     let line = match &outcome {
-        DataRootRecordOutcome::Written => "[data-root] wrote down, beside the program's own files, \
+        DataRootRecordOutcome::Written => {
+            "[data-root] wrote down, beside the program's own files, \
              which folder this installation keeps your data in"
-            .to_string(),
+                .to_string()
+        }
         DataRootRecordOutcome::NoExecutableDirectory => {
             "[data-root] not written down: the program's own folder could not be resolved, and a \
              note anywhere else is a note nothing reads"
@@ -610,7 +732,7 @@ pub fn gave_up(attempt: u32, max_attempts: u32) -> bool {
     attempt >= max_attempts
 }
 
-/// Session-generation guard (Codex HIGH race concern).
+/// Session-generation guard.
 ///
 /// Every connect bumps a monotonically-increasing "generation". A watchdog or
 /// supervisor captures the generation it was started for; before it performs any
@@ -651,7 +773,7 @@ pub fn is_terminal_reason(reason: &str) -> bool {
     matches!(
         reason,
         // Auth failure — same credentials will fail identically on every retry.
-        "Authorization failed"
+        AUTHORIZATION_FAILED_PHRASE
         // Malformed config — the file is the same on every attempt.
         | "Configuration parse error. Check your config file."
         // D-02 (30.1 blocker 2): the ROUTING RULES file could not be parsed, so the app does
@@ -672,10 +794,37 @@ pub fn is_terminal_reason(reason: &str) -> bool {
           | ROUTING_DATA_UNAVAILABLE_REASON
         | CORE_CERTIFICATE_NOT_YET_VALID_REASON
         | CORE_VERSION_MISMATCH_REASON
+        // WR-03: a forced Kill Switch edit that cannot be made fails the same way on every retry
+        // (the copy folder is not writable), and it ends only this candidate.
+        | crate::session_override::SESSION_OVERRIDE_FAILED
+        // 38-07 (E-06, D-06): the same profile has no password on every retry; the user must type
+        // it. See `session_override::PROFILE_PASSWORD_MISSING`.
+        | crate::session_override::PROFILE_PASSWORD_MISSING
+        // SEC-BIND-01: the same for a password that was saved for another server.
+        | crate::session_override::PROFILE_ENDPOINT_CHANGED
+        // The spawn door could not read or parse the profile, or it is gone: the same file on
+        // every retry. See `session_override::prepare_spawn_config`.
+        | crate::session_override::PROFILE_MISSING
+        | crate::session_override::PROFILE_INVALID
     )
 }
 
-/// Did the respawned sidecar die "too soon"? (Gemini fast-fail blindspot)
+/// Would every server fail with this reason, not only the one that was tried last? Asked after a
+/// walk that found nobody: a wrong password in the last profile says nothing about the server that
+/// was lost, and must not take down the Kill Switch block of its session. A certificate that is not
+/// valid yet is left out, it can belong to one server alone.
+pub fn fails_on_every_server(reason: &str) -> bool {
+    matches!(
+        reason,
+        ROUTING_RULES_UNREADABLE_REASON
+            | ROUTING_RULES_APPLY_FAILED_REASON
+            | ROUTING_DATA_UNAVAILABLE_REASON
+            | CORE_VERSION_MISMATCH_REASON
+            | RECOVERY_TIMEOUT_REASON
+    )
+}
+
+/// Did the respawned sidecar die "too soon"? (fast-fail blindspot)
 ///
 /// When a respawn dies in less than `FAST_FAIL_GRACE`, the supervisor should
 /// count the failure right away and proceed to the next attempt instead of
@@ -685,7 +834,7 @@ pub fn is_fast_fail(elapsed: Duration) -> bool {
     elapsed < FAST_FAIL_GRACE
 }
 
-/// FAB-R1 (Fable-5 review of Phase 14) — may a supervisor respawn STORE its
+/// FAB-R1 (review of Phase 14) — may a supervisor respawn STORE its
 /// freshly-spawned child and write `Reconnecting`?
 ///
 /// The window-independent reconnect supervisor captures `connection_generation`
@@ -720,7 +869,7 @@ pub fn respawn_may_store(
     is_current_generation(captured_generation, live_generation) && !user_disconnect_requested
 }
 
-/// 3.1 R-GEN (Fable-5 Phase-14 investigation, F12) — may the sidecar reader task's `Terminated`
+/// 3.1 R-GEN (Phase-14 investigation, F12) — may the sidecar reader task's `Terminated`
 /// arm perform SESSION-STATUS side effects (write `vpn_status`, hand off to the reconnect
 /// supervisor) for the child that just exited?
 ///
@@ -746,7 +895,7 @@ pub fn terminated_arm_may_write_status(
     owns_shared_state && is_current_generation(captured_generation, live_generation)
 }
 
-/// FAB-R4 (Fable-5 review of Phase 14) — should `vpn_connect` BAIL to a clean
+/// FAB-R4 (review of Phase 14) — should `vpn_connect` BAIL to a clean
 /// `Disconnected` instead of spawning the destination sidecar, because a genuine
 /// user disconnect landed DURING a config switch (or a save-and-reconnect)?
 ///
@@ -760,13 +909,13 @@ pub fn terminated_arm_may_write_status(
 /// the app ends CONNECTED against an explicit Disconnect (inverting the
 /// status-lifecycle «ручной Отключить побеждает» invariant).
 ///
-/// **DECOUPLE-STAMP-FROM-BOOL (FAB-R4 re-fix, Fable option b):** the ORIGINAL
+/// **DECOUPLE-STAMP-FROM-BOOL (FAB-R4 re-fix, review option b):** the ORIGINAL
 /// wiring keyed this decision on the `switch_or_reconnect_pending` BOOL — but that
 /// bool is DEAD by the time `vpn_connect(B)` reads it: the FE sends
 /// `set_switch_or_reconnect_pending(pending:false)` (the BL-01 plate-suppression
 /// clear) BEFORE `vpn_connect(B)`, and that clear-edge also RESET the stamp to the
 /// sentinel — so the guard saw `switch_pending=false, stamp=None` and NEVER fired
-/// (the dead-guard defect Fable verified). The re-fix (a) leaves the stamp ALIVE
+/// (the dead-guard defect the review verified). The re-fix (a) leaves the stamp ALIVE
 /// across the FE's `pending:false` clear (the clear only drops the BL-01 bool now),
 /// and (b) keys this decision PURELY on the STAMP presence + the generation delta,
 /// NOT on the transient bool. The stamp is CONSUMED (reset to the sentinel) by the
@@ -851,6 +1000,11 @@ pub struct FailoverCandidate {
     pub path: String,
     /// `ConfigEntry.order` — the priority the user arranged in «Авто-режим» (lower = earlier).
     pub order: u32,
+    /// The same-server identity (36 O-5): normalized host + U+0000 + user, read off the config's
+    /// `.toml` by the caller. Two rows with the same identity are ONE server for the walk, exactly
+    /// as the failover list shows them as one row. `None` for a deliberate copy and for a config
+    /// with no readable host: those are never collapsed.
+    pub identity: Option<String>,
 }
 
 /// A stable identity key for a Windows config path — the ONLY form two paths may be compared in.
@@ -964,13 +1118,58 @@ pub fn should_failover(reason: &str, failover_enabled: bool, candidates_remainin
         && reason == crate::connectivity::TUNNEL_LOST_REASON
 }
 
-/// Build the ordered failover queue: the origin first, then the remaining participating servers
-/// in ascending manifest order (28 D-02 + 27 D-08).
+/// The failover order in force: the user's stored order, reconciled against the servers that
+/// exist (36 D-01, E-03).
 ///
+/// Keeps every stored id that names a manifest server — first occurrence only — in the stored
+/// sequence, then appends each manifest id the stored list does not mention, in manifest order.
+/// So the result always lists every manifest id exactly once and nothing else:
+///
+/// - **An unknown id is inert.** A stored id naming a deleted config contributes nothing, and is
+///   not removed from the file either (a config re-imported to the same path gets the same id
+///   back and returns to its old place).
+/// - **A new server joins the end**, several new servers in manifest order.
+/// - **An empty or garbled stored list** is the manifest order. This function never writes the
+///   result back; the stored list changes only when the user reorders the failover list.
+///
+/// Idempotent: feeding the result back in as `stored` returns the same list.
+pub fn effective_failover_order(
+    manifest_ids_in_order: &[String],
+    stored: &[String],
+) -> Vec<String> {
+    let mut order: Vec<String> = Vec::with_capacity(manifest_ids_in_order.len());
+    for id in stored {
+        if manifest_ids_in_order.contains(id) && !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    for id in manifest_ids_in_order {
+        if !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    order
+}
+
+/// Build the ordered failover queue: the origin first, then the other participating servers in
+/// CIRCULAR failover order — everything after the lost server, then everything before it
+/// (28 D-02 + 27 D-08, 36 FAIL-03 / FAIL-04).
+///
+/// With six servers in failover order and the third one lost the queue is `3, 4, 5, 6, 1, 2`. The
+/// walk lands on whichever server answers, that server becomes the next `origin_path`, and the
+/// next drop continues from its position — the walk never restarts from the top of the list.
+///
+/// - **The order is the stored failover order** (`stored_order`, reconciled by
+///   `effective_failover_order`), not the manifest `order`. The manifest order only places ids the
+///   stored list does not mention.
 /// - **The origin leads, always, exactly once.** The server the user is ON gets its one attempt
 ///   before the walk begins — even when its own id is in `excluded_ids`, because an opt-out means
 ///   «do not fail over TO me», not «do not try to keep me connected». It is then filtered out of
 ///   the tail so the walk can never spend two of its attempts on the same dead server.
+/// - **The tail starts after the origin's position even when the origin is switched off there**
+///   (E-05): the position is looked up among ALL rows, before the exclusions apply.
+/// - **An origin with no position** — deleted, unknown or empty — makes the tail the whole order
+///   from the top.
 /// - **An excluded id contributes nothing** to the tail (27 D-08, the per-row switch).
 /// - **An excluded id matching no entry is inert** (T-28-10): ids are matched AGAINST the
 ///   manifest, never used as a lookup key, so a hand-edited exclusion set naming a deleted config
@@ -980,6 +1179,9 @@ pub fn should_failover(reason: &str, failover_enabled: bool, candidates_remainin
 /// - **An empty origin contributes no head** — an empty string is not a config path and must
 ///   never reach `respawn_sidecar`.
 /// - **Ties keep manifest order** (the sort is stable), and a duplicated path yields once.
+/// - **One step per server, not per row** (O-5). Two rows with the same `identity` (the migration
+///   twin: same host + user, neither a deliberate copy) are one walk step, and the twin of the
+///   lost server is never a place to fail over TO. The first row the walk meets wins.
 /// - **Identity is `canonical_path_key`, never `==`** (CR-02). Both de-duplication steps compare
 ///   normalized keys while the queue still carries the ORIGINAL strings, because `respawn_sidecar`
 ///   must be handed a real path and the manifest form is the one the rest of Rust reads back. See
@@ -988,23 +1190,65 @@ pub fn should_failover(reason: &str, failover_enabled: bool, candidates_remainin
 /// Takes plain slices and returns owned paths, so it needs no `AppHandle` and no manifest module.
 pub fn failover_queue(
     entries: &[FailoverCandidate],
+    stored_order: &[String],
     excluded_ids: &[String],
     origin_path: &str,
 ) -> Vec<String> {
     let origin_key = canonical_path_key(origin_path);
-    let mut tail: Vec<&FailoverCandidate> = entries
+
+    // Stable so two rows the user dragged to the same manifest rank keep the order the list shows.
+    let mut by_manifest: Vec<&FailoverCandidate> = entries.iter().collect();
+    by_manifest.sort_by_key(|entry| entry.order);
+    let manifest_ids: Vec<String> = by_manifest.iter().map(|entry| entry.id.clone()).collect();
+    let ordered: Vec<&FailoverCandidate> = effective_failover_order(&manifest_ids, stored_order)
         .iter()
+        .filter_map(|id| by_manifest.iter().find(|entry| &entry.id == id).copied())
+        .collect();
+
+    // Position among ALL rows, so a switched-off origin still decides where the tail starts.
+    let origin_position = if origin_path.is_empty() {
+        None
+    } else {
+        ordered
+            .iter()
+            .position(|entry| canonical_path_key(&entry.path) == origin_key)
+    };
+    // The lost server's own identity, so its twin is not queued as «another» server.
+    let origin_identity: Option<String> =
+        origin_position.and_then(|position| ordered[position].identity.clone());
+    let circular: Vec<&FailoverCandidate> = match origin_position {
+        Some(position) => ordered[position + 1..]
+            .iter()
+            .chain(ordered[..position].iter())
+            .copied()
+            .collect(),
+        None => ordered,
+    };
+    // An exclusion covers the whole SERVER (CR-01): the settings list shows one row per server and
+    // stores only that row's id, so a same-server twin that is not excluded by id must still go.
+    let excluded_identities: Vec<&String> = entries
+        .iter()
+        .filter(|entry| excluded_ids.iter().any(|excluded| excluded == &entry.id))
+        .filter_map(|entry| entry.identity.as_ref())
+        .collect();
+    let tail: Vec<&FailoverCandidate> = circular
+        .into_iter()
         .filter(|entry| canonical_path_key(&entry.path) != origin_key)
         .filter(|entry| !excluded_ids.iter().any(|excluded| excluded == &entry.id))
+        .filter(|entry| {
+            entry
+                .identity
+                .as_ref()
+                .is_none_or(|identity| !excluded_identities.contains(&identity))
+        })
         .collect();
-    // Stable so two rows the user dragged to the same rank stay in the order the list shows them.
-    tail.sort_by_key(|entry| entry.order);
 
     let mut queue: Vec<String> = Vec::with_capacity(tail.len() + 1);
     // Identity keys of what is already queued, parallel to `queue` — so the queue keeps the
     // caller's original spellings while the «have I already got this server?» question is asked
     // on the normalized form.
     let mut seen: Vec<String> = Vec::with_capacity(tail.len() + 1);
+    let mut seen_identities: Vec<String> = origin_identity.into_iter().collect();
     if !origin_path.is_empty() {
         queue.push(origin_path.to_string());
         seen.push(origin_key);
@@ -1013,12 +1257,32 @@ pub fn failover_queue(
         // One attempt per SERVER, not per manifest row: a manifest carrying the same path twice
         // (a legacy duplicate, or the same file spelled two ways) must not consume two candidates.
         let key = canonical_path_key(&entry.path);
-        if !seen.iter().any(|existing| existing == &key) {
-            queue.push(entry.path.clone());
-            seen.push(key);
+        if seen.iter().any(|existing| existing == &key) {
+            continue;
         }
+        // …and not per twin either: a second row of a server already queued (or lost) is skipped.
+        if let Some(identity) = &entry.identity {
+            if seen_identities.contains(identity) {
+                continue;
+            }
+            seen_identities.push(identity.clone());
+        }
+        queue.push(entry.path.clone());
+        seen.push(key);
     }
     queue
+}
+
+/// What the walk does instead of, or with, its NEXT candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailoverAdvance {
+    Allowed,
+    /// The user or another connect owns the session, and its status with it: the walk just stops.
+    NotOurs,
+    /// Only the permission is gone. The session is still the walk's, and nobody else would write
+    /// how it ended, so the walk gives up on the server it was on. One that has kept the lost server
+    /// for the end goes straight to it.
+    SwitchedOff,
 }
 
 /// May the walk advance to the NEXT candidate? (T-28-07 + FB-03)
@@ -1031,7 +1295,7 @@ pub fn failover_queue(
 /// - **`still_ours`** — the live generation still equals the one captured AT THE DROP. Someone
 ///   else's connect owns the session now. Note this compares against the FROZEN captured value on
 ///   purpose; see `run_failover_walk` for why re-capturing would neuter `respawn_may_store`.
-/// - **`failover_enabled`** — FB-03 (Fable-5 Phase-28 review). `get_failover_settings()` was read
+/// - **`failover_enabled`** — FB-03 (Phase-28 review). `get_failover_settings()` was read
 ///   ONCE, when the queue was built, and never again. So a user alarmed at the app hopping servers
 ///   who opened «Настройки» and switched «Авто-режим» OFF mid-walk was ignored: the walk kept going
 ///   for up to N × 55 s and could still move them to another exit country, immediately after they
@@ -1042,12 +1306,18 @@ pub fn failover_queue(
 /// Pure, so the truth table is exhaustive here rather than in a four-minute UAT. Only ever consulted
 /// for `index > 0`, i.e. on a real multi-candidate walk — a one-entry recovery queue never advances,
 /// so re-reading the master switch cannot affect the internet-lost or sidecar-exit paths.
-pub fn failover_advance_allowed(
+pub fn failover_advance(
     user_intent: bool,
     still_ours: bool,
     failover_enabled: bool,
-) -> bool {
-    !user_intent && still_ours && failover_enabled
+) -> FailoverAdvance {
+    if user_intent || !still_ours {
+        FailoverAdvance::NotOurs
+    } else if failover_enabled {
+        FailoverAdvance::Allowed
+    } else {
+        FailoverAdvance::SwitchedOff
+    }
 }
 
 /// Reconnect attempts the ORIGIN server gets once a real failover walk is under way.
@@ -1070,6 +1340,10 @@ pub fn failover_advance_allowed(
 /// internet-lost recovery, the sidecar-exit path — is not a failover and keeps the full
 /// `RECONNECT_MAX_ATTEMPTS`, so the reboot-survival guarantee is untouched everywhere it is the
 /// only thing that can help.
+///
+/// Refined by the owner on 2026-12-24: it stands for a server that is really silent. The lost
+/// server is now asked directly first, and one that answers is a `WalkKind::SessionLoss`, not a
+/// `ServerDrop`.
 pub const FAILOVER_ORIGIN_ATTEMPTS: u32 = 0;
 
 /// WHY a walk was started, which is the only thing that decides what the ORIGIN is worth trying.
@@ -1083,11 +1357,24 @@ pub enum WalkKind {
     /// known bad: it just failed, and nothing local changed that could make an immediate retry
     /// behave differently.
     ServerDrop,
+    /// The tunnel died the same way, but the server answers when it is asked directly, past the
+    /// tunnel. What broke is this session, not the server. Owner ruling 2026-12-24: a server that
+    /// works is not left, so a new session with it comes first, once, with the 5 s limit, and only
+    /// then the walk of a `ServerDrop`.
+    SessionLoss,
+    /// The tunnel to this server broke again and again soon after it connected, whatever the server
+    /// itself says. The others have their turn first. When none of them takes the session, it goes
+    /// on with this server, once, with the 5 s limit: one that works for moments is better than none.
+    RepeatedLoss,
     /// The core PROCESS exited on this machine while the session was up. This says nothing about
     /// the server: the tunnel died because the thing holding it died, and the far end is probably
     /// still healthy. Owner ruling (28-UAT test 9): retry the origin fully FIRST, and only walk if
     /// it truly will not come back.
     LocalProcessDeath,
+    /// The user pressed «Повторить» after an exhausted walk (D-15 discretion). The lost server is
+    /// tried FIRST, once, with the 5 s limit, and then every other server of the failover order
+    /// once, so the origin is simply step 1 of N rather than a skipped or fully retried slot.
+    Retry,
 }
 
 /// How many reconnect attempts the candidate at `index` of this queue gets.
@@ -1103,11 +1390,13 @@ pub enum WalkKind {
 ///
 /// - `ServerDrop` — `FAILOVER_ORIGIN_ATTEMPTS` (zero). The server just went silent; spending a
 ///   per-attempt ceiling on the corpse is the delay the owner rejected outright.
+/// - `SessionLoss` — one, as any other candidate: the server is alive, so it is the best one to try.
+/// - `RepeatedLoss` — one too, after the others (`walk_order`).
 /// - `LocalProcessDeath` — the FULL `RECONNECT_MAX_ATTEMPTS`. The process died locally, so the
 ///   origin is the most likely server to work, and it is also the one the user chose. Only after
 ///   it has genuinely refused to come back does the walk move on.
 ///
-/// That second arm is the 28-UAT test 9 ruling, and it replaces a strictly worse pair of
+/// The `LocalProcessDeath` arm is the 28-UAT test 9 ruling, and it replaces a strictly worse pair of
 /// alternatives. Retrying the origin forever (what shipped) meant a crash that the origin could
 /// not recover from ended in a dead session with failover ON and other servers untried. Walking
 /// immediately would have thrown away the reboot-recovery guarantee and moved the user to another
@@ -1133,6 +1422,225 @@ pub fn per_candidate_attempt_budget(kind: WalkKind, queue_len: usize, index: usi
     match kind {
         WalkKind::ServerDrop => FAILOVER_ORIGIN_ATTEMPTS,
         WalkKind::LocalProcessDeath => RECONNECT_MAX_ATTEMPTS,
+        WalkKind::SessionLoss | WalkKind::RepeatedLoss | WalkKind::Retry => {
+            FAILOVER_ATTEMPTS_PER_CANDIDATE
+        }
+    }
+}
+
+/// Does the walk have to ask the lost server directly before it starts?
+///
+/// Only a `ServerDrop` with another server to go to does: a one-entry queue tries its server in any
+/// case, and an HTTP/3 origin gets its one attempt over HTTP/2 without asking (D-07).
+pub fn asks_lost_server(kind: WalkKind, queue_len: usize, origin_is_http3: bool) -> bool {
+    kind == WalkKind::ServerDrop && queue_len > 1 && !origin_is_http3
+}
+
+/// A server whose tunnel breaks every time soon after it connected (`useless_runs`) is not asked: its
+/// answer would bring the user back to it for ever, and the other servers would never have a turn.
+pub fn kind_after_useless_runs(
+    kind: WalkKind,
+    queue_len: usize,
+    origin_is_http3: bool,
+    useless_runs: u32,
+) -> WalkKind {
+    if useless_runs >= USELESS_RUNS_LIMIT && asks_lost_server(kind, queue_len, origin_is_http3) {
+        WalkKind::RepeatedLoss
+    } else {
+        kind
+    }
+}
+
+/// The places of the queue in the order in which the walk goes to them. The lost server is place 0
+/// everywhere; after a `RepeatedLoss` it comes last.
+pub fn walk_order(kind: WalkKind, queue_len: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..queue_len).collect();
+    if kind == WalkKind::RepeatedLoss && queue_len > 1 {
+        order.rotate_left(1);
+    }
+    order
+}
+
+/// Does the walk have another server to go to when the one at `index` connects but passes no traffic?
+/// A step without a first-answer limit is no turn of a walk: it tries one server again and again.
+pub fn another_server_left(order: &[usize], plan: &[WalkStep], index: usize) -> bool {
+    let later = order.iter().skip_while(|&&turn| turn != index).skip(1);
+    plan[index].first_answer_limit.is_some() && later.into_iter().any(|&i| plan[i].attempts > 0)
+}
+
+/// So many useless runs of the core in a row (`session_override::note_run_lost`) are not bad luck.
+pub const USELESS_RUNS_LIMIT: u32 = 2;
+
+/// How many runs of the core in a row were useless up to now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UselessRuns {
+    /// With the server of the last run.
+    pub same: u32,
+    /// Whichever servers they were with.
+    pub all: u32,
+}
+
+/// The pauses after the runs from that one on; the last one repeats.
+const USELESS_RUN_PAUSES: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(90),
+    Duration::from_secs(180),
+];
+
+/// How long to wait before the app starts a new core, when the tunnel breaks every time soon after it
+/// connected. `None`: start it at once. With several servers (`queue_len`) nobody waits as long as
+/// there is one to go to: each of them has to have had its turns first. More runs with one server
+/// than the limit mean just that: the walk before the last of them (`WalkKind::RepeatedLoss`) went to
+/// all the others, and none of them took the session.
+///
+/// Something on the way may let only the first kilobytes of each connection through. A new core
+/// opens new connections that end the same way, and a stream of them is what such filters punish
+/// with a longer block. `random` moves the pause by up to a fifth, so that it is not the same each
+/// time.
+pub fn pause_before_reconnect(
+    useless_runs: UselessRuns,
+    queue_len: usize,
+    random: u8,
+) -> Option<Duration> {
+    let turns = if queue_len <= 1 {
+        useless_runs.same as usize
+    } else if useless_runs.same > USELESS_RUNS_LIMIT {
+        useless_runs.same as usize - 1
+    } else {
+        useless_runs.all as usize / queue_len
+    };
+    let step = turns.checked_sub(USELESS_RUNS_LIMIT as usize)?;
+    let pause = USELESS_RUN_PAUSES[step.min(USELESS_RUN_PAUSES.len() - 1)];
+    Some(pause.mul_f64(0.8 + 0.4 * f64::from(random) / f64::from(u8::MAX)))
+}
+
+/// Which protocol a walk step connects with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepProtocol {
+    /// The protocol the profile itself names.
+    Profile,
+    /// HTTP/2 over the profile's server (D-07, D-08), applied as a session override.
+    Http2,
+}
+
+/// What the UI says about the step being tried, so the progress text is one pure fact (E-13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepLabel {
+    /// The lost server itself on its own protocol.
+    Origin,
+    /// The lost server again, over HTTP/2 (D-07).
+    Http2Origin,
+    /// The lost server again on its own protocol, once: it answers when asked directly.
+    AnsweringOrigin,
+    /// Another server: `position` of `total`, both 1-based.
+    Candidate { position: u32, total: u32 },
+}
+
+/// One step of the automatic failover walk: which server slot, how many attempts, on which
+/// protocol, under which first-answer limit. Step `i` of the plan belongs to queue entry `i`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkStep {
+    /// Reconnect attempts the step gets; zero means the walk moves on without a respawn.
+    pub attempts: u32,
+    pub protocol: StepProtocol,
+    /// `Some(FAILOVER_FIRST_ANSWER_LIMIT)` for walk steps, `None` where only the existing 55 s
+    /// backstop applies (a full origin retry, a one-entry recovery queue). D-06.
+    pub first_answer_limit: Option<Duration>,
+    pub label: StepLabel,
+    /// The one-entry queue alternates HTTP/3 and HTTP/2 between attempts (D-08, see
+    /// `alternating_protocol`). True only after a server drop on an HTTP/3 origin; never after a
+    /// core crash or an internet-lost recovery (O-6).
+    pub alternate_protocols: bool,
+}
+
+/// The whole walk as data: exactly `queue_len` steps, so index 0 stays the origin, which
+/// `notify::failover_connect_origin`, `failover_switch_target` and the stamp/release pair rely on.
+///
+/// Attempts come from `per_candidate_attempt_budget`, the rule, so the 28-UAT truth table stays an
+/// assertion; the only exception is the D-07 HTTP/2 origin step, which is one attempt where the
+/// budget says zero.
+///
+/// - `ServerDrop`: an HTTP/3 origin gets ONE HTTP/2 attempt with the 5 s limit; any other origin
+///   keeps the zero-attempt skip. A walk makes at most one HTTP/2 attempt on the lost server, and
+///   only when the profile's protocol is `http3` (E-13); later candidates use their own protocol
+///   with no HTTP/2 retry.
+/// - `SessionLoss`: the same walk, but the origin gets ONE attempt on its own protocol with the 5 s
+///   limit: it was asked directly and answered.
+/// - `RepeatedLoss`: every entry once on its own protocol with the 5 s limit, the origin last
+///   (`walk_order`), numbered 1..len of len.
+/// - `LocalProcessDeath`: the origin keeps its full `RECONNECT_MAX_ATTEMPTS` and no 5 s limit (the
+///   server is probably fine), then one 5 s attempt per other candidate.
+/// - `Retry`: every entry, the origin first, once on its own protocol with the 5 s limit,
+///   numbered 1..len of len.
+///
+/// A one-entry queue is not a walk: it keeps the full reconnect budget, no 5 s limit (D-06), and
+/// alternates protocols only after a server drop on an HTTP/3 origin (D-08, O-6). Where no numbers are
+/// named above, the candidates are numbered 1..len-1 of len-1.
+pub fn walk_plan(kind: WalkKind, queue_len: usize, origin_is_http3: bool) -> Vec<WalkStep> {
+    if queue_len == 0 {
+        return Vec::new();
+    }
+    let limit = Some(FAILOVER_FIRST_ANSWER_LIMIT);
+    if queue_len == 1 {
+        return vec![WalkStep {
+            attempts: per_candidate_attempt_budget(kind, queue_len, 0),
+            protocol: StepProtocol::Profile,
+            first_answer_limit: None,
+            label: StepLabel::Origin,
+            alternate_protocols: kind == WalkKind::ServerDrop && origin_is_http3,
+        }];
+    }
+    let total = queue_len as u32;
+    (0..queue_len)
+        .map(|index| {
+            let attempts = per_candidate_attempt_budget(kind, queue_len, index);
+            let step = |label: StepLabel, first_answer_limit: Option<Duration>| WalkStep {
+                attempts,
+                protocol: StepProtocol::Profile,
+                first_answer_limit,
+                label,
+                alternate_protocols: false,
+            };
+            if matches!(kind, WalkKind::Retry | WalkKind::RepeatedLoss) {
+                let position = match (kind, index) {
+                    (WalkKind::Retry, _) => index as u32 + 1,
+                    (_, 0) => total,
+                    _ => index as u32,
+                };
+                return step(StepLabel::Candidate { position, total }, limit);
+            }
+            if index > 0 {
+                return step(
+                    StepLabel::Candidate {
+                        position: index as u32,
+                        total: total - 1,
+                    },
+                    limit,
+                );
+            }
+            match kind {
+                WalkKind::ServerDrop if origin_is_http3 => WalkStep {
+                    attempts: FAILOVER_ATTEMPTS_PER_CANDIDATE,
+                    protocol: StepProtocol::Http2,
+                    ..step(StepLabel::Http2Origin, limit)
+                },
+                WalkKind::ServerDrop => step(StepLabel::Origin, limit),
+                WalkKind::SessionLoss => step(StepLabel::AnsweringOrigin, limit),
+                _ => step(StepLabel::Origin, None),
+            }
+        })
+        .collect()
+}
+
+/// The protocol of reconnect attempt `attempt` on a one-entry queue that alternates (D-08).
+/// Attempts are 1-based and start with the profile's own HTTP/3: odd is `Profile`, even is
+/// `Http2`. Attempt 0 is not an attempt yet and answers `Profile`.
+pub fn alternating_protocol(attempt: u32) -> StepProtocol {
+    if attempt != 0 && attempt.is_multiple_of(2) {
+        StepProtocol::Http2
+    } else {
+        StepProtocol::Profile
     }
 }
 
@@ -1183,7 +1691,10 @@ pub(crate) mod tests {
             never_connected_exit_reason(false, false, true, Some(CORE_SERVER_UNREACHABLE_REASON)),
             Some(NO_INTERNET_REASON)
         );
-        assert_eq!(never_connected_exit_reason(false, false, true, None), Some(NO_INTERNET_REASON));
+        assert_eq!(
+            never_connected_exit_reason(false, false, true, None),
+            Some(NO_INTERNET_REASON)
+        );
 
         // Row 3b (deep review of AUD-08, H-1): the pre-flight probe is a heuristic that
         // routinely reads a working hotel / corporate / captive network as offline
@@ -1286,7 +1797,7 @@ pub(crate) mod tests {
         // A per-attempt ceiling AT or BELOW the traffic-readiness cap counts a still-warming
         // respawn as a FAILURE, and the next attempt kills the warming child — which made
         // auto-reconnect STRUCTURALLY unable to succeed on a slow-warmup protocol (http3 takes up
-        // to `sidecar::TRAFFIC_READINESS_CAP` = 45s to green). That is `3.8 F-2`, found by Fable.
+        // to `sidecar::TRAFFIC_READINESS_CAP` = 45s to green). That is `3.8 F-2`, found in review.
         //
         // The failure mode is SILENT — it looks like «it just does not reconnect» — which is
         // exactly how it survived the first time. A const-sanity test is how this codebase makes
@@ -1307,11 +1818,74 @@ pub(crate) mod tests {
             RECONNECT_ATTEMPT_WINDOW < Duration::from_secs(60),
             "the ceiling must stay sub-minute so a single hung try cannot stall the sequence",
         );
+        // 36-05 (D-05, D-06): the walk's first-answer limit sits strictly inside both ceilings it
+        // must never be confused with, and the readiness cap it must never eat into is unchanged.
+        assert_eq!(FAILOVER_FIRST_ANSWER_LIMIT, Duration::from_secs(5));
+        assert!(FAILOVER_FIRST_ANSWER_LIMIT < RECONNECT_ATTEMPT_WINDOW);
+        assert!(FAILOVER_FIRST_ANSWER_LIMIT < CONNECT_TIMEOUT);
+        assert_eq!(
+            crate::sidecar::TRAFFIC_READINESS_CAP,
+            Duration::from_secs(45),
+            "E-09: the traffic-readiness cap is not part of the 5 s rule and must not move with it"
+        );
+    }
+
+    #[test]
+    fn first_answer_verdict_has_exact_boundaries() {
+        let limit = FAILOVER_FIRST_ANSWER_LIMIT;
+        // FAIL-07 boundary: the comparison is `>=` on monotonic durations, no rounding.
+        assert_eq!(
+            first_answer_verdict(Some(Duration::from_millis(4_999)), false, limit),
+            FirstAnswer::Wait
+        );
+        assert_eq!(
+            first_answer_verdict(Some(Duration::from_millis(5_000)), false, limit),
+            FirstAnswer::Expired
+        );
+        assert_eq!(
+            first_answer_verdict(Some(Duration::from_millis(5_001)), false, limit),
+            FirstAnswer::Expired
+        );
+        assert_eq!(
+            first_answer_verdict(Some(Duration::ZERO), false, limit),
+            FirstAnswer::Wait
+        );
+    }
+
+    #[test]
+    fn first_answer_verdict_waits_without_a_start_marker() {
+        // E-08: local setup before the core's endpoint contact never counts; with no marker the
+        // existing 55 s backstop stays the only limit, so no elapsed time is even offered.
+        assert_eq!(
+            first_answer_verdict(None, false, FAILOVER_FIRST_ANSWER_LIMIT),
+            FirstAnswer::Wait
+        );
+    }
+
+    #[test]
+    fn first_answer_verdict_never_expires_once_the_server_answered() {
+        // E-09: a healthy HTTP/3 warm-up (up to the 45 s readiness cap) is never cut at 5 s, and
+        // an answer seen on the same poll as the start marker, or before it, counts the same.
+        for elapsed in [
+            Duration::ZERO,
+            Duration::from_millis(5_000),
+            Duration::from_secs(60),
+            Duration::from_secs(3_600),
+        ] {
+            assert_eq!(
+                first_answer_verdict(Some(elapsed), true, FAILOVER_FIRST_ANSWER_LIMIT),
+                FirstAnswer::Wait
+            );
+        }
+        assert_eq!(
+            first_answer_verdict(None, true, FAILOVER_FIRST_ANSWER_LIMIT),
+            FirstAnswer::Wait
+        );
     }
 
     #[test]
     fn generation_guard_blocks_stale_actor() {
-        // Codex HIGH: a watchdog/supervisor that captured generation 7 must only
+        // a watchdog/supervisor that captured generation 7 must only
         // act while the live generation is still 7. Once a manual reconnect /
         // disconnect bumps live to 8, the stale actor must abort.
         assert!(is_current_generation(7, 7)); // same generation → still owns the session
@@ -1321,7 +1895,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fast_fail_counts_failure_without_full_wait() {
-        // Gemini fast-fail: a respawn that died sooner than FAST_FAIL_GRACE is an
+        // fast-fail: a respawn that died sooner than FAST_FAIL_GRACE is an
         // instant death — count the failure now, skip the full attempt window.
         assert!(is_fast_fail(Duration::from_millis(50))); // instant crash → fast-fail
         assert!(is_fast_fail(FAST_FAIL_GRACE - Duration::from_millis(1))); // just under grace
@@ -1335,7 +1909,21 @@ pub(crate) mod tests {
         // supervisor stops after attempt 1; everything a retry COULD fix returns false.
         // Terminal — match the exact derived strings sidecar.rs fatal markers set.
         assert!(is_terminal_reason("Authorization failed"));
-        assert!(is_terminal_reason("Configuration parse error. Check your config file."));
+        assert!(is_terminal_reason(
+            "Configuration parse error. Check your config file."
+        ));
+        // WR-03: one attempt ends a candidate whose protection copy cannot be made.
+        assert!(is_terminal_reason(
+            crate::session_override::SESSION_OVERRIDE_FAILED
+        ));
+        // 38-07 (E-06): the same profile has no password on every retry; the user must type it.
+        assert!(is_terminal_reason(
+            crate::session_override::PROFILE_PASSWORD_MISSING
+        ));
+        assert!(is_terminal_reason("profile-password-missing"));
+        // A profile the spawn door cannot read or parse is the same file on every retry.
+        assert!(is_terminal_reason(crate::session_override::PROFILE_INVALID));
+        assert!(is_terminal_reason(crate::session_override::PROFILE_MISSING));
         // G-03.1-7: Windows finishes or releases the WinTUN adapter within seconds, so a failed
         // adapter creation is retried like any other transient failure — not short-circuited.
         assert!(!is_terminal_reason("VPN adapter creation failed"));
@@ -1356,13 +1944,42 @@ pub(crate) mod tests {
         assert!(!is_terminal_reason("some unrecognized failure"));
     }
 
+    #[test]
+    fn only_what_is_wrong_on_this_pc_fails_on_every_server() {
+        for reason in [
+            ROUTING_RULES_UNREADABLE_REASON,
+            ROUTING_RULES_APPLY_FAILED_REASON,
+            ROUTING_DATA_UNAVAILABLE_REASON,
+            CORE_VERSION_MISMATCH_REASON,
+            RECOVERY_TIMEOUT_REASON,
+        ] {
+            assert!(fails_on_every_server(reason), "{reason}");
+        }
+        // All of these stop the attempts on ONE server and say nothing about the others.
+        for reason in [
+            AUTHORIZATION_FAILED_PHRASE,
+            CORE_CERTIFICATE_NOT_YET_VALID_REASON,
+            crate::session_override::PROFILE_INVALID,
+            crate::session_override::PROFILE_MISSING,
+            crate::session_override::PROFILE_PASSWORD_MISSING,
+            crate::session_override::PROFILE_ENDPOINT_CHANGED,
+            crate::session_override::SESSION_OVERRIDE_FAILED,
+        ] {
+            assert!(is_terminal_reason(reason), "{reason}");
+            assert!(!fails_on_every_server(reason), "{reason}");
+        }
+    }
+
     // ── G-03.1-7: WinTUN adapter-creation failure is retried, bounded ────────
 
     #[test]
     fn adapter_reason_is_byte_identical_to_the_frontend_key() {
         // The status reason is the fixed English phrase the frontend maps through
         // CORE_MESSAGE_I18N; a one-byte drift would put raw English on a Russian screen.
-        assert_eq!(ADAPTER_CREATION_FAILED_REASON, "VPN adapter creation failed");
+        assert_eq!(
+            ADAPTER_CREATION_FAILED_REASON,
+            "VPN adapter creation failed"
+        );
         let helpers = include_str!("../../src/shared/hooks/vpnEventHelpers.ts");
         assert!(
             helpers.contains(&format!("\"{ADAPTER_CREATION_FAILED_REASON}\"")),
@@ -1379,16 +1996,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn handshake_stall_budget_is_small_and_inside_the_timeout() {
+        // CORE-H3-02: a retune must not turn the restart into a loop, cut a working slow handshake
+        // short, or let the restarts eat the connect-timeout window.
+        assert!((1..=3).contains(&HANDSHAKE_STALL_MAX_RESTARTS));
+        assert!(HANDSHAKE_STALL_LIMIT >= Duration::from_secs(3));
+        assert!(HANDSHAKE_STALL_LIMIT < crate::sidecar::TRAFFIC_READINESS_CAP);
+        assert!(HANDSHAKE_STALL_LIMIT < CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn silent_names_restart_a_connect_once_and_only_while_it_owns_the_session() {
+        let live = 7;
+        let decide = |owns, newest, ledger| silent_names_restart(owns, newest, ledger, live);
+        assert_eq!(SILENT_NAMES_MAX_RESTARTS, 1);
+        assert_eq!(decide(true, true, (0, 0)), Some(1));
+        assert_eq!(decide(true, true, (live - 1, 1)), Some(1), "older connect");
+        assert_eq!(decide(true, true, (live, 1)), None, "spent");
+        assert_eq!(decide(false, true, (0, 0)), None, "not our session");
+        assert_eq!(decide(true, false, (0, 0)), None, "an older core");
+    }
+
+    #[test]
+    fn a_stalled_handshake_restarts_within_the_budget_and_only_while_the_restart_owns_it() {
+        let live = 7;
+        // Within the budget: restart numbers count from 1, an older generation's ledger is zero.
+        let decide = |owns, newest, reported, ledger| {
+            handshake_stall_restart(owns, newest, reported, ledger, live)
+        };
+        let older = (live - 1, HANDSHAKE_STALL_MAX_RESTARTS);
+        let spent = (live, HANDSHAKE_STALL_MAX_RESTARTS);
+        assert_eq!(decide(true, true, false, (0, 0)), Some(1));
+        assert_eq!(decide(true, true, false, (live, 1)), Some(2));
+        assert_eq!(decide(true, true, false, older), Some(1));
+        // The budget is spent: the last core keeps the ordinary timeouts.
+        assert_eq!(decide(true, true, false, spent), None);
+        // The session opened, the core is no longer the newest, or the restart lost the session.
+        assert_eq!(decide(true, true, true, (0, 0)), None);
+        assert_eq!(decide(true, false, false, (0, 0)), None);
+        assert_eq!(decide(false, true, false, (0, 0)), None);
+    }
+
+    #[test]
     fn an_adapter_failure_retries_within_the_budget_then_reports_exhausted() {
         // Not an adapter failure at all → the existing never-connected path.
-        assert_eq!(adapter_failure_outcome(false, false, false, 0), AdapterFailureOutcome::NotAdapter);
+        assert_eq!(
+            adapter_failure_outcome(false, false, false, 0),
+            AdapterFailureOutcome::NotAdapter
+        );
         // The person asked to disconnect (either intent flag) beats any retry.
-        assert_eq!(adapter_failure_outcome(true, true, false, 0), AdapterFailureOutcome::NotAdapter);
-        assert_eq!(adapter_failure_outcome(true, false, true, 0), AdapterFailureOutcome::NotAdapter);
-        assert_eq!(adapter_failure_outcome(true, true, true, 0), AdapterFailureOutcome::NotAdapter);
+        assert_eq!(
+            adapter_failure_outcome(true, true, false, 0),
+            AdapterFailureOutcome::NotAdapter
+        );
+        assert_eq!(
+            adapter_failure_outcome(true, false, true, 0),
+            AdapterFailureOutcome::NotAdapter
+        );
+        assert_eq!(
+            adapter_failure_outcome(true, true, true, 0),
+            AdapterFailureOutcome::NotAdapter
+        );
         // Within the budget: attempt numbers count from 1.
-        assert_eq!(adapter_failure_outcome(true, false, false, 0), AdapterFailureOutcome::Retry { attempt: 1 });
-        assert_eq!(adapter_failure_outcome(true, false, false, 1), AdapterFailureOutcome::Retry { attempt: 2 });
+        assert_eq!(
+            adapter_failure_outcome(true, false, false, 0),
+            AdapterFailureOutcome::Retry { attempt: 1 }
+        );
+        assert_eq!(
+            adapter_failure_outcome(true, false, false, 1),
+            AdapterFailureOutcome::Retry { attempt: 2 }
+        );
         // At and past the budget: the honest error, never one more start.
         assert_eq!(
             adapter_failure_outcome(true, false, false, ADAPTER_RETRY_MAX_ATTEMPTS),
@@ -1448,7 +2125,10 @@ pub(crate) mod tests {
         // WR-02: which reason ends «Подключение...» when the restart itself could not be performed.
         // An unreadable rules file recorded its own cause and sends the person to the Routing
         // screen; anything else is the generic core failure.
-        assert_eq!(adapter_restart_failure_reason(true), ROUTING_RULES_UNREADABLE_REASON);
+        assert_eq!(
+            adapter_restart_failure_reason(true),
+            ROUTING_RULES_UNREADABLE_REASON
+        );
         assert_eq!(adapter_restart_failure_reason(false), SIDECAR_EXIT_REASON);
     }
 
@@ -1464,8 +2144,12 @@ pub(crate) mod tests {
                 "{failures} adapter failure(s) is still within the starts a first connect gets",
             );
         }
-        assert!(adapter_supervised_budget_spent(ADAPTER_RETRY_MAX_ATTEMPTS + 1));
-        assert!(adapter_supervised_budget_spent(ADAPTER_RETRY_MAX_ATTEMPTS + 10));
+        assert!(adapter_supervised_budget_spent(
+            ADAPTER_RETRY_MAX_ATTEMPTS + 1
+        ));
+        assert!(adapter_supervised_budget_spent(
+            ADAPTER_RETRY_MAX_ATTEMPTS + 10
+        ));
         // Compile-time on purpose: both are constants, and the adapter bound only means something
         // while it is tighter than the general reconnect budget.
         const { assert!(ADAPTER_RETRY_MAX_ATTEMPTS + 1 < RECONNECT_MAX_ATTEMPTS) };
@@ -1498,15 +2182,36 @@ pub(crate) mod tests {
             VpnStatus::Recovering,
             VpnStatus::Disconnecting,
         ] {
-            assert!(!adapter_retry_may_respawn(5, 5, false, false, stop), "{stop:?} must not be retried");
+            assert!(
+                !adapter_retry_may_respawn(5, 5, false, false, stop),
+                "{stop:?} must not be retried"
+            );
         }
         // A bumped generation (a newer connect or a disconnect) or either intent flag stands it down.
-        assert!(!adapter_retry_may_respawn(5, 6, false, false, VpnStatus::Connecting));
-        assert!(!adapter_retry_may_respawn(5, 5, true, false, VpnStatus::Connecting));
-        assert!(!adapter_retry_may_respawn(5, 5, false, true, VpnStatus::Connecting));
+        assert!(!adapter_retry_may_respawn(
+            5,
+            6,
+            false,
+            false,
+            VpnStatus::Connecting
+        ));
+        assert!(!adapter_retry_may_respawn(
+            5,
+            5,
+            true,
+            false,
+            VpnStatus::Connecting
+        ));
+        assert!(!adapter_retry_may_respawn(
+            5,
+            5,
+            false,
+            true,
+            VpnStatus::Connecting
+        ));
     }
 
-    // ── FAB-R1 (Fable-5 review of Phase 14): respawn store guard ────────────
+    // ── FAB-R1 (review of Phase 14): respawn store guard ────────────
 
     #[test]
     fn respawn_may_store_only_when_generation_current_and_no_disconnect() {
@@ -1543,7 +2248,7 @@ pub(crate) mod tests {
         }
     }
 
-    // ── 3.1 R-GEN (Fable-5 Phase-14 investigation, F12): superseded-exit status gate ──
+    // ── 3.1 R-GEN (Phase-14 investigation, F12): superseded-exit status gate ──
 
     #[test]
     fn terminated_arm_may_write_status_requires_owns_and_current_generation() {
@@ -1576,7 +2281,7 @@ pub(crate) mod tests {
         }
     }
 
-    // ── FAB-R4 (Fable-5 review of Phase 14): switch-vs-tray-disconnect ──────
+    // ── FAB-R4 (review of Phase 14): switch-vs-tray-disconnect ──────
 
     #[test]
     fn switch_disconnect_wins_lets_a_normal_switch_complete() {
@@ -1590,8 +2295,8 @@ pub(crate) mod tests {
         // (BL-01) BEFORE vpn_connect(B) runs, so a bool-keyed guard was DEAD. Here the
         // stamp is alive at connect time; live == stamped + 1 → complete.
         assert!(!switch_disconnect_wins(true, Some(4), 5)); // live == stamped + 1 → complete
-        // Even with intent set but the live gen exactly at the switch's own single
-        // teardown advance, we complete.
+                                                            // Even with intent set but the live gen exactly at the switch's own single
+                                                            // teardown advance, we complete.
         assert!(!switch_disconnect_wins(true, Some(0), 1));
     }
 
@@ -1599,8 +2304,8 @@ pub(crate) mod tests {
     fn switch_disconnect_wins_lets_a_save_and_reconnect_complete() {
         // Save-and-reconnect (handleReconnect, isSwitch:false) has the SAME teardown
         // arithmetic as a switch: stamp = G at authorization, its own teardown bumps to
-        // G+1, then vpn_connect reads live = G+1 → complete. It ALSO stamps now (Fable
-        // Defect 2 — the same intent-inversion class), so this path must complete on the
+        // G+1, then vpn_connect reads live = G+1 → complete. It ALSO stamps now
+        // (Defect 2 — the same intent-inversion class), so this path must complete on the
         // own-teardown delta exactly like a switch.
         assert!(!switch_disconnect_wins(true, Some(7), 8)); // own teardown = +1 → complete
     }
@@ -1641,8 +2346,8 @@ pub(crate) mod tests {
         // live == stamped + 1 → COMPLETE, not bail. The stamp is then consumed by that
         // connect (reset to sentinel) so it can never leak further.
         assert!(!switch_disconnect_wins(true, Some(3), 4)); // own teardown only → complete
-        // With NO durable intent (the abort's intent was already consumed elsewhere),
-        // there is nothing to honor regardless of the delta → do not bail.
+                                                            // With NO durable intent (the abort's intent was already consumed elsewhere),
+                                                            // there is nothing to honor regardless of the delta → do not bail.
         assert!(!switch_disconnect_wins(false, Some(3), 9));
     }
 
@@ -1658,18 +2363,19 @@ pub(crate) mod tests {
 
     #[test]
     fn pid_basename_is_per_edition() {
-        // Gemini HIGH isolation: Pro must use its OWN PID basename so it can never
+        // isolation: Pro must use its OWN PID basename so it can never
         // read or stale-kill Light's sidecar (and vice-versa) when co-installed.
         assert_eq!(SIDECAR_PID_BASENAME, ".sidecar-pro.pid");
         assert_ne!(SIDECAR_PID_BASENAME, ".sidecar.pid"); // NOT the shared basename
         assert_ne!(SIDECAR_PID_BASENAME, ".sidecar-light.pid"); // distinct from Light
     }
 
-    /// **The uninstaller reads the pid file the app writes.**
+    /// **The install hooks read the pid file the app writes.**
     ///
-    /// The uninstall hook reads that file BY PATH in order to kill only this edition's VPN core.
-    /// If the two ends drift, uninstalling and updating stop killing the core and the tunnel
-    /// outlives the app — no error, no dialog, on a security product. It was ALREADY broken once:
+    /// Since 38-14 (D-09) the UNINSTALLER no longer kills by saved PID (it stops processes by
+    /// image path, `install_helper.rs`); the pre-install hook still reads that file BY PATH to stop
+    /// this edition's VPN core, and the post-uninstall hook deletes it. If the two ends drift,
+    /// updating stops stopping the core and the tunnel outlives the app — no error, no dialog, on a security product. It was ALREADY broken once:
     /// the hook read `.sidecar.pid` while Rust had moved to the per-edition `.sidecar-pro.pid`
     /// (D-07), so the kill had been a silent no-op and nothing was watching.
     ///
@@ -1690,7 +2396,7 @@ pub(crate) mod tests {
     /// on its own. The subject is the pid-directory accessor, which is what `$INSTDIR` now
     /// spells. The divergence the phase introduced has its own test below.
     #[test]
-    fn the_uninstall_hook_reads_the_pid_file_the_app_writes() {
+    fn the_install_hooks_read_the_pid_file_the_app_writes() {
         let hook = include_str!("../nsis/installer-hooks.nsh");
 
         // (1) The hook's root is the install directory. Pinning the literal is the point: any
@@ -1791,7 +2497,8 @@ pub(crate) mod tests {
     /// that happen to differ today.
     #[test]
     fn the_data_root_and_the_pid_directory_are_not_the_same_place() {
-        let exe = std::path::Path::new("C:\\Program Files\\TrustTunnel Client Pro\\trusttunnel.exe");
+        let exe =
+            std::path::Path::new("C:\\Program Files\\TrustTunnel Client Pro\\trusttunnel.exe");
 
         let data_root = crate::ssh::resolve_data_root(Some(exe.to_path_buf()))
             .expect("a Windows test host always has an absolute local-app-data location")
@@ -2183,7 +2890,10 @@ pub(crate) mod tests {
                 "a region head with a statement wedged between the two conditions",
             ),
             (
-                vec![ERASE_CONDITIONS[1].to_string(), ERASE_CONDITIONS[0].to_string()],
+                vec![
+                    ERASE_CONDITIONS[1].to_string(),
+                    ERASE_CONDITIONS[0].to_string(),
+                ],
                 "a region head with the two conditions in the wrong order",
             ),
         ] {
@@ -2350,7 +3060,10 @@ pub(crate) mod tests {
                 "; DetailPrint \"Keeping user data\"",
                 "a COMMENTED-OUT literal, which prints nothing and must not be reported",
             ),
-            ("Delete \"$TEMP\\trusttunnel_setup.exe\"", "a line that is not a log line at all"),
+            (
+                "Delete \"$TEMP\\trusttunnel_setup.exe\"",
+                "a line that is not a log line at all",
+            ),
         ] {
             assert!(
                 untranslated_log_line(fixture).is_none(),
@@ -3141,14 +3854,30 @@ pub(crate) mod tests {
 
         for l in &body {
             let recursive = l.starts_with("RMDir")
-                && l.split_whitespace()
-                    .any(|t| t.eq_ignore_ascii_case("/r"));
+                && l.split_whitespace().any(|t| t.eq_ignore_ascii_case("/r"));
             assert!(
                 !recursive,
                 "the pre-install hook removes a directory recursively. Aimed at the discovered \
                  legacy path this takes the user's servers, saved passwords, known hosts, routing \
                  rules and browser profile in one line: {l}"
             );
+        }
+    }
+
+    /// The installer and the uninstaller run elevated, and any program of the account can put a link
+    /// in the place of a folder in `$TEMP`: nothing there may be removed recursively.
+    #[test]
+    fn no_folder_tree_in_temp_is_ever_removed() {
+        for (name, text) in [
+            ("installer.nsi", INSTALLER_NSI),
+            ("installer-hooks.nsh", HOOK_NSH),
+        ] {
+            for line in text.lines().map(str::trim) {
+                assert!(
+                    !(line.starts_with("RMDir /r") && line.contains("$TEMP")),
+                    "{name}: {line}"
+                );
+            }
         }
     }
 
@@ -3164,53 +3893,173 @@ pub(crate) mod tests {
             || first.starts_with("System::Call") // FFI: ShellExecute by another name
     }
 
-    /// The ONE invocation shape the pre-install hook is permitted (owner decision `route-b`,
-    /// 2026-09-06): a process termination whose target is a REGISTER holding the validated
-    /// process id — never a path, never a filename, never an image name.
+    /// The ONE termination shape the pre-install hook is permitted (blocks 0b and 3a): a kill that
+    /// needs BOTH the validated process id and the core's image name, spelled exactly as
+    /// `nsExec::Exec 'taskkill /F /FI "IMAGENAME eq <core>" /FI "PID eq $Rn"'`.
     ///
-    /// Every clause below is load-bearing, and each closes a different way the permission could
-    /// be widened into uselessness:
-    ///
-    /// | Clause | Rejects |
-    /// |---|---|
-    /// | the command is single-quoted and starts with `taskkill` | `ExecWait '"$R9\uninstall.exe"'` — the whole subject of D-06 |
-    /// | `/PID` present | `taskkill /F /IM trusttunnel_client.exe` — the image-name kill the owner rejected by name, because that filename is the Light edition's too |
-    /// | the LAST token is a bare NSIS register | `taskkill /F /PID 1234` (a literal nobody validated) and any path smuggled in as the target |
-    /// | plain `nsExec::Exec`, not its logging or capturing variants | both of those put the child's LOCALIZED console bytes somewhere a person reads: the capturing form onto the stack, the logging form straight into the details window, where code page 866 output is rendered as 1251 and the owner sees mojibake (G-32-4) |
-    ///
-    /// 32-FIX-16 tightened the last clause from «not the capturing form» to «the plain form
-    /// only». Until then the logging form was the shape this project recommended, and it is what
-    /// printed two lines of unreadable characters at the owner during a real uninstall.
-    fn is_validated_pid_termination(line: &str) -> bool {
-        let Some(cmd) = line.split('\'').nth(1) else {
+    /// Block 3a reads its folder from HKCU and its process id from a file in that folder, and a
+    /// non-elevated process of the same account can write both, so a bare `/PID` kill there lets
+    /// that process choose which process the elevated installer ends; block 0b's record can name
+    /// an unrelated process after a crash and a reboot. The two filters are ANDed by `taskkill`: a
+    /// process id that names any other image matches nothing. The image name is built from
+    /// `SIDECAR_IMAGE_NAME`, never retyped, and the target must be a bare register. The prefix is
+    /// plain `nsExec::Exec`: the capturing and logging variants put the child's localized console
+    /// bytes where a person reads them, and the logging one printed mojibake during a real
+    /// uninstall (G-32-4, 32-FIX-16).
+    fn is_image_scoped_pid_termination(line: &str) -> bool {
+        let prefix = format!(
+            "nsExec::Exec 'taskkill /F /FI \"IMAGENAME eq {}\" /FI \"PID eq ",
+            crate::commands::vpn::SIDECAR_IMAGE_NAME
+        );
+        let Some(rest) = line.trim().strip_prefix(prefix.as_str()) else {
             return false;
         };
-        if !line.trim_start().starts_with("nsExec::Exec '") {
-            return false;
-        }
-        let mut tokens = cmd.split_whitespace();
-        if tokens.next() != Some("taskkill") {
-            return false;
-        }
-        let rest: Vec<&str> = tokens.collect();
-        if !rest.iter().any(|t| t.eq_ignore_ascii_case("/PID")) {
-            return false;
-        }
-        // A bare register: `$R0`..`$R9` or `$0`..`$9`. Anything with a separator, a quote or a
-        // dot in it is a path or a literal, and is not a process id this hook validated.
-        let Some(target) = rest.last() else {
+        let Some(register) = rest.strip_suffix("\"'") else {
             return false;
         };
-        let is_register = target.starts_with('$')
-            && target.len() >= 2
-            && target.len() <= 3
-            && target[1..]
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == 'R' || c == 'r');
-        is_register
+        let digits = register
+            .strip_prefix("$R")
+            .or_else(|| register.strip_prefix('$'))
+            .unwrap_or_default();
+        digits.len() == 1 && digits.chars().all(|c| c.is_ascii_digit())
     }
 
-    /// **The pre-install hook invokes nothing but a termination aimed at a validated process id.**
+    /// The look block 0b takes at the record's own process before it announces or kills anything
+    /// (38-16): open the validated id for a limited query (`0x1000`,
+    /// PROCESS_QUERY_LIMITED_INFORMATION, which grants no termination), read the image path,
+    /// close the handle. The block then compares the image's file name with the core's, the same
+    /// test the kill's `IMAGENAME` filter makes.
+    ///
+    /// These are Windows API calls through the System plugin. They start no program and read no
+    /// console output, so neither D-06 nor the rule against reading a tool's localized text is
+    /// touched; `executes_a_program` still counts every `System::Call` because `ShellExecute` is
+    /// one. The comparison is exact: another function, another access mask or another register
+    /// never passes.
+    const CORE_IMAGE_QUERY: [&str; 3] = [
+        "System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i $R0) p .R2'",
+        "System::Call 'kernel32::QueryFullProcessImageNameW(p R2, i 0, w .R1, *i ${NSIS_MAX_STRLEN}) i .R3'",
+        "System::Call 'kernel32::CloseHandle(p R2)'",
+    ];
+
+    fn is_core_image_query(line: &str) -> bool {
+        CORE_IMAGE_QUERY.contains(&line.trim())
+    }
+
+    /// The SECOND invocation shape the pre-install hook is permitted (owner decision D-09,
+    /// 2026-11-05): the installed executable asked to end its own processes, as
+    /// `nsExec::Exec /TIMEOUT=<digits> '"$INSTDIR\${MAINBINARYNAME}.exe" <STOP_ARG> "$INSTDIR\."'`.
+    ///
+    /// The comparison is exact on everything after the timeout, and the command is built from
+    /// `install_helper::STOP_ARG`, never retyped, so a second copy of the literal cannot drift
+    /// from the one the helper recognises. Exactness is what closes the ways the permission
+    /// could widen: another executable (`uninstall.exe`, the legacy uninstaller of D-06), another
+    /// argument (the erase mode would delete saved passwords), another folder, a different
+    /// `Exec*` form, or the logging and capturing variants of `nsExec`. The folder is `\.`-ended
+    /// (38-14): a bare `"$INSTDIR"` at a drive root ends in `\"`, which escapes the quote.
+    fn is_install_helper_call(line: &str) -> bool {
+        let Some(rest) = line.trim().strip_prefix("nsExec::Exec /TIMEOUT=") else {
+            return false;
+        };
+        let Some((timeout, command)) = rest.split_once(' ') else {
+            return false;
+        };
+        if timeout.is_empty() || !timeout.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        command
+            == format!(
+                "'\"$INSTDIR\\${{MAINBINARYNAME}}.exe\" {} \"$INSTDIR\\.\"'",
+                crate::install_helper::STOP_ARG
+            )
+    }
+
+    /// Whether `hook` defines the macro `name` (with or without parameters).
+    fn hook_defines_macro(hook: &str, name: &str) -> bool {
+        hook.lines().any(|l| {
+            l.trim()
+                .strip_prefix("!macro ")
+                .is_some_and(|rest| rest.split_whitespace().next() == Some(name))
+        })
+    }
+
+    /// The statements of one macro, prose removed, for a macro with or without parameters.
+    fn macro_statements_any_params(hook: &str, name: &str) -> Vec<String> {
+        let mut inside = false;
+        let mut found = false;
+        let mut out = Vec::new();
+        for line in hook.lines() {
+            let l = line.trim();
+            if !inside {
+                if l.strip_prefix("!macro ")
+                    .is_some_and(|rest| rest.split_whitespace().next() == Some(name))
+                {
+                    inside = true;
+                    found = true;
+                }
+                continue;
+            }
+            if l == "!macroend" {
+                break;
+            }
+            if l.is_empty() || l.starts_with(';') {
+                continue;
+            }
+            out.push(l.to_string());
+        }
+        assert!(
+            found,
+            "CANNOT MEASURE: `!macro {name}` is not defined in the hook file"
+        );
+        out
+    }
+
+    /// The statements `NSIS_HOOK_PREINSTALL` runs: its own, with every project macro it inserts
+    /// replaced by that macro's statements, recursively. A macro the hook file does not define
+    /// (the template's `CheckIfAppIsRunning`) is a template macro and stays as one statement.
+    ///
+    /// The rule that scans this list used to read the hook body alone; once the close step moved
+    /// into `TT_STOP_APP_FOR_INSTALL`, a body-only scan could no longer see the helper call, and
+    /// would equally have missed any invocation added to a macro the hook inserts.
+    fn preinstall_expanded_statements(hook: &str) -> Vec<String> {
+        fn expand(hook: &str, name: &str, depth: usize, out: &mut Vec<String>) {
+            assert!(
+                depth < 8,
+                "macro insertion nests too deeply (a cycle?): {name}"
+            );
+            for l in macro_statements_any_params(hook, name) {
+                let mut tokens = l.split_whitespace();
+                if tokens.next() == Some("!insertmacro") {
+                    if let Some(inner) = tokens.next() {
+                        if hook_defines_macro(hook, inner) {
+                            expand(hook, inner, depth + 1, out);
+                            continue;
+                        }
+                    }
+                }
+                out.push(l);
+            }
+        }
+        let mut out = Vec::new();
+        expand(hook, "NSIS_HOOK_PREINSTALL", 0, &mut out);
+        out
+    }
+
+    /// The statements of the expanded pre-install hook that run a program and are neither the
+    /// image-scoped pid termination, block 0b's read-only look nor the helper call.
+    fn preinstall_forbidden_invocations(hook: &str) -> Vec<String> {
+        preinstall_expanded_statements(hook)
+            .into_iter()
+            .filter(|l| {
+                executes_a_program(l)
+                    && !is_image_scoped_pid_termination(l)
+                    && !is_core_image_query(l)
+                    && !is_install_helper_call(l)
+            })
+            .collect()
+    }
+
+    /// **The pre-install hook invokes nothing but an image-scoped termination aimed at a validated
+    /// process id, a read-only look at that id, and the installed executable's own stop helper.**
     /// This is D-06, compiled.
     ///
     /// The uninstall.exe sitting on existing users' disks belongs to the OLD build and cannot be
@@ -3228,8 +4077,9 @@ pub(crate) mod tests {
     ///
     /// **What changed.** The rule used to read «executes nothing». It now reads «never invokes the
     /// legacy uninstaller, and invokes nothing whose target is not a literal process id read from
-    /// this edition's own pid file» — one permitted shape, defined in
-    /// `is_validated_pid_termination` above, and everything else still refused.
+    /// this edition's own pid file» — one permitted shape, then defined in
+    /// `is_validated_pid_termination` (removed 2026-11-10, see the last section), and everything
+    /// else still refused.
     ///
     /// **Why.** The VPN core was terminated by NOTHING in the installer, so it held its own image
     /// and (through a run-time `LoadLibrary`) `wintun.dll` mapped while the hook tried to delete
@@ -3252,20 +4102,80 @@ pub(crate) mod tests {
     /// decision: «По номеру процесса» — option `route-b`. He was shown the cost of narrowing a
     /// compiled safety rule beside a destructive step and accepted it; he rejected the image-name
     /// route by name. Recorded in `32-FIX-09-SUMMARY.md`.
+    ///
+    /// # NARROWED ON 2026-11-05, ON A RECORDED INSTRUCTION
+    ///
+    /// **What changed.** One more permitted shape: `is_install_helper_call`, the installed
+    /// executable run with `install_helper::STOP_ARG` and the install folder as its only
+    /// argument. The scan also reads the project macros the pre-install hook inserts
+    /// (`TT_STOP_APP_FOR_INSTALL`, `TT_STOP_INSTALL_PROCESSES`), because the close step now
+    /// lives in them; before, it read the hook body alone.
+    ///
+    /// **Why.** An update should end only the old program's own processes, by image path, the
+    /// same rule the uninstaller uses (D-09, after research: image-path identity in the
+    /// installer's own hooks). The by-name kill ends every process of the same name, including
+    /// another folder's. Only the installed executable can do the image-path check, so the hook
+    /// has to run it, and the letter of the rule forbade every invocation but the pid kill.
+    ///
+    /// **Why the SUBJECT is unchanged.** D-06's subject is that the legacy uninstaller is never
+    /// run by this hook. It still is not: the new shape names the installed main executable, not
+    /// `uninstall.exe`, takes exactly the stop argument (not the erase mode, which would delete
+    /// saved passwords) and exactly `$INSTDIR`; the fixtures below and in
+    /// `the_install_helper_call_predicate_accepts_exactly_one_shape` prove each rejection against
+    /// the predicates, and a mutation test proves the scan reports a forbidden line added to an
+    /// inserted macro. The helper is gated by a registry value that only builds that have the
+    /// helper write, holding the file time of the executable they installed, and the gate
+    /// compares it with the executable on disk; so an older executable (after a downgrade, or in
+    /// another folder) is never started with the argument.
+    ///
+    /// **Who authorised it.** The owner, on 2026-11-05, as decision D-09 in
+    /// `38-CONTEXT.md`: the same image-path rule in the install and update runs wherever the
+    /// installed program can do it.
+    ///
+    /// # NARROWED ON 2026-11-10 FOR A READ-ONLY LOOK (38-16)
+    ///
+    /// **What changed.** Three `System::Call` statements are accepted, exactly as spelled in
+    /// `CORE_IMAGE_QUERY`: block 0b opens the record's process id for a limited query, reads the
+    /// image path and closes the handle before it announces or kills anything.
+    ///
+    /// **Why.** A record naming no running core, beside a core of another folder or edition,
+    /// announced «Stopping the VPN core…», ran a kill that ended nothing and waited 10 s. The
+    /// filtered kill exits 0 either way, and the by-name look cannot tell whose core runs.
+    ///
+    /// **Why the SUBJECT is unchanged.** They are kernel32 calls that start no program. The rule
+    /// counts `System::Call` only because `ShellExecute` can be reached through it; the shell32
+    /// fixture below is still refused, and so are an access mask that grants termination,
+    /// `TerminateProcess` and `CreateProcessW`.
+    ///
+    /// # TIGHTENED ON 2026-11-10: THE BARE PID KILL IS NO LONGER PERMITTED (38-16)
+    ///
+    /// **What changed.** `nsExec::Exec 'taskkill /F /PID $Rn'`, the shape of `route-b`, is now
+    /// refused, and its predicate `is_validated_pid_termination` is gone. Block 3a carries the core
+    /// image filter since 38-19 and block 0b since 38-16, so no block used the bare form any more,
+    /// and a permission nothing needs only waits to be used again. The owner's decision stands:
+    /// the core is still stopped by its process id, never by image name alone.
     #[test]
     fn the_pre_install_hook_never_executes_another_program() {
-        let body = hook_macro_statements(HOOK_NSH, "NSIS_HOOK_PREINSTALL");
+        let body = preinstall_expanded_statements(HOOK_NSH);
 
         for l in &body {
             assert!(
-                !executes_a_program(l) || is_validated_pid_termination(l),
-                "the pre-install hook makes an invocation that is not a termination aimed at a \
-                 validated process id. D-06's subject stands: the legacy uninstaller is the OLD \
-                 build's, cannot be patched, and deletes the credentials, known hosts and routing \
-                 rules that folder now holds as the data root — running it would destroy the data \
-                 in the act of preserving it. The one shape permitted here (owner decision \
-                 `route-b`, 2026-09-06) is `nsExec::Exec 'taskkill /F /PID $Rn'`, whose \
-                 target is a register this hook validated as decimal digits: {l}"
+                !executes_a_program(l)
+                    || is_image_scoped_pid_termination(l)
+                    || is_core_image_query(l)
+                    || is_install_helper_call(l),
+                "the pre-install hook (or a macro it inserts) makes an invocation that is neither \
+                 an image-scoped termination aimed at a validated process id, block 0b's \
+                 read-only look at that id nor the installed executable's stop helper. D-06's \
+                 subject stands: the legacy uninstaller is the OLD build's, cannot be patched, \
+                 and deletes the credentials, known hosts and routing rules that folder now holds \
+                 as the data root — running it would destroy the data in the act of preserving \
+                 it. The shapes permitted here are \
+                 `nsExec::Exec 'taskkill /F /FI \"IMAGENAME eq <core>\" /FI \"PID eq $Rn\"'` \
+                 (blocks 0b and 3a; owner decision `route-b`, 2026-09-06, with the image filter \
+                 of 38-16; the target is a register this hook validated as decimal digits), the \
+                 three kernel32 calls of `CORE_IMAGE_QUERY` (38-16) and the stop helper call \
+                 (owner decision D-09, 2026-11-05): {l}"
             );
         }
 
@@ -3292,19 +4202,479 @@ pub(crate) mod tests {
             // into the details window, where a Russian console's code page 866 is rendered as
             // 1251 and the owner reads mojibake (G-32-4). Correct kill, unreadable log.
             "nsExec::ExecToLog 'taskkill /F /PID $R0'",
+            // The bare pid kill (38-16): no block uses it any more, and without the image filter
+            // a record left by a crash names whatever process got that id after the reboot.
+            "nsExec::Exec 'taskkill /F /PID $R0'",
+            // Near misses of block 0b's look (38-16): a handle that may terminate, the
+            // termination itself, and a process start through the same plugin.
+            "System::Call 'kernel32::OpenProcess(i 0x1001, i 0, i $R0) p .R2'",
+            "System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i 1234) p .R2'",
+            "System::Call 'kernel32::TerminateProcess(p R2, i 1)'",
+            "System::Call 'kernel32::CreateProcessW(w \"$R9\\uninstall.exe\", w n, p 0, p 0, i 0, i 0, p 0, p 0, p 0, p 0)'",
         ] {
             assert!(
-                executes_a_program(forbidden) && !is_validated_pid_termination(forbidden),
+                executes_a_program(forbidden)
+                    && !is_image_scoped_pid_termination(forbidden)
+                    && !is_core_image_query(forbidden)
+                    && !is_install_helper_call(forbidden),
                 "the narrowed D-06 rule no longer rejects `{forbidden}`. Narrowing a safety rule \
                  until it accepts everything is the failure this assertion exists to catch — the \
                  rule would keep passing while the legacy uninstaller ran and destroyed the data \
                  root it was written to protect."
             );
         }
+        let core = crate::commands::vpn::SIDECAR_IMAGE_NAME;
         assert!(
-            is_validated_pid_termination("nsExec::Exec 'taskkill /F /PID $R0'"),
-            "the narrowed D-06 rule rejects the ONE shape the owner authorised, so the hook cannot \
+            is_image_scoped_pid_termination(&format!(
+                "nsExec::Exec 'taskkill /F /FI \"IMAGENAME eq {core}\" /FI \"PID eq $R0\"'"
+            )),
+            "the D-06 rule rejects the one termination shape still permitted, so the hook cannot \
              stop the VPN core at all and G-32-2 reopens."
+        );
+    }
+
+    /// The helper line as the hook spells it, built from the constant.
+    fn helper_line() -> String {
+        format!(
+            "nsExec::Exec /TIMEOUT=30000 '\"$INSTDIR\\${{MAINBINARYNAME}}.exe\" {} \"$INSTDIR\\.\"'",
+            crate::install_helper::STOP_ARG
+        )
+    }
+
+    /// D-09, T-38-46: the helper-call predicate accepts exactly one shape and rejects everything
+    /// near it. Each rejection is a way the permission could widen into running the legacy
+    /// uninstaller, the erase mode, or an unvalidated target.
+    #[test]
+    fn the_install_helper_call_predicate_accepts_exactly_one_shape() {
+        let good = helper_line();
+        assert!(is_install_helper_call(&good), "{good}");
+        assert!(is_install_helper_call(&format!("  {good}")));
+        assert!(is_install_helper_call(
+            &good.replace("/TIMEOUT=30000", "/TIMEOUT=5000")
+        ));
+
+        let stop = crate::install_helper::STOP_ARG;
+        for (why, bad) in [
+            (
+                "the legacy uninstaller",
+                good.replace("${MAINBINARYNAME}.exe", "uninstall.exe"),
+            ),
+            (
+                "the erase mode of the helper",
+                good.replace(stop, crate::install_helper::ERASE_ARG),
+            ),
+            ("another argument", good.replace(stop, "/S")),
+            ("no argument", good.replace(&format!(" {stop}"), "")),
+            (
+                "another folder as target",
+                good.replace("\"$INSTDIR\\.\"'", "\"$TEMP\\.\"'"),
+            ),
+            (
+                "a register as target",
+                good.replace("\"$INSTDIR\\.\"'", "\"$R9\\.\"'"),
+            ),
+            (
+                "the bare folder, which a drive root turns into an escaped quote",
+                good.replace("\"$INSTDIR\\.\"'", "\"$INSTDIR\"'"),
+            ),
+            (
+                "another folder for the executable",
+                good.replace("$INSTDIR\\${MAINBINARYNAME}", "$R9\\${MAINBINARYNAME}"),
+            ),
+            (
+                "ExecWait",
+                good.replace("nsExec::Exec /TIMEOUT=30000 ", "ExecWait "),
+            ),
+            (
+                "the capturing variant",
+                good.replace("nsExec::Exec", "nsExec::ExecToStack"),
+            ),
+            (
+                "the logging variant",
+                good.replace("nsExec::Exec", "nsExec::ExecToLog"),
+            ),
+            ("no timeout", good.replace(" /TIMEOUT=30000", "")),
+            (
+                "a non-numeric timeout",
+                good.replace("/TIMEOUT=30000", "/TIMEOUT=$R0"),
+            ),
+            (
+                "an image-name kill",
+                "nsExec::Exec 'taskkill /F /IM trusttunnel_client.exe'".to_string(),
+            ),
+            (
+                "the helper plus a second command",
+                good.replace("\"$INSTDIR\\.\"'", "\"$INSTDIR\\.\" & del *.*'"),
+            ),
+        ] {
+            assert!(
+                !is_install_helper_call(&bad),
+                "the helper-call predicate accepts {why}: {bad}"
+            );
+        }
+    }
+
+    /// D-09, T-38-46: with the permission narrowed, the legacy uninstaller, an image-name kill and
+    /// any other program are still refused by the combined rule. Asserted against the predicates,
+    /// so the arm stays falsifiable whatever the hook file contains today.
+    #[test]
+    fn the_narrowed_pre_install_rule_still_rejects_the_legacy_uninstaller_and_other_programs() {
+        for forbidden in [
+            "ExecWait '\"$INSTDIR\\uninstall.exe\" /S'",
+            "Exec '\"$R9\\uninstall.exe\"'",
+            "nsExec::Exec '\"$INSTDIR\\uninstall.exe\" /S'",
+            "nsExec::Exec /TIMEOUT=30000 '\"$INSTDIR\\uninstall.exe\" --tt-stop-install-processes \"$INSTDIR\"'",
+            "nsExec::Exec /TIMEOUT=30000 '\"$INSTDIR\\${MAINBINARYNAME}.exe\" --tt-erase-account-secrets'",
+            "nsExec::Exec 'taskkill /F /IM trusttunnel_client.exe'",
+            "nsExec::Exec 'taskkill /F /PID 1234'",
+            "nsExec::Exec 'taskkill /F /PID $R0'",
+            "nsExec::Exec 'cmd.exe /c del /s /q \"$INSTDIR\"'",
+            "System::Call 'shell32::ShellExecuteW(i 0, t \"open\", t \"$R9\\uninstall.exe\")'",
+            "System::Call 'kernel32::TerminateProcess(p R2, i 1)'",
+        ] {
+            assert!(
+                executes_a_program(forbidden)
+                    && !is_image_scoped_pid_termination(forbidden)
+                    && !is_core_image_query(forbidden)
+                    && !is_install_helper_call(forbidden),
+                "the narrowed rule no longer rejects `{forbidden}`"
+            );
+        }
+        assert!(is_install_helper_call(&helper_line()));
+        assert!(CORE_IMAGE_QUERY.iter().all(|l| is_core_image_query(l)));
+    }
+
+    /// **The legacy core stop (block 3a) ends only a process that runs the core image.**
+    ///
+    /// Block 3a takes its folder from the HKCU value of `${MANUPRODUCTKEY}`, accepts it when a
+    /// file named `${MAINBINARYNAME}.exe` sits there, and reads the process id from that folder's
+    /// pid file. A non-elevated process of the same account can write the value, the folder and
+    /// the file, so with a bare `/PID` kill it chooses which process the elevated installer ends.
+    /// The rationale once recorded as T-32-09-02 («whoever can write this file can already replace
+    /// the binaries») does not hold here: the legacy binaries are never run, so replacing them
+    /// gains nothing, while the kill runs elevated. The kill must carry the image filter too.
+    #[test]
+    fn the_legacy_core_stop_is_scoped_to_the_core_image() {
+        let block: Vec<&str> = HOOK_NSH
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| *l != "tt_preinstall_core_validated:")
+            .take_while(|l| *l != "tt_preinstall_core_done:")
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        assert!(
+            !block.is_empty(),
+            "CANNOT MEASURE: the labels of block 3a (`tt_preinstall_core_validated:` to \
+             `tt_preinstall_core_done:`) are gone from the hook, so this rule has no subject."
+        );
+        let kills: Vec<&str> = block
+            .iter()
+            .copied()
+            .filter(|l| l.to_ascii_lowercase().contains("taskkill"))
+            .collect();
+        assert_eq!(
+            kills.len(),
+            1,
+            "block 3a must make exactly one termination: {kills:?}"
+        );
+        assert!(
+            is_image_scoped_pid_termination(kills[0]),
+            "block 3a ends a process by an id read from a folder named in HKCU, which a \
+             non-elevated process of the same account controls; without the image filter that \
+             process chooses what the elevated installer kills: {}",
+            kills[0]
+        );
+
+        let core = crate::commands::vpn::SIDECAR_IMAGE_NAME;
+        let good =
+            format!("nsExec::Exec 'taskkill /F /FI \"IMAGENAME eq {core}\" /FI \"PID eq $R0\"'");
+        assert!(is_image_scoped_pid_termination(&good), "{good}");
+        assert!(is_image_scoped_pid_termination(&format!("    {good}")));
+        for (why, bad) in [
+            (
+                "a bare pid kill",
+                "nsExec::Exec 'taskkill /F /PID $R0'".to_string(),
+            ),
+            ("a literal pid", good.replace("$R0", "1234")),
+            (
+                "a path as pid",
+                good.replace("$R0", "$R9\\.sidecar-pro.pid"),
+            ),
+            ("a two-letter register", good.replace("$R0", "$RR")),
+            ("another image", good.replace(core, "trusttunnel.exe")),
+            (
+                "no image filter",
+                good.replace(&format!(" /FI \"IMAGENAME eq {core}\""), ""),
+            ),
+            (
+                "an image-name kill",
+                format!("nsExec::Exec 'taskkill /F /IM {core}'"),
+            ),
+            (
+                "the logging variant",
+                good.replace("nsExec::Exec", "nsExec::ExecToLog"),
+            ),
+            (
+                "the capturing variant",
+                good.replace("nsExec::Exec", "nsExec::ExecToStack"),
+            ),
+            (
+                "a second command",
+                good.replace("$R0\"'", "$R0\" & del *.*'"),
+            ),
+        ] {
+            assert!(
+                !is_image_scoped_pid_termination(&bad),
+                "the image-scoped predicate accepts {why}: {bad}"
+            );
+        }
+    }
+
+    /// **The core stop of block 0b ends only a process that runs the core image, and it tells a
+    /// stale record by looking, not by the kill's exit code.**
+    ///
+    /// Block 0b reads the process id from `${TT_SIDECAR_PID_FILE}` in the install target and runs
+    /// on every install and update. A record left by a crash or a power loss can name an unrelated
+    /// process after a reboot, and with a bare `/PID` kill the elevated installer ends that
+    /// process. The Phase 32 acceptance T-32-09-02 («whoever can write this file can already
+    /// replace the program») does not cover it: pid reuse needs no write access to anything. So
+    /// the kill carries the image filter, as block 3a's does.
+    ///
+    /// A filtered `taskkill` that matches nothing exits 0, the same as one that ended a process
+    /// (checked on Windows 11), so its exit code can no longer tell a stale record from a stopped
+    /// core. The block therefore looks at the record's own process first (38-16): it opens that
+    /// id for a limited query, reads the image path and compares its file name with the core's
+    /// (`CORE_IMAGE_QUERY`), the same test the kill's `IMAGENAME` filter makes. Any miss goes
+    /// straight to the branch that reports the record, so a stale record beside a core of another
+    /// folder or edition no longer announces a stop and waits 10 s for nothing. This rule pins
+    /// that look, exactly, ahead of the announcement and the kill, and both on the same register.
+    ///
+    /// When the image-path stop of block 0 ran (`$TT_STOPPED_BY_IMAGE_PATH` is "1", D-09), the
+    /// installed program was asked to end every process whose image lies in the install folder,
+    /// the core included. Block 0b then reads no record and kills nothing (38-16). It does not
+    /// take the stop on trust: the helper's exit code is not read, and the unlock wait after it
+    /// judges only the main executable. So it probes the core's own file for write, as block 0a
+    /// probes the main executable, and prints the stop only when the file is free, or the
+    /// still-locked line at a short ceiling. This rule pins that branch, exactly, ahead of the
+    /// record read, and that nothing in it runs a program.
+    #[test]
+    fn the_target_core_stop_is_scoped_to_the_core_image() {
+        let block: Vec<&str> = HOOK_NSH
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| *l != "tt_preinstall_target_core_validated:")
+            .take_while(|l| *l != "tt_preinstall_target_core_done:")
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        assert!(
+            !block.is_empty(),
+            "CANNOT MEASURE: the labels of block 0b (`tt_preinstall_target_core_validated:` to \
+             `tt_preinstall_target_core_done:`) are gone from the hook, so this rule has no \
+             subject."
+        );
+        let kills: Vec<usize> = block
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.to_ascii_lowercase().contains("taskkill"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            kills.len(),
+            1,
+            "block 0b must make exactly one termination: {kills:?}"
+        );
+        let kill = kills[0];
+        assert!(
+            is_image_scoped_pid_termination(block[kill]),
+            "block 0b ends a process by an id read from a record that a crash can leave behind; \
+             after a reboot that id can name an unrelated process, and without the image filter \
+             the elevated installer ends it: {}",
+            block[kill]
+        );
+
+        assert!(
+            block[kill].ends_with("/FI \"PID eq $R0\"'"),
+            "the kill must aim at $R0, the register the look checked: {}",
+            block[kill]
+        );
+
+        // 38-16: the record's own process is looked at, by id and image, before anything is
+        // announced. Every miss jumps to the record branch, which prints at once.
+        let core = crate::commands::vpn::SIDECAR_IMAGE_NAME;
+        let tail = format!("\\{core}");
+        let validated = block
+            .iter()
+            .position(|l| *l == "StrCmp $R0 \"\" tt_preinstall_target_core_unusable")
+            .expect("block 0b sends an empty candidate to the unusable branch first");
+        let look = [
+            CORE_IMAGE_QUERY[0].to_string(),
+            "StrCmp $R2 \"0\" tt_preinstall_target_core_notstopped".to_string(),
+            CORE_IMAGE_QUERY[1].to_string(),
+            CORE_IMAGE_QUERY[2].to_string(),
+            "StrCmp $R3 \"0\" tt_preinstall_target_core_notstopped".to_string(),
+            format!("StrCpy $R2 $R1 \"\" -{}", tail.len()),
+            format!("StrCmp $R2 \"{tail}\" 0 tt_preinstall_target_core_notstopped"),
+            "DetailPrint \"$(legacyStoppingCore)\"".to_string(),
+        ];
+        let got: Vec<String> = block
+            .iter()
+            .skip(validated + 1)
+            .take(look.len())
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(
+            got, look,
+            "block 0b must look at the record's own process (id and {core} image) right after \
+             validation and announce the stop only when it matches. A filtered kill exits 0 when \
+             it matches nothing, and a by-name look sees any core, so without this a stale record \
+             beside another core announces a stop and waits 10 s for nothing."
+        );
+        assert_eq!(
+            validated + 1 + look.len(),
+            kill,
+            "the kill follows the announcement at once: {block:?}"
+        );
+
+        // 38-16: after the image-path stop the record is not read and nothing is killed by it.
+        let body = hook_macro_statements(HOOK_NSH, "NSIS_HOOK_PREINSTALL");
+        let read = body
+            .iter()
+            .position(|l| l.starts_with("IfFileExists") && l.contains("${TT_SIDECAR_PID_FILE}"))
+            .expect("CANNOT MEASURE: block 0b no longer tests for ${TT_SIDECAR_PID_FILE}");
+        let stop_app = body
+            .iter()
+            .position(|l| l == "!insertmacro TT_STOP_APP_FOR_INSTALL")
+            .expect("CANNOT MEASURE: block 0 no longer inserts TT_STOP_APP_FOR_INSTALL");
+        let Some(skip) = body[..read]
+            .iter()
+            .rposition(|l| l.contains("$TT_STOPPED_BY_IMAGE_PATH"))
+        else {
+            panic!(
+                "block 0b reads its record without asking whether the image-path stop already ran"
+            );
+        };
+        assert!(
+            stop_app < skip,
+            "block 0b tests $TT_STOPPED_BY_IMAGE_PATH (statement {skip}) before block 0 sets it \
+             (statement {stop_app})"
+        );
+        // 38-16 follow-up: the helper's exit code is not read and the unlock wait of block 0
+        // judges only the main executable, so the skip asks the core's own file whether it is
+        // still held, with block 0a's write probe (guarded, mode `a`, counted), and prints which.
+        let core_file = format!("\"$INSTDIR\\{core}\"");
+        let skip_branch = [
+            "StrCmp $TT_STOPPED_BY_IMAGE_PATH \"1\" 0 tt_preinstall_target_core_byrecord"
+                .to_string(),
+            "StrCpy $R1 0".to_string(),
+            format!("IfFileExists {core_file} 0 tt_preinstall_target_core_withapp"),
+            "tt_preinstall_target_core_withapp_loop:".to_string(),
+            "ClearErrors".to_string(),
+            format!("FileOpen $R0 {core_file} a"),
+            "IfErrors tt_preinstall_target_core_withapp_busy".to_string(),
+            "FileClose $R0".to_string(),
+            "Goto tt_preinstall_target_core_withapp".to_string(),
+            "tt_preinstall_target_core_withapp_busy:".to_string(),
+            "IntOp $R1 $R1 + 1".to_string(),
+            "${If} $R1 >= 20".to_string(),
+            "DetailPrint \"$(legacyCoreStillLocked)\"".to_string(),
+            "Goto tt_preinstall_target_core_done".to_string(),
+            "${EndIf}".to_string(),
+            "Sleep 250".to_string(),
+            "Goto tt_preinstall_target_core_withapp_loop".to_string(),
+            "tt_preinstall_target_core_withapp:".to_string(),
+            "DetailPrint \"$(legacyCoreStoppedWithApp)\"".to_string(),
+            "Goto tt_preinstall_target_core_done".to_string(),
+            "tt_preinstall_target_core_byrecord:".to_string(),
+        ];
+        assert_eq!(
+            body[skip..]
+                .iter()
+                .take(skip_branch.len())
+                .cloned()
+                .collect::<Vec<_>>(),
+            skip_branch,
+            "after the image-path stop block 0b must not read the record (it would only repeat a \
+             stop the helper already made), but it must not take the stop on trust either: the \
+             helper's result is not read and its own wait is 5 s. It probes {core_file} for write \
+             (guarded by IfFileExists, mode `a`, at most 20 x 250 ms) and prints the stop only \
+             when the file is free, or the still-locked line at the ceiling, then leaves."
+        );
+        assert!(
+            body[skip..read]
+                .iter()
+                .all(|l| !executes_a_program(l) && !l.contains("legacyStoppingCore")),
+            "nothing between the image-path test and the record read may announce or run a \
+             stop: {:?}",
+            &body[skip..read]
+        );
+    }
+
+    /// D-09: the scan covers the macros the hook inserts, and it can see the helper call there.
+    /// Without the second assertion the expansion could silently stop reaching the macro and the
+    /// rule would pass over nothing.
+    #[test]
+    fn the_pre_install_scan_reaches_the_project_macros_and_skips_template_macros() {
+        let expanded = preinstall_expanded_statements(HOOK_NSH);
+        assert_eq!(
+            expanded.iter().filter(|l| is_install_helper_call(l)).count(),
+            1,
+            "the helper call of TT_STOP_INSTALL_PROCESSES is reached through TT_STOP_APP_FOR_INSTALL"
+        );
+        assert!(
+            !expanded.iter().any(|l| l.starts_with("!insertmacro TT_")),
+            "every project macro insertion is expanded: {:?}",
+            expanded
+                .iter()
+                .filter(|l| l.starts_with("!insertmacro TT_"))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            expanded
+                .iter()
+                .any(|l| l.starts_with("!insertmacro CheckIfAppIsRunning")),
+            "the template's CheckIfAppIsRunning stays a single statement"
+        );
+    }
+
+    /// D-09, T-38-46: the scan has teeth through the macro layer. The same hook text with a
+    /// forbidden invocation added to a macro the pre-install hook inserts, directly or one level
+    /// deeper, is reported; the unmodified hook is not.
+    #[test]
+    fn the_pre_install_scan_reports_a_forbidden_invocation_added_inside_an_inserted_macro() {
+        assert_eq!(
+            preinstall_forbidden_invocations(HOOK_NSH),
+            Vec::<String>::new()
+        );
+
+        // The checked-out file may use CRLF; the anchors below are LF.
+        let hook = HOOK_NSH.replace("\r\n", "\n");
+        let legacy = "ExecWait '\"$INSTDIR\\uninstall.exe\" /S'";
+        let anchor = "!macro TT_STOP_INSTALL_PROCESSES\n";
+        assert!(hook.contains(anchor), "the mutation anchor exists");
+        let direct = hook.replacen(anchor, &format!("{anchor}  {legacy}\n"), 1);
+        assert_eq!(
+            preinstall_forbidden_invocations(&direct),
+            vec![legacy.to_string()]
+        );
+
+        let anchor2 = "!macro TT_STOP_APP_FOR_INSTALL\n";
+        assert!(hook.contains(anchor2), "the second mutation anchor exists");
+        let nested = hook.replacen(
+            anchor2,
+            &format!("!macro TT_EVIL\n  {legacy}\n!macroend\n{anchor2}  !insertmacro TT_EVIL\n"),
+            1,
+        );
+        assert_eq!(
+            preinstall_forbidden_invocations(&nested),
+            vec![legacy.to_string()]
+        );
+
+        // The erase mode of the helper is a forbidden argument at install time too.
+        let erase = "nsExec::Exec /TIMEOUT=30000 '\"$INSTDIR\\${MAINBINARYNAME}.exe\" --tt-erase-account-secrets'";
+        let erasing = hook.replacen(anchor, &format!("{anchor}  {erase}\n"), 1);
+        assert_eq!(
+            preinstall_forbidden_invocations(&erasing),
+            vec![erase.to_string()]
         );
     }
 
@@ -3350,7 +4720,8 @@ pub(crate) mod tests {
             );
         };
 
-        let kill = body.iter().position(|l| is_validated_pid_termination(l));
+        // Both core stops of this hook (blocks 0b and 3a) carry the image filter.
+        let kill = body.iter().position(|l| is_image_scoped_pid_termination(l));
         let waits_on_core = body.iter().position(|l| {
             let first = l.split_whitespace().next().unwrap_or_default();
             let process_level = first.starts_with("nsis_tauri_utils::")
@@ -3433,7 +4804,7 @@ pub(crate) mod tests {
 
         let kill = body
             .iter()
-            .position(|l| is_validated_pid_termination(l.as_str()));
+            .position(|l| is_image_scoped_pid_termination(l.as_str()));
         let read = body.iter().position(|l| {
             (l.starts_with("IfFileExists") || l.starts_with("FileOpen"))
                 && l.contains("${TT_SIDECAR_PID_FILE}")
@@ -3487,7 +4858,13 @@ pub(crate) mod tests {
     /// — cannot distinguish «no pid file», «a pid file naming a dead process» and «this code was
     /// never reached». All three were live hypotheses for a day.
     ///
-    /// WHAT IT MEASURES, over the region from the pid read to the label every path leaves by:
+    /// WHAT IT MEASURES, over the region from the image-path test (38-16) to the label every path
+    /// leaves by:
+    ///   0. the branch taken when the image-path stop already ran ends in a `Goto <done>` before
+    ///      the label it skips to, so it cannot fall into the record read, and it prints both of
+    ///      its outcomes: the core's file free (stopped with the program) and still locked at the
+    ///      ceiling — a run that skips the record says why, and never claims a stop it did not
+    ///      see;
     ///   1. every `Goto <done>` is IMMEDIATELY preceded by a `DetailPrint` — no branch escapes
     ///      without a sentence;
     ///   2. the statement immediately before the `<done>` label is a `DetailPrint` — the
@@ -3497,7 +4874,10 @@ pub(crate) mod tests {
     ///      `DetailPrint` — the real-world case, and the one the old block was silent about;
     ///   4. at least four DISTINCT `$(name)` references are printed in the region, so a block
     ///      that printed one sentence on every path could not satisfy the first three arms
-    ///      vacuously.
+    ///      vacuously;
+    ///   5. (38-16) a miss of the look at the record's own process reaches the record branch
+    ///      before the stop is announced, and that branch prints «a core runs that the record
+    ///      does not name» or «the record is stale» with no wait and no kill.
     ///
     /// The label names are read from the file where it is possible — the absent-branch target is
     /// taken from the `IfFileExists` line itself — and named only where it is not. A rename of the
@@ -3507,9 +4887,10 @@ pub(crate) mod tests {
         let body = hook_macro_statements(HOOK_NSH, "NSIS_HOOK_PREINSTALL");
         const DONE: &str = "tt_preinstall_target_core_done";
 
-        let Some(start) = body.iter().position(|l| {
-            l.starts_with("IfFileExists") && l.contains("${TT_SIDECAR_PID_FILE}")
-        }) else {
+        let Some(start) = body
+            .iter()
+            .position(|l| l.starts_with("IfFileExists") && l.contains("${TT_SIDECAR_PID_FILE}"))
+        else {
             panic!(
                 "CANNOT MEASURE: the pre-install hook never tests for ${{TT_SIDECAR_PID_FILE}}, so \
                  the unconditional core-stop region this rule is about does not exist. Its \
@@ -3528,9 +4909,52 @@ pub(crate) mod tests {
              {start}), so the region between them is not the core-stop step."
         );
 
-        let region = &body[start..=end];
+        // 38-16: the step opens with the image-path test, and its early exit is held to the same
+        // arms as every other path. Only the form whose equal case falls through to the next
+        // statement qualifies, so block 0's own test of the variable cannot stand in for it.
+        let Some(image_path_test) = body[..start].iter().rposition(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            t.len() == 5 && t[..4] == ["StrCmp", "$TT_STOPPED_BY_IMAGE_PATH", "\"1\"", "0"]
+        }) else {
+            panic!(
+                "the core-stop step reads its record without first asking whether the image-path \
+                 stop already ran: a run that stopped the core with the program would still read \
+                 the record and could announce a second stop"
+            );
+        };
+        let region = &body[image_path_test..=end];
         let is_print = |s: &String| s.starts_with("DetailPrint");
         let leaves = format!("Goto {DONE}");
+
+        let skip_label = region[0]
+            .split_whitespace()
+            .last()
+            .expect("the image-path test has five tokens");
+        let Some(skip_end) = region
+            .iter()
+            .position(|l| l.trim() == format!("{skip_label}:"))
+        else {
+            panic!(
+                "CANNOT MEASURE: the image-path test jumps to `{skip_label}` and no such label is \
+                 declared inside the region, so the branch it skips cannot be told apart"
+            );
+        };
+        let skip_branch = &region[1..skip_end];
+        assert!(
+            skip_branch.last().is_some_and(|l| l.trim() == leaves),
+            "the branch taken after the image-path stop does not end in `{leaves}`, so it can run \
+             on into the record read and announce a second stop: {skip_branch:?}"
+        );
+        for outcome in ["legacyCoreStoppedWithApp", "legacyCoreStillLocked"] {
+            assert!(
+                skip_branch
+                    .iter()
+                    .any(|l| is_print(l) && l.contains(&format!("$({outcome})"))),
+                "the branch taken after the image-path stop does not print `{outcome}`. A skipped \
+                 record must say why, and a core file still held must not be reported as \
+                 stopped: {skip_branch:?}"
+            );
+        }
 
         for (i, l) in region.iter().enumerate() {
             if l.trim() != leaves {
@@ -3543,15 +4967,15 @@ pub(crate) mod tests {
                  `{l}` and the statement before it is `{}`. Silence here reads identically to a \
                  step that never ran, which is the whole of G-32-11 — the install log \
                  carries no core line at all and three different explanations fit it.",
-                previous.map(String::as_str).unwrap_or("<the region's first statement>")
+                previous
+                    .map(String::as_str)
+                    .unwrap_or("<the region's first statement>")
             );
         }
 
-        let before_done = region
-            .len()
-            .checked_sub(2)
-            .map(|p| &region[p])
-            .expect("the region holds the read and the terminator, so it has at least 2 statements");
+        let before_done = region.len().checked_sub(2).map(|p| &region[p]).expect(
+            "the region holds the read and the terminator, so it has at least 2 statements",
+        );
         assert!(
             is_print(before_done),
             "the fall-through path into `{DONE}:` prints nothing — the statement before the label \
@@ -3602,6 +5026,48 @@ pub(crate) mod tests {
              say which one happened.",
             printed.len()
         );
+
+        // 38-16: a record that names no running core is reported at once. The look jumps to the
+        // record branch before anything is announced, and that branch prints both of its
+        // outcomes without a wait or a kill.
+        const RECORD_BRANCH: &str = "tt_preinstall_target_core_notstopped";
+        let Some(branch_at) = region
+            .iter()
+            .position(|l| l.trim() == format!("{RECORD_BRANCH}:"))
+        else {
+            panic!("CANNOT MEASURE: the core-stop region has no `{RECORD_BRANCH}:` branch");
+        };
+        let announce_at = region
+            .iter()
+            .position(|l| l.contains("$(legacyStoppingCore)"))
+            .expect("the core-stop step announces the stop somewhere");
+        assert!(
+            region[..announce_at]
+                .iter()
+                .any(|l| l.split_whitespace().last() == Some(RECORD_BRANCH)),
+            "no miss of the record's own process reaches `{RECORD_BRANCH}` before the stop is \
+             announced, so a stale record beside another core still prints «Stopping the VPN \
+             core…» and waits for nothing"
+        );
+        let is_label = |l: &String| l.ends_with(':') && !l.contains(char::is_whitespace);
+        let branch: Vec<&String> = region[branch_at + 1..]
+            .iter()
+            .take_while(|l| !is_label(l))
+            .collect();
+        assert!(
+            branch.iter().all(|l| !l.starts_with("Sleep")
+                && !l.to_ascii_lowercase().contains("taskkill")
+                && !l.contains("$(legacyStoppingCore)")),
+            "the record branch waits, kills or announces a stop; it must only report: {branch:?}"
+        );
+        for outcome in ["legacyCoreNotStopped", "legacyCoreRecordStale"] {
+            assert!(
+                branch
+                    .iter()
+                    .any(|l| is_print(l) && l.contains(&format!("$({outcome})"))),
+                "the record branch does not print `{outcome}`: {branch:?}"
+            );
+        }
     }
 
     /// **The hook waits for the main binary's FILE to be writable, not merely for its process to
@@ -3667,7 +5133,8 @@ pub(crate) mod tests {
         let process_poll = body
             .iter()
             .position(|l| {
-                l.starts_with("nsis_tauri_utils::FindProcess") && l.contains("${MAINBINARYNAME}.exe")
+                l.starts_with("nsis_tauri_utils::FindProcess")
+                    && l.contains("${MAINBINARYNAME}.exe")
             })
             .expect("the process poll is the subject of an older rule and must still be here");
         assert!(
@@ -4130,9 +5597,8 @@ pub(crate) mod tests {
                 ));
                 continue;
             };
-            let in_branch = |pred: &dyn Fn(&str) -> bool| {
-                (report + 1..g.next_announce).any(|k| pred(&body[k]))
-            };
+            let in_branch =
+                |pred: &dyn Fn(&str) -> bool| (report + 1..g.next_announce).any(|k| pred(&body[k]));
             if !in_branch(&|l: &str| {
                 is_deferred_removal(l) && pre_install_subject(l).as_deref() == Some(&g.subject)
             }) {
@@ -4490,6 +5956,8 @@ pub(crate) mod tests {
             matches!(
                 (tokens.next(), tokens.next()),
                 (Some("!insertmacro"), Some("CheckIfAppIsRunning"))
+                    // D-09: the capability-gated close step (image-path stop, by-name fallback)
+                    | (Some("!insertmacro"), Some("TT_STOP_APP_FOR_INSTALL"))
                     | (Some("nsis_tauri_utils::FindProcess"), _)
             )
         };
@@ -4531,6 +5999,1625 @@ pub(crate) mod tests {
              removal     [{removal}]: {}",
             body[termination],
             body[removal]
+        );
+    }
+
+    // ── D-09 (owner, 2026-11-05): the install path stops the old program by image path ────────
+    //
+    // The pre-install hook asks the installed executable (a build that has the helper) to end
+    // its own processes, gated by a registry value written at install time. These tests read the
+    // NSIS sources at compile time, like the uninstall ones above.
+
+    /// Trimmed, non-comment, non-empty lines of `Section Install` in the template.
+    fn install_section_statements(nsi: &str) -> Vec<String> {
+        let mut inside = false;
+        let mut found = false;
+        let mut out = Vec::new();
+        for line in nsi.lines() {
+            let l = line.trim();
+            if !inside && l == "Section Install" {
+                inside = true;
+                found = true;
+                continue;
+            }
+            if inside && l == "SectionEnd" {
+                break;
+            }
+            if !inside || l.is_empty() || l.starts_with(';') {
+                continue;
+            }
+            out.push(l.to_string());
+        }
+        assert!(
+            found,
+            "CANNOT MEASURE: `Section Install` is not in installer.nsi"
+        );
+        out
+    }
+
+    const CAPABILITY_WRITE: &str =
+        "WriteRegStr SHCTX \"${UNINSTKEY}\" \"TTProcessHelper\" \"$R1.$R2\"";
+    const CAPABILITY_REMOVE: &str = "DeleteRegValue SHCTX \"${UNINSTKEY}\" \"TTProcessHelper\"";
+    const CAPABILITY_READ: &str = "ReadRegStr $R0 SHCTX \"${UNINSTKEY}\" \"TTProcessHelper\"";
+    const EXE_TIME_READ: &str = "GetFileTime \"$INSTDIR\\${MAINBINARYNAME}.exe\" $R1 $R2";
+    const RECORD_INSERT: &str = "!insertmacro TT_RECORD_PROCESS_HELPER";
+    const MAIN_BINARY_EXTRACT: &str = "File \"${MAINBINARYSRCPATH}\"";
+    const MAIN_BINARY_EXTRACTED_SET: &str = "StrCpy $TT_MAIN_BINARY_EXTRACTED \"1\"";
+    const STOPPED_BY_IMAGE_PATH_SET: &str = "StrCpy $TT_STOPPED_BY_IMAGE_PATH \"1\"";
+    const CHECK_INSERT: &str =
+        "!insertmacro CheckIfAppIsRunning \"${MAINBINARYNAME}.exe\" \"${PRODUCTNAME}\"";
+    const APP_STOP_INSERT: &str = "!insertmacro TT_STOP_APP_FOR_INSTALL";
+    const APP_CHECK_FALLBACK_INSERT: &str = "!insertmacro TT_INSTALL_APP_CHECK_FALLBACK";
+
+    /// Which branch of the macro's single `${If}` a statement sits in.
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    enum Branch {
+        Before,
+        Then,
+        Else,
+        After,
+    }
+
+    /// Statements of a macro body tagged with the branch of its one `${If}`. A second `${If}` is
+    /// reported, not guessed.
+    fn tag_branches(body: &[String]) -> Vec<(Branch, String)> {
+        let mut branch = Branch::Before;
+        let mut seen_if = false;
+        let mut out = Vec::new();
+        for l in body {
+            if l.starts_with("${If}") {
+                assert!(!seen_if, "the macro must have exactly one ${{If}}: {l}");
+                seen_if = true;
+                branch = Branch::Then;
+            } else if l == "${Else}" {
+                branch = Branch::Else;
+            } else if l == "${EndIf}" {
+                branch = Branch::After;
+            }
+            out.push((branch, l.clone()));
+        }
+        out
+    }
+
+    /// D-09: Section Install records that this build's executable understands the stop
+    /// argument, next to the other values that describe the install, after the main executable
+    /// is extracted (the record is that file's time) and after the fallback check (which acts on
+    /// the PREVIOUS install). The value itself is written only inside the record macro.
+    #[test]
+    fn section_install_writes_the_process_helper_capability_value() {
+        let section = install_section_statements(INSTALLER_NSI);
+        assert!(
+            !section.iter().any(|l| l.contains("\"TTProcessHelper\"")),
+            "the value is written only by TT_RECORD_PROCESS_HELPER, never as a constant in \
+             Section Install"
+        );
+        let records: Vec<usize> = section
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.as_str() == RECORD_INSERT)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(records.len(), 1, "exactly one capability record");
+        let record = records[0];
+
+        let main_binary_name = section
+            .iter()
+            .position(|l| l.starts_with("WriteRegStr") && l.contains("\"MainBinaryName\""))
+            .expect("the MainBinaryName write is the anchor");
+        assert!(
+            record.abs_diff(main_binary_name) <= 2,
+            "the capability record sits next to the MainBinaryName write"
+        );
+
+        let extract = section
+            .iter()
+            .position(|l| l == MAIN_BINARY_EXTRACT)
+            .expect("Section Install extracts the main executable");
+        assert!(
+            extract < record,
+            "the record is the file time of the executable THIS run extracted, so it is taken \
+             after the extraction"
+        );
+
+        let fallback = section
+            .iter()
+            .position(|l| l == APP_CHECK_FALLBACK_INSERT)
+            .expect("the template check is replaced by the fallback macro");
+        assert!(
+            fallback < record,
+            "the fallback acts on the PREVIOUS install, so it runs before this run records \
+             its own executable"
+        );
+    }
+
+    /// Evaluates the record macro's `${If}` / `${OrIf}` chain for one state, from the statements
+    /// as written, and answers whether the record is written (the chain is false, so the
+    /// `${Else}` branch runs). `time_readable` is whether `GetFileTime` left the error flag clear;
+    /// `extracted` is `$TT_MAIN_BINARY_EXTRACTED` as Section Install left it. A condition or
+    /// combinator the model does not know fails the test instead of being guessed.
+    fn record_is_written(body: &[String], time_readable: bool, extracted: &str) -> bool {
+        let mut seen_if = false;
+        let mut removes = false;
+        for l in body {
+            let condition = if let Some(c) = l.strip_prefix("${If} ") {
+                seen_if = true;
+                c
+            } else if let Some(c) = l.strip_prefix("${OrIf} ") {
+                assert!(seen_if, "an ${{OrIf}} before the ${{If}}: {l}");
+                c
+            } else if seen_if {
+                assert!(
+                    !l.starts_with("${Or") && !l.starts_with("${And"),
+                    "the record model does not know this combinator: {l}"
+                );
+                break;
+            } else {
+                continue;
+            };
+            let holds = match condition {
+                "${Errors}" => !time_readable,
+                "$TT_MAIN_BINARY_EXTRACTED != \"1\"" => extracted != "1",
+                other => panic!("the record model does not know this condition: {other}"),
+            };
+            removes |= holds;
+        }
+        assert!(seen_if, "the record macro has an ${{If}}");
+        !removes
+    }
+
+    /// D-09, post-verification (ignored extraction): Section Install keeps the outcome of the
+    /// main executable's extraction for the record. Before `AllowSkipFiles off` a locked
+    /// executable made `File` offer Abort/Retry/Ignore and a silent run answered Ignore: the
+    /// previous executable stayed and only the error flag was set. The flag now cannot be
+    /// skipped past (`no_file_the_installer_extracts_can_be_skipped`), and this outcome stays as
+    /// the second guard: recording a file this run did not write would let the next install run
+    /// a build without the helper with the stop argument (the app starts elevated, or the update
+    /// aborts). The flag is cleared right before the extraction, read right after it, and the
+    /// variable is set in that one place only.
+    #[test]
+    fn section_install_keeps_the_main_executable_extraction_outcome_for_the_record() {
+        let section = install_section_statements(INSTALLER_NSI);
+        let extracts: Vec<usize> = section
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.as_str() == MAIN_BINARY_EXTRACT)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(extracts.len(), 1, "one extraction of the main executable");
+        let extract = extracts[0];
+        assert_eq!(
+            section[extract - 1],
+            "ClearErrors",
+            "the flag is cleared right before the extraction, so it speaks for this File only"
+        );
+        assert_eq!(
+            &section[extract + 1..extract + 4],
+            &[
+                "${IfNot} ${Errors}".to_string(),
+                MAIN_BINARY_EXTRACTED_SET.to_string(),
+                "${EndIf}".to_string(),
+            ],
+            "the outcome is kept right after the extraction, before anything else can change \
+             the flag"
+        );
+        let record = section
+            .iter()
+            .position(|l| l == RECORD_INSERT)
+            .expect("Section Install records the capability");
+        assert!(extract < record, "the outcome exists before the record");
+
+        let code = |text: &'static str| {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with(';'))
+                .collect::<Vec<&str>>()
+        };
+        let sets: Vec<&str> = code(INSTALLER_NSI)
+            .into_iter()
+            .chain(code(HOOK_NSH))
+            .filter(|l| l.starts_with("StrCpy $TT_MAIN_BINARY_EXTRACTED"))
+            .collect();
+        assert_eq!(
+            sets,
+            vec![MAIN_BINARY_EXTRACTED_SET],
+            "only a successful extraction sets the outcome"
+        );
+        assert_eq!(
+            code(HOOK_NSH)
+                .iter()
+                .filter(|l| **l == "Var TT_MAIN_BINARY_EXTRACTED")
+                .count(),
+            1,
+            "the outcome variable is declared once"
+        );
+    }
+
+    /// The files makensis compiles together for this installer, by name: the template, the hook
+    /// file it `!include`s and the two language files. The template's own `!include`s of NSIS
+    /// and Tauri headers all stand above the skip flag, so a compiler flag there cannot reach a
+    /// `File` below it.
+    fn compiled_nsis_sources() -> [(&'static str, &'static str); 4] {
+        [
+            ("installer.nsi", INSTALLER_NSI),
+            ("installer-hooks.nsh", HOOK_NSH),
+            ("English.nsh", ENGLISH_NSH),
+            ("Russian.nsh", RUSSIAN_NSH),
+        ]
+    }
+
+    /// The words of an NSIS code line, lower-cased (NSIS keywords ignore case); empty for a
+    /// blank or comment line.
+    fn nsis_words(line: &str) -> Vec<String> {
+        let l = line.trim();
+        if l.starts_with(';') || l.starts_with('#') {
+            return Vec::new();
+        }
+        l.split_whitespace().map(str::to_ascii_lowercase).collect()
+    }
+
+    /// Everything that lets the installer skip a file it cannot write, as readable violations.
+    /// Empty only when the template holds exactly one `AllowSkipFiles off`, at file scope, below
+    /// its last `!include` and above its first `File`, and no compiled file names
+    /// `AllowSkipFiles` anywhere else or sets `SetOverwrite` to anything but `on` (`off`, `try`,
+    /// `ifnewer` and `ifdiff` all keep an old file without failing). A compiler flag covers every
+    /// line below it in the script, macro expansions included, so a second `AllowSkipFiles`
+    /// anywhere, even inside a hook macro, could turn skipping back on.
+    ///
+    /// File scope means outside every section, function and macro AND outside every
+    /// compile-time conditional (`!if`, `!ifdef`, `!ifndef`, `!ifmacrodef`, `!ifmacrondef` up to
+    /// its `!endif`, both arms of an `!else`): a flag under a conditional exists only in the
+    /// builds where the condition holds, and every other build keeps the skip default.
+    fn skip_violations(sources: &[(&str, &str)]) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut template_flag_seen = false;
+        for (name, text) in sources {
+            let is_template = *name == "installer.nsi";
+            let mut depth = 0usize;
+            let mut conditional_depth = 0usize;
+            let mut flag = None;
+            let mut last_include = None;
+            let mut first_file = None;
+            for (i, line) in text.lines().enumerate() {
+                let words = nsis_words(line);
+                let Some(keyword) = words.first() else {
+                    continue;
+                };
+                let at = format!("{name}:{}: `{}`", i + 1, line.trim());
+                match keyword.as_str() {
+                    "allowskipfiles" => {
+                        let is_the_flag = is_template
+                            && words.len() == 2
+                            && words[1] == "off"
+                            && depth == 0
+                            && conditional_depth == 0
+                            && !template_flag_seen;
+                        if is_the_flag {
+                            template_flag_seen = true;
+                            flag = Some(i);
+                        } else {
+                            problems.push(format!("{at} (only one `AllowSkipFiles off` may exist, at file scope in installer.nsi)"));
+                        }
+                    }
+                    "setoverwrite" if words.get(1).map(String::as_str) != Some("on") => {
+                        problems.push(format!(
+                            "{at} (SetOverwrite other than `on` keeps an old file)"
+                        ));
+                    }
+                    "section" | "sectiongroup" | "function" | "!macro" => depth += 1,
+                    "sectionend" | "sectiongroupend" | "functionend" | "!macroend" => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    "!if" | "!ifdef" | "!ifndef" | "!ifmacrodef" | "!ifmacrondef" => {
+                        conditional_depth += 1;
+                    }
+                    "!endif" => conditional_depth = conditional_depth.saturating_sub(1),
+                    "!include" => last_include = Some(i),
+                    "file" => {
+                        first_file.get_or_insert(i);
+                    }
+                    _ => {}
+                }
+            }
+            if !is_template {
+                continue;
+            }
+            let Some(flag) = flag else {
+                problems.push(format!(
+                    "{name} has no `AllowSkipFiles off` at file scope: a locked file can be skipped"
+                ));
+                continue;
+            };
+            if let Some(include) = last_include {
+                if include > flag {
+                    problems.push(format!(
+                        "{name}:{}: an `!include` stands below `AllowSkipFiles off` (line {}), so \
+                         a flag in the included file would override it",
+                        include + 1,
+                        flag + 1
+                    ));
+                }
+            }
+            match first_file {
+                None => problems.push(format!(
+                    "CANNOT MEASURE: {name} has no `File` instruction for the flag to cover"
+                )),
+                Some(file) if file < flag => problems.push(format!(
+                    "{name}:{}: `File` stands above `AllowSkipFiles off` (line {}) and keeps \
+                     the skip default",
+                    file + 1,
+                    flag + 1
+                )),
+                Some(_) => {}
+            }
+        }
+        problems
+    }
+
+    /// **A file the install cannot write is never skipped.** Owner decision (2026-11-10, 38-16,
+    /// 38-VERIFICATION SC2): install, update and reinstall behave like a standard Windows
+    /// installer. With NSIS's default (`AllowSkipFiles on`) a locked file got Abort/Retry/Ignore
+    /// and a silent run (the in-app update runs `/S`) answered Ignore: the old file stayed, the
+    /// run exited 0, and the folder held two builds at once (an older `trusttunnel.exe` next to
+    /// this build's uninstaller). With `AllowSkipFiles off` the dialog offers Retry and Cancel
+    /// only, and a silent run fails at that file with exit code 2 and leaves it as it was
+    /// (measured with a scratch installer writing over a file held open without write sharing).
+    #[test]
+    fn no_file_the_installer_extracts_can_be_skipped() {
+        let problems = skip_violations(&compiled_nsis_sources());
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Teeth for the rule above: each way of letting a file be skipped again is reported.
+    #[test]
+    fn the_skip_rule_reports_every_way_back_to_skipping() {
+        let edit = |text: &str, change: &dyn Fn(&mut Vec<String>)| -> String {
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            change(&mut lines);
+            lines.join("\n")
+        };
+        let flag_at = |lines: &[String]| {
+            lines
+                .iter()
+                .position(|l| l.trim() == "AllowSkipFiles off")
+                .expect("the template has the flag")
+        };
+        let line_of = |lines: &[String], text: &str| {
+            lines
+                .iter()
+                .position(|l| l.trim() == text)
+                .unwrap_or_else(|| panic!("the template has `{text}`"))
+        };
+        let reported = |template: &str, hooks: &str, overwrite: Option<&str>| {
+            let mut english = ENGLISH_NSH.to_string();
+            if let Some(mode) = overwrite {
+                english.push_str(&format!("\nSetOverwrite {mode}\n"));
+            }
+            !skip_violations(&[
+                ("installer.nsi", template),
+                ("installer-hooks.nsh", hooks),
+                ("English.nsh", &english),
+                ("Russian.nsh", RUSSIAN_NSH),
+            ])
+            .is_empty()
+        };
+
+        assert!(
+            !reported(INSTALLER_NSI, HOOK_NSH, None),
+            "the real sources pass"
+        );
+        assert!(
+            !reported(INSTALLER_NSI, HOOK_NSH, Some("on")),
+            "`SetOverwrite on` is the default and keeps no old file"
+        );
+
+        let removed = edit(INSTALLER_NSI, &|l: &mut Vec<String>| {
+            let at = flag_at(&l[..]);
+            l.remove(at);
+        });
+        assert!(reported(&removed, HOOK_NSH, None), "a missing flag");
+
+        let doubled = edit(INSTALLER_NSI, &|l: &mut Vec<String>| {
+            let at = flag_at(&l[..]);
+            l.insert(at, "AllowSkipFiles off".to_string());
+        });
+        assert!(reported(&doubled, HOOK_NSH, None), "a second flag line");
+
+        let in_section = edit(INSTALLER_NSI, &|l: &mut Vec<String>| {
+            let at = flag_at(&l[..]);
+            l.remove(at);
+            let install = line_of(&l[..], "Section Install");
+            l.insert(install + 1, "AllowSkipFiles off".to_string());
+        });
+        assert!(
+            reported(&in_section, HOOK_NSH, None),
+            "the flag inside a section"
+        );
+
+        let above_include = edit(INSTALLER_NSI, &|l: &mut Vec<String>| {
+            let at = flag_at(&l[..]);
+            l.remove(at);
+            l.insert(0, "AllowSkipFiles off".to_string());
+        });
+        assert!(
+            reported(&above_include, HOOK_NSH, None),
+            "the flag above the hook include"
+        );
+
+        let below_file = edit(INSTALLER_NSI, &|l: &mut Vec<String>| {
+            let at = flag_at(&l[..]);
+            l.remove(at);
+            l.push("AllowSkipFiles off".to_string());
+        });
+        assert!(
+            reported(&below_file, HOOK_NSH, None),
+            "the flag below the first File"
+        );
+
+        // A compile-time conditional at file scope: the flag would exist only for one build
+        // configuration, and every other configuration would keep the skip default.
+        for (open, label) in [
+            ("!if \"${INSTALLMODE}\" == \"perMachine\"", "!if"),
+            ("!ifdef TT_SKIP_GUARD", "!ifdef"),
+            ("!ifndef TT_SKIP_GUARD", "!ifndef"),
+            ("!ifmacrodef NSIS_HOOK_PREINSTALL", "!ifmacrodef"),
+            ("!ifmacrondef TT_SKIP_GUARD", "!ifmacrondef"),
+        ] {
+            let conditional = edit(INSTALLER_NSI, &|l: &mut Vec<String>| {
+                let at = flag_at(&l[..]);
+                l.insert(at + 1, "!endif".to_string());
+                l.insert(at, open.to_string());
+            });
+            assert!(
+                reported(&conditional, HOOK_NSH, None),
+                "the flag inside a file-scope {label} … !endif"
+            );
+        }
+        // The conditional's `!else` arm is still inside it.
+        let else_arm = edit(INSTALLER_NSI, &|l: &mut Vec<String>| {
+            let at = flag_at(&l[..]);
+            l.insert(at + 1, "!endif".to_string());
+            l.insert(at, "!else".to_string());
+            l.insert(at, "!ifdef TT_SKIP_GUARD".to_string());
+        });
+        assert!(
+            reported(&else_arm, HOOK_NSH, None),
+            "the flag in the !else arm of a file-scope conditional"
+        );
+
+        let hooks_reenable =
+            format!("{HOOK_NSH}\n!macro TT_SKIP\n  AllowSkipFiles on\n!macroend\n");
+        assert!(
+            reported(INSTALLER_NSI, &hooks_reenable, None),
+            "a hook macro that turns skipping back on"
+        );
+
+        for mode in ["off", "try", "ifnewer", "ifdiff"] {
+            assert!(
+                reported(INSTALLER_NSI, HOOK_NSH, Some(mode)),
+                "SetOverwrite {mode} keeps an old file"
+            );
+        }
+    }
+
+    /// D-09, post-verification (downgrade): the record is the file time of the executable just
+    /// installed, never a constant. A constant survived a downgrade: the 3.2.0 installer runs no
+    /// uninstaller and rewrites the uninstall key value by value, so a flag written by this build
+    /// stayed next to the 3.2.0 executable, and the next update ran that executable with the
+    /// stop argument, which it takes for a normal launch (the app started elevated, or the update
+    /// aborted with failedToKillApp). A time that cannot be read removes the value.
+    #[test]
+    fn the_capability_record_is_the_installed_executable_s_file_time() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_RECORD_PROCESS_HELPER");
+        let pos = |s: &str| body.iter().position(|l| l == s);
+        let read = pos(EXE_TIME_READ).expect("reads the time of the installed executable");
+        for before in ["StrCpy $R1 \"\"", "StrCpy $R2 \"\"", "ClearErrors"] {
+            let at = pos(before).unwrap_or_else(|| panic!("`{before}` is missing"));
+            assert!(at < read, "`{before}` comes before the read");
+        }
+
+        let tagged = tag_branches(&body);
+        let condition = tagged
+            .iter()
+            .find(|(_, l)| l.starts_with("${If}"))
+            .map(|(_, l)| l.as_str())
+            .expect("one ${If}");
+        assert_eq!(
+            condition, "${If} ${Errors}",
+            "the error flag is tested right after the read, before anything else can set it"
+        );
+        let branch_of = |needle: &str| -> Vec<Branch> {
+            tagged
+                .iter()
+                .filter(|(_, l)| l.as_str() == needle)
+                .map(|(b, _)| *b)
+                .collect()
+        };
+        assert_eq!(branch_of(CAPABILITY_REMOVE), vec![Branch::Then]);
+        assert_eq!(branch_of(CAPABILITY_WRITE), vec![Branch::Else]);
+
+        // Post-verification (ignored extraction): the time is read from whatever file is on
+        // disk, so the record is written only when this run's extraction succeeded. Since
+        // `AllowSkipFiles off` a failed extraction stops the install before this macro; the
+        // model keeps the case because the macro is the second guard behind that flag.
+        let cases: [(&str, bool, &str, bool); 4] = [
+            ("extracted, time readable", true, "1", true),
+            (
+                "extraction failed and was ignored: the previous executable is still on disk",
+                true,
+                "",
+                false,
+            ),
+            ("extracted, time unreadable", false, "1", false),
+            ("extraction failed, time unreadable", false, "", false),
+        ];
+        for (name, time_readable, extracted, expected) in cases {
+            assert_eq!(
+                record_is_written(&body, time_readable, extracted),
+                expected,
+                "{name}: the record decision is wrong"
+            );
+        }
+
+        let writes: Vec<&str> = HOOK_NSH
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with(';') && l.starts_with("WriteRegStr"))
+            .filter(|l| l.contains("\"TTProcessHelper\""))
+            .collect();
+        assert_eq!(
+            writes,
+            vec![CAPABILITY_WRITE],
+            "the record macro is the only writer of the value"
+        );
+    }
+
+    /// D-09: the template's own by-name check is gone from Section Install; the conditional
+    /// fallback replaces it, once.
+    #[test]
+    fn section_install_uses_the_conditional_fallback_instead_of_the_template_check() {
+        let section = install_section_statements(INSTALLER_NSI);
+        assert_eq!(
+            section
+                .iter()
+                .filter(|l| l.as_str() == APP_CHECK_FALLBACK_INSERT)
+                .count(),
+            1
+        );
+        assert!(
+            !section.iter().any(|l| l.contains("CheckIfAppIsRunning")),
+            "an unconditional by-name kill in Section Install would stop a same-name program \
+             from another folder even when the image-path stop already ran"
+        );
+    }
+
+    // ── 38-16 (owner, 2026-11-10): nothing is replaced until every file can be written ─────
+    //
+    // `AllowSkipFiles off` stops an install AT the file it cannot write, but everything extracted
+    // above that file is already the new build: a held `trusttunnel_client.exe` left a new
+    // `trusttunnel.exe` next to the old core. Section Install now write-probes every file it
+    // replaces before the first one, and a file that stays held stops the install with nothing
+    // replaced, so the old build stays whole and the update is offered again.
+
+    const PREFLIGHT_INSERT: &str = "!insertmacro TT_PREFLIGHT_WRITABLE ";
+
+    /// One statement of a template section with the Handlebars `{{#each <list>}}` loop it is
+    /// rendered in (`None` outside every loop). A loop renders its lines once per list entry, so
+    /// a probe and the `File` it covers name the same file only inside the same loop.
+    fn template_section_with_loops(nsi: &str, section: &str) -> Vec<(Option<String>, String)> {
+        let header = format!("Section {section}");
+        let mut inside = false;
+        let mut found = false;
+        let mut loops: Vec<String> = Vec::new();
+        let mut out = Vec::new();
+        for line in nsi.lines() {
+            let l = line.trim();
+            if !inside && l == header {
+                inside = true;
+                found = true;
+                continue;
+            }
+            if inside && l == "SectionEnd" {
+                break;
+            }
+            if !inside || l.is_empty() || l.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = l.strip_prefix("{{#each ") {
+                let list = rest
+                    .split(|c: char| c.is_whitespace() || c == '}')
+                    .next()
+                    .unwrap_or_default();
+                loops.push(list.to_string());
+                continue;
+            }
+            if l.starts_with("{{/each") {
+                loops.pop();
+                continue;
+            }
+            out.push((loops.last().cloned(), l.to_string()));
+        }
+        assert!(found, "CANNOT MEASURE: `{header}` is not in installer.nsi");
+        out
+    }
+
+    /// The file a write statement of Section Install replaces, spelled as the template spells
+    /// that file in `$INSTDIR`. `None` for a write the model cannot map.
+    fn install_write_target(statement: &str) -> Option<String> {
+        if statement == MAIN_BINARY_EXTRACT {
+            return Some("$INSTDIR\\${MAINBINARYNAME}.exe".to_string());
+        }
+        if let Some(rest) = statement.strip_prefix("WriteUninstaller ") {
+            return Some(rest.trim().trim_matches('"').to_string());
+        }
+        let oname = statement
+            .strip_prefix("File ")?
+            .split("\"/oname=")
+            .nth(1)?
+            .split('"')
+            .next()?;
+        // `\{{` is Handlebars' escape for a literal `{{`, so the template doubles the backslash
+        // in front of an expression to render one.
+        Some(if oname.starts_with('$') {
+            oname.to_string()
+        } else if oname.starts_with("{{") {
+            format!("$INSTDIR\\\\{oname}")
+        } else {
+            format!("$INSTDIR\\{oname}")
+        })
+    }
+
+    /// Everything that lets Section Install replace a file before every file it replaces was
+    /// probed. Empty only when every write (`File`, `WriteUninstaller`) has a preflight insert
+    /// for the same file, in the same Handlebars loop, and every preflight insert stands after
+    /// the by-name fallback (which closes the program that holds the files) and above the first
+    /// write.
+    fn preflight_violations(section: &[(Option<String>, String)]) -> Vec<String> {
+        let is_write = |l: &str| l.starts_with("File ") || l.starts_with("WriteUninstaller ");
+        let Some(fallback) = section
+            .iter()
+            .position(|(_, l)| l == APP_CHECK_FALLBACK_INSERT)
+        else {
+            return vec!["the section does not insert TT_INSTALL_APP_CHECK_FALLBACK".to_string()];
+        };
+        let Some(first_write) = section.iter().position(|(_, l)| is_write(l)) else {
+            return vec!["CANNOT MEASURE: the section writes no file".to_string()];
+        };
+        let probes: Vec<(usize, Option<String>, String)> = section
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (lp, l))| {
+                l.strip_prefix(PREFLIGHT_INSERT)
+                    .map(|p| (i, lp.clone(), p.trim().trim_matches('"').to_string()))
+            })
+            .collect();
+        let mut problems = Vec::new();
+        for (i, _, path) in &probes {
+            if *i < fallback || *i > first_write {
+                problems.push(format!(
+                    "the preflight of {path} (statement {i}) is not between the close step \
+                     (statement {fallback}) and the first write (statement {first_write})"
+                ));
+            }
+        }
+        for (lp, l) in section.iter().filter(|(_, l)| is_write(l)) {
+            let Some(target) = install_write_target(l) else {
+                problems.push(format!("CANNOT MAP the file this write replaces: `{l}`"));
+                continue;
+            };
+            let covered = probes
+                .iter()
+                .any(|(i, plp, p)| *i < first_write && plp == lp && *p == target);
+            if !covered {
+                problems.push(format!(
+                    "`{l}` replaces {target} (loop {lp:?}) and no preflight of that file stands \
+                     above the first write"
+                ));
+            }
+        }
+        problems
+    }
+
+    /// **Every file the install replaces is probed before the first one is replaced.** Owner
+    /// (2026-11-10): install, update and reinstall behave like a standard Windows installer.
+    #[test]
+    fn the_install_probes_every_file_it_replaces_before_it_replaces_any() {
+        let section = template_section_with_loops(INSTALLER_NSI, "Install");
+        let problems = preflight_violations(&section);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+        // Not a pass over nothing: the main executable, both loops and the uninstaller are there.
+        let targets: Vec<(Option<String>, String)> = section
+            .iter()
+            .filter_map(|(lp, l)| install_write_target(l).map(|t| (lp.clone(), t)))
+            .collect();
+        for expected in [
+            (None, "$INSTDIR\\${MAINBINARYNAME}.exe"),
+            (Some("resources"), "$INSTDIR\\\\{{this.[1]}}"),
+            (Some("binaries"), "$INSTDIR\\\\{{this}}"),
+            (None, "$INSTDIR\\uninstall.exe"),
+        ] {
+            assert!(
+                targets
+                    .iter()
+                    .any(|(lp, t)| lp.as_deref() == expected.0 && t == expected.1),
+                "Section Install no longer writes {expected:?}, so this rule lost a subject"
+            );
+        }
+    }
+
+    /// Teeth for the rule above: a missing, late, early or mislooped probe and an unprobed new
+    /// file are all reported.
+    #[test]
+    fn the_preflight_rule_reports_a_missing_late_or_mislooped_probe() {
+        let real = template_section_with_loops(INSTALLER_NSI, "Install");
+        assert!(
+            preflight_violations(&real).is_empty(),
+            "the real section passes"
+        );
+        let probes: Vec<usize> = real
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, l))| l.starts_with(PREFLIGHT_INSERT))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(probes.len() >= 4, "one probe per written file: {probes:?}");
+        let first_file = real
+            .iter()
+            .position(|(_, l)| l == MAIN_BINARY_EXTRACT)
+            .expect("the main executable is extracted");
+        let fallback = real
+            .iter()
+            .position(|(_, l)| l == APP_CHECK_FALLBACK_INSERT)
+            .expect("the fallback close step");
+
+        for &at in &probes {
+            let mut missing = real.clone();
+            let removed = missing.remove(at);
+            assert!(
+                !preflight_violations(&missing).is_empty(),
+                "a missing probe: {removed:?}"
+            );
+
+            let mut late = real.clone();
+            let probe = late.remove(at);
+            late.insert(first_file, probe.clone());
+            assert!(
+                !preflight_violations(&late).is_empty(),
+                "a probe below the first File: {probe:?}"
+            );
+
+            let mut early = real.clone();
+            let probe = early.remove(at);
+            early.insert(fallback, probe.clone());
+            assert!(
+                !preflight_violations(&early).is_empty(),
+                "a probe above the close step: {probe:?}"
+            );
+
+            let mut mislooped = real.clone();
+            mislooped[at].0 = match mislooped[at].0.as_deref() {
+                Some("binaries") => Some("resources".to_string()),
+                _ => Some("binaries".to_string()),
+            };
+            assert!(
+                !preflight_violations(&mislooped).is_empty(),
+                "a probe rendered in another loop: {:?}",
+                real[at]
+            );
+        }
+
+        let mut unprobed = real.clone();
+        let last_file = unprobed
+            .iter()
+            .rposition(|(_, l)| l.starts_with("File "))
+            .expect("a File");
+        unprobed.insert(
+            last_file + 1,
+            (
+                None,
+                "File /a \"/oname=extra.dll\" \"C:\\build\\extra.dll\"".to_string(),
+            ),
+        );
+        assert!(
+            !preflight_violations(&unprobed).is_empty(),
+            "a new file without a probe"
+        );
+    }
+
+    /// Statements of `Function <name>` in the hook file, also when the function is written once
+    /// for both programs as `Function ${UN}<name>` inside a macro.
+    fn hook_function_statements(hook: &str, name: &str) -> Vec<String> {
+        let plain = format!("Function {name}");
+        let shared = format!("Function ${{UN}}{name}");
+        let mut inside = false;
+        let mut found = false;
+        let mut out = Vec::new();
+        for line in hook.lines() {
+            let l = line.trim();
+            if !inside && (l == plain || l == shared) {
+                inside = true;
+                found = true;
+                continue;
+            }
+            if inside && l == "FunctionEnd" {
+                break;
+            }
+            if !inside || l.is_empty() || l.starts_with(';') {
+                continue;
+            }
+            out.push(l.to_string());
+        }
+        assert!(
+            found,
+            "CANNOT MEASURE: `Function {name}` is not in installer-hooks.nsh"
+        );
+        out
+    }
+
+    /// **A file that stays held stops the install with Retry/Cancel, and a silent run cancels.**
+    /// The probe waits (bounded) for the file; when it is still held the person gets Retry,
+    /// which probes again, or Cancel, which aborts before any file is replaced. A silent run (the
+    /// in-app update) answers Cancel, exits non-zero, and the app offers the update again.
+    #[test]
+    fn a_held_file_stops_the_install_with_retry_or_cancel_before_anything_is_replaced() {
+        assert_eq!(
+            macro_statements_any_params(HOOK_NSH, "TT_PREFLIGHT_WRITABLE"),
+            vec![
+                "Push \"${Path}\"".to_string(),
+                "Call TtPreflightWritable".to_string()
+            ],
+            "the insert hands its file to the preflight function and does nothing else"
+        );
+
+        let body = hook_function_statements(HOOK_NSH, "TtPreflightWritable");
+        let pos = |pred: &dyn Fn(&str) -> bool, what: &str| {
+            body.iter()
+                .position(|l| pred(l))
+                .unwrap_or_else(|| panic!("TtPreflightWritable has no {what}: {body:?}"))
+        };
+        let wait = pos(&|l| l == "Call TtWaitWritable", "call of the wait");
+        let verdict = pos(
+            &|l| l.starts_with("StrCmp $TT_FILE_WRITABLE \"1\" "),
+            "test of the wait's verdict",
+        );
+        let ask = pos(&|l| l.starts_with("MessageBox "), "question");
+        let abort = pos(&|l| l == "Abort" || l.starts_with("Abort "), "Abort");
+        assert!(
+            wait < verdict && verdict < ask && ask == abort - 1,
+            "wait, test the verdict, ask, and abort right after the question: {body:?}"
+        );
+
+        let question = &body[ask];
+        for needed in ["MB_RETRYCANCEL", "/SD IDCANCEL"] {
+            assert!(
+                question.contains(needed),
+                "the question needs {needed}: {question}"
+            );
+        }
+        let retry_label = question
+            .split("IDRETRY ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap_or_else(|| panic!("Retry must jump somewhere: {question}"));
+        let label_at = pos(&|l| l == format!("{retry_label}:"), "Retry label");
+        assert!(
+            label_at < wait,
+            "Retry must probe the file again, so its label stands above the wait"
+        );
+        let done_label = body[verdict]
+            .split_whitespace()
+            .nth(3)
+            .expect("the verdict test jumps to a label");
+        let done_at = pos(&|l| l == format!("{done_label}:"), "label after the abort");
+        assert!(
+            done_at > abort,
+            "a writable file jumps past the question and the abort"
+        );
+    }
+
+    /// Problems with how the instfiles page is wired to its leave function in the template.
+    /// The define must stand on the code line directly above the page's `insertmacro`, because
+    /// MUI reads the page defines when the macro expands and clears them afterwards.
+    fn instfiles_leave_wiring_violations(template: &str) -> Vec<String> {
+        const DEFINE: &str = "!define MUI_PAGE_CUSTOMFUNCTION_LEAVE TtInstFilesLeave";
+        const PAGE: &str = "!insertmacro MUI_PAGE_INSTFILES";
+        let lines: Vec<&str> = template.lines().map(str::trim).collect();
+        let mut problems = Vec::new();
+        let defines = lines.iter().filter(|l| **l == DEFINE).count();
+        if defines != 1 {
+            problems.push(format!("expected exactly one `{DEFINE}`, found {defines}"));
+        }
+        let pages: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| **l == PAGE)
+            .map(|(i, _)| i)
+            .collect();
+        match pages.as_slice() {
+            [page] => {
+                let above = lines[..*page]
+                    .iter()
+                    .rev()
+                    .find(|l| !l.is_empty() && !l.starts_with(';'))
+                    .copied();
+                if above != Some(DEFINE) {
+                    problems.push(format!(
+                        "the code line above `{PAGE}` must be `{DEFINE}`, it is {above:?}"
+                    ));
+                }
+            }
+            other => problems.push(format!(
+                "expected exactly one `{PAGE}`, found {}",
+                other.len()
+            )),
+        }
+        problems
+    }
+
+    /// Problems with the statements of `TtInstFilesLeave` (see the test below for the why).
+    fn stopped_install_leave_violations(body: &[String]) -> Vec<String> {
+        let mut problems = Vec::new();
+        let words = |l: &str| -> Vec<String> { l.split_whitespace().map(str::to_string).collect() };
+
+        // 1. A silent run and a successful install leave at once, the done label ends the body.
+        let done = body
+            .first()
+            .and_then(|l| l.strip_prefix("IfSilent "))
+            .map(str::trim)
+            .unwrap_or("");
+        if done.is_empty() || done.contains(' ') {
+            problems.push("statement 0 must be `IfSilent <done>`".to_string());
+        }
+        if body.get(1).map(String::as_str) != Some(format!("IfAbort 0 {done}").as_str()) {
+            problems.push(format!("statement 1 must be `IfAbort 0 {done}`"));
+        }
+        if body.last().map(String::as_str) != Some(format!("{done}:").as_str()) {
+            problems.push(format!("the last statement must be `{done}:`"));
+        }
+
+        // 2. The Close button: relabelled and enabled on one register.
+        let close = body.iter().enumerate().find_map(|(i, l)| {
+            let w = words(l);
+            (w.len() == 4 && w[0] == "GetDlgItem" && w[2] == "$HWNDPARENT" && w[3] == "2")
+                .then(|| (i, w[1].clone()))
+        });
+        match close {
+            None => {
+                problems.push("no `GetDlgItem <reg> $HWNDPARENT 2` (Cancel button)".to_string())
+            }
+            Some((at, reg)) => {
+                let after = &body[at + 1..];
+                let settext =
+                    format!("SendMessage {reg} ${{WM_SETTEXT}} 0 \"STR:$(ttCloseStoppedInstall)\"");
+                if !after.contains(&settext) {
+                    problems.push(format!("the Cancel button never gets `{settext}`"));
+                }
+                if !after.iter().any(|l| *l == format!("EnableWindow {reg} 1")) {
+                    problems.push(format!(
+                        "the Cancel button is never enabled (`EnableWindow {reg} 1`)"
+                    ));
+                }
+            }
+        }
+
+        // 3. The bar is emptied, not filled.
+        let bar = body.iter().enumerate().find_map(|(i, l)| {
+            let w = words(l);
+            (w.len() == 4 && w[0] == "GetDlgItem" && w[3] == "1004").then(|| (i, w[1].clone()))
+        });
+        match bar {
+            None => problems.push("no `GetDlgItem <reg> <page> 1004` (progress bar)".to_string()),
+            Some((at, reg)) => {
+                let empty = format!("SendMessage {reg} ${{PBM_SETPOS}} 0 0");
+                if !body[at + 1..].contains(&empty) {
+                    problems.push(format!("the bar is never emptied (`{empty}`)"));
+                }
+            }
+        }
+
+        // 4. The header MUI would have set on an aborted install.
+        for key in ["MUI_TEXT_ABORT_TITLE", "MUI_TEXT_ABORT_SUBTITLE"] {
+            let text = format!("\"STR:$({key})\"");
+            if !body
+                .iter()
+                .any(|l| l.contains("${WM_SETTEXT}") && l.contains(&text))
+            {
+                problems.push(format!("no header line sets {text}"));
+            }
+        }
+
+        // 5. The only Abort is bare, comes last and stands right after `SetDetailsPrint none`.
+        let aborts: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| *l == "Abort" || l.starts_with("Abort "))
+            .map(|(i, _)| i)
+            .collect();
+        if aborts.len() != 1 {
+            problems.push(format!(
+                "expected exactly one Abort, found {}",
+                aborts.len()
+            ));
+        } else {
+            let at = aborts[0];
+            if body[at] != "Abort" {
+                problems.push("the Abort must be bare: a message would be printed".to_string());
+            }
+            if at + 2 != body.len() {
+                problems.push(
+                    "the Abort must be the statement right before the done label".to_string(),
+                );
+            }
+            if at == 0 || body[at - 1] != "SetDetailsPrint none" {
+                problems
+                    .push("`SetDetailsPrint none` must stand right before the Abort".to_string());
+            }
+        }
+
+        // 6. The stack is balanced and restored before printing is switched off.
+        let pushes = body.iter().filter(|l| l.starts_with("Push ")).count();
+        let pops: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("Pop "))
+            .map(|(i, _)| i)
+            .collect();
+        if pushes != pops.len() {
+            problems.push(format!("{pushes} Push against {} Pop", pops.len()));
+        }
+        let silent_at = body.iter().position(|l| l == "SetDetailsPrint none");
+        if let (Some(last_pop), Some(silent)) = (pops.last(), silent_at) {
+            if *last_pop > silent {
+                problems.push("every Pop must stand before `SetDetailsPrint none`".to_string());
+            }
+        }
+
+        // 7. No button or header text is spelled out in the hook.
+        for l in body {
+            for (at, _) in l.match_indices("\"STR:") {
+                if !l[at..].starts_with("\"STR:$(") {
+                    problems.push(format!("literal text in a message argument: {l}"));
+                }
+            }
+        }
+        problems
+    }
+
+    /// **G-38-9: an install that stopped ends on one Close button.** NSIS leaves an aborted
+    /// install on its completed page with Cancel labelled as Cancel and the bar where the probes
+    /// stopped. `.onInstFailed` runs only after the press, and captions set before the Abort are
+    /// overwritten, so the instfiles page's leave function draws the stop screen and aborts to
+    /// keep it. The rule pins the wiring, both language strings and the shape of that function:
+    /// guards first (a silent run and a successful install must pass untouched), the Close
+    /// button, an empty bar, the header, and a single bare Abort after `SetDetailsPrint none`.
+    #[test]
+    fn a_stopped_install_ends_on_one_close_button() {
+        assert_eq!(
+            instfiles_leave_wiring_violations(INSTALLER_NSI),
+            Vec::<String>::new(),
+            "the instfiles page must be wired to TtInstFilesLeave"
+        );
+
+        let count = |file: &str, line: &str| file.lines().filter(|l| l.trim() == line).count();
+        assert_eq!(
+            count(
+                RUSSIAN_NSH,
+                r#"LangString ttCloseStoppedInstall ${LANG_RUSSIAN} "Закрыть""#
+            ),
+            1,
+            "Russian.nsh carries the Close label once"
+        );
+        assert_eq!(
+            count(
+                ENGLISH_NSH,
+                r#"LangString ttCloseStoppedInstall ${LANG_ENGLISH} "Close""#
+            ),
+            1,
+            "English.nsh carries the Close label once"
+        );
+
+        let real = hook_function_statements(HOOK_NSH, "TtInstFilesLeave");
+        assert_eq!(
+            stopped_install_leave_violations(&real),
+            Vec::<String>::new(),
+            "TtInstFilesLeave must draw the stop screen"
+        );
+
+        // Each arm must be able to fail.
+        let without_print_off: Vec<String> = real
+            .iter()
+            .filter(|l| l.as_str() != "SetDetailsPrint none")
+            .cloned()
+            .collect();
+        assert!(
+            !stopped_install_leave_violations(&without_print_off).is_empty(),
+            "a bare Abort without SetDetailsPrint none blanks the stop line"
+        );
+        let no_abort_guard: Vec<String> = real
+            .iter()
+            .filter(|l| !l.starts_with("IfAbort "))
+            .cloned()
+            .collect();
+        assert!(
+            !stopped_install_leave_violations(&no_abort_guard).is_empty(),
+            "without the IfAbort guard a successful install would be stranded"
+        );
+        let literal: Vec<String> = real
+            .iter()
+            .map(|l| l.replace("$(ttCloseStoppedInstall)", "Close"))
+            .collect();
+        assert!(
+            !stopped_install_leave_violations(&literal).is_empty(),
+            "a literal button text is not translatable"
+        );
+        let mut moved = real.clone();
+        let abort_at = moved.iter().rposition(|l| l == "Abort").expect("Abort");
+        moved.remove(abort_at);
+        moved.insert(2, "Abort".to_string());
+        assert!(
+            !stopped_install_leave_violations(&moved).is_empty(),
+            "an Abort moved above the stop screen's statements ends it before it is drawn"
+        );
+        let misplaced = "; 7. Installation page\n!insertmacro MUI_PAGE_INSTFILES\n\
+                         !define MUI_PAGE_CUSTOMFUNCTION_LEAVE TtInstFilesLeave\n";
+        assert!(
+            !instfiles_leave_wiring_violations(misplaced).is_empty(),
+            "a define below the page macro is not read by it"
+        );
+        assert!(
+            !instfiles_leave_wiring_violations("!insertmacro MUI_PAGE_INSTFILES\n").is_empty(),
+            "a page without the define"
+        );
+    }
+
+    /// **The probe never creates or truncates a file and always gives up.** It opens an
+    /// existing file in mode `a` (read/write, nothing written) only after checking the file
+    /// exists, so a fresh install creates nothing, and its wait is a counted loop.
+    #[test]
+    fn the_write_probe_never_creates_a_file_and_gives_up_after_a_counted_wait() {
+        let body = hook_function_statements(HOOK_NSH, "TtWaitWritable");
+        let exists = body
+            .iter()
+            .position(|l| l.starts_with("IfFileExists "))
+            .expect("the probe checks that the file exists");
+        let opens: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("FileOpen "))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(opens.len(), 1, "one open: {body:?}");
+        assert!(exists < opens[0], "the existence check comes first");
+        assert_eq!(
+            body[opens[0]].split_whitespace().last(),
+            Some("a"),
+            "mode `a` leaves the file as it is; `w` would truncate it"
+        );
+        assert!(
+            body.iter()
+                .any(|l| l.starts_with("IntOp ") && l.ends_with(" + 1")),
+            "the wait counts its attempts"
+        );
+        assert!(
+            body.iter().any(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                w.first() == Some(&"IntCmp") && w.get(2).is_some_and(|n| n.parse::<u32>().is_ok())
+            }),
+            "the count is compared with a fixed ceiling"
+        );
+        assert!(
+            body.iter().any(|l| l.starts_with("Sleep ")),
+            "the wait sleeps"
+        );
+        for program in ["\"\"", "\"un.\""] {
+            assert!(
+                HOOK_NSH
+                    .lines()
+                    .any(|l| l.trim() == format!("!insertmacro TT_DEFINE_WAIT_WRITABLE {program}")),
+                "the wait is defined for {program}"
+            );
+        }
+    }
+
+    /// D-09: the pre-install hook closes the app through the capability-gated macro, after the
+    /// announcement line, before the first removal and before the wait loop, and no longer
+    /// inserts the by-name check itself.
+    #[test]
+    fn the_pre_install_hook_closes_the_app_through_the_capability_gated_macro() {
+        let body = hook_macro_statements(HOOK_NSH, "NSIS_HOOK_PREINSTALL");
+        assert_eq!(
+            body.iter()
+                .filter(|l| l.as_str() == APP_STOP_INSERT)
+                .count(),
+            1
+        );
+        assert!(
+            !body.iter().any(|l| l.contains("CheckIfAppIsRunning")),
+            "the by-name check lives only in the fallback branch of the gated macro"
+        );
+        let stop = body.iter().position(|l| l == APP_STOP_INSERT).unwrap();
+        let announce = body
+            .iter()
+            .position(|l| l == "DetailPrint \"$(legacyStoppingApp)\"")
+            .expect("the announcement stays");
+        let wait = body
+            .iter()
+            .position(|l| l.starts_with("nsis_tauri_utils::FindProcess"))
+            .expect("the wait loop stays");
+        let first_delete = body
+            .iter()
+            .position(|l| l.split_whitespace().next() == Some("Delete"))
+            .expect("the enumeration deletes files");
+        assert!(announce < stop, "announce first");
+        assert!(stop < wait, "close before waiting for the exit");
+        assert!(stop < first_delete, "close before the first removal");
+    }
+
+    /// D-09, post-verification: after the image-path stop the by-name poll is skipped. The
+    /// helper path leaves a same-name program from another folder running on purpose, so polling
+    /// for the name only waited the full 10 s and printed a false "still running" line. The skip
+    /// sits after the close step and before the poll, and lands on the poll's own exit label, so
+    /// the saved registers are restored either way.
+    #[test]
+    fn the_pre_install_by_name_poll_is_skipped_after_the_image_path_stop() {
+        let body = hook_macro_statements(HOOK_NSH, "NSIS_HOOK_PREINSTALL");
+        const SKIP: &str = "StrCmp $TT_STOPPED_BY_IMAGE_PATH \"1\" tt_preinstall_wait_done";
+        let skips: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains("$TT_STOPPED_BY_IMAGE_PATH"))
+            .map(|(i, _)| i)
+            .collect();
+        // The second use is block 0b's record skip (38-16), pinned by
+        // `the_target_core_stop_is_scoped_to_the_core_image`.
+        assert_eq!(
+            skips.len(),
+            2,
+            "two uses of the decision in the hook body: this poll skip and block 0b's record skip"
+        );
+        assert_eq!(body[skips[0]], SKIP);
+        assert_eq!(
+            body[skips[1]],
+            "StrCmp $TT_STOPPED_BY_IMAGE_PATH \"1\" 0 tt_preinstall_target_core_byrecord"
+        );
+        let pos = |s: &str| {
+            body.iter()
+                .position(|l| l == s)
+                .unwrap_or_else(|| panic!("`{s}` is missing"))
+        };
+        let stop = pos(APP_STOP_INSERT);
+        let loop_label = pos("tt_preinstall_wait_loop:");
+        let poll = body
+            .iter()
+            .position(|l| l.starts_with("nsis_tauri_utils::FindProcess"))
+            .expect("the poll stays for the by-name path");
+        let done = pos("tt_preinstall_wait_done:");
+        assert!(
+            stop < skips[0],
+            "the decision exists only after the close step"
+        );
+        assert!(skips[0] < loop_label && loop_label < poll && poll < done);
+        assert_eq!(
+            &body[done + 1..done + 3],
+            &["Pop $R1".to_string(), "Pop $R0".to_string()],
+            "the skip target restores the registers the poll saved"
+        );
+    }
+
+    /// One simulated machine state for the gate in `TT_STOP_APP_FOR_INSTALL`.
+    struct GateState {
+        /// `TTProcessHelper` as found; `None` is an absent value, which `ReadRegStr` reads as "".
+        recorded: Option<&'static str>,
+        /// Last-write time (high, low) of `$INSTDIR\trusttunnel.exe`; `None` is no such file.
+        exe_time: Option<(u32, u32)>,
+    }
+
+    /// Evaluates the gate's `${If}` / `${AndIf}` chain for one state, from the statements as
+    /// written. The registers hold what the statements before the `${If}` leave in them: the
+    /// value (or "") in $R0 and the two halves of the time in $R1 and $R2, which the macro clears
+    /// first, so a missing file leaves them "". A condition or combinator the model does not know
+    /// fails the test instead of being guessed.
+    fn gate_calls_the_helper(body: &[String], state: &GateState) -> bool {
+        let mut seen_if = false;
+        let mut result = true;
+        for l in body {
+            let condition = if let Some(c) = l.strip_prefix("${If} ") {
+                seen_if = true;
+                c
+            } else if let Some(c) = l.strip_prefix("${AndIf} ") {
+                assert!(seen_if, "an ${{AndIf}} before the ${{If}}: {l}");
+                c
+            } else if seen_if {
+                assert!(
+                    !l.starts_with("${Or") && !l.starts_with("${And"),
+                    "the gate model does not know this combinator: {l}"
+                );
+                break;
+            } else {
+                continue;
+            };
+            result &= gate_condition_holds(condition, state);
+        }
+        assert!(seen_if, "the gate has an ${{If}}");
+        result
+    }
+
+    /// One condition of the gate, evaluated for one state with the registers as the statements
+    /// before the `${If}` leave them. An unknown condition fails the test instead of being guessed.
+    fn gate_condition_holds(condition: &str, state: &GateState) -> bool {
+        let r0 = state.recorded.unwrap_or("");
+        let (r1, r2) = state
+            .exe_time
+            .map(|(high, low)| (high.to_string(), low.to_string()))
+            .unwrap_or_default();
+        let value = |operand: &str| {
+            operand
+                .trim()
+                .trim_matches('"')
+                .replace("$R0", r0)
+                .replace("$R1", &r1)
+                .replace("$R2", &r2)
+        };
+        if let Some(path) = condition.strip_prefix("${FileExists} ") {
+            assert_eq!(path, "\"$INSTDIR\\${MAINBINARYNAME}.exe\"");
+            state.exe_time.is_some()
+        } else if let Some((a, b)) = condition.split_once(" == ") {
+            value(a) == value(b)
+        } else if let Some((a, b)) = condition.split_once(" != ") {
+            value(a) != value(b)
+        } else {
+            panic!("the gate model does not know this condition: {condition}");
+        }
+    }
+
+    /// The statements of a LogicLib body that run for one environment, nesting followed.
+    /// `holds` answers each `${If}` / `${AndIf}` condition; any other `${...}` combinator fails the
+    /// test instead of being guessed.
+    fn statements_reached(body: &[String], holds: &dyn Fn(&str) -> bool) -> Vec<String> {
+        // (the enclosing block is running, this block's condition holds)
+        let mut blocks: Vec<(bool, bool)> = Vec::new();
+        let mut active = true;
+        let mut out = Vec::new();
+        for l in body {
+            if let Some(c) = l.strip_prefix("${If} ") {
+                let holds_here = holds(c);
+                blocks.push((active, holds_here));
+                active = active && holds_here;
+            } else if let Some(c) = l.strip_prefix("${AndIf} ") {
+                let block = blocks.last_mut().expect("an ${AndIf} outside an ${If}");
+                block.1 = block.1 && holds(c);
+                active = block.0 && block.1;
+            } else if l == "${Else}" {
+                let block = blocks.last().expect("an ${Else} outside an ${If}");
+                active = block.0 && !block.1;
+            } else if l == "${EndIf}" {
+                active = blocks.pop().expect("an ${EndIf} outside an ${If}").0;
+            } else {
+                assert!(
+                    !l.starts_with("${"),
+                    "the model does not know this combinator: {l}"
+                );
+                if active {
+                    out.push(l.clone());
+                }
+            }
+        }
+        assert!(blocks.is_empty(), "an ${{If}} is never closed: {body:?}");
+        out
+    }
+
+    /// D-09: the gated macro calls the helper only when the record of the previous install
+    /// matches the executable on disk, and the by-name check otherwise.
+    ///
+    /// Post-verification (downgrade): with a constant flag, a downgrade to 3.2.0 left the flag
+    /// next to the 3.2.0 executable and the next update ran that executable with the stop
+    /// argument; it started the app elevated, or, with the app running, the update aborted. The
+    /// fixtures below evaluate the gate as written for each state, the downgrade among them.
+    #[test]
+    fn the_gated_stop_macro_calls_the_helper_only_when_the_record_matches_the_executable() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_STOP_APP_FOR_INSTALL");
+        let pos = |s: &str| body.iter().position(|l| l == s);
+        let condition_at = body
+            .iter()
+            .position(|l| l.starts_with("${If}"))
+            .expect("one ${If}");
+        let read = pos(EXE_TIME_READ).expect("reads the time of the executable on disk");
+        for before in [CAPABILITY_READ, "StrCpy $R1 \"\"", "StrCpy $R2 \"\""] {
+            let at = pos(before).unwrap_or_else(|| panic!("`{before}` is missing"));
+            assert!(at < condition_at, "`{before}` comes before the ${{If}}");
+        }
+        assert!(
+            pos("StrCpy $R1 \"\"").unwrap() < read,
+            "cleared before the read"
+        );
+        assert!(
+            pos("StrCpy $R2 \"\"").unwrap() < read,
+            "cleared before the read"
+        );
+        assert!(read < condition_at);
+        assert!(
+            CAPABILITY_WRITE.ends_with(" \"$R1.$R2\""),
+            "the writer records the same string the gate rebuilds"
+        );
+
+        let tagged = tag_branches(&body);
+        let branch_of = |needle: &str| -> Vec<Branch> {
+            tagged
+                .iter()
+                .filter(|(_, l)| l.starts_with(needle))
+                .map(|(b, _)| *b)
+                .collect()
+        };
+        assert_eq!(
+            branch_of("!insertmacro TT_STOP_INSTALL_PROCESSES"),
+            vec![Branch::Then]
+        );
+        assert_eq!(branch_of(STOPPED_BY_IMAGE_PATH_SET), vec![Branch::Then]);
+        assert_eq!(
+            branch_of("!insertmacro CheckIfAppIsRunning"),
+            vec![Branch::Else]
+        );
+
+        const THIS_BUILD: (u32, u32) = (31_210_123, 1_712_345_678);
+        const OLDER_BUILD: (u32, u32) = (31_190_456, 1_234_567_890);
+        const THIS_RECORD: &str = "31210123.1712345678";
+        assert_eq!(format!("{}.{}", THIS_BUILD.0, THIS_BUILD.1), THIS_RECORD);
+        let cases: [(&str, GateState, bool); 7] = [
+            (
+                "update over this build",
+                GateState {
+                    recorded: Some(THIS_RECORD),
+                    exe_time: Some(THIS_BUILD),
+                },
+                true,
+            ),
+            (
+                "update after a downgrade: the record of this build, the 3.2.0 executable",
+                GateState {
+                    recorded: Some(THIS_RECORD),
+                    exe_time: Some(OLDER_BUILD),
+                },
+                false,
+            ),
+            (
+                "the constant flag an earlier 38-16 build wrote",
+                GateState {
+                    recorded: Some("1"),
+                    exe_time: Some(THIS_BUILD),
+                },
+                false,
+            ),
+            (
+                "first update from 3.2.0 (no record)",
+                GateState {
+                    recorded: None,
+                    exe_time: Some(OLDER_BUILD),
+                },
+                false,
+            ),
+            (
+                "fresh install",
+                GateState {
+                    recorded: None,
+                    exe_time: None,
+                },
+                false,
+            ),
+            (
+                "record present, executable gone",
+                GateState {
+                    recorded: Some(THIS_RECORD),
+                    exe_time: None,
+                },
+                false,
+            ),
+            (
+                "unreadable-time string, executable gone",
+                GateState {
+                    recorded: Some("."),
+                    exe_time: None,
+                },
+                false,
+            ),
+        ];
+        for (name, state, expected) in &cases {
+            assert_eq!(
+                gate_calls_the_helper(&body, state),
+                *expected,
+                "{name}: the helper call decision is wrong"
+            );
+        }
+    }
+
+    /// D-09: the template position's fallback runs the by-name check exactly when the
+    /// pre-install hook did not stop the processes by image path in this run, so a run that used
+    /// the helper has no by-name kill at all. It acts on the hook's decision, not on a fresh read
+    /// (the hook may already have removed what the gate looked at), and the decision variable is
+    /// set in one place only: the helper branch of the gate.
+    #[test]
+    fn the_fallback_macro_checks_by_name_only_when_the_helper_did_not_run() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_INSTALL_APP_CHECK_FALLBACK");
+        assert!(
+            !body
+                .iter()
+                .any(|l| l.contains("TTProcessHelper") || l.starts_with("GetFileTime")),
+            "the fallback does not read the record again"
+        );
+        let tagged = tag_branches(&body);
+        let condition = tagged
+            .iter()
+            .find(|(_, l)| l.starts_with("${If}"))
+            .map(|(_, l)| l.as_str())
+            .expect("one ${If}");
+        assert_eq!(condition, "${If} $TT_STOPPED_BY_IMAGE_PATH != \"1\"");
+        let checks: Vec<Branch> = tagged
+            .iter()
+            .filter(|(_, l)| l.as_str() == CHECK_INSERT)
+            .map(|(b, _)| *b)
+            .collect();
+        assert_eq!(checks, vec![Branch::Then]);
+        assert!(
+            !tagged
+                .iter()
+                .any(|(_, l)| l.contains("TT_STOP_INSTALL_PROCESSES")),
+            "the fallback never calls the helper"
+        );
+
+        let statements: Vec<&str> = HOOK_NSH
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|l| **l == "Var TT_STOPPED_BY_IMAGE_PATH")
+                .count(),
+            1,
+            "the decision variable is declared once"
+        );
+        let sets: Vec<&str> = statements
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with("StrCpy $TT_STOPPED_BY_IMAGE_PATH"))
+            .collect();
+        assert_eq!(
+            sets,
+            vec![STOPPED_BY_IMAGE_PATH_SET],
+            "only the helper branch of the gate sets the decision"
+        );
+    }
+
+    /// The new macros save and restore the registers they use, in reverse order, and the
+    /// fallback uses none.
+    #[test]
+    fn the_install_stop_macros_leave_the_registers_as_found() {
+        for (name, registers) in [
+            ("TT_STOP_APP_FOR_INSTALL", &["$R0", "$R1", "$R2"][..]),
+            ("TT_RECORD_PROCESS_HELPER", &["$R1", "$R2"][..]),
+        ] {
+            let body = hook_macro_statements(HOOK_NSH, name);
+            let pushes: Vec<&str> = body
+                .iter()
+                .filter_map(|l| l.strip_prefix("Push "))
+                .collect();
+            let pops: Vec<&str> = body.iter().filter_map(|l| l.strip_prefix("Pop ")).collect();
+            let reversed: Vec<&str> = registers.iter().rev().copied().collect();
+            assert_eq!(pushes, registers, "{name}: pushes");
+            assert_eq!(pops, reversed, "{name}: pops in reverse order");
+            let last_push = body.iter().rposition(|l| l.starts_with("Push ")).unwrap();
+            let first_pop = body.iter().position(|l| l.starts_with("Pop ")).unwrap();
+            assert!(
+                last_push < first_pop,
+                "{name}: every push before the first pop"
+            );
+        }
+        let fallback = hook_macro_statements(HOOK_NSH, "TT_INSTALL_APP_CHECK_FALLBACK");
+        assert!(
+            !fallback
+                .iter()
+                .any(|l| l.starts_with("Push ") || l.starts_with("Pop ")),
+            "the fallback uses no register"
         );
     }
 
@@ -4597,11 +7684,16 @@ pub(crate) mod tests {
         for reason in [NO_INTERNET_REASON, SIDECAR_EXIT_REASON] {
             assert!(reason.is_ascii(), "reason code {reason:?} must be ASCII");
             assert!(
-                !reason.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
+                !reason
+                    .chars()
+                    .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
                 "reason code {reason:?} must contain NO Cyrillic",
             );
             // It must not embed a stray exit-code digit pattern — these are pure tokens.
-            assert!(!reason.chars().any(|c| c.is_ascii_digit()), "reason code {reason:?} must carry no exit code");
+            assert!(
+                !reason.chars().any(|c| c.is_ascii_digit()),
+                "reason code {reason:?} must carry no exit code"
+            );
         }
         assert_eq!(NO_INTERNET_REASON, "no-internet");
         assert_eq!(SIDECAR_EXIT_REASON, "sidecar-exit");
@@ -4686,21 +7778,42 @@ pub(crate) mod tests {
         // It must also be DISTINCT from the tunnel-reconnect give-up so the UI can tell
         // "internet never returned" apart from "server stopped responding".
         assert_eq!(RECOVERY_TIMEOUT_REASON, "recovery-timeout");
-        assert!(RECOVERY_TIMEOUT_REASON.is_ascii(), "reason code must be ASCII");
+        assert!(
+            RECOVERY_TIMEOUT_REASON.is_ascii(),
+            "reason code must be ASCII"
+        );
         assert!(
             !RECOVERY_TIMEOUT_REASON
                 .chars()
                 .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)),
             "reason code must contain NO Cyrillic",
         );
-        assert_ne!(RECOVERY_TIMEOUT_REASON, crate::connectivity::RECONNECT_GAVE_UP_REASON);
+        assert_ne!(
+            RECOVERY_TIMEOUT_REASON,
+            crate::connectivity::RECONNECT_GAVE_UP_REASON
+        );
     }
 
     // ── Phase 28 (D-01 / D-02 / 27 D-08): the failover decision pair ─────────
 
     /// Terse builder so a truth-table row stays one readable line.
     fn candidate(id: &str, path: &str, order: u32) -> FailoverCandidate {
-        FailoverCandidate { id: id.to_string(), path: path.to_string(), order }
+        FailoverCandidate {
+            id: id.to_string(),
+            path: path.to_string(),
+            order,
+            identity: None,
+        }
+    }
+
+    /// A row that names a server identity (O-5): two rows with the same `identity` are one server.
+    fn twin(id: &str, path: &str, order: u32, identity: &str) -> FailoverCandidate {
+        FailoverCandidate {
+            id: id.to_string(),
+            path: path.to_string(),
+            order,
+            identity: Some(identity.to_string()),
+        }
     }
 
     /// Three servers whose manifest order (0, 1, 2) is deliberately NOT their declaration
@@ -4750,10 +7863,11 @@ pub(crate) mod tests {
     #[test]
     fn failover_queue_puts_the_origin_first_then_the_manifest_order() {
         // D-02: the server the user is ON is retried FIRST (its one attempt), and only then does
-        // the walk begin — in ascending manifest order, which is the priority list the user sees
-        // in «Авто-режим», not the order the manifest happens to store rows in.
-        let queue = failover_queue(&three_servers(), &[], "B.toml");
-        assert_eq!(queue, ["B.toml", "A.toml", "C.toml"]);
+        // the walk begin. FAIL-03: the walk is circular — the servers AFTER the lost one, then the
+        // ones before it — so with no stored order (manifest order a, b, c) a lost B is followed
+        // by C and only then wraps to A. The old tail restarted from the top (B, A, C).
+        let queue = failover_queue(&three_servers(), &[], &[], "B.toml");
+        assert_eq!(queue, ["B.toml", "C.toml", "A.toml"]);
     }
 
     #[test]
@@ -4763,6 +7877,7 @@ pub(crate) mod tests {
         // so a hand-edited exclusion set naming a deleted config cannot steer the walk anywhere.
         let queue = failover_queue(
             &three_servers(),
+            &[],
             &["a".to_string(), "ghost-config-id".to_string()],
             "B.toml",
         );
@@ -4773,12 +7888,13 @@ pub(crate) mod tests {
     fn failover_queue_always_retries_the_origin_once_even_when_it_is_excluded() {
         // An opt-out means «do not fail over TO me», not «do not try to keep me connected». The
         // server the user chose is always retried once before the walk begins.
-        let queue = failover_queue(&three_servers(), &["b".to_string()], "B.toml");
-        assert_eq!(queue, ["B.toml", "A.toml", "C.toml"]);
+        // FAIL-03: the tail is circular, so the lost B is followed by C, then A.
+        let queue = failover_queue(&three_servers(), &[], &["b".to_string()], "B.toml");
+        assert_eq!(queue, ["B.toml", "C.toml", "A.toml"]);
 
         // …and it appears EXACTLY once — never duplicated into the tail, which would silently
         // spend two of the walk's attempts on the same dead server.
-        let plain = failover_queue(&three_servers(), &[], "B.toml");
+        let plain = failover_queue(&three_servers(), &[], &[], "B.toml");
         assert_eq!(plain.iter().filter(|p| p.as_str() == "B.toml").count(), 1);
     }
 
@@ -4786,12 +7902,13 @@ pub(crate) mod tests {
     fn failover_queue_edge_rows_never_produce_a_bogus_candidate() {
         // No manifest entries at all → just the origin: a single-candidate queue, i.e. exactly
         // today's behaviour.
-        assert_eq!(failover_queue(&[], &[], "B.toml"), ["B.toml"]);
+        assert_eq!(failover_queue(&[], &[], &[], "B.toml"), ["B.toml"]);
 
         // Every non-origin entry excluded → a single-candidate queue again, so `should_failover`
         // sees zero remaining candidates and the recovery budget is kept.
         let all_but_origin_out = failover_queue(
             &three_servers(),
+            &[],
             &["a".to_string(), "c".to_string()],
             "B.toml",
         );
@@ -4800,45 +7917,405 @@ pub(crate) mod tests {
         // An origin the manifest does not know (a config removed from the list while it was
         // connected) is STILL retried first — dropping it would silently abandon the server the
         // user is actually on.
-        let unknown_origin = failover_queue(&three_servers(), &[], "Z.toml");
+        let unknown_origin = failover_queue(&three_servers(), &[], &[], "Z.toml");
         assert_eq!(unknown_origin, ["Z.toml", "A.toml", "B.toml", "C.toml"]);
 
         // An EMPTY origin contributes no head: an empty string is not a config path and must
         // never reach `respawn_sidecar`.
-        assert_eq!(failover_queue(&three_servers(), &[], ""), ["A.toml", "B.toml", "C.toml"]);
+        assert_eq!(
+            failover_queue(&three_servers(), &[], &[], ""),
+            ["A.toml", "B.toml", "C.toml"]
+        );
 
         // Equal orders keep manifest order (stable sort), so two rows the user dragged to the
         // same rank stay in the order the list shows them.
         let ties = vec![candidate("x", "X.toml", 5), candidate("y", "Y.toml", 5)];
-        assert_eq!(failover_queue(&ties, &[], ""), ["X.toml", "Y.toml"]);
+        assert_eq!(failover_queue(&ties, &[], &[], ""), ["X.toml", "Y.toml"]);
 
         // A manifest carrying the same path twice yields it once — the walk spends one attempt
         // per SERVER, not per row.
-        let dupes = vec![candidate("p", "P.toml", 0), candidate("p-again", "P.toml", 1)];
-        assert_eq!(failover_queue(&dupes, &[], ""), ["P.toml"]);
+        let dupes = vec![
+            candidate("p", "P.toml", 0),
+            candidate("p-again", "P.toml", 1),
+        ];
+        assert_eq!(failover_queue(&dupes, &[], &[], ""), ["P.toml"]);
+    }
+
+    // ── Phase 36 (D-01 / D-03 / E-03 / E-05 / E-20): the stored failover order and the circular walk ──
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// Six servers whose manifest order is 1..6 and whose files are `<id>.toml`.
+    fn six_servers() -> Vec<FailoverCandidate> {
+        (1..=6u32)
+            .map(|n| candidate(&n.to_string(), &format!("{n}.toml"), n - 1))
+            .collect()
+    }
+
+    #[test]
+    fn effective_failover_order_keeps_stored_ids_then_appends_the_rest_in_manifest_order() {
+        let manifest = ids(&["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(effective_failover_order(&manifest, &[]), manifest);
+        assert_eq!(
+            effective_failover_order(&manifest, &ids(&["3", "1"])),
+            ids(&["3", "1", "2", "4", "5", "6"])
+        );
+        // E-03: an unknown id is inert and a duplicate counts once, at its first position.
+        assert_eq!(
+            effective_failover_order(&manifest, &ids(&["x", "2", "2"])),
+            ids(&["2", "1", "3", "4", "5", "6"])
+        );
+    }
+
+    #[test]
+    fn effective_failover_order_lists_every_manifest_id_exactly_once_whatever_is_stored() {
+        // The invariant behind «promote» (assumption delta): the stored list can be empty, stale,
+        // duplicated or reversed, and the result is still the manifest's ids, once each.
+        let manifest = ids(&["1", "2", "3", "4", "5", "6"]);
+        let stored_lists: Vec<Vec<String>> = vec![
+            Vec::new(),
+            ids(&["x"]),
+            ids(&["2", "2", "2"]),
+            ids(&["x", "6", "5", "4", "3", "2", "1"]),
+        ];
+        for stored in stored_lists {
+            let mut got = effective_failover_order(&manifest, &stored);
+            assert_eq!(
+                got.len(),
+                manifest.len(),
+                "stored {stored:?} produced {got:?}"
+            );
+            got.sort();
+            assert_eq!(got, manifest, "stored {stored:?}");
+        }
+    }
+
+    #[test]
+    fn failover_queue_walks_circularly_after_the_lost_server() {
+        // FAIL-03 / success criterion 2: six servers in failover order, the third one lost.
+        let order = ids(&["1", "2", "3", "4", "5", "6"]);
+        let queue = failover_queue(&six_servers(), &order, &[], "3.toml");
+        assert_eq!(
+            queue,
+            ["3.toml", "4.toml", "5.toml", "6.toml", "1.toml", "2.toml"]
+        );
+    }
+
+    #[test]
+    fn failover_queue_continues_from_the_landing_server_and_never_restarts_from_the_top() {
+        // FAIL-04 / success criterion 3: the walk landed on server 2, so server 2 is the next
+        // origin and the next walk goes 3, 4, 5, 6 and only then back to 1.
+        let order = ids(&["1", "2", "3", "4", "5", "6"]);
+        let queue = failover_queue(&six_servers(), &order, &[], "2.toml");
+        assert_eq!(
+            queue,
+            ["2.toml", "3.toml", "4.toml", "5.toml", "6.toml", "1.toml"]
+        );
+    }
+
+    #[test]
+    fn failover_queue_follows_the_stored_order_not_the_manifest_order() {
+        // D-01: the stored failover order is the priority; the manifest `order` only fills in ids
+        // the stored list does not mention.
+        let three = vec![
+            candidate("a", "A.toml", 0),
+            candidate("b", "B.toml", 1),
+            candidate("c", "C.toml", 2),
+        ];
+        let order = ids(&["c", "a", "b"]);
+        assert_eq!(
+            failover_queue(&three, &order, &[], "C.toml"),
+            ["C.toml", "A.toml", "B.toml"]
+        );
+        assert_eq!(
+            failover_queue(&three, &order, &[], "A.toml"),
+            ["A.toml", "B.toml", "C.toml"]
+        );
+    }
+
+    #[test]
+    fn failover_queue_starts_after_a_switched_off_origin() {
+        // E-05: the lost server is switched off in the failover list. It is still the walk's
+        // origin and its position still decides where the tail starts (4), and it is not queued
+        // twice.
+        let order = ids(&["1", "2", "3", "4", "5", "6"]);
+        let queue = failover_queue(&six_servers(), &order, &ids(&["3"]), "3.toml");
+        assert_eq!(
+            queue,
+            ["3.toml", "4.toml", "5.toml", "6.toml", "1.toml", "2.toml"]
+        );
+
+        // A switched-off server elsewhere is skipped without disturbing the circle.
+        let skipped = failover_queue(&six_servers(), &order, &ids(&["4", "1"]), "3.toml");
+        assert_eq!(skipped, ["3.toml", "5.toml", "6.toml", "2.toml"]);
+    }
+
+    #[test]
+    fn failover_queue_starts_from_the_top_when_the_lost_server_has_no_position() {
+        // E-05: a deleted or unknown origin has no position, so the whole order is the tail.
+        let order = ids(&["1", "2", "3", "4", "5", "6"]);
+        let queue = failover_queue(&six_servers(), &order, &[], "gone.toml");
+        assert_eq!(
+            queue,
+            [
+                "gone.toml",
+                "1.toml",
+                "2.toml",
+                "3.toml",
+                "4.toml",
+                "5.toml",
+                "6.toml"
+            ]
+        );
+    }
+
+    #[test]
+    fn failover_queue_with_two_servers_is_a_plain_swap_not_a_ping_pong() {
+        // E-20: with exactly two servers the queue is [1,2] for origin 1 and [2,1] for origin 2.
+        // That is correct: the circle has one other server to go to. It is NOT the old behaviour
+        // of walking back to the top after every landing.
+        let two = vec![candidate("1", "1.toml", 0), candidate("2", "2.toml", 1)];
+        let order = ids(&["1", "2"]);
+        assert_eq!(
+            failover_queue(&two, &order, &[], "1.toml"),
+            ["1.toml", "2.toml"]
+        );
+        assert_eq!(
+            failover_queue(&two, &order, &[], "2.toml"),
+            ["2.toml", "1.toml"]
+        );
+    }
+
+    // ── Phase 36 (O-5 / E-03 / E-06): one walk step per server ──────────────────────────────────
+
+    #[test]
+    fn failover_queue_spends_one_step_on_a_twin_pair_and_the_first_in_the_walk_wins() {
+        // O-5: A.toml and A2.toml are the same server (same host + user, neither a deliberate
+        // copy), B.toml is another. The lost server is B, so the walk meets A first; A2 is the same
+        // server and must not become a hidden extra step.
+        let rows = vec![
+            twin("a", "A.toml", 0, "host-a\0user"),
+            twin("a2", "A2.toml", 1, "host-a\0user"),
+            twin("b", "B.toml", 2, "host-b\0user"),
+        ];
+        assert_eq!(
+            failover_queue(&rows, &[], &[], "B.toml"),
+            ["B.toml", "A.toml"]
+        );
+    }
+
+    #[test]
+    fn failover_queue_never_queues_the_twin_of_the_lost_server() {
+        // The lost server is A; A2 is the same server, so it is not a place to fail over TO.
+        let rows = vec![
+            twin("a", "A.toml", 0, "host-a\0user"),
+            twin("a2", "A2.toml", 1, "host-a\0user"),
+            twin("b", "B.toml", 2, "host-b\0user"),
+        ];
+        assert_eq!(
+            failover_queue(&rows, &[], &[], "A.toml"),
+            ["A.toml", "B.toml"]
+        );
+        // Same when the twin is the one that dropped.
+        assert_eq!(
+            failover_queue(&rows, &[], &[], "A2.toml"),
+            ["A2.toml", "B.toml"]
+        );
+    }
+
+    #[test]
+    fn failover_queue_never_reaches_a_switched_off_server_through_its_twin() {
+        // CR-01: the settings list shows ONE row per server and stores only that row's id when the
+        // user switches it off. The hidden same-server twin (A2) must not become a way back to
+        // the server the user opted out of.
+        let rows = vec![
+            twin("a", "A.toml", 0, "host-a\0user"),
+            twin("a2", "A2.toml", 1, "host-a\0user"),
+            twin("b", "B.toml", 2, "host-b\0user"),
+            twin("c", "C.toml", 3, "host-c\0user"),
+        ];
+        // Origin C is elsewhere; the circle from C is [A, A2, B] and A is switched off.
+        let queue = failover_queue(&rows, &[], &["a".to_string()], "C.toml");
+        assert_eq!(queue, ["C.toml", "B.toml"]);
+        // Switching off the twin's row instead removes the same server just the same.
+        let queue = failover_queue(&rows, &[], &["a2".to_string()], "C.toml");
+        assert_eq!(queue, ["C.toml", "B.toml"]);
+    }
+
+    #[test]
+    fn failover_queue_keeps_a_deliberate_copy_as_its_own_step() {
+        // A deliberate copy carries no identity (`None`), so it is never collapsed into its
+        // original: the user asked for a second card, and the failover list shows a second row.
+        let rows = vec![
+            twin("a", "A.toml", 0, "host-a\0user"),
+            candidate("a-copy", "A-copy.toml", 1),
+            twin("b", "B.toml", 2, "host-b\0user"),
+        ];
+        assert_eq!(
+            failover_queue(&rows, &[], &[], "B.toml"),
+            ["B.toml", "A.toml", "A-copy.toml"]
+        );
+    }
+
+    #[test]
+    fn failover_queue_never_collapses_rows_with_no_readable_host() {
+        // No identity means «cannot be keyed», which is never the same as «same server».
+        let rows = vec![
+            candidate("x", "X.toml", 0),
+            candidate("y", "Y.toml", 1),
+            candidate("z", "Z.toml", 2),
+        ];
+        assert_eq!(
+            failover_queue(&rows, &[], &[], "Z.toml"),
+            ["Z.toml", "X.toml", "Y.toml"]
+        );
+    }
+
+    #[test]
+    fn effective_failover_order_is_idempotent_on_its_own_output() {
+        let manifest = ids(&["1", "2", "3", "4", "5", "6"]);
+        for stored in [
+            Vec::new(),
+            ids(&["x", "5", "5", "2"]),
+            ids(&["6", "5", "4", "3", "2", "1"]),
+        ] {
+            let once = effective_failover_order(&manifest, &stored);
+            let twice = effective_failover_order(&manifest, &once);
+            assert_eq!(once, twice, "stored {stored:?}");
+        }
+    }
+
+    #[test]
+    fn effective_failover_order_places_new_and_deleted_servers_sensibly() {
+        // A server added while the stored order still names a deleted id: the new one joins the
+        // end and the deleted id is inert.
+        let manifest = ids(&["a", "b", "new"]);
+        assert_eq!(
+            effective_failover_order(&manifest, &ids(&["b", "deleted", "a"])),
+            ids(&["b", "a", "new"])
+        );
+        // No stored order means manifest order; several new servers join in manifest order.
+        assert_eq!(effective_failover_order(&manifest, &[]), manifest);
+        assert_eq!(
+            effective_failover_order(&ids(&["a", "n1", "n2", "n3"]), &ids(&["a"])),
+            ids(&["a", "n1", "n2", "n3"])
+        );
+    }
+
+    #[test]
+    fn failover_queue_counts_a_duplicated_stored_id_once_and_keeps_manifest_order_for_the_rest() {
+        let three = vec![
+            candidate("a", "A.toml", 0),
+            candidate("b", "B.toml", 1),
+            candidate("c", "C.toml", 2),
+        ];
+        // `c` named twice counts at its first position; `a` and `b` are not mentioned, so they
+        // follow in manifest order.
+        let order = ids(&["c", "c"]);
+        assert_eq!(
+            failover_queue(&three, &order, &[], ""),
+            ["C.toml", "A.toml", "B.toml"]
+        );
+    }
+
+    #[test]
+    fn failover_queue_wraps_from_the_last_position_and_takes_the_rest_from_the_first() {
+        let order = ids(&["1", "2", "3", "4", "5", "6"]);
+        // Last position: the tail wraps straight to the first server.
+        assert_eq!(
+            failover_queue(&six_servers(), &order, &[], "6.toml"),
+            ["6.toml", "1.toml", "2.toml", "3.toml", "4.toml", "5.toml"]
+        );
+        // First position: the rest in order.
+        assert_eq!(
+            failover_queue(&six_servers(), &order, &[], "1.toml"),
+            ["1.toml", "2.toml", "3.toml", "4.toml", "5.toml", "6.toml"]
+        );
+    }
+
+    #[test]
+    fn failover_queue_with_one_server_is_just_the_origin() {
+        // A one-server list returns [origin] only, which keeps the full reconnect budget.
+        let one = vec![candidate("1", "1.toml", 0)];
+        assert_eq!(
+            failover_queue(&one, &ids(&["1"]), &[], "1.toml"),
+            ["1.toml"]
+        );
+        // An empty origin contributes no head.
+        assert_eq!(failover_queue(&one, &ids(&["1"]), &[], ""), ["1.toml"]);
+    }
+
+    #[test]
+    fn failover_queue_queues_only_the_first_of_two_rows_naming_one_file() {
+        // Two rows name one server by path spelling: only the first in failover order is queued.
+        let rows = vec![
+            candidate("p", "C:\\cfg\\P.toml", 0),
+            candidate("q", "Q.toml", 1),
+            candidate("p-again", "c:/cfg/p.toml", 2),
+        ];
+        let order = ids(&["q", "p", "p-again"]);
+        assert_eq!(
+            failover_queue(&rows, &order, &[], "Q.toml"),
+            ["Q.toml", "C:\\cfg\\P.toml"]
+        );
+    }
+
+    #[test]
+    fn a_walk_continues_after_the_landing_server_even_when_the_order_changed_between_walks() {
+        let order = ids(&["1", "2", "3", "4", "5", "6"]);
+        // Landing on the last server: the next walk starts at the first.
+        assert_eq!(
+            failover_queue(&six_servers(), &order, &[], "6.toml"),
+            ["6.toml", "1.toml", "2.toml", "3.toml", "4.toml", "5.toml"]
+        );
+        // The landed server was deleted before the next drop: no position, walk from the top (E-05).
+        let without_two: Vec<FailoverCandidate> = six_servers()
+            .into_iter()
+            .filter(|row| row.id != "2")
+            .collect();
+        assert_eq!(
+            failover_queue(&without_two, &order, &[], "2.toml"),
+            ["2.toml", "1.toml", "3.toml", "4.toml", "5.toml", "6.toml"]
+        );
+        // A reorder saved between two walks applies to the next walk (E-06): the order is read at
+        // the drop, not cached from the previous one.
+        let reordered = ids(&["6", "5", "4", "3", "2", "1"]);
+        assert_eq!(
+            failover_queue(&six_servers(), &reordered, &[], "4.toml"),
+            ["4.toml", "3.toml", "2.toml", "1.toml", "6.toml", "5.toml"]
+        );
     }
 
     #[test]
     fn a_queue_advance_needs_ownership_and_a_still_granted_permission() {
         // The one true row: nobody disconnected, the session is still ours, and «Авто-режим» is
         // still on.
-        assert!(failover_advance_allowed(false, true, true));
+        assert_eq!(
+            failover_advance(false, true, true),
+            FailoverAdvance::Allowed
+        );
 
         // FB-03 regression: the master switch flipped OFF mid-walk. `get_failover_settings` used
         // to be read only at queue-build time, so a user alarmed at the app hopping servers who
         // opened «Настройки» and switched auto-mode off was ignored — the walk kept going and
         // could still move them to another exit country right after they revoked consent.
-        assert!(!failover_advance_allowed(false, true, false));
+        assert_eq!(
+            failover_advance(false, true, false),
+            FailoverAdvance::SwitchedOff
+        );
 
-        // The two ownership facts, unchanged (T-28-07).
-        assert!(!failover_advance_allowed(true, true, true)); // user asked to disconnect
-        assert!(!failover_advance_allowed(false, false, true)); // someone else owns the session
-
-        // Any combination of refusals still refuses — the gate is an AND, never a majority vote.
-        assert!(!failover_advance_allowed(true, false, false));
-        assert!(!failover_advance_allowed(true, true, false));
-        assert!(!failover_advance_allowed(false, false, false));
-        assert!(!failover_advance_allowed(true, false, true));
+        // The two ownership facts, unchanged (T-28-07). They win over the switch: whoever took the
+        // session writes its status.
+        for failover_enabled in [true, false] {
+            for (user_intent, still_ours) in [(true, true), (false, false), (true, false)] {
+                assert_eq!(
+                    failover_advance(user_intent, still_ours, failover_enabled),
+                    FailoverAdvance::NotOurs
+                );
+            }
+        }
     }
 
     #[test]
@@ -4855,7 +8332,10 @@ pub(crate) mod tests {
             "the SAME file in the two spellings the field actually produces must be one key",
         );
         // Different files stay different — normalization must not collapse anything real.
-        assert_ne!(canonical_path_key("C:/cfg/a.toml"), canonical_path_key("C:/cfg/b.toml"));
+        assert_ne!(
+            canonical_path_key("C:/cfg/a.toml"),
+            canonical_path_key("C:/cfg/b.toml")
+        );
     }
 
     #[test]
@@ -4872,7 +8352,7 @@ pub(crate) mod tests {
             candidate("a", "C:/cfg/a.toml", 0),
             candidate("b", "C:/cfg/b.toml", 1),
         ];
-        let queue = failover_queue(&manifest, &[], "C:\\cfg\\A.toml");
+        let queue = failover_queue(&manifest, &[], &[], "C:\\cfg\\A.toml");
         assert_eq!(
             queue,
             ["C:\\cfg\\A.toml", "C:/cfg/b.toml"],
@@ -4891,15 +8371,18 @@ pub(crate) mod tests {
     // The parity contract with the frontend: `normalizePath` (samePath.ts) is tested against this
     // very file, so the two "same file?" keys cannot drift apart silently. It includes the Windows
     // extended-length spellings that `std::fs::canonicalize` produces (gap G-03.1-5).
-    const PATH_IDENTITY_CASES: &str =
-        include_str!("../../src/shared/utils/pathIdentityCases.json");
+    const PATH_IDENTITY_CASES: &str = include_str!("../../src/shared/utils/pathIdentityCases.json");
 
     #[test]
     fn canonical_path_key_agrees_with_the_shared_path_identity_table() {
-        let rows: serde_json::Value =
-            serde_json::from_str(PATH_IDENTITY_CASES).expect("pathIdentityCases.json is valid JSON");
+        let rows: serde_json::Value = serde_json::from_str(PATH_IDENTITY_CASES)
+            .expect("pathIdentityCases.json is valid JSON");
         let rows = rows.as_array().expect("the table is a JSON array");
-        assert!(rows.len() >= 8, "the shared table lost rows: {}", rows.len());
+        assert!(
+            rows.len() >= 8,
+            "the shared table lost rows: {}",
+            rows.len()
+        );
         let mut wrong = Vec::new();
         for row in rows {
             let input = row["input"].as_str().expect("row.input is a string");
@@ -4909,7 +8392,10 @@ pub(crate) mod tests {
                 wrong.push(format!("{input:?}: expected {key:?}, got {got:?}"));
             }
         }
-        assert!(wrong.is_empty(), "canonical_path_key disagrees with normalizePath on: {wrong:#?}");
+        assert!(
+            wrong.is_empty(),
+            "canonical_path_key disagrees with normalizePath on: {wrong:#?}"
+        );
     }
 
     #[test]
@@ -4922,7 +8408,7 @@ pub(crate) mod tests {
             candidate("a", "C:\\cfg\\A.toml", 0),
             candidate("b", "C:\\cfg\\B.toml", 1),
         ];
-        let queue = failover_queue(&manifest, &[], "\\\\?\\C:\\cfg\\A.toml");
+        let queue = failover_queue(&manifest, &[], &[], "\\\\?\\C:\\cfg\\A.toml");
         assert_eq!(queue, ["\\\\?\\C:\\cfg\\A.toml", "C:\\cfg\\B.toml"]);
 
         let mut keys: Vec<String> = queue.iter().map(|p| canonical_path_key(p)).collect();
@@ -4939,7 +8425,7 @@ pub(crate) mod tests {
             candidate("p", "C:\\cfg\\P.toml", 0),
             candidate("p-again", "c:/cfg/p.toml", 1),
         ];
-        assert_eq!(failover_queue(&dupes, &[], ""), ["C:\\cfg\\P.toml"]);
+        assert_eq!(failover_queue(&dupes, &[], &[], ""), ["C:\\cfg\\P.toml"]);
     }
 
     #[test]
@@ -4948,12 +8434,12 @@ pub(crate) mod tests {
         // origin. The owner was shown that this stops surviving a routine server reboot and chose
         // speed of restored internet over staying put; the remedy if that bites is the deferred
         // auto-return (27 D-09), NOT a quiet raise of this number.
-        use WalkKind::{LocalProcessDeath, ServerDrop};
+        use WalkKind::{LocalProcessDeath, ServerDrop, SessionLoss};
 
         assert_eq!(FAILOVER_ATTEMPTS_PER_CANDIDATE, 1);
         // Past the origin the cause is irrelevant — whatever killed the session, these servers are
         // untried and each gets one shot.
-        for kind in [ServerDrop, LocalProcessDeath] {
+        for kind in [ServerDrop, SessionLoss, LocalProcessDeath] {
             assert_eq!(
                 per_candidate_attempt_budget(kind, 3, 1),
                 FAILOVER_ATTEMPTS_PER_CANDIDATE
@@ -4973,8 +8459,14 @@ pub(crate) mod tests {
         // so its one attempt cost the full per-attempt ceiling (~53s in his log) before the walk
         // could reach a server that was actually up.
         assert_eq!(FAILOVER_ORIGIN_ATTEMPTS, 0);
-        assert_eq!(per_candidate_attempt_budget(ServerDrop, 3, 0), FAILOVER_ORIGIN_ATTEMPTS);
-        assert_eq!(per_candidate_attempt_budget(ServerDrop, 2, 0), FAILOVER_ORIGIN_ATTEMPTS);
+        assert_eq!(
+            per_candidate_attempt_budget(ServerDrop, 3, 0),
+            FAILOVER_ORIGIN_ATTEMPTS
+        );
+        assert_eq!(
+            per_candidate_attempt_budget(ServerDrop, 2, 0),
+            FAILOVER_ORIGIN_ATTEMPTS
+        );
         // …and a zero budget is a give-up on the FIRST attempt number, i.e. no respawn at all,
         // which is what makes the walk reach index 1 immediately rather than after a ceiling.
         assert!(gave_up(1, per_candidate_attempt_budget(ServerDrop, 3, 0)));
@@ -4983,9 +8475,15 @@ pub(crate) mod tests {
         // keeps the full reboot-surviving budget REGARDLESS of index OR cause: the internet-lost
         // recovery path and the failover-disabled path stay byte-for-byte what ships today (D-01).
         // This is the row that proves the origin skip cannot leak onto them.
-        for kind in [ServerDrop, LocalProcessDeath] {
-            assert_eq!(per_candidate_attempt_budget(kind, 1, 0), RECONNECT_MAX_ATTEMPTS);
-            assert_eq!(per_candidate_attempt_budget(kind, 0, 0), RECONNECT_MAX_ATTEMPTS);
+        for kind in [ServerDrop, SessionLoss, LocalProcessDeath] {
+            assert_eq!(
+                per_candidate_attempt_budget(kind, 1, 0),
+                RECONNECT_MAX_ATTEMPTS
+            );
+            assert_eq!(
+                per_candidate_attempt_budget(kind, 0, 0),
+                RECONNECT_MAX_ATTEMPTS
+            );
         }
     }
 
@@ -5020,6 +8518,309 @@ pub(crate) mod tests {
             per_candidate_attempt_budget(WalkKind::LocalProcessDeath, 3, 1),
             FAILOVER_ATTEMPTS_PER_CANDIDATE
         );
+    }
+
+    fn step(
+        attempts: u32,
+        protocol: StepProtocol,
+        first_answer_limit: Option<Duration>,
+        label: StepLabel,
+    ) -> WalkStep {
+        WalkStep {
+            attempts,
+            protocol,
+            first_answer_limit,
+            label,
+            alternate_protocols: false,
+        }
+    }
+
+    fn candidate_label(position: u32, total: u32) -> StepLabel {
+        StepLabel::Candidate { position, total }
+    }
+
+    #[test]
+    fn walk_plan_for_a_server_drop_gives_an_http3_origin_one_http2_attempt() {
+        // D-02 / D-07: the lost server gets ONE HTTP/2 attempt with the 5 s limit, then every
+        // later candidate gets one attempt on its own protocol, also with the 5 s limit.
+        let limit = Some(FAILOVER_FIRST_ANSWER_LIMIT);
+        let plan = walk_plan(WalkKind::ServerDrop, 6, true);
+        assert_eq!(plan.len(), 6);
+        assert_eq!(
+            plan[0],
+            step(1, StepProtocol::Http2, limit, StepLabel::Http2Origin)
+        );
+        for i in 1..6u32 {
+            assert_eq!(
+                plan[i as usize],
+                step(1, StepProtocol::Profile, limit, candidate_label(i, 5)),
+                "step {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn walk_plan_for_a_server_drop_skips_a_non_http3_origin() {
+        // E-13: the HTTP/2 rule exists only for an `http3` profile; otherwise the origin keeps the
+        // zero-attempt skip of the 2026-08-26 ruling and the walk starts at the next candidate.
+        let limit = Some(FAILOVER_FIRST_ANSWER_LIMIT);
+        let plan = walk_plan(WalkKind::ServerDrop, 6, false);
+        assert_eq!(plan.len(), 6);
+        assert_eq!(
+            plan[0],
+            step(
+                FAILOVER_ORIGIN_ATTEMPTS,
+                StepProtocol::Profile,
+                limit,
+                StepLabel::Origin
+            )
+        );
+        assert_eq!(plan[0].attempts, 0);
+        for i in 1..6u32 {
+            assert_eq!(
+                plan[i as usize],
+                step(1, StepProtocol::Profile, limit, candidate_label(i, 5)),
+                "step {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn walk_plan_for_a_session_loss_tries_the_answering_server_once_before_the_others() {
+        // Owner ruling 2026-12-24: a server that answers is not left. One attempt on its own
+        // protocol with the 5 s limit, then the walk of a server drop, step for step.
+        let limit = Some(FAILOVER_FIRST_ANSWER_LIMIT);
+        let plan = walk_plan(WalkKind::SessionLoss, 4, false);
+        assert_eq!(
+            plan[0],
+            step(1, StepProtocol::Profile, limit, StepLabel::AnsweringOrigin)
+        );
+        assert_eq!(plan[1..], walk_plan(WalkKind::ServerDrop, 4, false)[1..]);
+        assert_eq!(walk_order(WalkKind::SessionLoss, 4), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn walk_plan_for_a_repeated_loss_gives_each_server_one_attempt_and_the_lost_one_the_last() {
+        let limit = Some(FAILOVER_FIRST_ANSWER_LIMIT);
+        let plan = walk_plan(WalkKind::RepeatedLoss, 4, false);
+        let order = walk_order(WalkKind::RepeatedLoss, 4);
+        assert_eq!(order, [1, 2, 3, 0]);
+        for (turn, index) in order.into_iter().enumerate() {
+            let label = candidate_label(turn as u32 + 1, 4);
+            assert_eq!(plan[index], step(1, StepProtocol::Profile, limit, label));
+        }
+        assert_eq!(walk_order(WalkKind::RepeatedLoss, 1), [0]);
+    }
+
+    #[test]
+    fn only_a_server_drop_with_somewhere_to_go_asks_the_lost_server() {
+        assert!(asks_lost_server(WalkKind::ServerDrop, 2, false));
+        // One server: it is tried in any case, and an answer would only delay that.
+        assert!(!asks_lost_server(WalkKind::ServerDrop, 1, false));
+        // HTTP/3: the HTTP/2 attempt is made without asking (D-07).
+        assert!(!asks_lost_server(WalkKind::ServerDrop, 2, true));
+        for kind in [
+            WalkKind::SessionLoss,
+            WalkKind::RepeatedLoss,
+            WalkKind::LocalProcessDeath,
+            WalkKind::Retry,
+        ] {
+            assert!(!asks_lost_server(kind, 2, false), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_breaks_every_time_lets_the_others_go_first() {
+        let drop = WalkKind::ServerDrop;
+        assert_eq!(kind_after_useless_runs(drop, 2, false, 1), drop);
+        let repeated = WalkKind::RepeatedLoss;
+        assert_eq!(kind_after_useless_runs(drop, 2, false, 2), repeated);
+        // Nowhere to go, or HTTP/2 is still to be tried: those walks stay as they are.
+        assert_eq!(kind_after_useless_runs(drop, 1, false, 9), drop);
+        assert_eq!(kind_after_useless_runs(drop, 2, true, 9), drop);
+        let crash = WalkKind::LocalProcessDeath;
+        assert_eq!(kind_after_useless_runs(crash, 2, false, 9), crash);
+    }
+
+    #[test]
+    fn the_only_server_is_tried_more_and_more_rarely_when_its_tunnel_keeps_breaking() {
+        let secs = |same, random| {
+            let runs = UselessRuns { same, all: 50 };
+            pause_before_reconnect(runs, 1, random).map(|p| p.as_secs())
+        };
+        // The first break is an ordinary one: the reconnect starts at once.
+        assert_eq!(secs(0, 0), None);
+        assert_eq!(secs(1, 0), None);
+        for (runs, least, most) in [(2, 8, 12), (3, 24, 36), (4, 72, 108), (5, 144, 216)] {
+            assert_eq!(secs(runs, 0), Some(least), "{runs}");
+            assert_eq!(secs(runs, u8::MAX), Some(most), "{runs}");
+        }
+        assert_eq!(secs(50, 0), secs(5, 0), "the longest pause repeats");
+    }
+
+    #[test]
+    fn several_servers_have_their_turns_before_anybody_waits() {
+        let secs = |same, all, servers| {
+            pause_before_reconnect(UselessRuns { same, all }, servers, 0).map(|p| p.as_secs())
+        };
+        // One of two breaks every time: there is still the other.
+        assert_eq!(secs(2, 2, 2), None);
+        // It breaks once more: the other was tried in between and did not take the session.
+        for (same, least) in [(3, 8), (4, 24), (5, 72), (6, 144), (99, 144)] {
+            assert_eq!(secs(same, same, 2), Some(least), "{same}");
+            assert_eq!(secs(same, same, 9), Some(least), "{same}");
+        }
+        // Both broke twice, then once more, and so on.
+        for (all, least) in [(4, 8), (5, 8), (6, 24), (8, 72), (10, 144), (99, 144)] {
+            assert_eq!(secs(2, all, 2), Some(least), "{all}");
+        }
+        assert_eq!(secs(2, 9, 5), None);
+        assert_eq!(secs(2, 10, 5), Some(8));
+    }
+
+    #[test]
+    fn walk_plan_for_a_local_process_death_retries_the_origin_in_full_without_the_limit() {
+        // D-02: the origin keeps its full budget and NO 5 s limit (the 28-UAT test 9 ruling and the
+        // reboot-survival guarantee), then one 5 s attempt per other candidate. The origin's
+        // protocol is irrelevant: a crash says nothing about the server.
+        let limit = Some(FAILOVER_FIRST_ANSWER_LIMIT);
+        for http3 in [true, false] {
+            let plan = walk_plan(WalkKind::LocalProcessDeath, 3, http3);
+            assert_eq!(plan.len(), 3);
+            assert_eq!(
+                plan[0],
+                step(
+                    RECONNECT_MAX_ATTEMPTS,
+                    StepProtocol::Profile,
+                    None,
+                    StepLabel::Origin
+                )
+            );
+            assert_eq!(
+                plan[1],
+                step(1, StepProtocol::Profile, limit, candidate_label(1, 2))
+            );
+            assert_eq!(
+                plan[2],
+                step(1, StepProtocol::Profile, limit, candidate_label(2, 2))
+            );
+        }
+    }
+
+    #[test]
+    fn walk_plan_for_a_retry_tries_the_lost_server_first_once_with_the_limit() {
+        // «Повторить» (D-15 discretion): the origin is step 1 of N on its own protocol, then every
+        // other candidate once, all with the 5 s limit.
+        let limit = Some(FAILOVER_FIRST_ANSWER_LIMIT);
+        let plan = walk_plan(WalkKind::Retry, 4, true);
+        assert_eq!(plan.len(), 4);
+        for i in 0..4u32 {
+            assert_eq!(
+                plan[i as usize],
+                step(1, StepProtocol::Profile, limit, candidate_label(i + 1, 4)),
+                "step {i}"
+            );
+        }
+        // The HTTP/2 rule is a ServerDrop rule only: an HTTP/3 origin is not retried over HTTP/2 here.
+        assert!(plan.iter().all(|s| s.protocol == StepProtocol::Profile));
+        assert_eq!(per_candidate_attempt_budget(WalkKind::Retry, 4, 0), 1);
+        assert_eq!(
+            per_candidate_attempt_budget(WalkKind::Retry, 4, 3),
+            FAILOVER_ATTEMPTS_PER_CANDIDATE
+        );
+    }
+
+    /// A server that connects and passes no traffic is left only when there is somewhere to go.
+    #[test]
+    fn another_server_is_left_only_while_a_later_step_of_the_walk_really_tries_one() {
+        let left = |kind: WalkKind, len: usize| -> Vec<bool> {
+            let (order, plan) = (walk_order(kind, len), walk_plan(kind, len, false));
+            (0..len)
+                .map(|i| another_server_left(&order, &plan, i))
+                .collect()
+        };
+        assert_eq!(left(WalkKind::ServerDrop, 3), [true, true, false]);
+        assert_eq!(left(WalkKind::Retry, 3), [true, true, false]);
+        // The lost server has the last turn here.
+        assert_eq!(left(WalkKind::RepeatedLoss, 3), [false, true, true]);
+        // One server, and one that is started again and again, have nobody behind them.
+        assert_eq!(left(WalkKind::ServerDrop, 1), [false]);
+        assert_eq!(left(WalkKind::LocalProcessDeath, 3), [false, true, false]);
+    }
+
+    #[test]
+    fn walk_plan_marks_only_a_lone_http3_server_drop_for_alternating_protocols() {
+        // D-08 / O-6: a one-entry ServerDrop queue on an HTTP/3 origin alternates HTTP/3 and HTTP/2;
+        // a core crash or an internet-lost recovery (one-entry LocalProcessDeath) never does.
+        let lone = walk_plan(WalkKind::ServerDrop, 1, true);
+        assert_eq!(
+            lone,
+            vec![WalkStep {
+                attempts: RECONNECT_MAX_ATTEMPTS,
+                protocol: StepProtocol::Profile,
+                first_answer_limit: None,
+                label: StepLabel::Origin,
+                alternate_protocols: true,
+            }]
+        );
+        assert!(!walk_plan(WalkKind::ServerDrop, 1, false)[0].alternate_protocols);
+        assert!(!walk_plan(WalkKind::LocalProcessDeath, 1, true)[0].alternate_protocols);
+        assert!(!walk_plan(WalkKind::LocalProcessDeath, 1, false)[0].alternate_protocols);
+        // A real walk never alternates on its steps.
+        assert!(walk_plan(WalkKind::ServerDrop, 3, true)
+            .iter()
+            .all(|s| !s.alternate_protocols));
+    }
+
+    #[test]
+    fn walk_plan_is_empty_for_an_empty_queue_and_always_has_one_step_per_entry() {
+        for kind in [
+            WalkKind::ServerDrop,
+            WalkKind::SessionLoss,
+            WalkKind::RepeatedLoss,
+            WalkKind::LocalProcessDeath,
+            WalkKind::Retry,
+        ] {
+            for http3 in [true, false] {
+                assert!(walk_plan(kind, 0, http3).is_empty());
+                for len in 1..=8usize {
+                    // Index 0 stays the origin for notify / failover_switch_target / stamp-release.
+                    assert_eq!(walk_plan(kind, len, http3).len(), len);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn walk_plan_attempts_follow_the_budget_rule_except_the_http2_origin_step() {
+        // The 28-UAT truth table stays the rule: only the D-07 HTTP/2 origin step (1 attempt where
+        // the budget says 0) differs from `per_candidate_attempt_budget`.
+        for kind in [
+            WalkKind::ServerDrop,
+            WalkKind::SessionLoss,
+            WalkKind::RepeatedLoss,
+            WalkKind::LocalProcessDeath,
+            WalkKind::Retry,
+        ] {
+            for len in 1..=5usize {
+                let plan = walk_plan(kind, len, false);
+                for (index, s) in plan.iter().enumerate() {
+                    assert_eq!(
+                        s.attempts,
+                        per_candidate_attempt_budget(kind, len, index),
+                        "{kind:?} len {len} index {index}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alternating_protocol_starts_with_the_profile_and_flips_each_attempt() {
+        assert_eq!(alternating_protocol(1), StepProtocol::Profile);
+        assert_eq!(alternating_protocol(2), StepProtocol::Http2);
+        assert_eq!(alternating_protocol(3), StepProtocol::Profile);
+        assert_eq!(alternating_protocol(10), StepProtocol::Http2);
     }
 
     #[test]
@@ -5149,12 +8950,23 @@ pub(crate) mod tests {
     /// because the teardown above is the first statement in these macros that had any temptation
     /// to check whether it worked.
     ///
+    /// ONE POP IS NOT A READ: `is_discarding_pop`. A macro that brackets registers with Push/Pop
+    /// must take the exit code `nsExec::Exec` leaves on the stack, or its closing Pops restore the
+    /// wrong registers. A Pop whose register the very next statement overwrites without reading
+    /// it throws the value away, so it passes; any other Pop after an exec still fails.
+    ///
     /// Its sibling `no_child_process_output_reaches_the_details_window` forbids the LOGGING form
     /// as well, over the whole file rather than these two macros — that one is about what the
     /// person watching the uninstall reads, not about what the script branches on.
     #[test]
     fn the_uninstall_macros_never_branch_on_a_tool_s_output() {
-        for macro_name in ["NSIS_HOOK_PREUNINSTALL", "NSIS_HOOK_POSTUNINSTALL"] {
+        for macro_name in [
+            "NSIS_HOOK_PREUNINSTALL",
+            "TT_STOP_INSTALL_PROCESSES",
+            "TT_ERASE_ACCOUNT_SECRETS",
+            "TT_RESTORE_SHARING",
+            "NSIS_HOOK_POSTUNINSTALL",
+        ] {
             let body = hook_macro_statements(HOOK_NSH, macro_name);
             for (i, l) in body.iter().enumerate() {
                 assert!(
@@ -5163,15 +8975,1232 @@ pub(crate) mod tests {
                      localized and code-page-dependent on this platform — nothing here may read \
                      it. Use plain nsExec::Exec and ignore the result."
                 );
-                let follows_exec = i > 0
-                    && (body[i - 1].contains("nsExec::") || body[i - 1].starts_with("Exec"));
+                let follows_exec =
+                    i > 0 && (body[i - 1].contains("nsExec::") || body[i - 1].starts_with("Exec"));
                 assert!(
-                    !(follows_exec && l.starts_with("Pop ")),
+                    !(follows_exec && l.starts_with("Pop ") && !is_discarding_pop(&body, i)),
                     "{macro_name} pops a value left by an external call: {l}\n      That is a \
-                     branch on a tool's result, which this project does not do on Windows."
+                     branch on a tool's result, which this project does not do on Windows. A \
+                     stack-hygiene Pop must be followed at once by a StrCpy that overwrites \
+                     the same register without reading it."
                 );
             }
         }
+    }
+
+    /// The statement at `i` is `Pop $X` and the very next statement overwrites `$X` with a value
+    /// that does not mention `$X`, so the popped value is gone before anything can read it.
+    /// Nothing can jump in between: a label there makes this false.
+    fn is_discarding_pop(body: &[String], i: usize) -> bool {
+        let Some(reg) = body.get(i).and_then(|l| l.strip_prefix("Pop ")) else {
+            return false;
+        };
+        let reg = reg.trim();
+        if !reg.starts_with('$') || reg.len() < 2 || reg.contains(' ') {
+            return false;
+        }
+        let Some(source) = body
+            .get(i + 1)
+            .and_then(|l| l.strip_prefix("StrCpy "))
+            .and_then(|rest| rest.strip_prefix(reg))
+            .and_then(|rest| rest.strip_prefix(' '))
+        else {
+            return false;
+        };
+        !source.contains(reg)
+    }
+
+    /// Teeth for the discard exception: only a Pop whose register the next statement overwrites
+    /// without reading it counts as a discard.
+    #[test]
+    fn only_a_pop_the_next_statement_overwrites_counts_as_a_discard() {
+        let body = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert!(is_discarding_pop(&body(&["Pop $R2", "StrCpy $R2 0"]), 0));
+        assert!(!is_discarding_pop(
+            &body(&["Pop $R2", "StrCmp $R2 0 tt_ok"]),
+            0
+        ));
+        assert!(!is_discarding_pop(
+            &body(&["Pop $R2", "IntCmp $R2 0 tt_ok"]),
+            0
+        ));
+        assert!(!is_discarding_pop(&body(&["Pop $R2", "StrCpy $R1 $R2"]), 0));
+        assert!(!is_discarding_pop(
+            &body(&["Pop $R2", "StrCpy $R2 $R2 1"]),
+            0
+        ));
+        assert!(!is_discarding_pop(&body(&["Pop $R2", "StrCpy $R20 0"]), 0));
+        assert!(!is_discarding_pop(
+            &body(&["Pop $R2", "tt_x:", "StrCpy $R2 0"]),
+            0
+        ));
+        assert!(!is_discarding_pop(&body(&["Pop $R2"]), 0));
+        assert!(!is_discarding_pop(
+            &body(&["StrCpy $R2 0", "StrCpy $R2 0"]),
+            0
+        ));
+    }
+
+    /// The uninstall template, bound at compile time like `HOOK_NSH`.
+    const INSTALLER_NSI: &str = include_str!("../nsis/installer.nsi");
+
+    /// Trimmed, non-comment, non-empty lines of `Section Uninstall` in the template.
+    ///
+    /// Panics when the section is not found: a rule that lost its subject must report an
+    /// inability to measure, never an absence of violations.
+    fn uninstall_section_statements(nsi: &str) -> Vec<String> {
+        let mut inside = false;
+        let mut found = false;
+        let mut out = Vec::new();
+        for line in nsi.lines() {
+            let l = line.trim();
+            if !inside && l == "Section Uninstall" {
+                inside = true;
+                found = true;
+                continue;
+            }
+            if inside && l == "SectionEnd" {
+                break;
+            }
+            if !inside || l.is_empty() || l.starts_with(';') {
+                continue;
+            }
+            out.push(l.to_string());
+        }
+        assert!(
+            found,
+            "CANNOT MEASURE: `Section Uninstall` is not in installer.nsi"
+        );
+        out
+    }
+
+    /// Section Uninstall's stop step: the capability-gated close macro of the install path
+    /// (D-09). Its helper branch inserts TT_STOP_INSTALL_PROCESSES; the other runs the template's
+    /// by-name check.
+    const STOP_INSERT: &str = APP_STOP_INSERT;
+
+    /// E-12: the stop insert must come before the first `Delete "$INSTDIR...` of the section.
+    /// `Err` carries the reason; both a missing insert and a missing Delete are errors (a check
+    /// with no subject proves nothing).
+    fn stop_precedes_every_delete(section: &[String]) -> Result<(), String> {
+        let stop = section
+            .iter()
+            .position(|l| l == STOP_INSERT)
+            .ok_or("the section does not insert TT_STOP_APP_FOR_INSTALL")?;
+        let first_delete = section
+            .iter()
+            .position(|l| l.starts_with("Delete \"$INSTDIR"))
+            .ok_or("CANNOT MEASURE: the section deletes nothing in $INSTDIR")?;
+        if stop < first_delete {
+            Ok(())
+        } else {
+            Err(format!(
+                "statement {stop} (the stop insert) comes after statement {first_delete} (the \
+                 first Delete in $INSTDIR)"
+            ))
+        }
+    }
+
+    /// **The uninstaller stops its own processes before it deletes any executable.** E-12, D-09.
+    ///
+    /// The core holds `trusttunnel_client.exe` open while the VPN runs; a Delete that runs first
+    /// fails silently and leaves the file behind. Nothing may be deleted from the install folder
+    /// until the stop insert has run, and the pre-uninstall hook (inserted before the stop) must
+    /// delete nothing there either.
+    #[test]
+    fn the_uninstaller_stops_own_processes_before_deleting_any_executable() {
+        let section = uninstall_section_statements(INSTALLER_NSI);
+        assert_eq!(
+            stop_precedes_every_delete(&section),
+            Ok(()),
+            "Section Uninstall must insert TT_STOP_APP_FOR_INSTALL before its first Delete"
+        );
+
+        let pre = hook_macro_statements(HOOK_NSH, "NSIS_HOOK_PREUNINSTALL");
+        let early_deletes: Vec<&String> = pre
+            .iter()
+            .filter(|l| l.starts_with("Delete \"$INSTDIR"))
+            .collect();
+        assert!(
+            early_deletes.is_empty(),
+            "NSIS_HOOK_PREUNINSTALL runs before the stop and must delete nothing in $INSTDIR: \
+             {early_deletes:?}"
+        );
+
+        // The macro aborts the uninstall while the main executable stays locked: the unlock
+        // wait is followed by an Abort in the statements compiled into the uninstaller.
+        let body = compiled_for(
+            &hook_macro_statements(HOOK_NSH, "TT_STOP_INSTALL_PROCESSES"),
+            true,
+        );
+        let wait = body
+            .iter()
+            .position(|l| l.starts_with("Sleep 250"))
+            .expect("the macro waits for the executable to unlock (Sleep 250 in a counted loop)");
+        let last_abort = body
+            .iter()
+            .rposition(|l| l == "Abort" || l.starts_with("Abort "))
+            .expect("the macro aborts the uninstall");
+        assert!(
+            last_abort > wait,
+            "the macro must abort AFTER the unlock wait, when the executable is still locked"
+        );
+        assert!(
+            body.iter()
+                .any(|l| l.contains("$(failedToKillApp)") && l.contains("StrReplace")),
+            "the abort path must show the template's failedToKillApp text"
+        );
+    }
+
+    /// Teeth for the order check above: the same check must fail when the insert sits below the
+    /// first Delete, and when the insert is missing.
+    #[test]
+    fn the_stop_order_check_fails_when_the_insert_moves_below_the_first_delete() {
+        let mut section = uninstall_section_statements(INSTALLER_NSI);
+        let stop = section
+            .iter()
+            .position(|l| l == STOP_INSERT)
+            .expect("the real section carries the insert");
+        let insert = section.remove(stop);
+        let first_delete = section
+            .iter()
+            .position(|l| l.starts_with("Delete \"$INSTDIR"))
+            .expect("the real section deletes the main executable");
+        section.insert(first_delete + 1, insert);
+        assert!(stop_precedes_every_delete(&section).is_err());
+
+        let without: Vec<String> = section.into_iter().filter(|l| l != STOP_INSERT).collect();
+        assert!(stop_precedes_every_delete(&without).is_err());
+    }
+
+    /// D-09: the template's by-name check is gone from the uninstall section itself; it runs only
+    /// as the fallback branch of the gated close macro.
+    #[test]
+    fn the_uninstall_section_stops_own_processes_instead_of_the_template_check() {
+        let section = uninstall_section_statements(INSTALLER_NSI);
+        assert!(section.iter().any(|l| l == STOP_INSERT));
+        assert!(
+            !section.iter().any(|l| l.contains("CheckIfAppIsRunning")),
+            "the by-name kill of the template must not come back into Section Uninstall"
+        );
+    }
+
+    const ERASE_INSERT: &str = "!insertmacro TT_ERASE_ACCOUNT_SECRETS";
+
+    /// D-08, E-12: the erase insert comes after the stop insert (the helper is the installed
+    /// executable, which the stop macro leaves unlocked and the first Delete removes) and before
+    /// the first `Delete "$INSTDIR...`. `Err` carries the reason; a missing insert, a missing stop
+    /// and a missing Delete are all errors (a check with no subject proves nothing).
+    fn erase_between_stop_and_first_delete(section: &[String]) -> Result<(), String> {
+        let stop = section
+            .iter()
+            .position(|l| l == STOP_INSERT)
+            .ok_or("the section does not insert TT_STOP_APP_FOR_INSTALL")?;
+        let erase = section
+            .iter()
+            .position(|l| l == ERASE_INSERT)
+            .ok_or("the section does not insert TT_ERASE_ACCOUNT_SECRETS")?;
+        let first_delete = section
+            .iter()
+            .position(|l| l.starts_with("Delete \"$INSTDIR"))
+            .ok_or("CANNOT MEASURE: the section deletes nothing in $INSTDIR")?;
+        if stop < erase && erase < first_delete {
+            Ok(())
+        } else {
+            Err(format!(
+                "stop insert at {stop}, erase insert at {erase}, first Delete in $INSTDIR at \
+                 {first_delete}: the order must be stop, erase, delete"
+            ))
+        }
+    }
+
+    /// **The erase helper runs after the processes are stopped and before the executable that
+    /// holds it is deleted.** D-08 (owner, 2026-11-05).
+    #[test]
+    fn the_erase_insert_sits_between_the_stop_and_the_first_delete() {
+        let section = uninstall_section_statements(INSTALLER_NSI);
+        assert_eq!(erase_between_stop_and_first_delete(&section), Ok(()));
+        assert_eq!(
+            section.iter().filter(|l| *l == ERASE_INSERT).count(),
+            1,
+            "exactly one erase insert in Section Uninstall"
+        );
+    }
+
+    /// Teeth for the order check: it fails when the insert moves below the first Delete, above the
+    /// stop, or goes missing.
+    #[test]
+    fn the_erase_order_check_fails_when_the_insert_moves_or_goes_missing() {
+        let real = uninstall_section_statements(INSTALLER_NSI);
+        let erase = real
+            .iter()
+            .position(|l| l == ERASE_INSERT)
+            .expect("the real section carries the erase insert");
+
+        let mut after_delete = real.clone();
+        let insert = after_delete.remove(erase);
+        let first_delete = after_delete
+            .iter()
+            .position(|l| l.starts_with("Delete \"$INSTDIR"))
+            .expect("the real section deletes the main executable");
+        after_delete.insert(first_delete + 1, insert.clone());
+        assert!(erase_between_stop_and_first_delete(&after_delete).is_err());
+
+        let mut before_stop = real.clone();
+        before_stop.remove(erase);
+        let stop = before_stop
+            .iter()
+            .position(|l| l == STOP_INSERT)
+            .expect("the real section carries the stop insert");
+        before_stop.insert(stop, insert);
+        assert!(erase_between_stop_and_first_delete(&before_stop).is_err());
+
+        let without: Vec<String> = real.into_iter().filter(|l| l != ERASE_INSERT).collect();
+        assert!(erase_between_stop_and_first_delete(&without).is_err());
+    }
+
+    // ── Phase 41 (D-21): an uninstall gives the shared hotspot back ────────────────────
+
+    const RESTORE_INSERT: &str = "!insertmacro TT_RESTORE_SHARING";
+
+    /// The whole macro, statement by statement: the two conditions under which the installed
+    /// program knows the argument and may be run, a time limit, and a result nobody reads.
+    #[test]
+    fn the_restore_macro_is_exactly_this() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_RESTORE_SHARING");
+        let exec = format!(
+            "nsExec::Exec /TIMEOUT=100000 '\"$INSTDIR\\${{MAINBINARYNAME}}.exe\" {}'",
+            crate::install_helper::RESTORE_SHARING_ARG
+        );
+        assert_eq!(
+            body,
+            [
+                "${If} $UpdateMode <> 1",
+                "${AndIf} $TT_STOPPED_BY_IMAGE_PATH == \"1\"",
+                "Push $R0",
+                "DetailPrint \"$(ttRestoringSharing)\"",
+                exec.as_str(),
+                "Pop $R0",
+                "StrCpy $R0 0",
+                "Pop $R0",
+                "${EndIf}",
+            ]
+        );
+        assert_eq!(stack_is_balanced(&body), Ok(()));
+    }
+
+    /// The helper is the installed executable: after the erase step, before the first Delete.
+    fn restore_between_erase_and_first_delete(section: &[String]) -> Result<(), String> {
+        let at = |what: &str| {
+            section
+                .iter()
+                .position(|l| l == what)
+                .ok_or(format!("the section does not hold `{what}`"))
+        };
+        let erase = at(ERASE_INSERT)?;
+        let restore = at(RESTORE_INSERT)?;
+        let first_delete = section
+            .iter()
+            .position(|l| l.starts_with("Delete \"$INSTDIR"))
+            .ok_or("CANNOT MEASURE: the section deletes nothing in $INSTDIR")?;
+        if erase < restore && restore < first_delete {
+            Ok(())
+        } else {
+            Err(format!(
+                "erase insert at {erase}, restore insert at {restore}, first Delete in $INSTDIR \
+                 at {first_delete}: the order must be erase, restore, delete"
+            ))
+        }
+    }
+
+    #[test]
+    fn the_restore_insert_sits_between_the_erase_and_the_first_delete() {
+        let section = uninstall_section_statements(INSTALLER_NSI);
+        assert_eq!(restore_between_erase_and_first_delete(&section), Ok(()));
+        assert_eq!(section.iter().filter(|l| *l == RESTORE_INSERT).count(), 1);
+        assert_eq!(INSTALLER_NSI.matches(RESTORE_INSERT).count(), 1);
+        assert_eq!(HOOK_NSH.matches(RESTORE_INSERT).count(), 0);
+    }
+
+    #[test]
+    fn the_restore_order_check_fails_when_the_insert_moves_or_goes_missing() {
+        let real = uninstall_section_statements(INSTALLER_NSI);
+        let without: Vec<String> = real
+            .iter()
+            .filter(|l| *l != RESTORE_INSERT)
+            .cloned()
+            .collect();
+        assert!(restore_between_erase_and_first_delete(&without).is_err());
+        let first_delete = without
+            .iter()
+            .position(|l| l.starts_with("Delete \"$INSTDIR"))
+            .expect("the real section deletes the main executable");
+        let erase = without
+            .iter()
+            .position(|l| l == ERASE_INSERT)
+            .expect("the real section carries the erase insert");
+        for moved_to in [first_delete + 1, erase] {
+            let mut moved = without.clone();
+            moved.insert(moved_to, RESTORE_INSERT.to_string());
+            assert!(restore_between_erase_and_first_delete(&moved).is_err());
+        }
+    }
+
+    /// A cross-version contract like the other helper arguments: once, in its macro.
+    #[test]
+    fn the_restore_argument_literal_appears_once_in_the_nsis_files() {
+        let literal = crate::install_helper::RESTORE_SHARING_ARG;
+        assert_eq!(literal, "--tt-restore-sharing");
+        let counts = [INSTALLER_NSI, HOOK_NSH, ENGLISH_NSH, RUSSIAN_NSH]
+            .map(|text| text.matches(literal).count());
+        assert_eq!(counts, [0, 1, 0, 0]);
+        let body = hook_macro_statements(HOOK_NSH, "TT_RESTORE_SHARING");
+        assert!(body.iter().any(|l| l.contains(literal)));
+    }
+
+    #[test]
+    fn the_restore_progress_line_exists_in_both_languages() {
+        for (text, language, words) in [
+            (
+                ENGLISH_NSH,
+                "${LANG_ENGLISH}",
+                "Checking the Windows mobile hotspot…",
+            ),
+            (
+                RUSSIAN_NSH,
+                "${LANG_RUSSIAN}",
+                "Проверяем мобильный хот-спот Windows…",
+            ),
+        ] {
+            let line = format!("LangString ttRestoringSharing {language} \"{words}\"");
+            assert_eq!(text.matches(&line).count(), 1, "{line}");
+        }
+    }
+
+    // ── 38-16 (owner, 2026-11-10): a held binary goes at the next restart, not never ───────
+    //
+    // The uninstaller used to `Delete` each binary once. A core still exiting, or `wintun.dll`
+    // still loaded, made that Delete fail silently and the file stayed in Program Files for good.
+
+    const UNINSTALL_WAIT_INSERT: &str = "!insertmacro TT_UNINSTALL_WAIT_RELEASED ";
+    const REMOVE_AT_RESTART_INSERT: &str = "!insertmacro TT_REMOVE_AT_RESTART_IF_HELD ";
+    const UNINSTALLER_FILE: &str = "$INSTDIR\\uninstall.exe";
+
+    /// Everything that lets the uninstaller leave a held binary behind. Empty only when every
+    /// `Delete "$INSTDIR…"` of a binary (every one but the uninstaller's) has a release wait for
+    /// the same file in the same Handlebars loop, between the erase insert and the first Delete,
+    /// and is followed at once by the remove-at-restart insert for the same file, and when the
+    /// uninstaller's own file is never scheduled for a restart.
+    fn uninstall_release_violations(section: &[(Option<String>, String)]) -> Vec<String> {
+        let delete_target = |l: &str| {
+            l.strip_prefix("Delete \"")
+                .and_then(|r| r.strip_suffix('"'))
+                .filter(|p| p.starts_with("$INSTDIR"))
+                .map(str::to_string)
+        };
+        let arg = |l: &str, prefix: &str| {
+            l.strip_prefix(prefix)
+                .map(|p| p.trim().trim_matches('"').to_string())
+        };
+        let Some(erase) = section.iter().position(|(_, l)| l == ERASE_INSERT) else {
+            return vec!["the section does not insert TT_ERASE_ACCOUNT_SECRETS".to_string()];
+        };
+        let Some(first_delete) = section.iter().position(|(_, l)| delete_target(l).is_some())
+        else {
+            return vec!["CANNOT MEASURE: the section deletes nothing in $INSTDIR".to_string()];
+        };
+        let mut problems = Vec::new();
+        let mut binaries = 0;
+        for (i, (lp, l)) in section.iter().enumerate() {
+            if l.contains("/REBOOTOK") && l.contains("uninstall.exe") {
+                problems.push(format!(
+                    "the uninstaller's own file is scheduled for a restart: `{l}`"
+                ));
+            }
+            if arg(l, REMOVE_AT_RESTART_INSERT).as_deref() == Some(UNINSTALLER_FILE) {
+                problems.push(format!(
+                    "the uninstaller's own file is scheduled for a restart: `{l}`"
+                ));
+            }
+            let Some(target) = delete_target(l) else {
+                continue;
+            };
+            if target == UNINSTALLER_FILE {
+                continue;
+            }
+            binaries += 1;
+            let waited = section
+                .get(erase..first_delete)
+                .unwrap_or_default()
+                .iter()
+                .any(|(wlp, w)| {
+                    wlp == lp && arg(w, UNINSTALL_WAIT_INSERT).as_deref() == Some(&target)
+                });
+            if !waited {
+                problems.push(format!(
+                    "`{l}` (loop {lp:?}) has no release wait for that file between the erase \
+                     insert and the first Delete"
+                ));
+            }
+            let followed = section.get(i + 1).is_some_and(|(flp, f)| {
+                flp == lp && arg(f, REMOVE_AT_RESTART_INSERT).as_deref() == Some(&target)
+            });
+            if !followed {
+                problems.push(format!(
+                    "`{l}` (loop {lp:?}) is not followed at once by the remove-at-restart insert \
+                     for that file"
+                ));
+            }
+        }
+        if binaries < 3 {
+            problems.push(format!(
+                "CANNOT MEASURE: {binaries} binary Delete(s) found; the main executable, the \
+                 resources loop and the binaries loop are expected"
+            ));
+        }
+        problems
+    }
+
+    /// **The uninstaller waits for each binary, deletes it, and removes a held one at the next
+    /// restart.** Owner (2026-11-10): uninstall behaves like a standard Windows uninstaller.
+    #[test]
+    fn the_uninstaller_waits_for_each_binary_and_removes_a_held_one_at_the_next_restart() {
+        let section = template_section_with_loops(INSTALLER_NSI, "Uninstall");
+        let problems = uninstall_release_violations(&section);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Teeth for the rule above.
+    #[test]
+    fn the_release_rule_reports_a_missing_wait_a_missing_follow_up_and_a_scheduled_uninstaller() {
+        let real = template_section_with_loops(INSTALLER_NSI, "Uninstall");
+        assert!(uninstall_release_violations(&real).is_empty());
+        let at = |s: &[(Option<String>, String)], prefix: &str| -> Vec<usize> {
+            s.iter()
+                .enumerate()
+                .filter(|(_, (_, l))| l.starts_with(prefix))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let waits = at(&real, UNINSTALL_WAIT_INSERT);
+        let follow_ups = at(&real, REMOVE_AT_RESTART_INSERT);
+        assert!(waits.len() >= 3 && follow_ups.len() >= 3);
+        for i in waits.iter().chain(&follow_ups) {
+            let mut missing = real.clone();
+            let removed = missing.remove(*i);
+            assert!(
+                !uninstall_release_violations(&missing).is_empty(),
+                "a missing insert: {removed:?}"
+            );
+        }
+        for &i in &follow_ups {
+            let mut detached = real.clone();
+            detached.insert(
+                i,
+                (
+                    real[i].0.clone(),
+                    "DetailPrint \"$(uninstallDataKept)\"".into(),
+                ),
+            );
+            assert!(
+                !uninstall_release_violations(&detached).is_empty(),
+                "a follow-up that does not come right after its Delete: {:?}",
+                real[i]
+            );
+        }
+        let mut scheduled = real.clone();
+        let uninstaller = scheduled
+            .iter()
+            .position(|(_, l)| l == "Delete \"$INSTDIR\\uninstall.exe\"")
+            .expect("the uninstaller deletes its own file");
+        scheduled.insert(
+            uninstaller + 1,
+            (
+                None,
+                format!("{REMOVE_AT_RESTART_INSERT}\"{UNINSTALLER_FILE}\""),
+            ),
+        );
+        assert!(
+            !uninstall_release_violations(&scheduled).is_empty(),
+            "the uninstaller's own file scheduled for a restart"
+        );
+    }
+
+    /// **A held binary is moved aside and removed at the next restart, and the person is told.**
+    /// The file is renamed first, so its name is free again at once: an install made before the
+    /// restart writes a new file there, and the pending delete takes only the moved copy.
+    #[test]
+    fn a_held_binary_is_moved_aside_and_removed_at_the_next_restart() {
+        assert_eq!(
+            macro_statements_any_params(HOOK_NSH, "TT_UNINSTALL_WAIT_RELEASED"),
+            vec![
+                "Push \"${Path}\"".to_string(),
+                "Call un.TtWaitWritable".to_string()
+            ]
+        );
+        assert!(
+            HOOK_NSH
+                .lines()
+                .any(|l| l.trim() == "!insertmacro TT_DEFINE_WAIT_WRITABLE \"un.\""),
+            "the wait is defined for the uninstaller"
+        );
+
+        let body = macro_statements_any_params(HOOK_NSH, "TT_REMOVE_AT_RESTART_IF_HELD");
+        let pos = |needle: &str| {
+            body.iter()
+                .position(|l| l == needle)
+                .unwrap_or_else(|| panic!("missing `{needle}`: {body:?}"))
+        };
+        let held = pos("${If} ${FileExists} \"${Path}\"");
+        assert_eq!(held, 0, "nothing runs unless the Delete left the file");
+        let rename = pos("Rename \"${Path}\" \"${Path}${TT_ASIDE_SUFFIX}\"");
+        let schedule_aside = pos("Delete /REBOOTOK \"${Path}${TT_ASIDE_SUFFIX}\"");
+        let flag = pos("SetRebootFlag true");
+        let note = pos("StrCpy $TT_REMOVE_AT_RESTART \"1\"");
+        let told = pos("DetailPrint \"$(ttRemoveOnRestart) ${Path}\"");
+        assert!(rename < schedule_aside && schedule_aside < flag && flag < told && note < told);
+
+        let post = hook_macro_statements(HOOK_NSH, "NSIS_HOOK_POSTUNINSTALL");
+        let plain = post
+            .iter()
+            .rposition(|l| l == "RMDir \"$INSTDIR\"")
+            .expect("the hook removes the empty install folder");
+        assert_eq!(
+            &post[plain + 1..plain + 4],
+            &[
+                "${If} $TT_REMOVE_AT_RESTART == \"1\"".to_string(),
+                "RMDir /REBOOTOK \"$INSTDIR\"".to_string(),
+                "${EndIf}".to_string(),
+            ],
+            "the folder goes at the restart after the moved files, and only when one was moved"
+        );
+        assert_eq!(
+            post.iter().filter(|l| l.contains("/REBOOTOK")).count(),
+            1,
+            "no other restart-time removal in the post-uninstall hook"
+        );
+    }
+
+    /// **The erase runs only on the ticked-and-not-updating branch.** D-08, E-12: the macro opens
+    /// with the two `ERASE_CONDITIONS` lines, nothing between them, and everything it does sits
+    /// inside that conjunction, which closes on the macro's last statement. The macro runs on every
+    /// uninstall, so a statement before or after the conjunction would run during an update. The
+    /// only other branch is the helper gate (phase-close finding, mixed state), nested inside.
+    #[test]
+    fn the_erase_macro_runs_only_under_the_two_erase_conditions() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_ERASE_ACCOUNT_SECRETS");
+        assert_eq!(erase_region_head_violation(&body), None);
+        assert_eq!(
+            body.last().map(String::as_str),
+            Some("${EndIf}"),
+            "nothing may follow the closing of the conjunction: {body:?}"
+        );
+        let conditions: Vec<&str> = body
+            .iter()
+            .filter(|l| l.starts_with("${If}"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            conditions,
+            vec![ERASE_CONDITIONS[0], ERASE_HELPER_GATE],
+            "the conjunction and, nested in it, the helper gate; no other branch: {body:?}"
+        );
+        // The conjunction stays open from its head to the last statement.
+        let mut depth = 0usize;
+        for (i, l) in body.iter().enumerate() {
+            if l.starts_with("${If}") {
+                depth += 1;
+            } else if l == "${EndIf}" {
+                depth -= 1;
+            }
+            assert!(
+                depth >= 1 || i + 1 == body.len(),
+                "statement {i} runs outside the conjunction: {body:?}"
+            );
+        }
+        assert!(
+            body.iter()
+                .any(|l| l == "DetailPrint \"$(ttErasingSecrets)\""),
+            "the person watching the uninstall is told what is being removed: {body:?}"
+        );
+    }
+
+    /// Teeth: a head that lost the not-updating conjunct, or has a statement wedged between the
+    /// two conditions, is reported for this macro's own statements too.
+    #[test]
+    fn the_erase_head_check_fails_without_the_second_condition() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_ERASE_ACCOUNT_SECRETS");
+        let mut lost = body.clone();
+        lost.remove(1);
+        assert!(erase_region_head_violation(&lost).is_some());
+        let mut wedged = body.clone();
+        wedged.insert(1, "DetailPrint \"x\"".to_string());
+        assert!(erase_region_head_violation(&wedged).is_some());
+    }
+
+    /// The helper line carries the literal the Rust helper recognises, and nothing reads its
+    /// result (project rule: no branch on a tool's output).
+    #[test]
+    fn the_erase_macro_runs_the_helper_with_the_literal_rust_recognises() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_ERASE_ACCOUNT_SECRETS");
+        let execs = stop_macro_exec_lines(&body);
+        assert_eq!(execs.len(), 1, "exactly one exec statement: {execs:?}");
+
+        let rest = execs[0]
+            .strip_prefix("nsExec::Exec /TIMEOUT=")
+            .unwrap_or_else(|| panic!("the helper runs through plain nsExec::Exec: {}", execs[0]));
+        let (timeout, command) = rest.split_once(' ').expect("a command follows the timeout");
+        assert!(timeout.chars().all(|c| c.is_ascii_digit()) && !timeout.is_empty());
+        let want = format!(
+            "'\"$INSTDIR\\${{MAINBINARYNAME}}.exe\" {}'",
+            crate::install_helper::ERASE_ARG
+        );
+        assert_eq!(command, want);
+
+        for l in &body {
+            assert!(
+                !l.contains("ExecToStack") && !l.contains("ExecToLog"),
+                "{l}"
+            );
+        }
+        // nsExec::Exec leaves the exit code on the NSIS stack. It is taken off at once and
+        // overwritten unread, and the register that took it is restored, so the stack and the
+        // caller's $R0 are left as found (the same discipline as the stop macro).
+        let exec_at = body.iter().position(|l| l == execs[0]).unwrap();
+        assert!(
+            is_discarding_pop(&body, exec_at + 1),
+            "the helper's result must be popped and discarded at once, never read: {:?}",
+            &body[exec_at + 1..(exec_at + 3).min(body.len())]
+        );
+        assert_eq!(stack_is_balanced(&body), Ok(()));
+    }
+
+    /// The erase argument is a cross-version contract (an uninstaller of one build runs the
+    /// executable of another): it appears once in the NSIS files, in the erase macro, and is not
+    /// the stop argument.
+    #[test]
+    fn the_erase_argument_literal_appears_once_in_the_nsis_files() {
+        let literal = crate::install_helper::ERASE_ARG;
+        assert_eq!(literal, "--tt-erase-account-secrets");
+        assert_ne!(literal, crate::install_helper::STOP_ARG);
+        let counts = [
+            ("installer.nsi", INSTALLER_NSI),
+            ("installer-hooks.nsh", HOOK_NSH),
+            ("English.nsh", ENGLISH_NSH),
+            ("Russian.nsh", RUSSIAN_NSH),
+        ]
+        .map(|(name, text)| (name, text.matches(literal).count()));
+        assert_eq!(
+            counts,
+            [
+                ("installer.nsi", 0),
+                ("installer-hooks.nsh", 1),
+                ("English.nsh", 0),
+                ("Russian.nsh", 0)
+            ]
+        );
+        let body = hook_macro_statements(HOOK_NSH, "TT_ERASE_ACCOUNT_SECRETS");
+        assert!(body.iter().any(|l| l.contains(literal)));
+    }
+
+    /// The erase macro is inserted in Section Uninstall only, never from a hook and never from the
+    /// install path.
+    #[test]
+    fn the_erase_macro_is_inserted_in_section_uninstall_only() {
+        assert_eq!(INSTALLER_NSI.matches(ERASE_INSERT).count(), 1);
+        assert_eq!(HOOK_NSH.matches(ERASE_INSERT).count(), 0);
+    }
+
+    /// The progress line exists in both languages, so no raw key reaches the person watching.
+    #[test]
+    fn the_erase_progress_line_exists_in_both_languages() {
+        assert_eq!(
+            ENGLISH_NSH
+                .matches("LangString ttErasingSecrets ${LANG_ENGLISH} \"")
+                .count(),
+            1
+        );
+        assert_eq!(
+            RUSSIAN_NSH
+                .matches("LangString ttErasingSecrets ${LANG_RUSSIAN} \"")
+                .count(),
+            1
+        );
+    }
+
+    /// The ungated insert of the stop helper; Section Uninstall must not use it directly.
+    const UNGATED_STOP_INSERT: &str = "!insertmacro TT_STOP_INSTALL_PROCESSES";
+    /// The nested condition of the erase macro: the gate ran the helper in this run.
+    const ERASE_HELPER_GATE: &str = "${If} $TT_STOPPED_BY_IMAGE_PATH == \"1\"";
+    const ERASE_SKIPPED_NOTE: &str = "DetailPrint \"$(ttEraseSecretsSkipped)\"";
+
+    /// Evaluates the uninstall's helper calls for one machine state from the statements as
+    /// written: the gate in `TT_STOP_APP_FOR_INSTALL` decides the stop and sets the decision
+    /// variable, and the erase macro reads it. Returns (stop helper runs, by-name check runs,
+    /// erase helper runs, skip note shown).
+    fn uninstall_helper_calls(
+        gate: &[String],
+        erase: &[String],
+        state: &GateState,
+        ticked: bool,
+        updating: bool,
+    ) -> (bool, bool, bool, bool) {
+        let stop = statements_reached(gate, &|c| gate_condition_holds(c, state));
+        let stopped_by_image_path = stop.iter().any(|l| l == STOPPED_BY_IMAGE_PATH_SET);
+        let erased = statements_reached(erase, &|c| match c {
+            "$DeleteAppDataCheckboxState = 1" => ticked,
+            "$UpdateMode <> 1" => !updating,
+            "$TT_STOPPED_BY_IMAGE_PATH == \"1\"" => stopped_by_image_path,
+            other => panic!("the erase model does not know this condition: {other}"),
+        });
+        (
+            stop.iter().any(|l| l == UNGATED_STOP_INSERT),
+            stop.iter().any(|l| l == CHECK_INSERT),
+            erased.iter().any(|l| l.starts_with("nsExec::")),
+            erased.iter().any(|l| l == ERASE_SKIPPED_NOTE),
+        )
+    }
+
+    /// **The uninstaller starts the installed executable only when that executable has the
+    /// helper.** D-08, D-09, phase-close finding (mixed state).
+    ///
+    /// An install of this build over 3.2.0 that met a locked executable and was told to Ignore
+    /// (a silent run always was) kept the 3.2.0 executable, removed the `TTProcessHelper` record
+    /// (`TT_RECORD_PROCESS_HELPER`) and still wrote this build's uninstaller. Run ungated, that
+    /// uninstaller started the 3.2.0 executable with the stop argument, which it takes for a
+    /// normal launch: the app started elevated, the unlock wait could abort with
+    /// failedToKillApp, and with the erase box ticked the erase call erased nothing while the
+    /// uninstall reported success. `AllowSkipFiles off` now stops such an install at the locked
+    /// file (`no_file_the_installer_extracts_can_be_skipped`), and the gate stays for any other
+    /// record that does not name the executable on disk: Section Uninstall closes the app
+    /// through the install path's gate (by name when the record does not match, the standard
+    /// fallback the owner accepted on 2026-11-10), and the erase runs the helper only when that
+    /// gate did, otherwise it says so.
+    #[test]
+    fn the_uninstaller_runs_the_helpers_only_when_the_record_matches_the_executable() {
+        let section = uninstall_section_statements(INSTALLER_NSI);
+        assert!(
+            !section.iter().any(|l| l == UNGATED_STOP_INSERT),
+            "Section Uninstall never runs the stop helper ungated"
+        );
+        assert_eq!(
+            section
+                .iter()
+                .filter(|l| l.as_str() == APP_STOP_INSERT)
+                .count(),
+            1,
+            "Section Uninstall closes the app through the capability-gated macro"
+        );
+
+        let gate = hook_macro_statements(HOOK_NSH, "TT_STOP_APP_FOR_INSTALL");
+        let erase = hook_macro_statements(HOOK_NSH, "TT_ERASE_ACCOUNT_SECRETS");
+        const THIS_BUILD: (u32, u32) = (31_210_123, 1_712_345_678);
+        const OLDER_BUILD: (u32, u32) = (31_190_456, 1_234_567_890);
+        const THIS_RECORD: &str = "31210123.1712345678";
+        let cases: [(&str, GateState, bool); 4] = [
+            (
+                "uninstall of this build",
+                GateState {
+                    recorded: Some(THIS_RECORD),
+                    exe_time: Some(THIS_BUILD),
+                },
+                true,
+            ),
+            (
+                "no record next to an older executable (before AllowSkipFiles off: an ignored \
+                 extraction over 3.2.0)",
+                GateState {
+                    recorded: None,
+                    exe_time: Some(OLDER_BUILD),
+                },
+                false,
+            ),
+            (
+                "a record of this build next to an older executable",
+                GateState {
+                    recorded: Some(THIS_RECORD),
+                    exe_time: Some(OLDER_BUILD),
+                },
+                false,
+            ),
+            (
+                "record present, executable gone",
+                GateState {
+                    recorded: Some(THIS_RECORD),
+                    exe_time: None,
+                },
+                false,
+            ),
+        ];
+        for (name, state, helper) in &cases {
+            for ticked in [true, false] {
+                for updating in [false, true] {
+                    let erase_wanted = ticked && !updating;
+                    assert_eq!(
+                        uninstall_helper_calls(&gate, &erase, state, ticked, updating),
+                        (
+                            *helper,
+                            !*helper,
+                            erase_wanted && *helper,
+                            erase_wanted && !*helper
+                        ),
+                        "{name} (ticked {ticked}, update {updating}): (stop helper, by-name \
+                         check, erase helper, skip note) is wrong"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Teeth for the model above: an erase macro without the nested gate runs the helper in the
+    /// mixed state, and the model reports it.
+    #[test]
+    fn the_uninstall_helper_model_reports_an_ungated_erase() {
+        let gate = hook_macro_statements(HOOK_NSH, "TT_STOP_APP_FOR_INSTALL");
+        let erase = hook_macro_statements(HOOK_NSH, "TT_ERASE_ACCOUNT_SECRETS");
+        let ungated: Vec<String> = vec![
+            ERASE_CONDITIONS[0].to_string(),
+            ERASE_CONDITIONS[1].to_string(),
+            "nsExec::Exec /TIMEOUT=30000 'x'".to_string(),
+            "${EndIf}".to_string(),
+        ];
+        let mixed = GateState {
+            recorded: None,
+            exe_time: Some((31_190_456, 1_234_567_890)),
+        };
+        assert!(uninstall_helper_calls(&gate, &ungated, &mixed, true, false).2);
+        assert!(!uninstall_helper_calls(&gate, &erase, &mixed, true, false).2);
+    }
+
+    /// The skip note exists in both languages, so no raw key reaches the person watching.
+    #[test]
+    fn the_erase_skip_note_exists_in_both_languages() {
+        assert_eq!(
+            ENGLISH_NSH
+                .matches("LangString ttEraseSecretsSkipped ${LANG_ENGLISH} \"")
+                .count(),
+            1
+        );
+        assert_eq!(
+            RUSSIAN_NSH
+                .matches("LangString ttEraseSecretsSkipped ${LANG_RUSSIAN} \"")
+                .count(),
+            1
+        );
+    }
+
+    /// The statements of `body` that makensis compiles into the uninstaller (`uninstall`) or into
+    /// the installer. `!ifdef __UNINSTALL__` / `!else` / `!endif` pick a branch (makensis defines
+    /// `__UNINSTALL__` in Section Uninstall only) and are dropped themselves. Any other
+    /// conditional, and a nested one, is reported, not guessed.
+    fn compiled_for(body: &[String], uninstall: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        // None outside the conditional; Some(compiled) inside it.
+        let mut branch: Option<bool> = None;
+        for l in body {
+            match l.as_str() {
+                "!ifdef __UNINSTALL__" => {
+                    assert!(branch.is_none(), "CANNOT MEASURE: a nested conditional");
+                    branch = Some(uninstall);
+                }
+                "!else" => {
+                    let compiled =
+                        branch.expect("CANNOT MEASURE: `!else` outside `!ifdef __UNINSTALL__`");
+                    branch = Some(!compiled);
+                }
+                "!endif" => {
+                    assert!(
+                        branch.is_some(),
+                        "CANNOT MEASURE: `!endif` outside `!ifdef __UNINSTALL__`"
+                    );
+                    branch = None;
+                }
+                other if other.starts_with("!if") => {
+                    panic!("CANNOT MEASURE: unknown conditional `{other}`")
+                }
+                _ => {
+                    if branch.unwrap_or(true) {
+                        out.push(l.clone());
+                    }
+                }
+            }
+        }
+        assert!(
+            branch.is_none(),
+            "CANNOT MEASURE: an unterminated `!ifdef __UNINSTALL__`"
+        );
+        out
+    }
+
+    /// The statements of the stop macro from its unlock wait (`Sleep 250`) to the end: what runs
+    /// once the helper call is done and the executable may still be locked.
+    fn after_unlock_wait(body: &[String]) -> Vec<String> {
+        let wait = body
+            .iter()
+            .position(|l| l.starts_with("Sleep 250"))
+            .expect("the macro waits for the executable to unlock (Sleep 250 in a counted loop)");
+        body[wait..].to_vec()
+    }
+
+    fn is_abort(l: &str) -> bool {
+        l == "Abort" || l.starts_with("Abort ")
+    }
+
+    /// 38-16: a lock that outlasts the unlock wait aborts only the uninstall. The install and
+    /// update path prints a warning and goes on to block 0a's warn-only wait and `File`'s Retry
+    /// dialog, as it did before 38-16: the lock may not be ours at all (a scanner, G-32-11), and
+    /// an aborted install leaves no installation.
+    #[test]
+    fn the_stop_macro_aborts_at_the_unlock_ceiling_only_in_the_uninstaller() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_STOP_INSTALL_PROCESSES");
+
+        let uninstall = after_unlock_wait(&compiled_for(&body, true));
+        assert!(
+            uninstall.iter().map(String::as_str).any(is_abort),
+            "{uninstall:?}"
+        );
+        assert!(
+            uninstall.iter().any(|l| l.contains("$(failedToKillApp)")),
+            "{uninstall:?}"
+        );
+
+        let install = after_unlock_wait(&compiled_for(&body, false));
+        assert!(
+            !install.iter().map(String::as_str).any(is_abort),
+            "the install path must not abort on a remaining lock: {install:?}"
+        );
+        assert!(
+            !install.iter().any(|l| l.contains("$(failedToKillApp)")),
+            "{install:?}"
+        );
+        assert!(
+            install
+                .iter()
+                .any(|l| l == "DetailPrint \"$(legacyAppStillLocked)\""),
+            "a remaining lock on the install path is reported: {install:?}"
+        );
+
+        // Teeth: without the conditional the installer compiles the abort again.
+        let unconditional: Vec<String> = body
+            .iter()
+            .filter(|l| !matches!(l.as_str(), "!ifdef __UNINSTALL__" | "!else" | "!endif"))
+            .cloned()
+            .collect();
+        assert!(after_unlock_wait(&compiled_for(&unconditional, false))
+            .iter()
+            .map(String::as_str)
+            .any(is_abort));
+    }
+
+    /// The statements of the stop macro that start an external program.
+    fn stop_macro_exec_lines(body: &[String]) -> Vec<&String> {
+        body.iter()
+            .filter(|l| {
+                l.starts_with("nsExec::") || l.starts_with("Exec") || l.contains("ExecWait")
+            })
+            .collect()
+    }
+
+    /// The helper line carries the literal the Rust helper recognises, and nothing reads its
+    /// result (project rule: no branch on a tool's output).
+    #[test]
+    fn the_stop_macro_runs_the_helper_with_the_literal_rust_recognises() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_STOP_INSTALL_PROCESSES");
+        let execs = stop_macro_exec_lines(&body);
+        assert_eq!(execs.len(), 1, "exactly one exec statement: {execs:?}");
+
+        let rest = execs[0]
+            .strip_prefix("nsExec::Exec /TIMEOUT=")
+            .unwrap_or_else(|| panic!("the helper runs through plain nsExec::Exec: {}", execs[0]));
+        let (timeout, command) = rest.split_once(' ').expect("a command follows the timeout");
+        assert!(timeout.chars().all(|c| c.is_ascii_digit()) && !timeout.is_empty());
+        // The folder ends in `\.`: a bare "$INSTDIR" at a drive root (`D:\`) ends in `\"`,
+        // which the Windows command line reads as an escaped quote (38-14).
+        let want = format!(
+            "'\"$INSTDIR\\${{MAINBINARYNAME}}.exe\" {} \"$INSTDIR\\.\"'",
+            crate::install_helper::STOP_ARG
+        );
+        assert_eq!(command, want);
+
+        for l in &body {
+            assert!(
+                !l.contains("ExecToStack") && !l.contains("ExecToLog"),
+                "{l}"
+            );
+        }
+        // nsExec::Exec leaves the exit code on the stack the macro's saved registers sit on, so
+        // the next statement takes it off, and the one after overwrites it unread.
+        let exec_at = body.iter().position(|l| l == execs[0]).unwrap();
+        assert!(
+            is_discarding_pop(&body, exec_at + 1),
+            "the helper's result must be popped and discarded at once, never read: {:?}",
+            &body[exec_at + 1..(exec_at + 3).min(body.len())]
+        );
+    }
+
+    /// Walks the stop macro's statements in source order and tracks the NSIS stack: `Push $X`
+    /// saves a register, each plugin call this macro uses pushes one result (nsExec.txt:
+    /// `nsExec::Exec` then `Pop $0`; `nsis_tauri_utils::StrReplace` likewise), and every `Pop`
+    /// must take either such a result or the register it restores. The macro's branches only
+    /// skip statements that push and pop in pairs, so source order is the straight path.
+    ///
+    /// An unknown plugin call or stack instruction is reported, not guessed: the walk cannot
+    /// measure a stack effect it does not know.
+    fn stack_is_balanced(body: &[String]) -> Result<(), String> {
+        enum Entry {
+            Saved(String),
+            Result,
+        }
+        let mut stack: Vec<Entry> = Vec::new();
+        for l in body {
+            let first = l.split_whitespace().next().unwrap_or("");
+            if let Some(reg) = l.strip_prefix("Push ") {
+                stack.push(Entry::Saved(reg.trim().to_string()));
+            } else if first == "nsExec::Exec" || first == "nsis_tauri_utils::StrReplace" {
+                stack.push(Entry::Result);
+            } else if first.contains("::") || first == "Exch" {
+                return Err(format!("CANNOT MEASURE: unknown stack effect of `{l}`"));
+            } else if let Some(reg) = l.strip_prefix("Pop ") {
+                let reg = reg.trim();
+                match stack.pop() {
+                    None => return Err(format!("`{l}` pops an empty stack")),
+                    Some(Entry::Result) => {}
+                    Some(Entry::Saved(saved)) if saved == reg => {}
+                    Some(Entry::Saved(saved)) => {
+                        return Err(format!(
+                            "`{l}` restores {reg} from the value saved for {saved}"
+                        ))
+                    }
+                }
+            }
+        }
+        match stack.len() {
+            0 => Ok(()),
+            n => Err(format!(
+                "{n} value(s) left on the stack at the end of the macro"
+            )),
+        }
+    }
+
+    /// The stop macro leaves the NSIS stack and the caller's $R0-$R2 as it found them, so a
+    /// caller that brackets its own register around it (the install path, 38-16) gets that
+    /// register back.
+    #[test]
+    fn the_stop_macro_leaves_the_stack_as_it_found_it() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_STOP_INSTALL_PROCESSES");
+        for uninstall in [true, false] {
+            assert_eq!(
+                stack_is_balanced(&compiled_for(&body, uninstall)),
+                Ok(()),
+                "compiled for the uninstaller: {uninstall}"
+            );
+        }
+    }
+
+    /// Teeth: the same walk fails when the hygiene Pop after the helper call is removed (the
+    /// closing Pops would restore the wrong registers) and when a closing Pop is missing.
+    #[test]
+    fn the_stack_check_fails_without_the_hygiene_pop() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_STOP_INSTALL_PROCESSES");
+        let exec_at = body
+            .iter()
+            .position(|l| l.starts_with("nsExec::Exec "))
+            .expect("the macro runs the helper");
+
+        let mut no_hygiene = body.clone();
+        assert!(no_hygiene[exec_at + 1].starts_with("Pop "));
+        no_hygiene.remove(exec_at + 1);
+        assert!(stack_is_balanced(&no_hygiene).is_err());
+
+        let mut no_restore = body.clone();
+        let last_pop = no_restore
+            .iter()
+            .rposition(|l| l.starts_with("Pop "))
+            .expect("the macro restores its registers");
+        no_restore.remove(last_pop);
+        assert!(stack_is_balanced(&no_restore).is_err());
+    }
+
+    /// The prompt only appears while the main executable is locked, the probe never creates the
+    /// file, and the labels are unique per insertion.
+    #[test]
+    fn the_stop_macro_asks_only_while_the_executable_is_locked() {
+        let body = hook_macro_statements(HOOK_NSH, "TT_STOP_INSTALL_PROCESSES");
+        let exe = "\"$INSTDIR\\${MAINBINARYNAME}.exe\"";
+
+        let probes: Vec<usize> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with("FileOpen") && l.contains(exe) && l.ends_with(" a"))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            probes.len() >= 2,
+            "a lock probe before the prompt and one in the unlock wait: {probes:?}"
+        );
+        for &i in &probes {
+            // FileOpen in mode `a` creates a missing file: a FileExists check must guard it.
+            let guarded = body[i.saturating_sub(3)..i]
+                .iter()
+                .any(|l| l.starts_with("IfFileExists") && l.contains(exe));
+            assert!(
+                guarded,
+                "the probe at statement {i} is not guarded by IfFileExists"
+            );
+            assert!(
+                body[i + 1..]
+                    .iter()
+                    .take(2)
+                    .any(|l| l.starts_with("IfErrors")),
+                "the probe at statement {i} is not followed by IfErrors"
+            );
+        }
+
+        let first_probe = probes[0];
+        let prompt = body
+            .iter()
+            .position(|l| l.starts_with("MessageBox MB_OKCANCEL"))
+            .expect("the usual close-the-app question");
+        assert!(
+            prompt > first_probe,
+            "the question comes after the lock probe"
+        );
+        assert!(body.iter().any(|l| l.starts_with("IfSilent")));
+        assert!(body.iter().any(|l| l.contains("$PassiveMode")));
+        assert!(body
+            .iter()
+            .any(|l| l.contains("$(appRunningOkKill)") && l.contains("StrReplace")));
+
+        assert!(
+            body.iter().any(|l| l == "!define TT_SIP_ID ${__LINE__}")
+                && body.iter().any(|l| l == "!undef TT_SIP_ID"),
+            "labels get a per-insertion id from ${{__LINE__}}, as the template does"
+        );
+        for l in body.iter().filter(|l| l.ends_with(':') && !l.contains(' ')) {
+            assert!(
+                l.contains("${TT_SIP_ID}"),
+                "label without the unique id: {l}"
+            );
+        }
+    }
+
+    /// D-09: the pre-uninstall hook no longer kills a saved PID.
+    #[test]
+    fn the_pre_uninstall_hook_no_longer_kills_a_saved_pid() {
+        let body = hook_macro_statements(HOOK_NSH, "NSIS_HOOK_PREUNINSTALL");
+        for l in &body {
+            assert!(
+                !l.to_lowercase().contains("taskkill"),
+                "identity by image path replaced the PID kill: {l}"
+            );
+            assert!(
+                !l.contains("TT_SIDECAR_PID_FILE"),
+                "the uninstall hook no longer reads the pid file: {l}"
+            );
+        }
+        assert!(body
+            .iter()
+            .any(|l| l == "!insertmacro TT_CLEANUP_OLD_NETWORK_RULES"));
     }
 
     /// **No child process's console output reaches the details window.** G-32-4, compiled.
@@ -5247,10 +10276,9 @@ pub(crate) mod tests {
 // connectivity monitor via the OS interface-change notification; a single
 // transient tunnel-probe miss during that network churn must NOT accumulate
 // toward MAX_FAILURES and trigger a reconnect that breaks live app sessions
-// (the Claude Code 403-on-Docker-start regression). While the physical uplink
+// (the 403-on-Docker-start regression). While the physical uplink
 // is still present we reset the probe failure counter and settle, so only a
-// SUSTAINED failure with no intervening adapter event declares the tunnel dead.
-// See .planning/debug/claude-code-403-on-vpn-reconnect.md (RC-1 / FIX-B).
+// SUSTAINED failure with no intervening adapter event declares the tunnel dead (RC-1 / FIX-B).
 
 /// Settle delay after an interface-change wake before counting tunnel-probe
 /// misses again. Long enough to outlast Docker/WSL NIC bring-up churn.
@@ -5276,6 +10304,10 @@ pub fn reset_tunnel_failures_on_adapter_event(physical_uplink_present: bool) -> 
 /// (~12-15s), so between two allowed resets a sustained probe-failure streak ALWAYS
 /// has room to cross MAX_FAILURES, while a one-off Docker/WSL bring-up burst (the
 /// RC-1 case FIX-B exists for) is still absorbed by the first, allowed reset.
+///
+/// 37.2 D-01 (DD-01): the busy cap of the monitor is also 60 s, but it runs on its own anchor,
+/// `failed_run_since`, which the FIX-B reset never touches. The reset clears the counted streak
+/// only, so adapter churn can neither starve the streak (this window) nor restart the cap.
 pub const FIXB_RESET_MIN_INTERVAL_SECS: u64 = 60;
 
 /// AUDIT-2026-06-11 #13: pure rate-limit decision for the FIX-B counter reset —
@@ -5286,9 +10318,7 @@ pub const FIXB_RESET_MIN_INTERVAL_SECS: u64 = 60;
 pub fn fixb_reset_allowed(now: Instant, last_reset: Option<Instant>) -> bool {
     match last_reset {
         None => true,
-        Some(prev) => {
-            now.duration_since(prev) >= Duration::from_secs(FIXB_RESET_MIN_INTERVAL_SECS)
-        }
+        Some(prev) => now.duration_since(prev) >= Duration::from_secs(FIXB_RESET_MIN_INTERVAL_SECS),
     }
 }
 
@@ -5361,7 +10391,7 @@ mod adapter_event_tests {
         const {
             assert!(
                 FIXB_RESET_MIN_INTERVAL_SECS >= 60,
-                "rate-limit window must comfortably exceed the ~12-15s detection window",
+                "rate-limit window must comfortably exceed the ~12-15s detection window; the busy cap (37.2 D-01) runs on failed_run_since, which the FIX-B reset never clears",
             )
         };
     }
@@ -5376,8 +10406,7 @@ mod adapter_event_tests {
 // "armed" only AFTER the first successful probe, or after a warm-up grace has
 // elapsed since connect. This is additive: with killswitch OFF the first probe
 // succeeds in ~1s, so the grace ends immediately and behavior is unchanged
-// (the killswitch-OFF 403 fix is not regressed). See
-// .planning/debug/claude-code-403-on-vpn-reconnect.md (FIX-D).
+// (the killswitch-OFF 403 fix, FIX-D, is not regressed).
 
 /// Warm-up window after connect during which a failed tunnel probe does NOT
 /// declare the tunnel dead (covers killswitch fail-closed warm-up).
@@ -5434,8 +10463,8 @@ mod warmup_grace_tests {
 //      current behavior). This is why the helper cannot regress the aggressive real-drop timing.
 //
 // Clock/IO-free, mirroring `fixb_reset_allowed`'s pure shape (`max_failures` is a PARAMETER, not
-// the cross-module private `connectivity::MAX_FAILURES`). VPN-core-adjacent → Fable deep-review
-// post-execution. Rationale: .planning/debug/claude-code-403-on-vpn-reconnect.md (FIX-B / FIX-E).
+// the cross-module private `connectivity::MAX_FAILURES`). VPN-core-adjacent → deep review
+// post-execution. Rationale: the 403-after-reconnect fixes (FIX-B / FIX-E).
 //
 // NOTE (16-04 boundary): this helper is deliberately NOT wired into the live `connectivity.rs`
 // escalation loop — see 16-04-SUMMARY.md. At the only candidate seam (the MAX_FAILURES escalation
@@ -5649,12 +10678,22 @@ mod data_root_record_tests {
         let exe_dir = sandbox("twice");
         let root = a_data_root();
 
-        assert_eq!(write_data_root_record(&root, Some(&exe_dir)), DataRootRecordOutcome::Written);
-        let first = std::fs::read_to_string(exe_dir.join(DATA_ROOT_RECORD_BASENAME)).expect("first");
-        assert_eq!(write_data_root_record(&root, Some(&exe_dir)), DataRootRecordOutcome::Written);
+        assert_eq!(
+            write_data_root_record(&root, Some(&exe_dir)),
+            DataRootRecordOutcome::Written
+        );
+        let first =
+            std::fs::read_to_string(exe_dir.join(DATA_ROOT_RECORD_BASENAME)).expect("first");
+        assert_eq!(
+            write_data_root_record(&root, Some(&exe_dir)),
+            DataRootRecordOutcome::Written
+        );
         let second =
             std::fs::read_to_string(exe_dir.join(DATA_ROOT_RECORD_BASENAME)).expect("second");
-        assert_eq!(first, second, "the same input twice must leave identical content");
+        assert_eq!(
+            first, second,
+            "the same input twice must leave identical content"
+        );
 
         // And the shrinking case, which is the one an append would survive: a SHORTER root after a
         // longer one must leave no tail of the longer one behind. A record carrying two paths
@@ -5665,7 +10704,8 @@ mod data_root_record_tests {
             write_data_root_record(&shorter, Some(&exe_dir)),
             DataRootRecordOutcome::Written,
         );
-        let third = std::fs::read_to_string(exe_dir.join(DATA_ROOT_RECORD_BASENAME)).expect("third");
+        let third =
+            std::fs::read_to_string(exe_dir.join(DATA_ROOT_RECORD_BASENAME)).expect("third");
         assert_eq!(third, shorter.to_string_lossy());
     }
 
@@ -5689,7 +10729,8 @@ mod data_root_record_tests {
             write_data_root_record(&production_root, Some(&exe_dir)),
             DataRootRecordOutcome::Written,
         );
-        let body = std::fs::read_to_string(exe_dir.join(DATA_ROOT_RECORD_BASENAME)).expect("record");
+        let body =
+            std::fs::read_to_string(exe_dir.join(DATA_ROOT_RECORD_BASENAME)).expect("record");
         assert!(
             body.ends_with(crate::ssh::PRODUCT_DATA_FOLDER),
             "the recorded path must end with '{}', which is what the uninstaller matches on: {body}",

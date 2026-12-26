@@ -1,0 +1,29 @@
+# TrustTunnel Client Configuration
+# Imported from deeplink
+
+loglevel = "info"
+vpn_mode = "general"
+killswitch_enabled = true
+killswitch_allow_ports = [67, 68]
+post_quantum_group_enabled = true
+
+[endpoint]
+hostname = "de.example.net"
+addresses = ["203.0.113.30:443"]
+has_ipv6 = true
+username = "friend"
+password = "pw-friend"
+client_random = ""
+skip_verification = false
+upstream_protocol = "http2"
+anti_dpi = true
+custom_sni = ""
+dns_upstreams = []
+name = "Германия"
+
+
+[listener.tun]
+mtu_size = 1350
+change_system_dns = true
+included_routes = ["0.0.0.0/0", "::/1", "8000::/1"] # pii-gate-allow: Required IPv6 half-space route, not a server address.
+excluded_routes = ["::1/128", "fe80::/10", "ff00::/8", "fc00::/7"]

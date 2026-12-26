@@ -20,9 +20,9 @@ export const SNAPSHOT_KEY = "trusttunnel_wizard";
 
 // The whitelist of fields that MAY be persisted.
 // `sshPassword` / `vpnPassword` / `sshKeyData` are DELIBERATELY ABSENT (D-05) —
-// they are session-only secrets. The SSH password lives in Windows Credential
-// Manager (via save_ssh_credentials); pasted key data and the VPN password are
-// never persisted at all.
+// they are session-only secrets. The SSH password lives in the protected secret
+// store (via save_ssh_credentials, D-02); pasted key data and the VPN password
+// are never persisted at all.
 export interface Snapshot {
   step: Step;
   host: string;
@@ -62,7 +62,7 @@ const SNAPSHOT_KEYS: (keyof Snapshot)[] = [
 // settings (reverse-proxy / auth-status / ...) were leaking forward across installs.
 // These are all written via saveField (NOT the Snapshot whitelist), so they must be
 // cleared explicitly here. Each cleared key falls back to its useWizardState loadSaved
-// default on the fresh mount (authFailureStatusCode→407, vpnUsername→"" regenerates, …).
+// default on the fresh mount (nonConnectAuthFailureStatusCode→404, vpnUsername→"" regenerates, …).
 // vpnPassword / firstUserAdvanced are session-only and never persisted, so they are not
 // listed. host / port / sshUser are deliberately NOT cleared (the panel just connected).
 //
@@ -74,7 +74,7 @@ const SNAPSHOT_KEYS: (keyof Snapshot)[] = [
 // simply ignored.
 const ENDPOINT_FORM_KEYS = [
   "domain", "email", "vpnUsername", "certChainPath", "certKeyPath",
-  "authFailureStatusCode",
+  "authFailureStatusCode", "nonConnectAuthFailureStatusCode",
 ];
 
 // Clears every persisted endpoint-form key (incl. advanced) on a fresh install and
@@ -147,8 +147,8 @@ export function saveSnapshot(snap: Partial<Snapshot>): void {
   }
 }
 
-// migrate-before-strip — move the legacy plaintext SSH password into Windows
-// Credential Manager via save_ssh_credentials FIRST, then strip it from
+// migrate-before-strip — move the legacy plaintext SSH password into the protected
+// secret store via save_ssh_credentials FIRST, then strip it from
 // localStorage. We never delete the only persisted secret before it is safely
 // migrated (05-REVIEWS must-fix #1, D-05). The function RESOLVES even on invoke
 // failure (round-2 finding I) so it never bubbles an unhandled rejection — and
@@ -163,15 +163,15 @@ export async function migrateLegacySshPassword(): Promise<void> {
   const keyPath = typeof raw.keyPath === "string" ? raw.keyPath : "";
 
   // Nothing to migrate unless there is a non-empty plaintext password AND enough
-  // identity to key it in Credential Manager.
+  // identity to key it in the protected store.
   if (!sshPassword || !host || !port || !sshUser) {
     return;
   }
 
   try {
     // save_ssh_credentials(host, port, user, password, key_path) — the REAL
-    // command (commands/ssh_commands.rs:601). It stores the password in the
-    // keyring (DPAPI) and writes metadata-only JSON. We AWAIT success BEFORE
+    // command (commands/ssh_commands.rs). It stores the password in the
+    // protected store (D-02, E-07) and writes metadata-only JSON. We AWAIT success BEFORE
     // touching the plaintext.
     await invoke("save_ssh_credentials", {
       host,
@@ -181,7 +181,7 @@ export async function migrateLegacySshPassword(): Promise<void> {
       keyPath: keyPath || undefined,
     });
   } catch {
-    // Migration failed (e.g. keyring unavailable, app closing mid-IPC). Do NOT
+    // Migration failed (e.g. store unavailable, app closing mid-IPC). Do NOT
     // strip the plaintext — leaving it means the next mount retries the
     // migration; nothing is lost. Resolve normally (finding I). NEVER log the
     // password value (D-29) — and we log nothing here because there is no
@@ -197,7 +197,7 @@ export async function migrateLegacySshPassword(): Promise<void> {
     localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(raw));
   } catch {
     // Serialize failure on the strip rewrite — skip it (WR-06). The password is
-    // already safely in Credential Manager; the stale plaintext is stripped on
+    // already safely in the protected store; the stale plaintext is stripped on
     // the next successful write.
   }
 }

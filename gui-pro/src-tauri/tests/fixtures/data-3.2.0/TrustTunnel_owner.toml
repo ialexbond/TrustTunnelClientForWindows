@@ -1,0 +1,32 @@
+# TrustTunnel Client Configuration
+# server
+
+loglevel = "info"
+vpn_mode = "selective"
+killswitch_enabled = false
+killswitch_allow_ports = [67, 68]
+post_quantum_group_enabled = true
+exclusions = []
+exclusions_file = "{DATA}/resolved/exclusions.txt"
+routing_policy_version = 1
+exclusions_tcp_early_ack_enabled = true
+process_direct_file = "{DATA}/resolved/process_direct.txt"
+
+[endpoint]
+hostname = "198.51.100.20"
+addresses = ["198.51.100.20:8443"]
+has_ipv6 = true
+username = "owner"
+password = "pw-owner"
+client_random = ""
+skip_verification = true
+certificate = ""
+upstream_protocol = "http3"
+anti_dpi = true
+custom_sni = "cdn.example.net"
+
+[listener.tun]
+mtu_size = 1350
+change_system_dns = true
+included_routes = ["0.0.0.0/0", "::/1", "8000::/1"] # pii-gate-allow: Required IPv6 half-space route, not a server address.
+excluded_routes = ["::1/128", "fe80::/10", "ff00::/8", "fc00::/7"]

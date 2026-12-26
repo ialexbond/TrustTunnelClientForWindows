@@ -1,7 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
+import i18n from "../../shared/i18n";
 import { useServerStats, type ServerStats } from "./useServerStats";
+import { activityLogSpy, installActivityLogSpy } from "../../test/fixtures";
+
+// D-29: the hook writes its failure lines through useActivityLog; the spy sees every line.
+vi.mock("../../shared/hooks/useActivityLog", () => ({
+  useActivityLog: () => ({ log: activityLogSpy }),
+}));
 
 const mockInvoke = vi.mocked(invoke) as unknown as Mock;
 
@@ -24,11 +31,11 @@ const mockStats: ServerStats = {
   disk_used: 20_000_000_000,
   unique_ips: 3,
   total_connections: 5,
+  endpoint_running: true,
   uptime_seconds: 90_061,
 };
 
 /**
- * Канонический helper из useDashboardState.test.ts:35-50.
  * Важно: использовать advanceTimersByTimeAsync с конкретным N,
  * НЕ runAllTimersAsync — у нас setInterval без условия остановки.
  */
@@ -45,6 +52,8 @@ describe("useServerStats", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
+    installActivityLogSpy();
+    void i18n.changeLanguage("ru");
   });
 
   afterEach(() => {
@@ -203,6 +212,32 @@ describe("useServerStats", () => {
     expect(result.current.error).toBeNull();
   });
 
+  // IN-22 (whole-phase review): the failure run belongs to a server; a new server starts its
+  // own run (first failure counted as 1 and logged) and shows none of the old numbers.
+  it("starts a new failure run when the server changes", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "server_get_stats") throw new Error("SSH_TIMEOUT|10.0.0.1");
+      return null as never;
+    });
+    const { result, rerender } = renderHook(
+      ({ params }) => useServerStats(params, { enabled: true }),
+      { initialProps: { params: mockSshParams } },
+    );
+    await settleAndTick();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(result.current.failureCount).toBe(2);
+
+    rerender({ params: { ...mockSshParams, host: "10.0.0.2" } });
+    // Only the immediate first fetch of the new server.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(result.current.failureCount).toBe(1);
+  });
+
   // ─── Error surface ───
   it("populates error state on invoke rejection", async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {
@@ -221,5 +256,97 @@ describe("useServerStats", () => {
     expect(result.current.error).not.toBeNull();
     expect(typeof result.current.error).toBe("string");
     expect(result.current.stats).toBeNull();
+  });
+
+  // ─── FIX-03: presented text, never the raw string; still no snackbar ───
+  it("stores the translation of a known SSH code, not the raw code", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "server_get_stats") throw new Error("SSH_TIMEOUT|10.0.0.1:22");
+      return null as never;
+    });
+    const { result } = renderHook(() => useServerStats(mockSshParams, { enabled: true }));
+    await settleAndTick();
+    expect(result.current.error).toBe(i18n.t("sshErrors.timeout", { target: "10.0.0.1:22" }));
+    expect(result.current.error).not.toContain("SSH_TIMEOUT");
+  });
+
+  it("stores the action sentence for an unknown error, never the raw string", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "server_get_stats") throw new Error("ss: unexpected backend failure 0xDEAD");
+      return null as never;
+    });
+    // renderHook has no SnackBarProvider: raising a snackbar here would throw
+    const { result } = renderHook(() => useServerStats(mockSshParams, { enabled: true }));
+    await settleAndTick();
+    expect(result.current.error).toBe("Не удалось получить статистику сервера");
+    expect(result.current.error).not.toContain("0xDEAD");
+  });
+  // ─── D-29 / E-09: one log line per run of failed polls, a code only ───
+  describe("failure log lines", () => {
+    const secretParams = {
+      host: "vpn.example.com",
+      port: 22,
+      user: "admin",
+      password: "Hunter2pw!",
+      keyPath: undefined as string | undefined,
+    };
+
+    function uiErrorLines(): string[] {
+      return activityLogSpy.mock.calls
+        .filter((c) => c[0] === "ERROR" && String(c[1]).startsWith("ui.error"))
+        .map((c) => String(c[1]));
+    }
+
+    it("logs one code-only line for three consecutive failed polls, but sets the visible error each time", async () => {
+      let callCount = 0;
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "server_get_stats") {
+          callCount++;
+          throw new Error("SSH_CONNECT_FAILED|admin@vpn.example.com Hunter2pw!");
+        }
+        return null as never;
+      });
+      const { result } = renderHook(() => useServerStats(secretParams, { enabled: true }));
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+
+      expect(callCount).toBe(3);
+      expect(result.current.failureCount).toBe(3);
+      expect(result.current.error).not.toBeNull();
+      const lines = uiErrorLines();
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("code=SSH_CONNECT_FAILED");
+      for (const call of activityLogSpy.mock.calls) {
+        for (const arg of call) {
+          if (typeof arg === "string") {
+            expect(arg).not.toContain("vpn.example.com");
+            expect(arg).not.toContain("Hunter2pw!");
+            expect(arg).not.toContain("admin");
+          }
+        }
+      }
+    });
+
+    it("logs again when a failure follows a success", async () => {
+      let callCount = 0;
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "server_get_stats") {
+          callCount++;
+          if (callCount === 2) return mockStats as never;
+          throw new Error("SSH_CONNECT_FAILED|admin@vpn.example.com");
+        }
+        return null as never;
+      });
+      renderHook(() => useServerStats(secretParams, { enabled: true }));
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+
+      expect(callCount).toBe(3);
+      expect(uiErrorLines()).toHaveLength(2);
+    });
   });
 });

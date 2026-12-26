@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { QRCodeSVG } from "qrcode.react";
@@ -10,7 +10,8 @@ import { Tooltip } from "../../shared/ui/Tooltip";
 import { Skeleton } from "../../shared/ui/Skeleton";
 import { ErrorBanner } from "../../shared/ui/ErrorBanner";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
-import { formatError } from "../../shared/utils/formatError";
+import { usePresentError, type PresentedError } from "../../shared/utils/presentError";
+import { copyText } from "../../shared/utils/copyText";
 import type { ConfigSummary } from "../../shared/hooks/useConfigList";
 
 /**
@@ -67,7 +68,11 @@ export function ConfigQr({ isOpen, config, onClose, fileMissing = false }: Confi
 
   const [deeplink, setDeeplink] = useState<string | null>(null);
   const [deeplinkLoading, setDeeplinkLoading] = useState(false);
-  const [deeplinkError, setDeeplinkError] = useState<string | null>(null);
+  const [deeplinkError, setDeeplinkError] = useState<PresentedError | null>(null);
+  // Held in a ref so a new callback identity never re-runs the fetch effect.
+  const presentError = usePresentError();
+  const presentErrorRef = useRef(presentError);
+  presentErrorRef.current = presentError;
 
   const configPath = config.path;
 
@@ -87,7 +92,9 @@ export function ConfigQr({ isOpen, config, onClose, fileMissing = false }: Confi
           setDeeplinkError(null);
         }
       } catch (e) {
-        if (!isCancelled?.()) setDeeplinkError(formatError(e));
+        if (!isCancelled?.()) {
+          setDeeplinkError(presentErrorRef.current(e, "errors.action.load_user_link"));
+        }
       } finally {
         if (!isCancelled?.()) setDeeplinkLoading(false);
       }
@@ -125,12 +132,9 @@ export function ConfigQr({ isOpen, config, onClose, fileMissing = false }: Confi
   // ── Copy the deeplink as TEXT → success snackbar (D-29: never log the payload). ──
   const handleCopyLink = async () => {
     if (!deeplink) return;
-    try {
-      await navigator.clipboard.writeText(deeplink);
-      pushSuccess(t("connection.snackbar.link_copied"));
-    } catch {
-      // Silent — clipboard may be unavailable; nothing sensitive to surface.
-    }
+    // IN-19: a failed copy says so (no payload in the message).
+    if (await copyText(deeplink)) pushSuccess(t("connection.snackbar.link_copied"));
+    else pushSuccess(t("errors.copy_failed"), "error");
   };
 
   // ── Click the QR → copy the deeplink as TEXT. The QR image-clipboard path was removed:
@@ -140,12 +144,9 @@ export function ConfigQr({ isOpen, config, onClose, fileMissing = false }: Confi
   //    stays on screen for scanning. ──
   const handleCopyQr = async () => {
     if (!deeplink) return;
-    try {
-      await navigator.clipboard.writeText(deeplink);
-      pushSuccess(t("connection.snackbar.link_copied"));
-    } catch {
-      // Silent — clipboard may be unavailable; nothing sensitive to surface.
-    }
+    // IN-19: a failed copy says so (no payload in the message).
+    if (await copyText(deeplink)) pushSuccess(t("connection.snackbar.link_copied"));
+    else pushSuccess(t("errors.copy_failed"), "error");
   };
 
   return (
@@ -207,7 +208,12 @@ export function ConfigQr({ isOpen, config, onClose, fileMissing = false }: Confi
         // Error → an ErrorBanner (role="alert" via the error variant) + a full-width Retry that
         // re-invokes the local command.
         <div className="mt-[var(--space-4)] flex flex-col gap-[var(--space-3)]">
-          <ErrorBanner variant="error" message={deeplinkError} className="w-full" />
+          <ErrorBanner
+            variant="error"
+            message={deeplinkError.text}
+            detail={deeplinkError.detail}
+            className="w-full"
+          />
           <Button variant="secondary" fullWidth onClick={handleRetry}>
             {t("connection.qr.retry")}
           </Button>

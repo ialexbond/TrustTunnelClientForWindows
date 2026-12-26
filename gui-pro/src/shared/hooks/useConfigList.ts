@@ -17,13 +17,20 @@ export interface ConfigSummary {
   host: string;
   /** 16-07 (gap 5a): the value the Connection-tab card SHOWS — IP-preferring. For a bare-IP
    *  endpoint carrying a fake SNI hostname this is the real IP (from addresses[0]), so the
-   *  `isIpAddress` branch renders the «IP» glyph; a real domain keeps the domain + globe. Display
-   *  ONLY — NEVER a dedup key. Mirrors the Rust `display_host` field 1:1. */
+   *  `isIpAddress` branch renders the «IP» glyph; a real domain keeps the domain + globe. A dedup
+   *  key only for a server without a domain, whose `host` names no server (see `identityKey`).
+   *  Mirrors the Rust `display_host` field 1:1. */
   display_host: string;
   user: string;
   path: string;
   order: number;
   last_used: boolean;
+  /** The manifest's DURABLE copy flag, true for a deliberately-created copy («Дублировать», import
+   *  «Добавить копию») whatever its name or filename later became. The failover walk
+   *  (`failover_identity_of`) reads the same flag first, so `isDeliberateCopy` must too or a renamed
+   *  copy collapses here while the walk still visits it (36 O-5). Optional only so older fixtures
+   *  and payloads keep type-checking; the Rust side always sends it. */
+  copy?: boolean;
 }
 
 /**

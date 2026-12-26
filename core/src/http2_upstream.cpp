@@ -22,7 +22,11 @@ using namespace std::chrono;
 
 namespace ag {
 
-static constexpr size_t HTTP2_STREAM_INITIAL_WINDOW_SIZE = 131072; // Chrome constant
+// The endpoint gets new credit for a stream when half of its window has been read, so a stream passes about half a window
+// per round trip. With the 128 KB of before, a download through an endpoint 72 ms away ran at 7 Mbit/s. All QUIC sites of a
+// session share the one stream that carries its UDP packets. What does not fit is lost at the endpoint, and a larger window
+// only lets a greedy site queue more on a slow line: with 2 MB, a call beside it waits a second at 10 Mbit/s.
+static constexpr size_t HTTP2_STREAM_INITIAL_WINDOW_SIZE = 1024 * 1024;
 
 enum Http2Upstream::TcpConnection::Flag : int {
     TCF_READ_ENABLED,  // `SERVER_EVENT_READ` can be raised
@@ -223,8 +227,10 @@ void Http2Upstream::http_handler(void *arg, HttpEventId what, void *data) {
         break;
     }
     case HTTP_EVENT_DATA_FINISHED: {
-        // endpoint may send a couple of RST frames in response
-        http_session_send_data(upstream->m_session.get(), (int32_t) *(uint32_t *) data, nullptr, 0, true);
+        // Close our side of the stream too, but not with a DATA frame. If the endpoint has already forgotten the stream,
+        // such a frame is an error for it, and it closes the whole session after some number of these errors.
+        // A reset without an error is always allowed, and the endpoint takes it for the end of the data.
+        upstream->m_streams_to_finish.push_back(*(uint32_t *) data);
         break;
     }
     case HTTP_EVENT_STREAM_PROCESSED: {
@@ -370,6 +376,8 @@ void Http2Upstream::net_handler(void *arg, TcpSocketEvent what, void *data) {
         log_upstream(upstream, dbg, "Established TCP connection to endpoint successfully");
         if (upstream->establish_http_session()) {
             tcp_socket_set_read_enabled(upstream->m_socket.get(), true);
+            // The endpoint is to send its settings at once
+            upstream->m_silence.on_request();
             upstream->handler.func(upstream->handler.arg, SERVER_EVENT_SESSION_OPENED, nullptr);
         } else {
             upstream->close_session_inner(VpnError{VPN_EC_ERROR, "Failed to initiate HTTP2 session"});
@@ -380,7 +388,7 @@ void Http2Upstream::net_handler(void *arg, TcpSocketEvent what, void *data) {
     case TCP_SOCKET_EVENT_READABLE: {
         constexpr size_t READ_BUDGET = 64;
         TcpSocket *socket = upstream->m_socket.get();
-        for (size_t i = 0; i < READ_BUDGET && tcp_socket_is_read_enabled(socket); ++i) {
+        for (size_t i = 0; i < READ_BUDGET; ++i) {
             tcp_socket::PeekResult result = tcp_socket_peek(socket);
             if (std::holds_alternative<tcp_socket::NoData>(result)) {
                 break;
@@ -392,26 +400,42 @@ void Http2Upstream::net_handler(void *arg, TcpSocketEvent what, void *data) {
                 break;
             }
 
+            // A pending EOF is handled above: reads may be disabled with nothing guaranteed
+            // to re-enable them, so the EOF must not be gated on that.
+            if (!tcp_socket_is_read_enabled(socket)) {
+                break;
+            }
+
             U8View chunk = std::get<tcp_socket::Chunk>(result);
             log_upstream(upstream, trace, "Got {} bytes from endpoint", chunk.size());
+            // Goes first: what is sent while the input is being processed needs another answer
+            upstream->m_silence.on_answer();
+            upstream->m_received_bytes_num += chunk.size();
+
             int r = http_session_input(upstream->m_session.get(), chunk.data(), chunk.size());
             if (r <= 0) {
                 upstream->m_streams_to_reset.clear();
+                upstream->m_streams_to_finish.clear();
                 log_upstream(
                         upstream, warn, "Failed to process HTTP data from server: {} ({})", nghttp2_strerror(r), r);
                 upstream->close_session_inner(VpnError{VPN_EC_ERROR, nghttp2_strerror(r)});
                 break;
             }
 
-            // Data receival indicates that the connection is alive.
-            // Cancelling the health check now should reduce the probability
-            // of bogus health check failures due to a slow remote.
-            upstream->cancel_health_check();
-
             for (uint32_t stream_id : upstream->m_streams_to_reset) {
                 http_session_reset_stream(upstream->m_session.get(), (int32_t) stream_id, NGHTTP2_CANCEL);
             }
             upstream->m_streams_to_reset.clear();
+
+            for (uint32_t stream_id : std::exchange(upstream->m_streams_to_finish, {})) {
+                http_session_finish_stream(upstream->m_session.get(), (int32_t) stream_id);
+            }
+
+            // Data receival indicates that the connection is alive.
+            // Cancelling the health check now should reduce the probability
+            // of bogus health check failures due to a slow remote.
+            // Not before the streams are closed: the one of the health check may be among them, with a refusal.
+            upstream->cancel_health_check();
 
             if (!tcp_socket_drain(socket, r)) {
                 VpnError err = {VPN_EC_ERROR, "Could not drain data from socket buffer"};
@@ -424,7 +448,7 @@ void Http2Upstream::net_handler(void *arg, TcpSocketEvent what, void *data) {
     case TCP_SOCKET_EVENT_ERROR: {
         const VpnError *sock_event = (VpnError *) data;
 
-        if (upstream->m_cert_verify_error) {
+        if (upstream->m_cert_verify_error && !tcp_socket_is_client_hello_refused(upstream->m_socket.get())) {
             log_upstream(upstream, warn, "Error on HTTP session socket (certificate verification failed): {} ({})",
                     sock_event->text, sock_event->code);
             int errc = (upstream->m_cert_verify_error == VPN_VCR_CERT_NOT_YET_VALID)
@@ -463,6 +487,10 @@ void Http2Upstream::net_handler(void *arg, TcpSocketEvent what, void *data) {
         vpn_handler->func(vpn_handler->arg, vpn_client::EVENT_PROTECT_SOCKET, data);
         break;
     }
+    case TCP_SOCKET_EVENT_NO_ANSWER: {
+        // This session may still open, and the next one may do better with another ClientHello
+        break;
+    }
     }
 
     upstream->m_in_handler -= 1;
@@ -476,7 +504,10 @@ bool Http2Upstream::open_session(std::optional<Millis> timeout) {
     log_upstream(this, trace, "...");
 
     // Reset state
+    m_open_timeout = timeout;
     m_cert_verify_error.reset();
+    m_silence = {};
+    m_received_bytes_num = 0;
 
     const vpn_client::EndpointConnectionConfig *config = &this->vpn->upstream_config;
 
@@ -506,6 +537,9 @@ bool Http2Upstream::open_session(std::optional<Millis> timeout) {
             return true;
         }
         log_upstream(this, dbg, "Failed to continue handed-off connection: ({}) {}", error.code, error.text);
+        if (tcp_socket_is_client_hello_refused(m_socket.get())) {
+            m_cert_verify_error.reset(); // the connection below checks it anew
+        }
     }
 
     m_socket.reset(tcp_socket_create(&sock_params));
@@ -518,9 +552,12 @@ bool Http2Upstream::open_session(std::optional<Millis> timeout) {
     U8View client_random_data{config->endpoint->tls_client_random.data, config->endpoint->tls_client_random.size};
     U8View client_random_mask{
             config->endpoint->tls_client_random_mask.data, config->endpoint->tls_client_random_mask.size};
+    U8View client_random_auth_key{
+            config->endpoint->tls_client_random_auth_key.data, config->endpoint->tls_client_random_auth_key.size};
     SslPtr ssl;
     if (auto r = make_ssl(verify_callback, this, {TCP_TLS_ALPN_PROTOS, std::size(TCP_TLS_ALPN_PROTOS)},
-                config->endpoint->name, /*quic*/ MSPT_TLS, endpoint_data, client_random_data, client_random_mask);
+                config->endpoint->name, /*quic*/ MSPT_TLS, endpoint_data, client_random_data, client_random_mask,
+                client_random_auth_key, to_tls_client_profile(config->endpoint->tls_profile));
             std::holds_alternative<SslPtr>(r)) {
         ssl = std::move(std::get<SslPtr>(r));
     } else {
@@ -531,7 +568,7 @@ bool Http2Upstream::open_session(std::optional<Millis> timeout) {
     SocketAddress sa_peer(config->endpoint->address);
     TcpSocketConnectParameters param = {
             .peer = &sa_peer,
-            .ssl = ssl.release(),
+            .ssl = ssl.get(),
             .anti_dpi = config->anti_dpi,
     };
 
@@ -539,6 +576,9 @@ bool Http2Upstream::open_session(std::optional<Millis> timeout) {
     if (error.code != 0) {
         log_upstream(this, err, "Failed to connect to endpoint: {} ({})", safe_to_string_view(error.text), error.code);
         m_socket.reset();
+    } else {
+        // NOLINTNEXTLINE(bugprone-unused-return-value)
+        (void) ssl.release(); // Now owned by the socket
     }
 
     return error.code == 0;
@@ -548,6 +588,11 @@ void Http2Upstream::close_session_inner(std::optional<VpnError> error) {
     if (m_in_handler > 0) {
         m_closed = true;
         m_pending_session_error = error;
+        return;
+    }
+
+    // The endpoint is there, only the form of the ClientHello was wrong: go on with the usual one
+    if (m_socket != nullptr && tcp_socket_is_client_hello_refused(m_socket.get()) && open_session(m_open_timeout)) {
         return;
     }
 
@@ -592,6 +637,8 @@ void Http2Upstream::close_session() {
     m_icmp_mux.close();
     m_stream_id_generator.reset();
     m_health_check_info.reset();
+    m_streams_to_reset.clear();
+    m_streams_to_finish.clear();
 
     m_closing = false;
 
@@ -612,6 +659,8 @@ std::optional<uint32_t> Http2Upstream::send_connect_request(
     int r = http_session_send_headers(m_session.get(), (int32_t) stream_id, &headers, false);
     if (r != 0) {
         log_upstream(this, dbg, "Failed to send connect request: {} ({})", nghttp2_strerror(r), r);
+    } else {
+        m_silence.on_request();
     }
 
     return (r == 0) ? std::make_optional(stream_id) : std::nullopt;
@@ -622,6 +671,9 @@ bool Http2Upstream::open_connection(
     bool result = true;
     if (proto == IPPROTO_UDP) {
         result = m_udp_mux.open_connection(conn_id, addr, app_name);
+        if (result) {
+            m_silence.on_request();
+        }
     } else {
         std::optional<uint32_t> stream_id = send_connect_request(conn_id, &addr->dst, app_name);
         if (stream_id.has_value()) {
@@ -723,6 +775,7 @@ ssize_t Http2Upstream::send(uint64_t id, const uint8_t *data, size_t length) {
             r = -1;
         }
     } else if (m_udp_mux.check_connection(id)) {
+        m_silence.on_request();
         r = m_udp_mux.send(id, {data, length});
     } else {
         log_conn(this, id, err, "Trying to send data on already closed or inexistent connection");
@@ -913,11 +966,31 @@ void Http2Upstream::do_health_check(bool need_result) {
                             },
                     },
                     this->vpn->upstream_config.health_check_timeout),
+            .need_result = need_result,
     };
 }
 
 void Http2Upstream::cancel_health_check() {
     m_health_check_info.reset();
+}
+
+std::optional<Millis> Http2Upstream::silence_duration() const {
+    return m_silence.duration();
+}
+
+bool Http2Upstream::has_answered() const {
+    return m_silence.has_answered();
+}
+
+size_t Http2Upstream::received_bytes_num() const {
+    return m_received_bytes_num;
+}
+
+void Http2Upstream::ping() {
+    if (m_session != nullptr && m_silence.on_ping()) {
+        log_upstream(this, dbg, "Asking endpoint for a sign of life");
+        http_session_send_ping(m_session.get());
+    }
 }
 
 VpnConnectionStats Http2Upstream::get_connection_stats() const {
@@ -952,7 +1025,7 @@ void Http2Upstream::handle_sleep() {
 }
 
 void Http2Upstream::handle_wake() {
-    // noop
+    m_silence.on_wake();
 }
 
 int Http2Upstream::kex_group_nid() const {
@@ -963,8 +1036,8 @@ void Http2Upstream::report_health_check_error(bool need_result, ag::VpnError err
     if (need_result) {
         this->handler.func(this->handler.arg, SERVER_EVENT_HEALTH_CHECK_ERROR, &error);
     } else {
-        ServerError err_event = {NON_ID, error};
-        this->handler.func(this->handler.arg, SERVER_EVENT_ERROR, &err_event);
+        // The session must not be closed right here if its input is being processed
+        close_session_inner(error);
     }
 }
 

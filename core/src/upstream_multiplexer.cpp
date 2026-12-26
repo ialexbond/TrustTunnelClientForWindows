@@ -1,8 +1,9 @@
 #include "upstream_multiplexer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
-#include <numeric>
+#include <tuple>
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -27,6 +28,8 @@ struct UpstreamCtx {
 enum UpstreamState {
     US_OPENING_SESSION,
     US_SESSION_OPENED,
+    // Does not answer, is about to be closed
+    US_CLOSING_SESSION,
 };
 
 struct UpstreamInfo {
@@ -37,7 +40,27 @@ struct UpstreamInfo {
             , ctx(std::move(ctx)) {
     }
 
+    /**
+     * Whether the session is open and the endpoint has been silent on it for less than the given time
+     */
+    [[nodiscard]] bool answers_within(Millis max_silence) const {
+        return state == US_SESSION_OPENED && upstream->silence_duration().value_or(Millis{0}) < max_silence;
+    }
+
+    /**
+     * Whether new connections may be opened on the session
+     */
+    [[nodiscard]] bool is_responsive() const {
+        return answers_within(UpstreamMultiplexer::SILENT_SESSION_THRESHOLD);
+    }
+
     UpstreamState state = US_OPENING_SESSION;
+    uint64_t last_use = 0;            // Number of the last connection given to it, the order of use
+    size_t moved_connections_num = 0; // During the current silence
+    bool is_checked = false;          // Whether it was pinged since some session failed to answer a ping
+    bool is_useful = false;           // Whether enough has come on it
+    bool is_useless = false;          // Whether it was closed or went silent before that
+    SteadyClock::time_point opened_at = SteadyClock::now();
     std::unique_ptr<MultiplexableUpstream> upstream;
     std::unique_ptr<UpstreamCtx> ctx;
     event_loop::AutoTaskId deferred_task_id;
@@ -75,12 +98,14 @@ bool UpstreamMultiplexer::open_session(std::optional<Millis> timeout) {
         return false;
     }
 
-    int upstream_id = select_upstream_for_connection();
-    if (!open_new_upstream(upstream_id, timeout)) {
+    if (!open_new_upstream(timeout)) {
         log_mux(this, warn, "Failed to open session");
         return false;
     }
 
+    m_first_upstream_id = m_upstreams_pool.begin()->first;
+    this->vpn->session_openings.forget_spares();
+    schedule_watch();
     return true;
 }
 
@@ -99,11 +124,11 @@ void UpstreamMultiplexer::close_session() {
     }
     clear_upstreams_map(m_upstreams_pool);
     m_connections.clear();
+    m_session_open = false;
+    m_watch_task_id.reset();
+    m_health_check_failure.reset();
 
-    for (const auto &[conn_id, _] : std::exchange(m_pending_connections, {})) {
-        ServerError err_event = {conn_id, {utils::AG_ECONNRESET, "Session closed"}};
-        this->handler.func(this->handler.arg, SERVER_EVENT_ERROR, &err_event);
-    }
+    fail_pending_connections({utils::AG_ECONNRESET, "Session closed"});
 
     m_pending_error.reset();
 }
@@ -114,34 +139,42 @@ uint64_t UpstreamMultiplexer::open_connection(const TunnelAddressPair *addr, int
         return NON_ID;
     }
 
-    int upstream_id = select_upstream_for_connection();
     uint64_t conn_id = this->vpn->upstream_conn_id_generator.get();
+    ConnectionRequest request = {*addr, proto, std::string(app_name)};
 
-    auto i = m_upstreams_pool.find(upstream_id);
-    if (i != m_upstreams_pool.end()) {
-        log_ups_conn(this, upstream_id, conn_id, trace, "Using open upstream");
-        if (!open_connection(upstream_id, conn_id, addr, proto, app_name)) {
-            conn_id = NON_ID;
-        }
-    } else if (open_new_upstream(upstream_id, std::nullopt)) {
-        log_ups_conn(this, upstream_id, conn_id, dbg, "Opening new upstream");
-        m_pending_connections.emplace(conn_id, PendingConnection{{upstream_id}, *addr, proto, std::string(app_name)});
-    } else if (std::optional<int> reserve_id = select_existing_upstream(upstream_id, true); reserve_id.has_value()) {
-        upstream_id = reserve_id.value();
-        log_ups_conn(this, upstream_id, conn_id, dbg, "Failed to create new upstream, using existing one");
-        if (!open_connection(upstream_id, conn_id, addr, proto, app_name)) {
-            log_ups_conn(this, upstream_id, conn_id, dbg, "Failed to fall back on existing upstream");
-            conn_id = NON_ID;
-        }
-    } else {
-        log_conn(this, conn_id, dbg, "Failed to create a new upstream, no upstreams available");
-        conn_id = NON_ID;
+    if (select_open_upstream(SILENT_SESSION_THRESHOLD).has_value()) {
+        // A new session is opened for the connections to come. This one does not wait for it: the opening may hang
+        // until the session timeout expires, and would hang everything behind it.
+        open_extra_upstream(/*new_connections_num=*/1);
+        return open_connection(conn_id, request, SILENT_SESSION_THRESHOLD) ? conn_id : NON_ID;
     }
 
+    log_conn(this, conn_id, trace, "Postpone connection until some session is able to serve it");
+    m_pending_connections.emplace(conn_id, std::move(request));
+    open_spare_upstream();
+    schedule_watch();
     return conn_id;
 }
 
 void UpstreamMultiplexer::close_connection(uint64_t id, bool graceful, bool async) {
+    if (auto i = m_pending_connections.find(id); i != m_pending_connections.end()) {
+        // The endpoint does not know about this connection yet, and there is no need to tell it
+        log_conn(this, id, dbg, "Closing postponed connection");
+        m_pending_connections.erase(i);
+        if (async) {
+            m_closed_pending_connections.push_back(id);
+            schedule_watch();
+        } else {
+            this->handler.func(this->handler.arg, SERVER_EVENT_CONNECTION_CLOSED, &id);
+        }
+        return;
+    }
+
+    if (auto i = m_connections.find(id); i != m_connections.end()) {
+        // The upstream may close it later, the request must not be repeated in the meantime
+        i->second.unanswered_request.reset();
+    }
+
     MultiplexableUpstream *upstream = get_upstream_by_conn(id);
     if (upstream != nullptr) {
         upstream->close_connection(id, graceful, async);
@@ -156,6 +189,13 @@ ssize_t UpstreamMultiplexer::send(uint64_t id, const uint8_t *data, size_t lengt
     MultiplexableUpstream *upstream = get_upstream_by_conn(id);
     if (upstream != nullptr) {
         result = upstream->send(id, data, length);
+        if (!m_watch_task_id.has_value()) {
+            // Look it up again: a failed write may close the session
+            upstream = get_upstream_by_conn(id);
+            if (upstream != nullptr && upstream->silence_duration().has_value()) {
+                schedule_watch();
+            }
+        }
     } else {
         log_conn(this, id, dbg, "Connection was not found");
     }
@@ -197,21 +237,25 @@ void UpstreamMultiplexer::update_flow_control(uint64_t id, TcpFlowCtrlInfo info)
 void UpstreamMultiplexer::do_health_check() {
     cancel_health_check();
 
-    UpstreamInfo *info = nullptr;
-    for (auto &[id, i] : m_upstreams_pool) {
-        if (i->state == US_SESSION_OPENED) {
-            i->upstream->do_health_check(/*need_result=*/(info == nullptr));
-            info = i.get();
+    bool started = false;
+    for (auto &[_, info] : m_upstreams_pool) {
+        if (info->state == US_SESSION_OPENED) {
+            // Which of the failures concerns the whole session is decided when they come, see the event handler
+            info->upstream->do_health_check(/*need_result=*/true);
+            started = true;
         }
     }
 
-    if (info == nullptr) {
+    if (!started) {
         log_mux(this, warn, "No health check has been started: there are no open sessions");
         return;
     }
+
+    schedule_watch();
 }
 
 void UpstreamMultiplexer::cancel_health_check() {
+    m_health_check_failure.reset();
     for (auto &[_, info] : m_upstreams_pool) {
         info->upstream->cancel_health_check();
     }
@@ -242,11 +286,13 @@ VpnConnectionStats UpstreamMultiplexer::get_connection_stats() const {
 }
 
 void UpstreamMultiplexer::on_icmp_request(IcmpEchoRequestEvent &event) {
-    for (const auto &[_, info] : m_upstreams_pool) {
-        if (info->state == US_SESSION_OPENED) {
-            info->upstream->on_icmp_request(event);
-            return;
-        }
+    std::optional<int> id = select_open_upstream(SILENT_SESSION_THRESHOLD);
+    if (!id.has_value()) {
+        id = select_open_upstream(/*max_silence=*/std::nullopt);
+    }
+    if (id.has_value()) {
+        m_upstreams_pool.at(*id)->upstream->on_icmp_request(event);
+        return;
     }
     log_mux(this, dbg, "Failed to find a connected upstream");
     assert(0);
@@ -263,16 +309,32 @@ void UpstreamMultiplexer::close_upstream(int upstream_id) {
         return;
     }
 
+    judge_session(*it->second, /*is_closed=*/true);
     m_upstreams_pool.erase(it);
+
+    if (!m_session_open && upstream_id == m_first_upstream_id && !m_upstreams_pool.empty()) {
+        // The caller of `open_session` has set how long it may take, the spare sessions must not prolong it
+        log_mux(this, dbg, "Failed to connect, closing spare upstreams");
+        for (auto &[_, info] : m_upstreams_pool) {
+            info->upstream->close_session();
+        }
+        clear_upstreams_map(m_upstreams_pool);
+    }
 
     log_mux(this, dbg, "Remaining upstreams={}, connections={}, pending connections={}", m_upstreams_pool.size(),
             m_connections.size(), m_pending_connections.size());
     if (!m_upstreams_pool.empty()) {
+        if (!m_pending_connections.empty()) {
+            schedule_watch();
+        }
         return;
     }
 
     log_mux(this, dbg, "All child upstreams are closed");
     m_session_open = false;
+    m_watch_task_id.reset();
+    m_health_check_failure.reset();
+    fail_pending_connections({ag::utils::AG_ECONNREFUSED, "Session closed"});
     if (m_pending_error.has_value()) {
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
         ServerError error = {NON_ID, std::exchange(m_pending_error, std::nullopt).value()};
@@ -305,34 +367,17 @@ void UpstreamMultiplexer::child_upstream_handler(void *arg, ServerEvent what, vo
         }
 
         pool_it->second->state = US_SESSION_OPENED;
-
-        for (auto i = mux->m_pending_connections.begin(); i != mux->m_pending_connections.end();) {
-            const PendingConnection *conn = &i->second;
-            if (conn->upstream_id == ctx->id) {
-                mux->proceed_pending_connection(conn->upstream_id, i->first, conn);
-                i = mux->m_pending_connections.erase(i);
-            } else {
-                ++i;
-            }
-        }
+        mux->schedule_watch(); // See whether the endpoint answers on it
+        mux->serve_waiting_connections();
         break;
-    case SERVER_EVENT_SESSION_CLOSED: {
-        for (auto i = mux->m_pending_connections.begin(); i != mux->m_pending_connections.end();) {
-            const PendingConnection *conn = &i->second;
-            if (conn->upstream_id == ctx->id) {
-                ServerError err_event = {i->first, {ag::utils::AG_ECONNREFUSED, "Session closed"}};
-                mux->handler.func(mux->handler.arg, SERVER_EVENT_ERROR, &err_event);
-                i = mux->m_pending_connections.erase(i);
-            } else {
-                ++i;
-            }
-        }
-
+    case SERVER_EVENT_SESSION_CLOSED:
         mux->close_upstream(ctx->id);
         break;
-    }
     case SERVER_EVENT_CONNECTION_CLOSED: {
         uint64_t id = *(uint64_t *) data;
+        if (mux->is_moved_from(ctx->id, id)) {
+            break;
+        }
         assert(mux->m_connections.count(id) != 0);
         mux->m_connections.erase(id);
         log_mux(mux, dbg, "Remaining upstreams={} connections={} pending connections={}", mux->m_upstreams_pool.size(),
@@ -344,15 +389,55 @@ void UpstreamMultiplexer::child_upstream_handler(void *arg, ServerEvent what, vo
         mux->handler.func(mux->handler.arg, what, data);
         break;
     }
-    case SERVER_EVENT_CONNECTION_OPENED:
+    case SERVER_EVENT_CONNECTION_OPENED: {
+        uint64_t id = *(uint64_t *) data;
+        if (mux->is_moved_from(ctx->id, id)) {
+            break;
+        }
+        if (auto i = mux->m_connections.find(id); i != mux->m_connections.end()) {
+            i->second.unanswered_request.reset();
+        }
+        mux->handler.func(mux->handler.arg, what, data);
+        break;
+    }
     case SERVER_EVENT_DATA_SENT:
     case SERVER_EVENT_GET_AVAILABLE_TO_SEND:
     case SERVER_EVENT_ECHO_REPLY:
-    case SERVER_EVENT_HEALTH_CHECK_ERROR:
         mux->handler.func(mux->handler.arg, what, data);
         break;
+    case SERVER_EVENT_HEALTH_CHECK_ERROR: {
+        const auto *error = (VpnError *) data;
+        if (!mux->is_endpoint_alive(SILENT_SESSION_THRESHOLD, ctx->id)) {
+            if (!mux->m_health_check_failure.has_value()) {
+                bool is_silent = !pool_it->second->is_responsive();
+                mux->m_health_check_failure = {ctx->id, is_silent, *error, SteadyClock::now()};
+                mux->schedule_watch();
+            }
+            mux->settle_health_check_failure();
+            break;
+        }
+
+        // Another session works, so the endpoint is reachable: only this session is dead
+        log_mux(mux, info, "Upstream id={} does not answer while others do, closing it: ({}) {}", ctx->id, error->code,
+                error->text);
+        // The upstream may be in the middle of processing its input
+        UpstreamInfo *info = pool_it->second.get();
+        info->state = US_CLOSING_SESSION;
+        info->deferred_task_id = event_loop::submit(mux->vpn->parameters.ev_loop, [mux, id = ctx->id]() {
+            auto i = mux->m_upstreams_pool.find(id);
+            if (i == mux->m_upstreams_pool.end()) {
+                return;
+            }
+            i->second->deferred_task_id.release();
+            mux->close_silent_upstreams({id});
+        });
+        break;
+    }
     case SERVER_EVENT_ERROR: {
         const ServerError *event = (ServerError *) data;
+        if (event->id != NON_ID && mux->is_moved_from(ctx->id, event->id)) {
+            break;
+        }
         if (event->id != NON_ID) {
             // An error on connection also means that some data was received.
             mux->m_connections.erase(event->id);
@@ -398,51 +483,93 @@ MultiplexableUpstream *UpstreamMultiplexer::get_upstream_by_conn(uint64_t id) co
     return pool_it->second->upstream.get();
 }
 
-std::optional<int> UpstreamMultiplexer::select_existing_upstream(
-        std::optional<int> ignored_upstream, bool allow_underflow) const {
-    // for the first try to pick underloaded upstream
-    for (const auto &[id, _] : m_upstreams_pool) {
-        if (ignored_upstream != id && connections_num_by_upstream(id) < NEW_UPSTREAM_CONNECTIONS_NUM_THRESHOLD) {
-            return id;
-        }
-    }
-
-    // if a caller wants an existing upstream or the number of open upstreams reached the cap,
-    // choose the least loaded
-    if (allow_underflow || m_upstreams_pool.size() == DEFAULT_UPSTREAMS_NUM) {
-        std::optional<decltype(m_upstreams_pool.begin())> least_loaded;
-        for (auto i = m_upstreams_pool.begin(); i != m_upstreams_pool.end(); ++i) {
-            if (i->first == ignored_upstream) {
-                continue;
-            }
-
-            if (!least_loaded.has_value()
-                    || (*least_loaded)->second->upstream->connections_num() > i->second->upstream->connections_num()) {
-                least_loaded = i;
-            }
-        }
-
-        if (least_loaded.has_value()) {
-            return (*least_loaded)->first;
-        }
-    }
-
-    return std::nullopt;
+bool UpstreamMultiplexer::is_moved_from(int upstream_id, uint64_t conn_id) const {
+    auto i = m_connections.find(conn_id);
+    return i != m_connections.end() && i->second.upstream_id != upstream_id;
 }
 
-int UpstreamMultiplexer::select_upstream_for_connection() {
-    std::optional<int> id = select_existing_upstream(std::nullopt, false);
-    if (id.has_value()) {
-        return id.value();
+std::optional<int> UpstreamMultiplexer::select_open_upstream(
+        std::optional<Millis> max_silence, std::optional<int> ignored_upstream) const {
+    // Whether it is suspicious, whether nothing has come from the endpoint yet, how recently it was used
+    using Rank = std::tuple<bool, bool, uint64_t>;
+    std::optional<int> result;
+    Rank result_rank;
+
+    for (const auto &[id, info] : m_upstreams_pool) {
+        if (id == ignored_upstream
+                || !(max_silence.has_value() ? info->answers_within(*max_silence)
+                                             : info->state == US_SESSION_OPENED)) {
+            continue;
+        }
+
+        Rank rank{!info->answers_within(PING_THRESHOLD), !info->upstream->has_answered(), info->last_use};
+        if (!result.has_value() || rank < result_rank) {
+            result = id;
+            result_rank = rank;
+        }
     }
 
-    // otherwise, create a new one
+    return result;
+}
+
+bool UpstreamMultiplexer::is_endpoint_alive(Millis max_silence, std::optional<int> ignored_upstream) const {
+    return std::any_of(m_upstreams_pool.begin(), m_upstreams_pool.end(), [&](const auto &i) {
+        return i.first != ignored_upstream && i.second->answers_within(max_silence)
+                && i.second->upstream->has_answered();
+    });
+}
+
+bool UpstreamMultiplexer::is_connecting() const {
+    return !m_session_open && !m_upstreams_pool.empty();
+}
+
+bool UpstreamMultiplexer::need_new_upstream(size_t new_connections_num) const {
+    // Silent sessions get no new connections, so they need a replacement
+    size_t usable_num = 0;
+    size_t connections_num = m_pending_connections.size() + new_connections_num;
+    for (const auto &[_, info] : m_upstreams_pool) {
+        if (info->state == US_OPENING_SESSION || info->is_responsive()) {
+            usable_num += 1;
+            connections_num += info->upstream->connections_num();
+        }
+    }
+
+    return usable_num < m_max_upstreams_num && m_upstreams_pool.size() < 2 * m_max_upstreams_num
+            && connections_num > usable_num * NEW_UPSTREAM_CONNECTIONS_NUM_THRESHOLD;
+}
+
+void UpstreamMultiplexer::judge_session(UpstreamInfo &info, bool is_closed) {
+    if (info.is_useful) {
+        return;
+    }
+
+    SessionOpenings &openings = this->vpn->session_openings;
+    size_t received_bytes_num = info.upstream->received_bytes_num();
+    if (received_bytes_num >= SessionOpenings::USEFUL_BYTES) {
+        // Even if it seemed to be useless because of a long silence
+        info.is_useful = true;
+        openings.on_useful(info.opened_at);
+        return;
+    }
+
+    bool is_silent = !is_closed && info.state == US_SESSION_OPENED && !info.is_responsive();
+    if (info.is_useless || !(is_closed || is_silent)) {
+        return;
+    }
+
+    info.is_useless = true;
+    openings.on_useless(info.opened_at);
+    if (is_silent && openings.on_cut(info.opened_at, received_bytes_num)) {
+        log_mux(this, warn, "Endpoint goes silent on each new session after some {} bytes, they may be cut on the way",
+                received_bytes_num);
+    }
+}
+
+bool UpstreamMultiplexer::open_new_upstream(std::optional<Millis> timeout) {
     static std::atomic<int> next_upstream_id = 0;
-    return next_upstream_id.fetch_add(1, std::memory_order_relaxed);
-}
-
-bool UpstreamMultiplexer::open_new_upstream(int id, std::optional<Millis> timeout) {
+    int id = next_upstream_id.fetch_add(1, std::memory_order_relaxed);
     assert(m_upstreams_pool.count(id) == 0);
+    this->vpn->session_openings.on_opening();
 
     std::unique_ptr<UpstreamCtx> ctx = std::make_unique<UpstreamCtx>(UpstreamCtx{this, id});
     std::unique_ptr<UpstreamInfo> info = std::make_unique<UpstreamInfo>(
@@ -450,65 +577,307 @@ bool UpstreamMultiplexer::open_new_upstream(int id, std::optional<Millis> timeou
             m_make_upstream, this->PROTOCOL_CONFIG.value(), id, this->vpn, &child_upstream_handler, std::move(ctx));
     if (!info->upstream->open_session(timeout)) {
         log_ups(this, id, warn, "Failed to open session");
+        this->vpn->session_openings.on_useless(SteadyClock::now());
         return false;
     }
 
+    log_ups(this, id, dbg, "Opening new upstream");
     m_upstreams_pool[id] = std::move(info);
     return true;
 }
 
 bool UpstreamMultiplexer::open_connection(
-        int upstream_id, uint64_t conn_id, const TunnelAddressPair *addr, int proto, std::string_view app_name) {
-    auto i = m_upstreams_pool.find(upstream_id);
-    if (i == m_upstreams_pool.end()) {
-        log_ups(this, upstream_id, warn, "Failed to find selected upstream for connection in the list");
-        assert(0);
-        return false;
-    }
-
-    bool successful = true;
-    UpstreamInfo *info = i->second.get();
-    switch (info->state) {
-    case US_OPENING_SESSION:
-        log_ups_conn(this, upstream_id, conn_id, trace, "Postpone connection until session is established");
-        m_pending_connections.emplace(conn_id, PendingConnection{{upstream_id}, *addr, proto, std::string(app_name)});
-        break;
-    case US_SESSION_OPENED:
-        successful = info->upstream->open_connection(conn_id, addr, proto, app_name);
-        if (successful) {
-            m_connections.emplace(conn_id, Connection{upstream_id});
+        uint64_t conn_id, const ConnectionRequest &request, std::optional<Millis> max_silence) {
+    std::optional<int> failed_upstream;
+    for (std::optional<int> upstream_id = select_open_upstream(max_silence); upstream_id.has_value();
+            upstream_id = select_open_upstream(max_silence, failed_upstream)) {
+        UpstreamInfo &info = *m_upstreams_pool.at(*upstream_id);
+        info.last_use = ++m_last_use;
+        if (info.upstream->open_connection(conn_id, &request.addr, request.proto, request.app_name)) {
+            log_ups_conn(this, *upstream_id, conn_id, trace, "Using open upstream");
+            m_connections.insert_or_assign(conn_id, Connection{*upstream_id, request.proto, request});
+            schedule_watch();
+            return true;
         }
-        break;
+
+        log_ups_conn(this, *upstream_id, conn_id, dbg, "Failed to open connection on upstream");
+        if (std::exchange(failed_upstream, upstream_id).has_value()) {
+            break;
+        }
     }
 
-    return successful;
+    return false;
 }
 
-void UpstreamMultiplexer::proceed_pending_connection(int upstream_id, uint64_t conn_id, const PendingConnection *conn) {
-    if (open_connection(upstream_id, conn_id, &conn->addr, conn->proto, conn->app_name)) {
-        return;
+void UpstreamMultiplexer::report_closed_pending_connections() {
+    for (uint64_t conn_id : std::exchange(m_closed_pending_connections, {})) {
+        this->handler.func(this->handler.arg, SERVER_EVENT_CONNECTION_CLOSED, &conn_id);
     }
+}
 
-    assert(!m_upstreams_pool.empty());
-    int fallback_upstream_id = m_upstreams_pool.begin()->first;
-    log_ups_conn(this, upstream_id, conn_id, dbg,
-            "Failed to open connection on new upstream, falling back on existing one (id={})", fallback_upstream_id);
+void UpstreamMultiplexer::proceed_pending_connections() {
+    // Take them one by one: the handler may open and close other connections
+    while (!m_pending_connections.empty() && select_open_upstream(PING_THRESHOLD).has_value()) {
+        auto node = m_pending_connections.extract(m_pending_connections.begin());
+        if (!open_connection(node.key(), node.mapped(), PING_THRESHOLD)) {
+            ServerError err_event = {node.key(), {ag::utils::AG_ECONNREFUSED, "Failed to connect"}};
+            this->handler.func(this->handler.arg, SERVER_EVENT_ERROR, &err_event);
+        }
+    }
+}
 
-    if (!open_connection(fallback_upstream_id, conn_id, &conn->addr, conn->proto, conn->app_name)) {
-        log_ups_conn(this, fallback_upstream_id, conn_id, dbg, "Failed to fall back on existing upstream");
-        ServerError err_event = {conn_id, {ag::utils::AG_ECONNREFUSED, "Failed to connect"}};
+void UpstreamMultiplexer::fail_pending_connections(VpnError error) {
+    report_closed_pending_connections();
+    while (!m_pending_connections.empty()) {
+        auto node = m_pending_connections.extract(m_pending_connections.begin());
+        ServerError err_event = {node.key(), error};
         this->handler.func(this->handler.arg, SERVER_EVENT_ERROR, &err_event);
     }
 }
 
-size_t UpstreamMultiplexer::connections_num_by_upstream(int id) const {
-    assert(m_upstreams_pool.count(id) != 0);
+void UpstreamMultiplexer::rescue_connections() {
+    std::vector<uint64_t> stuck;
+    for (const auto &[conn_id, conn] : m_connections) {
+        if (conn.proto != IPPROTO_UDP && !conn.unanswered_request.has_value()) {
+            continue;
+        }
+        auto i = m_upstreams_pool.find(conn.upstream_id);
+        if (i != m_upstreams_pool.end() && !i->second->is_responsive()) {
+            stuck.push_back(conn_id);
+        }
+    }
 
-    return m_upstreams_pool.find(id)->second->upstream->connections_num()
-            + std::accumulate(m_pending_connections.begin(), m_pending_connections.end(), 0,
-                    [id](size_t acc, const auto &i) -> size_t {
-                        return acc + ((id == i.second.upstream_id) ? 1 : 0);
-                    });
+    for (uint64_t conn_id : stuck) {
+        // Look everything up each time: the handlers called below may close it
+        auto i = m_connections.find(conn_id);
+        if (i == m_connections.end()) {
+            continue;
+        }
+        int silent_upstream_id = i->second.upstream_id;
+        auto pool_it = m_upstreams_pool.find(silent_upstream_id);
+        if (pool_it == m_upstreams_pool.end()) {
+            continue;
+        }
+
+        if (i->second.proto == IPPROTO_UDP) {
+            log_ups_conn(this, silent_upstream_id, conn_id, dbg, "Closing UDP flow, as the endpoint is silent");
+            pool_it->second->upstream->close_connection(conn_id, false, false);
+            continue;
+        }
+
+        // The last chance for its requests
+        bool is_closing = pool_it->second->state == US_CLOSING_SESSION;
+        bool is_limit_reached = !is_closing && pool_it->second->moved_connections_num >= MAX_MOVED_CONNECTIONS_NUM;
+        if (!i->second.unanswered_request.has_value() || is_limit_reached) {
+            continue;
+        }
+
+        ConnectionRequest request = *i->second.unanswered_request;
+        if (!open_connection(conn_id, request, is_closing ? SILENT_SESSION_THRESHOLD : PING_THRESHOLD)) {
+            continue;
+        }
+
+        log_ups_conn(this, silent_upstream_id, conn_id, dbg, "Request is not answered, repeating it on another upstream");
+        // The events that the silent upstream raises here are ignored: the connection belongs to another one
+        if (pool_it = m_upstreams_pool.find(silent_upstream_id); pool_it != m_upstreams_pool.end()) {
+            pool_it->second->moved_connections_num += 1;
+            pool_it->second->upstream->close_connection(conn_id, false, false);
+        }
+    }
+}
+
+void UpstreamMultiplexer::serve_waiting_connections() {
+    report_closed_pending_connections();
+
+    if (select_open_upstream(PING_THRESHOLD).has_value()) {
+        proceed_pending_connections();
+        rescue_connections();
+        open_extra_upstream(/*new_connections_num=*/0);
+        return;
+    }
+
+    bool is_silent = std::any_of(m_upstreams_pool.begin(), m_upstreams_pool.end(), [](const auto &i) {
+        return i.second->state == US_SESSION_OPENED && !i.second->is_responsive();
+    });
+    if (is_connecting() || is_silent || !m_pending_connections.empty()) {
+        open_spare_upstream();
+    }
+}
+
+void UpstreamMultiplexer::open_extra_upstream(size_t new_connections_num) {
+    if (this->vpn->session_openings.is_extra_allowed() && need_new_upstream(new_connections_num)) {
+        open_new_upstream(std::nullopt);
+    }
+}
+
+void UpstreamMultiplexer::open_spare_upstream() {
+    // How long to go on is not decided here: connecting is limited by the caller of `open_session`,
+    // and if the endpoint is out of reach, the health check fails
+    SessionOpenings &openings = this->vpn->session_openings;
+    if (openings.is_spare_allowed(is_connecting())
+            && (m_upstreams_pool.size() < 2 * m_max_upstreams_num || close_hung_opening())) {
+        log_mux(this, dbg, "No session answers, trying one more");
+        openings.on_spare();
+        open_new_upstream(std::nullopt);
+    }
+}
+
+bool UpstreamMultiplexer::close_hung_opening() {
+    auto hung = m_upstreams_pool.end();
+    for (auto i = m_upstreams_pool.begin(); i != m_upstreams_pool.end(); ++i) {
+        // Connecting ends together with the first session
+        if (i->second->state != US_OPENING_SESSION || (is_connecting() && i->first == m_first_upstream_id)) {
+            continue;
+        }
+        if (hung == m_upstreams_pool.end() || i->second->opened_at < hung->second->opened_at) {
+            hung = i;
+        }
+    }
+
+    // One that has just started does not hang yet
+    if (hung == m_upstreams_pool.end()
+            || SteadyClock::now() - hung->second->opened_at < SessionOpenings::CONNECTING_PAUSE) {
+        return false;
+    }
+
+    int id = hung->first;
+    log_ups(this, id, dbg, "Session hangs while opening, making room for another one");
+    hung->second->upstream->close_session();
+    close_upstream(id);
+    return true;
+}
+
+void UpstreamMultiplexer::schedule_watch() {
+    if (m_watch_task_id.has_value()) {
+        return;
+    }
+
+    m_watch_task_id = event_loop::schedule(
+            this->vpn->parameters.ev_loop,
+            [this]() {
+                m_watch_task_id.release();
+                watch_sessions();
+            },
+            WATCH_PERIOD);
+}
+
+void UpstreamMultiplexer::watch_sessions() {
+    if (is_endpoint_alive(PING_THRESHOLD)) {
+        this->vpn->session_openings.forget_spares();
+    }
+    for (auto &[_, info] : m_upstreams_pool) {
+        judge_session(*info, /*is_closed=*/false);
+    }
+
+    bool is_waiting = is_connecting() || !m_pending_connections.empty() || !m_closed_pending_connections.empty()
+            || m_health_check_failure.has_value() || need_new_upstream(/*new_connections_num=*/0)
+            || std::any_of(m_upstreams_pool.begin(), m_upstreams_pool.end(), [](const auto &i) {
+                   return i.second->state == US_SESSION_OPENED && i.second->upstream->silence_duration().has_value();
+               });
+    if (is_waiting) {
+        // First, as the handlers called below may close the session and cancel the task
+        schedule_watch();
+    }
+
+    check_suspicious_sessions();
+    close_dead_sessions();
+    if (is_waiting) {
+        serve_waiting_connections();
+        settle_health_check_failure();
+    }
+}
+
+void UpstreamMultiplexer::check_suspicious_sessions() {
+    bool is_any_unanswered = std::any_of(m_upstreams_pool.begin(), m_upstreams_pool.end(), [](const auto &i) {
+        return i.second->state == US_SESSION_OPENED && !i.second->answers_within(PING_ALL_THRESHOLD);
+    });
+
+    std::vector<int> to_ping;
+    for (const auto &[id, info] : m_upstreams_pool) {
+        if (info->is_responsive()) {
+            info->moved_connections_num = 0;
+        }
+        bool is_checked = std::exchange(info->is_checked, is_any_unanswered);
+        if (info->state == US_SESSION_OPENED
+                && (!info->answers_within(PING_THRESHOLD) || (is_any_unanswered && !is_checked))) {
+            to_ping.push_back(id);
+        }
+    }
+
+    for (int id : to_ping) {
+        // A write may fail and close the session, so look it up each time
+        if (auto i = m_upstreams_pool.find(id); i != m_upstreams_pool.end()) {
+            i->second->upstream->ping();
+        }
+    }
+}
+
+void UpstreamMultiplexer::close_dead_sessions() {
+    Millis max_silence = SILENT_SESSION_THRESHOLD + this->vpn->upstream_config.health_check_timeout;
+    std::vector<int> dead;
+    for (const auto &[id, info] : m_upstreams_pool) {
+        if (info->state == US_SESSION_OPENED && !info->answers_within(max_silence)) {
+            dead.push_back(id);
+        }
+    }
+
+    // If no session answers, the endpoint is likely out of reach. That is the business of the health check.
+    if (dead.empty() || !is_endpoint_alive(PING_THRESHOLD)) {
+        return;
+    }
+
+    for (int id : dead) {
+        log_ups(this, id, info, "Endpoint does not answer on this session while it does on others, closing it");
+    }
+    close_silent_upstreams(dead);
+}
+
+void UpstreamMultiplexer::close_silent_upstreams(const std::vector<int> &ids) {
+    for (int id : ids) {
+        if (auto i = m_upstreams_pool.find(id); i != m_upstreams_pool.end()) {
+            i->second->state = US_CLOSING_SESSION;
+        }
+    }
+
+    // Everything that can be repeated goes to the other sessions first
+    rescue_connections();
+
+    for (int id : ids) {
+        // The handlers called above may have closed it
+        if (auto i = m_upstreams_pool.find(id); i != m_upstreams_pool.end()) {
+            i->second->upstream->close_session();
+            close_upstream(id);
+        }
+    }
+}
+
+void UpstreamMultiplexer::settle_health_check_failure() {
+    if (!m_health_check_failure.has_value()) {
+        return;
+    }
+
+    // If the endpoint refused the check, that it answers on the same session proves nothing
+    int upstream_id = m_health_check_failure->upstream_id;
+    std::optional<int> refused_upstream_id;
+    if (!m_health_check_failure->was_silent) {
+        refused_upstream_id = upstream_id;
+    }
+    if (is_endpoint_alive(SILENT_SESSION_THRESHOLD, refused_upstream_id)) {
+        log_ups(this, upstream_id, dbg, "Health check has failed, but endpoint answers");
+        m_health_check_failure.reset();
+        return;
+    }
+
+    // A session which has just opened may turn out to work
+    if (select_open_upstream(SILENT_SESSION_THRESHOLD, upstream_id).has_value()
+            && SteadyClock::now() - m_health_check_failure->time < SILENT_SESSION_THRESHOLD) {
+        return;
+    }
+
+    VpnError error = m_health_check_failure->error;
+    m_health_check_failure.reset();
+    // The last thing to do here: the client is about to close the session
+    this->handler.func(this->handler.arg, SERVER_EVENT_HEALTH_CHECK_ERROR, &error);
 }
 
 void UpstreamMultiplexer::handle_sleep() {
@@ -524,6 +893,7 @@ void UpstreamMultiplexer::handle_sleep() {
 void UpstreamMultiplexer::handle_wake() {
     log_mux(this, dbg, "...");
 
+    this->vpn->session_openings.forget_spares();
     for (auto &[_, info] : m_upstreams_pool) {
         info->upstream->handle_wake();
     }

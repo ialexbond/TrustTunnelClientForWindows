@@ -1,8 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";
 import i18n from "../shared/i18n";
 import StatusPanel from "./StatusPanel";
 import type { VpnStatus } from "../shared/types";
+import { __resetAdguardWaitForTests, setAdguardWait } from "../shared/hooks/useAdguardWait";
 
 // 02-09 (UAT Gap #3): the error-banner dismiss must call the backend clear_vpn_error
 // command (so the clear broadcasts to ALL windows), not just flip local state. Mock the
@@ -10,6 +11,13 @@ import type { VpnStatus } from "../shared/types";
 const invokeMock = vi.fn().mockResolvedValue(undefined);
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+
+// 40-14: the hold flag is mocked so the REAL `heldView` still decides when the held layout shows.
+let mockHeld = false;
+vi.mock("../shared/hooks/useVpnHeld", async (orig) => ({
+  ...(await orig<typeof import("../shared/hooks/useVpnHeld")>()),
+  useVpnHeld: () => ({ held: mockHeld }),
 }));
 
 describe("StatusPanel", () => {
@@ -42,6 +50,17 @@ describe("StatusPanel", () => {
     );
     expect(screen.getByText("Подключен")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Отключить/ })).toBeInTheDocument();
+  });
+
+  it("says that a connect waits for AdGuard instead of the general words", () => {
+    render(<StatusPanel {...defaultProps} status="connecting" />);
+    act(() => setAdguardWait(true));
+    expect(screen.getByText("Ждём AdGuard")).toBeVisible();
+    expect(screen.queryByText("Подготавливаем подключение и списки сайтов…")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Отмена/ })).toBeEnabled();
+    act(() => setAdguardWait(false));
+    expect(screen.getByText("Подготавливаем подключение и списки сайтов…")).toBeVisible();
+    __resetAdguardWaitForTests();
   });
 
   it("renders connecting state with cancel button", () => {
@@ -147,7 +166,7 @@ describe("StatusPanel", () => {
         reconnectProgress={{ attempt: 2, max: 4, failover: true }}
       />
     );
-    expect(screen.getByText("Пробуем сервер 2 из 4")).toBeInTheDocument();
+    expect(screen.getByText("Пробую сервер 2 из 4")).toBeInTheDocument();
     // …and the retry wording must NOT also appear — the two readings are mutually exclusive.
     expect(screen.queryByText(/Попытка/)).not.toBeInTheDocument();
   });
@@ -204,7 +223,7 @@ describe("StatusPanel", () => {
     expect(buttons[0]).toBeDisabled();
   });
 
-  // Fable F3: a seamless switch transiently passes through `disconnected` (the ~1.5s post-teardown
+  // F3: a seamless switch transiently passes through `disconnected` (the ~1.5s post-teardown
   // probe window) and `connected` (A live during teardown / A reconnected on revert). Without the
   // `!switching` gates, the connect/disconnect button AND the `switching` inert spinner both rendered
   // → TWO buttons. Assert EXACTLY ONE action button (the inert spinner) for every switch-transient status.
@@ -317,5 +336,430 @@ describe("StatusPanel", () => {
     expect(
       screen.getByRole("button", { name: "Закрыть" })
     ).toBeInTheDocument();
+  });
+
+  // Phase 36 (D-15, E-10): the exhausted-walk notice replaces the plain banner, in the error
+  // state only, and only when the backend still holds an exhausted report.
+  describe("failover exhausted notice", () => {
+    const EXHAUSTED = {
+      exhausted: true,
+      origin_id: "a",
+      steps: [
+        { config_id: "a", http2: false, reason: "no-answer" },
+        { config_id: "b", http2: false, reason: "auth-failed" },
+      ],
+    };
+    const NOTICE_TITLE = "Не удалось подключиться ни к одному из 2 серверов";
+    const reportCalls = () =>
+      invokeMock.mock.calls.filter(([cmd]) => cmd === "get_failover_walk_report");
+
+    const answerReport = (report: unknown) => {
+      invokeMock.mockImplementation((cmd: string) =>
+        Promise.resolve(cmd === "get_failover_walk_report" ? report : undefined),
+      );
+    };
+
+    afterEach(() => {
+      invokeMock.mockReset();
+      invokeMock.mockResolvedValue(undefined);
+    });
+
+    it("shows the notice with «Повторить» instead of the plain banner text after an exhausted walk", async () => {
+      answerReport(EXHAUSTED);
+      render(
+        <StatusPanel {...defaultProps} status="error" error="Ни один сервер не ответил." configs={[]} />,
+      );
+      expect(await screen.findByText(NOTICE_TITLE)).toBeVisible();
+      expect(screen.getByRole("button", { name: "Повторить" })).toBeVisible();
+      expect(screen.queryByText("Ни один сервер не ответил.")).not.toBeInTheDocument();
+    });
+
+    it("keeps the plain error banner when there is no report", async () => {
+      answerReport(null);
+      render(<StatusPanel {...defaultProps} status="error" error="Test error message" />);
+      await waitFor(() => expect(reportCalls()).toHaveLength(1));
+      expect(screen.getByText("Test error message")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Повторить" })).not.toBeInTheDocument();
+    });
+
+    it("keeps the plain error banner when the report is not exhausted or cannot be read", async () => {
+      answerReport({ ...EXHAUSTED, exhausted: false });
+      const { unmount } = render(
+        <StatusPanel {...defaultProps} status="error" error="Test error message" />,
+      );
+      await waitFor(() => expect(reportCalls()).toHaveLength(1));
+      expect(screen.getByText("Test error message")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Повторить" })).not.toBeInTheDocument();
+      unmount();
+
+      invokeMock.mockReset();
+      invokeMock.mockImplementation((cmd: string) =>
+        cmd === "get_failover_walk_report" ? Promise.reject("boom") : Promise.resolve(undefined),
+      );
+      render(<StatusPanel {...defaultProps} status="error" error="Test error message" />);
+      await waitFor(() => expect(reportCalls()).toHaveLength(1));
+      expect(screen.getByText("Test error message")).toBeVisible();
+    });
+
+    it.each(["connecting", "connected", "reconnecting", "recovering", "disconnecting"] as VpnStatus[])(
+      "never shows the notice or «Повторить» while the status is %s (E-10)",
+      async (status) => {
+        answerReport(EXHAUSTED);
+        render(<StatusPanel {...defaultProps} status={status} connectedSince={new Date()} />);
+        await act(async () => {});
+        expect(screen.queryByText(NOTICE_TITLE)).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Повторить" })).not.toBeInTheDocument();
+      },
+    );
+
+    it("never shows the notice while a switch is in flight, even in the error status (E-10)", async () => {
+      answerReport(EXHAUSTED);
+      render(<StatusPanel {...defaultProps} status="error" error="x" switching />);
+      await act(async () => {});
+      expect(screen.queryByRole("button", { name: "Повторить" })).not.toBeInTheDocument();
+    });
+
+    it("removes the notice when the status leaves error", async () => {
+      answerReport(EXHAUSTED);
+      const { rerender } = render(<StatusPanel {...defaultProps} status="error" error="x" />);
+      expect(await screen.findByText(NOTICE_TITLE)).toBeVisible();
+      rerender(<StatusPanel {...defaultProps} status="disconnected" error={null} />);
+      expect(screen.queryByText(NOTICE_TITLE)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Повторить" })).not.toBeInTheDocument();
+    });
+
+    it("reads the report once per entry into the error state, not on every render", async () => {
+      answerReport(EXHAUSTED);
+      const { rerender } = render(<StatusPanel {...defaultProps} status="error" error="x" />);
+      await screen.findByText(NOTICE_TITLE);
+      rerender(<StatusPanel {...defaultProps} status="error" error="x" connectPending />);
+      rerender(<StatusPanel {...defaultProps} status="error" error="y" />);
+      expect(reportCalls()).toHaveLength(1);
+
+      rerender(<StatusPanel {...defaultProps} status="disconnected" error={null} />);
+      rerender(<StatusPanel {...defaultProps} status="error" error="x" />);
+      await screen.findByText(NOTICE_TITLE);
+      expect(reportCalls()).toHaveLength(2);
+    });
+
+    it("dismisses the notice through clear_vpn_error like the plain banner", async () => {
+      answerReport(EXHAUSTED);
+      render(<StatusPanel {...defaultProps} status="error" error="x" />);
+      await screen.findByText(NOTICE_TITLE);
+      fireEvent.click(screen.getByRole("button", { name: "Закрыть" }));
+      expect(invokeMock).toHaveBeenCalledWith("clear_vpn_error");
+      expect(screen.queryByText(NOTICE_TITLE)).not.toBeInTheDocument();
+    });
+  });
+
+  describe("«Включить HTTP/3 и подключиться»", () => {
+    const PATH = "C:\\data\\home.toml";
+    const failed = { ...defaultProps, status: "error" as VpnStatus, error: "x", activeConfigPath: PATH, offersHttp3: true };
+    const enable = () => screen.queryByRole("button", { name: "Включить HTTP/3 и подключиться" });
+
+    it("stands in the error banner and names the active profile", () => {
+      const onTryHttp3 = vi.fn();
+      render(<StatusPanel {...failed} onTryHttp3={onTryHttp3} />);
+      expect(screen.getByRole("alert")).toContainElement(enable());
+      fireEvent.click(enable()!);
+      expect(onTryHttp3).toHaveBeenCalledWith(PATH);
+    });
+
+    it("is locked while a connect is on its way", () => {
+      render(<StatusPanel {...failed} onTryHttp3={vi.fn()} connectPending />);
+      expect(enable()).toBeDisabled();
+    });
+
+    it.each([
+      ["another error", { offersHttp3: false }],
+      ["no active profile", { activeConfigPath: null }],
+      ["a session that is being restored", { status: "recovering" as VpnStatus }],
+      ["a switch in flight", { switching: true }],
+    ])("is not offered for %s", (_label, props) => {
+      render(<StatusPanel {...failed} onTryHttp3={vi.fn()} {...props} />);
+      expect(enable()).toBeNull();
+    });
+  });
+
+  // D-06: a connect that found no stored password offers one button that leads to the editor's
+  // password field. The question goes to the backend command `endpoint_password_problem`.
+  describe("«Ввести пароль» (D-06)", () => {
+    const PATH = "C:\\data\\home.toml";
+    const PW_ERROR = "Пароль для этого подключения не найден на этом компьютере";
+    const missingCalls = () =>
+      invokeMock.mock.calls.filter(([cmd]) => cmd === "endpoint_password_problem");
+    const answerMissing = (answer: "true" | "false" | "reject") => {
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd === "endpoint_password_problem") {
+          return answer === "reject"
+            ? Promise.reject("boom")
+            : Promise.resolve(answer === "true" ? "profile-password-missing" : null);
+        }
+        return Promise.resolve(undefined);
+      });
+    };
+
+    afterEach(() => {
+      invokeMock.mockReset();
+      invokeMock.mockResolvedValue(undefined);
+    });
+
+    it("shows the button under the error banner and calls onEnterPassword with the active path", async () => {
+      answerMissing("true");
+      const onEnterPassword = vi.fn();
+      render(
+        <StatusPanel
+          {...defaultProps}
+          status="error"
+          error={PW_ERROR}
+          activeConfigPath={PATH}
+          onEnterPassword={onEnterPassword}
+        />,
+      );
+      const button = await screen.findByRole("button", { name: "Ввести пароль" });
+      expect(button).toBeVisible();
+      expect(invokeMock).toHaveBeenCalledWith("endpoint_password_problem", { configPath: PATH });
+      fireEvent.click(button);
+      expect(onEnterPassword).toHaveBeenCalledWith(PATH);
+    });
+
+    // SEC-BIND-01: the way out is the same button; the editor says what to do about the change.
+    it("offers the button also when the server was changed outside the app", async () => {
+      invokeMock.mockImplementation((cmd: string) =>
+        Promise.resolve(cmd === "endpoint_password_problem" ? "profile-endpoint-changed" : undefined),
+      );
+      render(
+        <StatusPanel
+          {...defaultProps}
+          status="error"
+          error={i18n.t("errors.profile_endpoint_changed")}
+          activeConfigPath={PATH}
+          onEnterPassword={vi.fn()}
+        />,
+      );
+      expect(await screen.findByRole("button", { name: "Ввести пароль" })).toBeVisible();
+      expect(screen.getByText(i18n.t("errors.profile_endpoint_changed"))).toBeVisible();
+    });
+
+    it("names the button in English", async () => {
+      await i18n.changeLanguage("en");
+      answerMissing("true");
+      render(
+        <StatusPanel
+          {...defaultProps}
+          status="error"
+          error="x"
+          activeConfigPath={PATH}
+          onEnterPassword={vi.fn()}
+        />,
+      );
+      expect(await screen.findByRole("button", { name: "Enter password" })).toBeVisible();
+    });
+
+    it.each(["false", "reject"] as const)("shows no button when the read answers %s", async (answer) => {
+      answerMissing(answer);
+      render(
+        <StatusPanel
+          {...defaultProps}
+          status="error"
+          error={PW_ERROR}
+          activeConfigPath={PATH}
+          onEnterPassword={vi.fn()}
+        />,
+      );
+      await waitFor(() => expect(missingCalls()).toHaveLength(1));
+      await act(async () => {});
+      expect(screen.queryByRole("button", { name: "Ввести пароль" })).not.toBeInTheDocument();
+    });
+
+    it("shows no button and makes no read while connecting", async () => {
+      answerMissing("true");
+      render(
+        <StatusPanel
+          {...defaultProps}
+          status="connecting"
+          activeConfigPath={PATH}
+          onEnterPassword={vi.fn()}
+        />,
+      );
+      await act(async () => {});
+      expect(missingCalls()).toHaveLength(0);
+      expect(screen.queryByRole("button", { name: "Ввести пароль" })).not.toBeInTheDocument();
+    });
+
+    // 38-10 review: a failover walk is still trying servers, so it offers no way out yet.
+    it.each([
+      ["a failover walk is reconnecting", { status: "reconnecting", reconnectProgress: { attempt: 2, max: 4, failover: true } }],
+      ["a switch is in flight on an error", { status: "error", error: PW_ERROR, switching: true }],
+    ] as const)("shows no button and makes no read while %s", async (_label, state) => {
+      answerMissing("true");
+      render(<StatusPanel {...defaultProps} {...state} activeConfigPath={PATH} onEnterPassword={vi.fn()} />);
+      await act(async () => {});
+      expect(missingCalls()).toHaveLength(0);
+      expect(screen.queryByRole("button", { name: "Ввести пароль" })).not.toBeInTheDocument();
+    });
+
+    it("makes no read without the handler or the path (other surfaces)", async () => {
+      answerMissing("true");
+      render(<StatusPanel {...defaultProps} status="error" error="x" />);
+      await act(async () => {});
+      expect(missingCalls()).toHaveLength(0);
+      expect(screen.queryByRole("button", { name: "Ввести пароль" })).not.toBeInTheDocument();
+    });
+
+    it("reads once per entry into the error state, not on every render", async () => {
+      answerMissing("true");
+      const props = { ...defaultProps, activeConfigPath: PATH, onEnterPassword: vi.fn() };
+      const { rerender } = render(<StatusPanel {...props} status="error" error="x" />);
+      await screen.findByRole("button", { name: "Ввести пароль" });
+      rerender(<StatusPanel {...props} status="error" error="x" connectPending />);
+      rerender(<StatusPanel {...props} status="error" error="y" />);
+      expect(missingCalls()).toHaveLength(1);
+
+      rerender(<StatusPanel {...props} status="disconnected" error={null} />);
+      expect(screen.queryByRole("button", { name: "Ввести пароль" })).not.toBeInTheDocument();
+      rerender(<StatusPanel {...props} status="error" error="x" />);
+      await screen.findByRole("button", { name: "Ввести пароль" });
+      expect(missingCalls()).toHaveLength(2);
+    });
+
+    // 38-10 review: a save of the active profile bumps the key; the strip asks again and the button
+    // leaves without a new connect. Until the new answer it keeps the old one, so nothing blinks.
+    it("asks again when passwordCheckKey changes and drops the button once the password is found", async () => {
+      let answerAgain: (problem: string | null) => void = () => {};
+      invokeMock.mockImplementation((cmd: string) => {
+        if (cmd !== "endpoint_password_problem") return Promise.resolve(undefined);
+        if (missingCalls().length === 1) return Promise.resolve("profile-password-missing");
+        return new Promise<string | null>((resolve) => {
+          answerAgain = resolve;
+        });
+      });
+      const props = { ...defaultProps, status: "error" as const, error: PW_ERROR, activeConfigPath: PATH, onEnterPassword: vi.fn() };
+      const { rerender } = render(<StatusPanel {...props} passwordCheckKey={0} />);
+      await screen.findByRole("button", { name: "Ввести пароль" });
+
+      rerender(<StatusPanel {...props} passwordCheckKey={1} />);
+      await waitFor(() => expect(missingCalls()).toHaveLength(2));
+      expect(screen.getByRole("button", { name: "Ввести пароль" })).toBeVisible();
+
+      await act(async () => answerAgain(null));
+      expect(screen.queryByRole("button", { name: "Ввести пароль" })).not.toBeInTheDocument();
+    });
+
+    it("hides the button after the banner is dismissed", async () => {
+      answerMissing("true");
+      render(
+        <StatusPanel
+          {...defaultProps}
+          status="error"
+          error={PW_ERROR}
+          activeConfigPath={PATH}
+          onEnterPassword={vi.fn()}
+        />,
+      );
+      await screen.findByRole("button", { name: "Ввести пароль" });
+      fireEvent.click(screen.getByRole("button", { name: "Закрыть" }));
+      expect(screen.queryByRole("button", { name: "Ввести пароль" })).not.toBeInTheDocument();
+    });
+  });
+});
+
+// 40-14 (S1, S2, D-12..D-14): the status panel matches the lead card while the Kill Switch holds the
+// internet closed: «Нет связи» / «Интернет закрыт», one danger «Отключить», one banner (the Wi-Fi hint).
+describe("StatusPanel — held layout (40-14)", () => {
+  const heldProps = {
+    status: "reconnecting" as VpnStatus,
+    error: null,
+    connectedSince: null,
+    onConnect: vi.fn(),
+    onDisconnect: vi.fn(),
+  };
+  const HINT = "Сервер не отвечает. Чтобы открыть интернет без VPN, нажмите «Отключить»";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockHeld = false;
+    void i18n.changeLanguage("ru");
+  });
+
+  it("shows the held badge, the line, the danger «Отключить» (no «Отмена») and the Wi-Fi hint", () => {
+    mockHeld = true;
+    render(<StatusPanel {...heldProps} reconnectProgress={{ attempt: 2, max: 5 }} />);
+    expect(screen.getByText("Нет связи")).toBeVisible();
+    expect(screen.getByText("Интернет закрыт")).toBeVisible();
+    expect(screen.queryByText(/Попытка/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Отмена" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Отключить" })).toBeEnabled();
+    expect(screen.getByText(HINT)).toBeVisible();
+  });
+
+  it("shows the hint as the only banner: the server-lost error is not rendered while held", () => {
+    mockHeld = true;
+    render(<StatusPanel {...heldProps} error="Связь с сервером потеряна" />);
+    expect(screen.getByText(HINT)).toBeVisible();
+    expect(screen.queryByText("Связь с сервером потеряна")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("calls onDisconnect once with no dialog, then shows loading and ignores a second press", () => {
+    mockHeld = true;
+    const onDisconnect = vi.fn();
+    render(<StatusPanel {...heldProps} onDisconnect={onDisconnect} />);
+    fireEvent.click(screen.getByRole("button", { name: "Отключить" }));
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const pressed = screen.getByRole("button", { name: "Отключить" });
+    expect(pressed).toBeDisabled();
+    fireEvent.click(pressed);
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("swaps the icon for the spinner when pressed: one svg, busy, fixed width (40-21)", () => {
+    mockHeld = true;
+    render(<StatusPanel {...heldProps} />);
+    const idle = screen.getByRole("button", { name: "Отключить" });
+    expect(idle.className).toContain("min-w-[9rem]");
+    fireEvent.click(idle);
+    const pressed = screen.getByRole("button", { name: "Отключить" });
+    expect(pressed).toHaveAttribute("aria-busy", "true");
+    expect(pressed.querySelectorAll("svg")).toHaveLength(1);
+  });
+
+  it("works while recovering too", () => {
+    mockHeld = true;
+    render(<StatusPanel {...heldProps} status="recovering" />);
+    expect(screen.getByText("Нет связи")).toBeVisible();
+    expect(screen.getByText(HINT)).toBeVisible();
+  });
+
+  it("shows today's connected panel when the flag is stale on a connected status", () => {
+    mockHeld = true;
+    render(<StatusPanel {...heldProps} status="connected" connectedSince={new Date()} />);
+    expect(screen.getByText("Подключен")).toBeVisible();
+    expect(screen.queryByText("Нет связи")).not.toBeInTheDocument();
+    expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+  });
+
+  it("shows the error banner again after the hold, and the attempt line returns", () => {
+    mockHeld = true;
+    const props = { ...heldProps, error: "Связь с сервером потеряна", reconnectProgress: { attempt: 2, max: 5 } };
+    const { rerender } = render(<StatusPanel {...props} />);
+    expect(screen.queryByText("Связь с сервером потеряна")).not.toBeInTheDocument();
+    mockHeld = false;
+    rerender(<StatusPanel {...props} />);
+    expect(screen.getByText("Связь с сервером потеряна")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Отмена" })).toBeVisible();
+    expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+  });
+
+  it("resets the pressed state when the hold ends", () => {
+    mockHeld = true;
+    const { rerender } = render(<StatusPanel {...heldProps} />);
+    fireEvent.click(screen.getByRole("button", { name: "Отключить" }));
+    mockHeld = false;
+    rerender(<StatusPanel {...heldProps} />);
+    mockHeld = true;
+    rerender(<StatusPanel {...heldProps} />);
+    expect(screen.getByRole("button", { name: "Отключить" })).toBeEnabled();
   });
 });

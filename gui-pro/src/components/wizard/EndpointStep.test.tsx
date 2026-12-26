@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { useState } from "react";
+import { render, screen, fireEvent, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import i18n from "../../shared/i18n";
 import { EndpointStep } from "./EndpointStep";
 import { makeWizardState } from "./testHelpers";
+import type { WizardState } from "./useWizardState";
 
 describe("EndpointStep", () => {
   beforeEach(() => {
@@ -118,10 +121,9 @@ describe("EndpointStep", () => {
     render(<EndpointStep {...w} />);
     const input = screen.getByPlaceholderText("••••••••");
     expect(input).toHaveAttribute("type", "password");
-    // ActionPasswordInput now also carries the Shuffle re-roll action, so target the
-    // eye toggle by its accessible name (English default — the shared/ui primitive owns
-    // its own aria fallbacks; the wizard does not pass i18n labels into it).
-    const eyeBtn = screen.getByRole("button", { name: "Show password" });
+    // ActionPasswordInput also carries the Shuffle re-roll action, so target the eye toggle
+    // by its accessible name, which the wizard passes in the UI language (WR-06).
+    const eyeBtn = screen.getByRole("button", { name: "Показать пароль" });
     fireEvent.click(eyeBtn);
     expect(input).toHaveAttribute("type", "text");
   });
@@ -721,7 +723,7 @@ describe("EndpointStep", () => {
 
   // ── D-10 (06-09): advanced server settings ──
 
-  it("renders the auth_failure 407/405 chooser with RU labels when advanced is open", () => {
+  it("renders a four-option chooser 404/403/405/407 with 404 checked by default when advanced is open", () => {
     const w = makeWizardState({
       step: "endpoint",
       showAdvanced: true,
@@ -729,23 +731,154 @@ describe("EndpointStep", () => {
       isValidEmail: validEmailFn as any,
     });
     render(<EndpointStep {...w} />);
-    expect(screen.getByText(i18n.t("wizard.endpoint.auth_failure_label"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("wizard.endpoint.auth_failure_407"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("wizard.endpoint.auth_failure_405"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("wizard.endpoint.auth_failure_label"))).toBeVisible();
+    const group = screen.getByRole("radiogroup", { name: i18n.t("wizard.endpoint.auth_failure_label") });
+    expect(group).toBeVisible();
+    const radios = within(group).getAllByRole("radio");
+    expect(radios.map((r) => r.textContent)).toEqual([
+      i18n.t("wizard.endpoint.auth_failure_404"),
+      i18n.t("wizard.endpoint.auth_failure_403"),
+      i18n.t("wizard.endpoint.auth_failure_405"),
+      i18n.t("wizard.endpoint.auth_failure_407"),
+    ]);
+    radios.forEach((r) => expect(r).toBeVisible());
+    expect(radios.map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false"]);
   });
 
-  it("clicking 405 calls setAuthFailureStatusCode(405)", () => {
-    const setAuthFailureStatusCode = vi.fn();
+  it.each([404, 403, 405, 407])("explains the selected %i option under the chooser", (code) => {
     const w = makeWizardState({
       step: "endpoint",
       showAdvanced: true,
-      setAuthFailureStatusCode,
+      nonConnectAuthFailureStatusCode: code,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       isValidEmail: validEmailFn as any,
     });
     render(<EndpointStep {...w} />);
-    fireEvent.click(screen.getByText(i18n.t("wizard.endpoint.auth_failure_405")));
-    expect(setAuthFailureStatusCode).toHaveBeenCalledWith(405);
+    expect(screen.getByText(i18n.t(`wizard.endpoint.auth_failure_${code}_hint`))).toBeVisible();
+    // The shared help states that VPN connections always get 407.
+    expect(screen.getByText(i18n.t("wizard.endpoint.auth_failure_help"))).toBeVisible();
+  });
+
+  it.each([403, 404, 405, 407])("clicking %i calls setNonConnectAuthFailureStatusCode with that code", (code) => {
+    const setNonConnectAuthFailureStatusCode = vi.fn();
+    const w = makeWizardState({
+      step: "endpoint",
+      showAdvanced: true,
+      // 404 is the default; start from 405 so every click is a change.
+      nonConnectAuthFailureStatusCode: code === 405 ? 407 : 405,
+      setNonConnectAuthFailureStatusCode,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      isValidEmail: validEmailFn as any,
+    });
+    render(<EndpointStep {...w} />);
+    const group = screen.getByRole("radiogroup", { name: i18n.t("wizard.endpoint.auth_failure_label") });
+    fireEvent.click(within(group).getByRole("radio", { name: new RegExp(`^${code}`) }));
+    expect(setNonConnectAuthFailureStatusCode).toHaveBeenCalledWith(code);
+  });
+
+  // ── UI-REVIEW fix 1: the chooser is ONE Tab stop with arrow-key navigation ──
+
+  /** Holds the chosen code in real state so a key press moves selection and focus together. */
+  function ChooserHarness({ initial, onSet }: { initial: number; onSet?: (c: number) => void }) {
+    const [code, setCode] = useState(initial);
+    const w = makeWizardState({
+      step: "endpoint",
+      showAdvanced: true,
+      nonConnectAuthFailureStatusCode: code,
+      // The step only ever passes a number; widen to the hook's setter type for the factory.
+      setNonConnectAuthFailureStatusCode: ((c: number) => {
+        onSet?.(c);
+        setCode(c);
+      }) as unknown as WizardState["setNonConnectAuthFailureStatusCode"],
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      isValidEmail: validEmailFn as any,
+    });
+    return <EndpointStep {...w} />;
+  }
+
+  function chooserRadios() {
+    const group = screen.getByRole("radiogroup", { name: i18n.t("wizard.endpoint.auth_failure_label") });
+    return within(group).getAllByRole("radio");
+  }
+
+  it("makes only the selected option a Tab stop", () => {
+    render(<ChooserHarness initial={405} />);
+    expect(chooserRadios().map((r) => r.tabIndex)).toEqual([-1, -1, 0, -1]);
+  });
+
+  it("makes the first option the Tab stop when the stored code is not one of the four", () => {
+    render(<ChooserHarness initial={200} />);
+    expect(chooserRadios().map((r) => r.tabIndex)).toEqual([0, -1, -1, -1]);
+  });
+
+  it("Tab lands on the selected option and the next Tab leaves the chooser", async () => {
+    const user = userEvent.setup();
+    render(<ChooserHarness initial={403} />);
+    const radios = chooserRadios();
+    // Focus the control before the chooser, then tab in: the selected 403 is the only stop.
+    const textboxes = screen.getAllByRole("textbox");
+    const before = textboxes[textboxes.length - 1];
+    before.focus();
+    for (let i = 0; i < 12 && !radios.includes(document.activeElement as HTMLElement); i++) {
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(radios[1]);
+    await user.tab();
+    expect(radios).not.toContain(document.activeElement);
+  });
+
+  it.each([
+    ["ArrowRight", 404, 403],
+    ["ArrowDown", 404, 403],
+    ["ArrowRight", 405, 407],
+    ["ArrowRight", 407, 404],
+    ["ArrowLeft", 403, 404],
+    ["ArrowUp", 405, 403],
+    ["ArrowLeft", 404, 407],
+    ["Home", 405, 404],
+    ["End", 405, 407],
+  ])("%s from %i selects and focuses %i", async (key, from, to) => {
+    const user = userEvent.setup();
+    const onSet = vi.fn();
+    render(<ChooserHarness initial={from} onSet={onSet} />);
+    const radios = chooserRadios();
+    radios.find((r) => r.tabIndex === 0)!.focus();
+    await user.keyboard(`{${key}}`);
+    expect(onSet).toHaveBeenCalledWith(to);
+    const now = chooserRadios();
+    const target = now.find((r) => r.textContent === i18n.t(`wizard.endpoint.auth_failure_${to}`))!;
+    expect(target.getAttribute("aria-checked")).toBe("true");
+    expect(target.tabIndex).toBe(0);
+    expect(document.activeElement).toBe(target);
+  });
+
+  // IN-31 (whole-phase review): a key with Ctrl, Alt or Meta belongs to the system or the
+  // browser, not to the chooser.
+  it("ignores arrows pressed with a modifier", async () => {
+    const user = userEvent.setup();
+    const onSet = vi.fn();
+    render(<ChooserHarness initial={404} onSet={onSet} />);
+    chooserRadios()[0].focus();
+    await user.keyboard("{Control>}{ArrowRight}{/Control}{Alt>}{ArrowRight}{/Alt}");
+    expect(onSet).not.toHaveBeenCalled();
+  });
+
+  it("selects the focused first option when nothing is selected yet", async () => {
+    const user = userEvent.setup();
+    const onSet = vi.fn();
+    render(<ChooserHarness initial={500 as never} onSet={onSet} />);
+    chooserRadios()[0].focus();
+    await user.keyboard("{ArrowRight}");
+    expect(onSet).toHaveBeenCalledWith(404);
+  });
+
+  it("ignores other keys", async () => {
+    const user = userEvent.setup();
+    const onSet = vi.fn();
+    render(<ChooserHarness initial={404} onSet={onSet} />);
+    chooserRadios()[0].focus();
+    await user.keyboard("a");
+    expect(onSet).not.toHaveBeenCalled();
   });
 
   it("does NOT render the removed Metrics / SOCKS5 / Allow-private settings (advanced open)", () => {
@@ -779,5 +912,124 @@ describe("EndpointStep", () => {
     });
     render(<EndpointStep {...w} />);
     expect(screen.getByText(i18n.t("wizard.endpoint.le_domain_invalid"))).toBeInTheDocument();
+  });
+  // ── 39-19 (D-22): the chooser fits one line with bare codes ──
+
+  it("shows bare codes in the chooser, never wraps a segment, and names the default underneath (D-22)", () => {
+    const w = makeWizardState({
+      step: "endpoint",
+      showAdvanced: true,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      isValidEmail: validEmailFn as any,
+    });
+    render(<EndpointStep {...w} />);
+    const group = screen.getByRole("radiogroup", { name: i18n.t("wizard.endpoint.auth_failure_label") });
+    const radios = within(group).getAllByRole("radio");
+    expect(radios.map((r) => r.textContent)).toEqual(["404", "403", "405", "407"]);
+    radios.forEach((r) => expect(r).toHaveClass("whitespace-nowrap"));
+    expect(screen.getByText("По умолчанию — 404")).toBeVisible();
+  });
+
+  it("names the default in English too", async () => {
+    await i18n.changeLanguage("en");
+    const w = makeWizardState({
+      step: "endpoint",
+      showAdvanced: true,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      isValidEmail: validEmailFn as any,
+    });
+    render(<EndpointStep {...w} />);
+    const group = screen.getByRole("radiogroup", { name: i18n.t("wizard.endpoint.auth_failure_label") });
+    expect(within(group).getAllByRole("radio")[0].textContent).toBe("404");
+    expect(screen.getByText("Default: 404")).toBeVisible();
+  });
+
+  // ── 39-19 (D-14, D-20, D-25): the site option in the wizard ──
+
+  describe("camouflage option", () => {
+    const LABEL = "Показывать посторонним обычный сайт";
+    const UNAVAILABLE = "Нужен домен с настоящим сертификатом. Выберите Let's Encrypt и укажите домен.";
+    const SITE_NOTE = "Пока маскировка включена, браузеры видят сайт, и этот выбор на их ответ не влияет.";
+
+    function leState(over: Partial<WizardState> = {}) {
+      return makeWizardState({
+        step: "endpoint",
+        certType: "letsencrypt",
+        domain: "vpn.example.com",
+        leDomainError: false,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        isValidEmail: validEmailFn as any,
+        ...over,
+      });
+    }
+
+    it("shows the card with the plain-words description, switched off by default", () => {
+      render(<EndpointStep {...leState()} />);
+      expect(screen.getByText("Маскировка под сайт")).toBeVisible();
+      expect(screen.getByText(/Роботы и случайные посетители увидят правдоподобный сайт/)).toBeVisible();
+      const toggle = screen.getByRole("switch", { name: LABEL });
+      expect(toggle).toHaveAttribute("aria-checked", "false");
+      expect(toggle).toBeEnabled();
+      expect(screen.queryByText(UNAVAILABLE)).not.toBeInTheDocument();
+    });
+
+    it("places the card between «Защита сервера» and «Дополнительно»", () => {
+      render(<EndpointStep {...leState()} />);
+      const protection = screen.getByText(i18n.t("wizard.endpoint.server_protection"));
+      const card = screen.getByText("Маскировка под сайт");
+      const advanced = screen.getByText(i18n.t("wizard.endpoint.advanced_settings"));
+      expect(protection.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(card.compareDocumentPosition(advanced) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("turning the switch on calls setCamouflageEnabled(true)", () => {
+      const setCamouflageEnabled = vi.fn();
+      render(<EndpointStep {...leState({ setCamouflageEnabled })} />);
+      fireEvent.click(screen.getByRole("switch", { name: LABEL }));
+      expect(setCamouflageEnabled).toHaveBeenCalledWith(true);
+    });
+
+    it("is disabled with the visible reason for a self-signed certificate", () => {
+      render(<EndpointStep {...leState({ certType: "selfsigned" })} />);
+      expect(screen.getByRole("switch", { name: LABEL })).toBeDisabled();
+      expect(screen.getByText(UNAVAILABLE)).toBeVisible();
+    });
+
+    it("is disabled with the visible reason for a provided certificate", () => {
+      render(<EndpointStep {...leState({ certType: "provided" })} />);
+      expect(screen.getByRole("switch", { name: LABEL })).toBeDisabled();
+      expect(screen.getByText(UNAVAILABLE)).toBeVisible();
+    });
+
+    it("is disabled with the visible reason when the domain is empty", () => {
+      render(<EndpointStep {...leState({ domain: "  " })} />);
+      expect(screen.getByRole("switch", { name: LABEL })).toBeDisabled();
+      expect(screen.getByText(UNAVAILABLE)).toBeVisible();
+    });
+
+    it("is disabled with the visible reason when the domain is not a valid public name", () => {
+      render(<EndpointStep {...leState({ domain: "vpn.local", leDomainError: true })} />);
+      expect(screen.getByRole("switch", { name: LABEL })).toBeDisabled();
+      expect(screen.getByText(UNAVAILABLE)).toBeVisible();
+    });
+
+    it("shows no error banner when the option turned itself off after a cert switch", () => {
+      render(<EndpointStep {...leState({ certType: "selfsigned", camouflageEnabled: false })} />);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("adds the site note under the chooser help while the option is on, and keeps the chooser enabled (D-20)", () => {
+      render(<EndpointStep {...leState({ camouflageEnabled: true, showAdvanced: true })} />);
+      expect(screen.getByText(SITE_NOTE)).toBeVisible();
+      const group = screen.getByRole("radiogroup", { name: i18n.t("wizard.endpoint.auth_failure_label") });
+      within(group).getAllByRole("radio").forEach((r) => expect(r).toBeEnabled());
+      const help = screen.getByText(i18n.t("wizard.endpoint.auth_failure_help"));
+      expect(help.compareDocumentPosition(screen.getByText(SITE_NOTE)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("does not show the site note while the option is off", () => {
+      render(<EndpointStep {...leState({ camouflageEnabled: false, showAdvanced: true })} />);
+      expect(screen.queryByText(SITE_NOTE)).not.toBeInTheDocument();
+    });
   });
 });

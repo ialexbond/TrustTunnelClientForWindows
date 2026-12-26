@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { i18n as I18nType } from "i18next";
@@ -24,6 +24,8 @@ interface UseConfigLifecycleParams {
    *  FAB-05: App now passes the SWITCH-GUARDED disconnect so an external delete mid-switch cannot
    *  fire an ungated teardown that races the swap. */
   onDisconnect: () => Promise<void> | void;
+  /** The active profile is gone: what the app said about it (an error, an offer) goes with it. */
+  onActiveGone?: () => void;
   /**
    * Phase 14 (FAB-05): true while a seamless A→B switch is in flight. When a switch is running the
    * active pointer is mid-transition to B; an fs-watcher external-delete event must NOT wipe
@@ -41,6 +43,8 @@ interface UseConfigLifecycleParams {
  * - Watch file while a path is set; unwatch on change/unmount.
  * - React to `config-file-changed` events (external delete / restore).
  *
+ * `checked` turns true when it is known whether there is a config to start with.
+ *
  * Extracted from App.tsx verbatim (Phase 12.5, D-03).
  */
 export function useConfigLifecycle({
@@ -55,6 +59,7 @@ export function useConfigLifecycle({
   i18n,
   status,
   onDisconnect,
+  onActiveGone,
   isSwitching = false,
 }: UseConfigLifecycleParams) {
   // IN-32: keep the latest status + disconnect handler in refs so the config-file-changed
@@ -64,10 +69,12 @@ export function useConfigLifecycle({
   // switch is in flight without re-subscribing the listener on every flag flip.
   const statusRef = useRef(status);
   const onDisconnectRef = useRef(onDisconnect);
+  const onActiveGoneRef = useRef(onActiveGone);
   const isSwitchingRef = useRef(isSwitching);
   useEffect(() => {
     statusRef.current = status;
     onDisconnectRef.current = onDisconnect;
+    onActiveGoneRef.current = onActiveGone;
     isSwitchingRef.current = isSwitching;
   });
   // ─── Config validation on startup ───
@@ -75,23 +82,46 @@ export function useConfigLifecycle({
   // effect would re-run in React.StrictMode (DEV), double-clearing the
   // wizard localStorage entries and issuing two auto_detect_config calls.
   const didValidateStartupRef = useRef(false);
+  const [checked, setChecked] = useState(() =>
+    Boolean(localStorage.getItem("tt_config_path") || localStorage.getItem("tt_config_cleared")),
+  );
   useEffect(() => {
     if (didValidateStartupRef.current) return;
     didValidateStartupRef.current = true;
     const savedPath = localStorage.getItem("tt_config_path");
     if (savedPath) {
+      const clearUnreadableSavedPath = () => {
+        localStorage.removeItem("tt_config_path");
+        localStorage.removeItem("tt_active_page");
+        localStorage.removeItem("tt_active_tab");
+        localStorage.removeItem("tt_connected_since");
+        localStorage.removeItem("trusttunnel_wizard");
+        setConfig({ configPath: "", logLevel: "info" });
+        setWizardKey((k) => k + 1);
+      };
       invoke<{ vpn_mode?: string }>("read_client_config", { configPath: savedPath })
         .then((cfg) => {
           if (cfg?.vpn_mode) setVpnMode(cfg.vpn_mode);
         })
         .catch(() => {
-          localStorage.removeItem("tt_config_path");
-          localStorage.removeItem("tt_active_page");
-          localStorage.removeItem("tt_active_tab");
-          localStorage.removeItem("tt_connected_since");
-          localStorage.removeItem("trusttunnel_wizard");
-          setConfig({ configPath: "", logLevel: "info" });
-          setWizardKey((k) => k + 1);
+          // WR-02: the startup move can rename the active profile (a 3.2.0 import kept as
+          // client.conf becomes client.toml) before this window loads. Clearing would drop the
+          // user's active connection and open the control tab, so ask where the file went first.
+          invoke<string | null>("moved_profile_path", { configPath: savedPath })
+            .then((moved) => {
+              if (!moved) {
+                clearUnreadableSavedPath();
+                return;
+              }
+              localStorage.setItem("tt_config_path", moved);
+              setConfig((prev) => ({ ...prev, configPath: moved }));
+              invoke<{ vpn_mode?: string }>("read_client_config", { configPath: moved })
+                .then((cfg) => {
+                  if (cfg?.vpn_mode) setVpnMode(cfg.vpn_mode);
+                })
+                .catch(() => {});
+            })
+            .catch(clearUnreadableSavedPath);
         });
     } else {
       localStorage.removeItem("trusttunnel_wizard");
@@ -109,7 +139,8 @@ export function useConfigLifecycle({
               if (activeTab === "control") setActiveTab("connection");
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(() => setChecked(true));
       }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -147,7 +178,7 @@ export function useConfigLifecycle({
         // bug — only on the active/last-used file, the only one watched). The initiator marks
         // the path in the self-delete guard around invoke("delete_config").
         //
-        // #8 (Fable re-review): the guard must suppress ONLY the parts the panel already owns —
+        // #8 (re-review): the guard must suppress ONLY the parts the panel already owns —
         // the RED snackbar and the disconnect (the panel disconnected itself via D-03). It must
         // NOT skip the ACTIVE-POINTER cleanup: pre-B2 this watcher reaction was the ONLY code
         // clearing the active pointer on an active-config delete (localStorage tt_config_path,
@@ -179,6 +210,7 @@ export function useConfigLifecycle({
         localStorage.removeItem("tt_config_path");
         setConfig({ configPath: "", logLevel: "info" });
         setWizardKey((k) => k + 1);
+        onActiveGoneRef.current?.();
         // Only a GENUINE external delete surprises the user with the RED «Конфиг удалён» snackbar;
         // a self-delete already showed the panel's own GREEN success, so it stays silent here.
         if (!selfDelete) {
@@ -201,4 +233,6 @@ export function useConfigLifecycle({
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.configPath]);
+
+  return { checked };
 }

@@ -136,6 +136,52 @@ describe("RoutingBlockCard", () => {
     expect(screen.getByText(/минуя VPN-туннель/)).toBeInTheDocument();
   });
 
+  // D-17 / D-05: the browser's own secure DNS bypasses the direct-list DNS rules whatever the
+  // Kill Switch state, so the hint lives on the «Напрямую» card only (one feature, one place).
+  describe("secure DNS hint (D-17)", () => {
+    it("shows the secure DNS hint only in the direct card", () => {
+      const { unmount } = renderCard({ action: "direct" });
+      expect(screen.getByText(/Безопасный DNS/)).toBeVisible();
+      unmount();
+      renderCard({ action: "proxy" });
+      expect(screen.queryByText(/Безопасный DNS/)).not.toBeInTheDocument();
+    });
+
+    it("keeps the hint in the direct card when the card is redundant, and hides it when collapsed", () => {
+      render(
+        <RoutingBlockCard
+          action="direct"
+          vpnMode="selective"
+          entries={sampleEntries}
+          geodataStatus={defaultGeoStatus}
+          geodataCategories={defaultGeoCategories}
+          iplistGroups={[]}
+          onAdd={onAdd}
+          onRemove={onRemove}
+          onMove={onMove}
+          onEnsureGroupCache={vi.fn()}
+        />,
+      );
+      expect(screen.getByText(i18n.t("routing.redundantHint"))).toBeVisible();
+      expect(screen.getByText(/Безопасный DNS/)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: /Напрямую/ }));
+      expect(screen.queryByText(/Безопасный DNS/)).not.toBeInTheDocument();
+    });
+
+    it("names the browser's secure DNS and the direct list in both languages", () => {
+      const ru = i18n.t("routing.directDnsHint", { lng: "ru" });
+      const en = i18n.t("routing.directDnsHint", { lng: "en" });
+      expect(ru).not.toBe("routing.directDnsHint");
+      expect(en).not.toBe("routing.directDnsHint");
+      expect(ru).toContain("Безопасный DNS");
+      expect(ru).toContain("Напрямую");
+      expect(en).toContain("Secure DNS");
+      expect(en).toContain("Direct");
+      expect(ru).not.toMatch(/Kill Switch/i);
+      expect(en).not.toMatch(/Kill Switch/i);
+    });
+  });
+
   // ROUTE-10. «Трафик к этим адресам» did unearned work: a user who typed `maxmind.com` read «this
   // address» as the site, and what the app delivered was one exact host plus its `www.` twin. The
   // backend now routes the site and every subdomain of it, so BOTH cards have to say the scope out

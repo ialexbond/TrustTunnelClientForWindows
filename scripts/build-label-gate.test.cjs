@@ -297,6 +297,199 @@ test("15. source anchor: vite.config.ts defines __BUILD_HASH__ from the VITE_BUI
   assert.ok(text.includes("process.env.VITE_BUILD_HASH"), "vite.config.ts env-var read anchor drifted");
 });
 
+// ---- Phase 41: the hotspot diagnostic marker (EC-41-02, D-22) --------------------------------------
+
+/** The marker the gate searches for; the joined text lives only in the gate's export, never in a source file. */
+const { DIAG_MARKER, combineCodes } = require("./build-label-gate.cjs");
+
+/** A fake exe like writeFakeExe, optionally carrying the diagnostic marker bytes. */
+function writeExeWith(exePath, chunkNames, withMarker) {
+  const parts = [crypto.randomBytes(256)];
+  for (const chunk of chunkNames) {
+    parts.push(Buffer.from(`assets/${chunk}`, "latin1"));
+    parts.push(crypto.randomBytes(64));
+  }
+  if (withMarker) parts.push(Buffer.from(DIAG_MARKER, "latin1"), crypto.randomBytes(64));
+  fs.writeFileSync(exePath, Buffer.concat(parts));
+}
+
+test("16. exe with the diagnostic marker and an empty label: exit 1, a FAIL line names the hotspot diagnostic", () => {
+  const dir = tempDir();
+  try {
+    writeChunk(dir, "main-LLLL1111.js", 'r.jsx(X,{version:i,buildHash:""});');
+    const exePath = path.join(dir, "fake.exe");
+    writeExeWith(exePath, ["main-LLLL1111.js"], true);
+    const result = run(["--dist", dir, "--exe", exePath]);
+    assert.strictEqual(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /RESULT: FAIL.*hotspot diagnostic/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("17. the same exe without the marker: exit 0 and the output says there is no hotspot diagnostic", () => {
+  const dir = tempDir();
+  try {
+    writeChunk(dir, "main-LLLL1111.js", 'r.jsx(X,{version:i,buildHash:""});');
+    const exePath = path.join(dir, "fake.exe");
+    writeExeWith(exePath, ["main-LLLL1111.js"], false);
+    const result = run(["--dist", dir, "--exe", exePath]);
+    assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /OK: no hotspot diagnostic/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("18. --diag-only needs no --dist: exit 1 with the marker, 0 without it, 2 when the exe is missing", () => {
+  const dir = tempDir();
+  try {
+    const marked = path.join(dir, "marked.exe");
+    const clean = path.join(dir, "clean.exe");
+    writeExeWith(marked, [], true);
+    writeExeWith(clean, [], false);
+    assert.strictEqual(run(["--diag-only", "--exe", marked]).status, 1);
+    assert.strictEqual(run(["--diag-only", "--exe", clean]).status, 0);
+    const missing = run(["--diag-only", "--exe", path.join(dir, "none.exe")]);
+    assert.strictEqual(missing.status, 2, missing.stdout + missing.stderr);
+    assert.match(missing.stdout, /CANNOT MEASURE/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("19. a build label and the marker together: exit 1 and both are reported", () => {
+  const dir = tempDir();
+  try {
+    writeChunk(dir, "main-MMMM2222.js", 'r.jsx(X,{version:i,buildHash:"lbl9q2"});');
+    const exePath = path.join(dir, "fake.exe");
+    writeExeWith(exePath, ["main-MMMM2222.js"], true);
+    const result = run(["--dist", dir, "--exe", exePath]);
+    assert.strictEqual(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /lbl9q2/);
+    assert.match(result.stdout, /hotspot diagnostic/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("20. combined verdict: any 1 gives 1, else any 2 gives 2, else 0", () => {
+  assert.strictEqual(combineCodes(0, 0), 0);
+  assert.strictEqual(combineCodes(1, 0), 1);
+  assert.strictEqual(combineCodes(0, 1), 1);
+  assert.strictEqual(combineCodes(2, 1), 1);
+  assert.strictEqual(combineCodes(1, 2), 1);
+  assert.strictEqual(combineCodes(2, 0), 2);
+  assert.strictEqual(combineCodes(0, 2), 2);
+  const dir = tempDir();
+  try {
+    const clean = path.join(dir, "clean.exe");
+    const marked = path.join(dir, "marked.exe");
+    writeExeWith(clean, [], false);
+    writeExeWith(marked, [], true);
+    const noDist = path.join(dir, "no-dist");
+    assert.strictEqual(run(["--dist", noDist, "--exe", clean]).status, 2, "a missing dist with an unmarked exe stays 2");
+    assert.strictEqual(run(["--dist", noDist, "--exe", marked]).status, 1, "the marker wins over a missing dist");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("21. no source file brings the marker or the feature of the diagnostic back", () => {
+  const crate = path.join(__dirname, "..", "gui-pro", "src-tauri");
+  const sources = fs
+    .readdirSync(path.join(crate, "src"), { recursive: true })
+    .map(String)
+    .filter((name) => name.endsWith(".rs"));
+  assert.ok(sources.length > 50, `only ${sources.length} source files found: the folder moved`);
+  for (const name of sources) {
+    const text = fs.readFileSync(path.join(crate, "src", name), "utf8");
+    assert.ok(!/TT-HOTSPOT-|DIAG-ON/.test(text), `${name} holds a half of the marker`);
+  }
+  const features = /^\[features\]\r?\n([\s\S]*?)(?=^\[|$(?![\s\S]))/m.exec(
+    fs.readFileSync(path.join(crate, "Cargo.toml"), "utf8"),
+  );
+  assert.ok(features && /^default\s*=/m.test(features[1]), "the feature list drifted");
+  assert.ok(!/diag/i.test(features[1]), "a feature of a diagnostic is back");
+});
+
+// ---- the executable that is judged: CARGO_TARGET_DIR (P-1) -----------------------------------------
+
+const { resolveExe } = require("./build-label-gate.cjs");
+
+/** Runs the gate with an exact environment: the label and target variables of the caller never leak in. */
+function runWithEnv(args, env) {
+  const clean = { ...process.env };
+  delete clean.CARGO_TARGET_DIR;
+  return spawnSync(process.execPath, [GATE, ...args], { encoding: "utf8", env: { ...clean, ...env } });
+}
+
+/** `<root>/release/trusttunnel.exe`, with or without the marker. */
+function writeTargetExe(root, withMarker) {
+  fs.mkdirSync(path.join(root, "release"), { recursive: true });
+  writeExeWith(path.join(root, "release", "trusttunnel.exe"), [], withMarker);
+}
+
+test("22. CARGO_TARGET_DIR set, no --exe: the executable under it is judged (a marked one fails, a clean one passes)", () => {
+  const dir = tempDir();
+  try {
+    writeTargetExe(path.join(dir, "marked"), true);
+    writeTargetExe(path.join(dir, "clean"), false);
+    const marked = runWithEnv(["--diag-only"], { CARGO_TARGET_DIR: path.join(dir, "marked") });
+    assert.strictEqual(marked.status, 1, marked.stdout + marked.stderr);
+    assert.match(marked.stdout, /hotspot diagnostic/);
+    const clean = runWithEnv(["--diag-only"], { CARGO_TARGET_DIR: path.join(dir, "clean") });
+    assert.strictEqual(clean.status, 0, clean.stdout + clean.stderr);
+    assert.match(clean.stdout, /OK: no hotspot diagnostic/);
+    // The full gate takes the same executable.
+    writeChunk(dir, "main-PPPP1111.js", 'r.jsx(X,{version:i,buildHash:""});');
+    const full = runWithEnv(["--dist", dir], { CARGO_TARGET_DIR: path.join(dir, "marked") });
+    assert.strictEqual(full.status, 1, full.stdout + full.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("23. an explicit --exe wins over CARGO_TARGET_DIR", () => {
+  const dir = tempDir();
+  try {
+    writeTargetExe(path.join(dir, "marked"), true);
+    const clean = path.join(dir, "clean.exe");
+    writeExeWith(clean, [], false);
+    const result = runWithEnv(["--diag-only", "--exe", clean], { CARGO_TARGET_DIR: path.join(dir, "marked") });
+    assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+    const other = runWithEnv(["--diag-only", "--exe", path.join(dir, "marked", "release", "trusttunnel.exe")], {
+      CARGO_TARGET_DIR: dir,
+    });
+    assert.strictEqual(other.status, 1, other.stdout + other.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("24. the resolution order: --exe, then CARGO_TARGET_DIR, then the default target folder; a dangling --exe is a usage error", () => {
+  const cwd = path.join(os.tmpdir(), "tt-cwd");
+  assert.strictEqual(resolveExe({ exeArg: "x.exe", env: { CARGO_TARGET_DIR: "t" }, cwd }), path.resolve(cwd, "x.exe"));
+  assert.strictEqual(
+    resolveExe({ env: { CARGO_TARGET_DIR: "t" }, cwd }),
+    path.resolve(cwd, "t", "release", "trusttunnel.exe"),
+  );
+  assert.strictEqual(
+    resolveExe({ env: { CARGO_TARGET_DIR: path.join(cwd, "abs") }, cwd }),
+    path.join(cwd, "abs", "release", "trusttunnel.exe"),
+  );
+  // An empty variable is "not set", as in the build script.
+  const fallback = resolveExe({ env: { CARGO_TARGET_DIR: "" }, cwd });
+  assert.ok(fallback.endsWith(path.join("gui-pro", "src-tauri", "target", "release", "trusttunnel.exe")), fallback);
+  assert.strictEqual(resolveExe({ env: {}, cwd }), fallback);
+  assert.strictEqual(runWithEnv(["--diag-only", "--exe"], {}).status, 2);
+  // The npm script carries no fixed executable path, so the variable can take effect.
+  const pkg = fs.readFileSync(path.join(__dirname, "..", "gui-pro", "package.json"), "utf8");
+  const script = /"label:check":\s*"([^"]+)"/.exec(pkg);
+  assert.ok(script, "label:check is gone from package.json");
+  assert.ok(!script[1].includes("--exe"), "label:check must not pin the executable path");
+});
+
 const total = passed + failures.length;
 console.log("");
 console.log(`  tests     : ${passed}/${total} passed`);

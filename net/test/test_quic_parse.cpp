@@ -323,6 +323,25 @@ TEST(QuicUtilsTest, ExtractClientHelloFailed) {
     ASSERT_FALSE(payload);
 }
 
+// The header alone may fill the whole packet: then there is nothing behind it to decrypt.
+TEST(QuicUtilsTest, HeaderWithoutPayloadIsRefused) {
+    static constexpr size_t TOKEN_LEN = 1187;
+    std::vector<uint8_t> pkt = decode_from_hex("c00000000100"
+                                               "00"
+                                               "44a3");
+    pkt.resize(pkt.size() + TOKEN_LEN);
+    pkt.insert(pkt.end(), {0xbf, 0xff, 0xff, 0xff});
+    ASSERT_EQ(pkt.size(), 1200);
+
+    auto hd = ag::quic_utils::parse_quic_header(ag::as_u8v(pkt));
+    ASSERT_TRUE(hd);
+    // NOLINTBEGIN(bugprone-unchecked-optional-access)
+    ASSERT_EQ(hd->type, ag::quic_utils::QuicPacketType::INITIAL);
+    ASSERT_EQ(hd->token_len, TOKEN_LEN);
+    ASSERT_FALSE(ag::quic_utils::prepare_for_domain_lookup(ag::as_u8v(pkt), *hd));
+    // NOLINTEND(bugprone-unchecked-optional-access)
+}
+
 TEST(QuicUtilsTest, ParseBadHeader) {
     std::vector<uint8_t> bad_packet = decode_from_hex("000000");
     auto hd = ag::quic_utils::parse_quic_header(ag::as_u8v(bad_packet));

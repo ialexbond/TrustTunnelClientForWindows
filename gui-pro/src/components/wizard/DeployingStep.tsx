@@ -4,7 +4,7 @@ import { Loader2, CheckCircle2, XCircle, AlertTriangle } from "lucide-react";
 import { Button } from "../../shared/ui/Button";
 import { ProgressBar } from "../../shared/ui/ProgressBar";
 import { StepBar } from "./StepBar";
-import { STEPS_ORDER, getStepLabels } from "./types";
+import { getStepLabels, visibleDeploySteps } from "./types";
 import type { WizardState } from "./useWizardState";
 
 /**
@@ -29,14 +29,21 @@ import type { WizardState } from "./useWizardState";
 export function DeployingStep(w: WizardState) {
   const { t } = useTranslation();
   const stepLabels = getStepLabels(t);
+  // The press of «Отмена установки» swaps the progress for a plain cancelling view (G-39-24).
+  const cancelling = w.cancellingDeploy;
 
   // post-UAT: the "security" (firewall/Fail2ban provision) step only exists when the
   // user enabled at least one toggle. With both off nothing is provisioned, so the
   // step would be misleading — drop it from the rendered list AND the progress total
   // (the backend emits no "security" event when both toggles are off).
+  // The same rule drops the "site" step unless the site option was chosen (CAM-02).
   const steps = useMemo(
-    () => (w.enableFirewall || w.enableFail2ban) ? STEPS_ORDER : STEPS_ORDER.filter((id) => id !== "security"),
-    [w.enableFirewall, w.enableFail2ban],
+    () => visibleDeploySteps({
+      enableFirewall: w.enableFirewall,
+      enableFail2ban: w.enableFail2ban,
+      camouflageEnabled: w.camouflageEnabled,
+    }),
+    [w.enableFirewall, w.enableFail2ban, w.camouflageEnabled],
   );
 
   // ── In-flight step ──
@@ -48,9 +55,9 @@ export function DeployingStep(w: WizardState) {
   // ── Overall progress percent ──
   const percent = useMemo(() => {
     const total = steps.length;
-    // "warn" counts as resolved: the only warn-capable step is "security" (a
-    // non-blocking firewall/Fail2ban provision hiccup, D-04) — it must not hold the
-    // bar below 100% when everything that matters finished.
+    // "warn" counts as resolved: the warn-capable steps are "security" (a non-blocking
+    // firewall/Fail2ban provision hiccup, D-04) and "site" (a non-blocking site problem,
+    // CAM-02) — neither may hold the bar below 100% when everything that matters finished.
     const done = steps.filter((id) => {
       const st = w.deploySteps[id]?.status;
       return st === "ok" || st === "warn";
@@ -165,17 +172,34 @@ export function DeployingStep(w: WizardState) {
               ServerStep/CheckingStep); the overlay aria-labelledby resolves to App's own
               sr-only #wizard-dialog-title (Plan 06-03), independent of this id. */}
           <div className="text-center space-y-1">
-            <h2 id="wizard-heading" className="text-display-sm text-[var(--color-text-primary)]">{t('wizard.deploying.title')}</h2>
+            <h2 id="wizard-heading" className="text-display-sm text-[var(--color-text-primary)]">
+              {t(cancelling ? 'wizard.deploying.cancelling_title' : 'wizard.deploying.title')}
+            </h2>
             {/* User-facing screen description = prose, so text-body (16px), not text-xs
                 (06-UI-REVIEW typography finding: text-xs is reserved for meta — step-row
                 labels, log tail, counters below — not the description sentence). */}
-            <p className="text-body text-[var(--color-text-muted)]">{t('wizard.deploying.description')}</p>
+            <p className="text-body text-[var(--color-text-muted)]">
+              {t(cancelling ? 'wizard.deploying.cancelling_line' : 'wizard.deploying.description')}
+            </p>
           </div>
+
+          {/* G-39-24 (owner rule 11): from the press of «Отмена установки» until the rollback
+              ends, the install progress is gone — no step list, no percentages, no raw command
+              line — and only this moving bar says that work is still going on. */}
+          {cancelling && (
+            <ProgressBar
+              indeterminate
+              value={0}
+              size="sm"
+              label={t('wizard.deploying.cancelling_title')}
+            />
+          )}
 
           {/* Overall progress bar — swapped the hand-rolled role="progressbar" div for the
               shared ProgressBar primitive (UI-SPEC §A11y / PATTERNS Pattern 2: it carries its
               own role + aria-valuenow/min/max + aria-label, so the a11y contract comes for free
               and stays consistent with the rest of the app). The percent source is unchanged. */}
+          {!cancelling && (
           <div className="space-y-1.5">
             <div className="flex items-baseline justify-between text-xs text-[var(--color-text-muted)]">
               <span>{t('wizard.deploying.overall_progress')}</span>
@@ -188,7 +212,9 @@ export function DeployingStep(w: WizardState) {
               label={t('wizard.deploying.overall_progress')}
             />
           </div>
+          )}
 
+          {!cancelling && (
           <div className="glass-card p-4 space-y-2">
             {steps.map((stepId) => {
               const step = w.deploySteps[stepId];
@@ -253,6 +279,7 @@ export function DeployingStep(w: WizardState) {
               );
             })}
           </div>
+          )}
 
           {/* #23 + cancel-lifecycle (06-uat / 06-review): the action BUTTON is the SINGLE
               in-progress indicator. It has a STRICT lifecycle so «Отмена» is only offered

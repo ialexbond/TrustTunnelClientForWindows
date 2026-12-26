@@ -1,0 +1,40 @@
+{
+  "direct": [
+    {
+      "id": "domain-bank.example",
+      "label": null,
+      "type": "domain",
+      "value": "bank.example"
+    },
+    {
+      "id": "ip-192.0.2.7",
+      "label": null,
+      "type": "ip",
+      "value": "192.0.2.7"
+    },
+    {
+      "id": "cidr-192.0.2.128/25",
+      "label": null,
+      "type": "cidr",
+      "value": "192.0.2.128/25"
+    }
+  ],
+  "process_mode": "exclude",
+  "processes": [
+    "game.exe"
+  ],
+  "proxy": [
+    {
+      "id": "domain-video.example",
+      "label": null,
+      "type": "domain",
+      "value": "video.example"
+    },
+    {
+      "id": "domain-*.social.example",
+      "label": null,
+      "type": "domain",
+      "value": "*.social.example"
+    }
+  ]
+}

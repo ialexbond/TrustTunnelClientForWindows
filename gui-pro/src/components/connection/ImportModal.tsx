@@ -6,7 +6,7 @@ import { FileUp, Link2 } from "lucide-react";
 import { cn } from "../../shared/lib/cn";
 import { Modal } from "../../shared/ui/Modal";
 import { Input } from "../../shared/ui/Input";
-import { Button } from "../../shared/ui/Button";
+import { ActionRow, type ActionRowItem } from "../../shared/ui/ActionRow";
 import { ErrorBanner } from "../../shared/ui/ErrorBanner";
 import { DropOverlay } from "../../shared/ui/DropOverlay";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
@@ -71,8 +71,10 @@ interface ImportModalProps {
    * handler (useFileDrop) can GATE new drops while a picker/link/retry batch is running — a drop
    * landing mid-batch would interleave two pipelines whose finishBatch results overwrite each
    * other. The App wires this into useFileDrop's `isBusy`. Drops while the modal is merely OPEN
-   * (resting tiles / a settled partial view) are still allowed — a second partial drop MERGES into
-   * the existing partial (see the seed effect) instead of wiping the retained retry items.
+   * (resting tiles / a settled partial view) are still allowed on purpose: this window is where
+   * files are dropped (it passes `acceptsFileDrop` to Modal, G-39-39b; every other window blocks
+   * drops), and a second partial drop MERGES into the existing partial (see the seed effect)
+   * instead of wiping the retained retry items.
    */
   onLoadingChange?: (loading: boolean) => void;
 }
@@ -193,7 +195,7 @@ export function ImportModal({ isOpen, onClose, onImported, initialUrl, isDraggin
 
   // Prefill from a deep-link click — show the expanded link row but DO NOT import
   // (deeplink-never-auto). Seeding controlled state from props on open is the intended
-  // pattern here (mirrors the wizard ImportConfigModal); the lint rule is about avoiding
+  // pattern here; the lint rule is about avoiding
   // render-loop setState, which this guarded one-shot is not.
   useEffect(() => {
     if (isOpen && initialUrl) {
@@ -412,7 +414,7 @@ export function ImportModal({ isOpen, onClose, onImported, initialUrl, isDraggin
     try {
       const picked = await open({
         multiple: true,
-        filters: [{ name: "TrustTunnel Config", extensions: ["toml"] }],
+        filters: [{ name: t("common.toml_file"), extensions: ["toml"] }],
       });
       // plugin-dialog returns string[] for multiple; normalize defensively (a shim may hand back
       // a bare string) and bail on cancel (null).
@@ -426,7 +428,7 @@ export function ImportModal({ isOpen, onClose, onImported, initialUrl, isDraggin
     if (paths.length === 0) return;
     setLoading(true);
     finishBatch(await importItems(paths.map(pathToItem)));
-  }, [importItems, pathToItem, finishBatch]);
+  }, [importItems, pathToItem, finishBatch, t]);
 
   /** «Повторить» — re-run the import over ONLY the retained failed items (retry-only-failed, D-09).
    *  The already-committed configs are untouched; a fresh PartialResult reflects this attempt. Works
@@ -451,10 +453,44 @@ export function ImportModal({ isOpen, onClose, onImported, initialUrl, isDraggin
       // CA-3: the decode failure was swallowed — mirror a sanitized trail (the tt:// link is opaque
       // ASCII, but log only the reason label, never the decoded content). D-29-safe.
       logImportFailure(err, "deeplink-decode");
-      setError(t("connection.import.error_invalid_link"));
+      // A subscription link is valid but not supported yet: say so instead of «broken link». Only the
+      // exact backend code is compared; the error text itself never reaches the UI.
+      const subscriptionLink = err === "DEEPLINK_SUBSCRIPTION_UNSUPPORTED";
+      setError(
+        t(subscriptionLink ? "connection.import.error_subscription_link" : "connection.import.error_invalid_link"),
+      );
       setLoading(false);
     }
   }, [isValidLink, trimmedLink, runImport, t]);
+
+  // Pinned footer (Phase 37, D-18): the terminal action of the current state. The choice state has
+  // none, so it keeps the pinned layout without a footer row (null). No unsaved note and no close
+  // question here: the window saves nothing until an import succeeds.
+  const footerActions: ActionRowItem[] | null = partial
+    ? [
+        // Only «Повторить» — the corner × already closes the modal, so a redundant done/cancel
+        // button is dropped. «Повторить» re-attempts ONLY the failed items (imported ones are
+        // saved) and is locked (spinner) while that retry is in flight.
+        {
+          key: "retry",
+          label: t("connection.import.retry"),
+          variant: "primary",
+          loading,
+          onClick: handleRetry,
+        },
+      ]
+    : linkExpanded
+      ? [
+          {
+            key: "import-link",
+            label: t("connection.import.cta"),
+            variant: "primary",
+            loading,
+            disabled: importDisabled,
+            onClick: handleImportLink,
+          },
+        ]
+      : null;
 
   return (
     <Modal
@@ -464,18 +500,22 @@ export function ImportModal({ isOpen, onClose, onImported, initialUrl, isDraggin
       ariaModal
       ariaLabelledby="import-modal-title"
       size="md"
+      acceptsFileDrop
       showCloseButton
       // During an in-flight import the modal must NOT be dismissable by ANY path.
       closeButtonDisabled={loading}
       closeOnBackdrop={!loading}
       closeOnEscape={!loading}
+      header={
+        <h2
+          id="import-modal-title"
+          className="pr-[var(--space-7)] text-lg font-semibold text-[var(--color-text-primary)]"
+        >
+          {t("connection.import.title")}
+        </h2>
+      }
+      footer={footerActions ? <ActionRow surface="dialog" actions={footerActions} /> : null}
     >
-      <h2
-        id="import-modal-title"
-        className="mb-[var(--space-3)] text-lg font-semibold text-[var(--color-text-primary)]"
-      >
-        {t("connection.import.title")}
-      </h2>
 
       {/* Drag-hover surface (config-only). The body beneath is made non-interactive so the
           tiles can't be hovered THROUGH the overlay. */}
@@ -532,14 +572,6 @@ export function ImportModal({ isOpen, onClose, onImported, initialUrl, isDraggin
                 </li>
               ))}
             </ul>
-            {/* Only «Повторить» — the corner × already closes the modal, so a redundant done/cancel
-                button is dropped. «Повторить» re-attempts ONLY the failed items (imported ones are
-                saved) and is locked (spinner) while that retry is in flight. */}
-            <div className="flex justify-end">
-              <Button variant="primary" size="sm" loading={loading} onClick={handleRetry}>
-                {t("connection.import.retry")}
-              </Button>
-            </div>
           </div>
         ) : linkExpanded ? (
           /* «По ссылке» expanded: ASCII-only Input + primary «Импортировать» on the right,
@@ -558,17 +590,6 @@ export function ImportModal({ isOpen, onClose, onImported, initialUrl, isDraggin
               error={showLinkError ? t("connection.import.error_invalid_link") : undefined}
               helperText={t("connection.import.link_supported_hint")}
             />
-            <div className="flex justify-end">
-              <Button
-                variant="primary"
-                size="sm"
-                loading={loading}
-                disabled={importDisabled}
-                onClick={handleImportLink}
-              >
-                {t("connection.import.cta")}
-              </Button>
-            </div>
           </div>
         ) : (
           /* Resting: two compact tiles side by side + drag hint. */

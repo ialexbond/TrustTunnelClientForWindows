@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { normalizePath, samePath } from "../utils/samePath";
 import { classifyStoredAppSetting, readAppSettingBoolean } from "./useAppSettings";
+import { setAdguardWait } from "./useAdguardWait";
 import { localizeVpnError } from "./vpnEventHelpers";
 import type { VpnConfig, VpnStatus } from "../types";
 import type { i18n as I18nType } from "i18next";
@@ -21,19 +22,13 @@ interface UseAutoConnectParams {
    */
   i18n: I18nType;
   /**
-   * F29: deliver the honest launch-time DIRECT ping (measured right before `vpn_connect`) into the card
-   * freeze cache so the auto-connected card shows the real ping instead of «—» / a cold-boot 200/500.
-   * Optional — standalone tests omit it. Only called with a numeric ms on an `ok` probe (never fabricated).
-   */
-  seedConfigPing?: (path: string, ms: number) => void;
-  /**
    * G-32-8: in-window announcement channel for the ONE auto-connect outcome the user cannot work
    * out for themselves — auto-connect is on, and the manifest names no server to aim at. App wires
    * it to the existing SnackBar push; no new surface, no new component.
    *
-   * Optional, exactly like `seedConfigPing`: Storybook and the standalone tests omit it and the
-   * stand-down stays a clean no-op. The hook passes an ALREADY-LOCALIZED string (it holds the i18n
-   * instance; the SnackBar takes plain text), so nothing about the channel is language-aware.
+   * Optional: Storybook and the standalone tests omit it and the stand-down stays a clean no-op.
+   * The hook passes an ALREADY-LOCALIZED string (it holds the i18n instance; the SnackBar takes plain
+   * text), so nothing about the channel is language-aware.
    */
   notify?: (message: string) => void;
   /**
@@ -42,7 +37,7 @@ interface UseAutoConnectParams {
    * settle it (stamp on `connected`, drop on `error` / `disconnected`). Called with the path this
    * hook is about to hand to `vpn_connect` — the reconciled target, which may be the app-level
    * active config rather than the manifest marker (WR-05) — immediately before the invoke and never
-   * on a stand-down. Optional, like `seedConfigPing`: Storybook and the standalone tests omit it.
+   * on a stand-down. Optional, like `notify`: Storybook and the standalone tests omit it.
    */
   armLastUsedStamp?: (path: string) => void;
   /**
@@ -66,6 +61,11 @@ interface UseAutoConnectParams {
 const NETWORK_READY_MAX_WAIT_MS = 30_000;
 const NETWORK_READY_POLL_MS = 1_000;
 
+// CONN-DNS-03: AdGuard for Windows resets every connection of the PC while it starts, so a connect
+// made at that moment hangs without site names. The backend says when its start is over; without
+// AdGuard it answers at once. Bounded like the network wait: the connect always happens.
+const ADGUARD_MAX_WAIT_MS = 30_000;
+
 // Phase 11 (P11-03 / D-05): one config entry as `list_configs` returns it. We read
 // ONLY id/path/last_used here to resolve the auto-connect target — the rest of the
 // ConfigSummary (name/host/user) is irrelevant to launching the tunnel, and the
@@ -75,23 +75,6 @@ interface LastUsedCandidate {
   path: string;
   last_used: boolean;
 }
-
-// Phase 13 (13-09, Fix 1): the Rust `PingResult` discriminated union (serde tag = "status",
-// kebab-case) — the SAME shape usePerConfigPing consumes. At LAUNCH auto-connect we probe the
-// last-used config's endpoint reachability DIRECTLY (the config is still DISCONNECTED at launch,
-// so `ping_config_endpoint` measures a real number — unlike pinging an already-active endpoint,
-// which reads Unreachable by design). Only an `ok` result carries a number; unreachable/no-data
-// push null so the plate honestly renders «—».
-type PingResult =
-  | { status: "ok"; ms: number }
-  | { status: "unreachable" }
-  | { status: "no-data" };
-
-// Phase 13 (13-09, Fix 1): SHORT probe timeout for the launch reachability ping. Kept small so a
-// slow/unreachable endpoint does not appreciably delay the auto-connect — on a slow/no answer we
-// simply push null («—») rather than blocking the connect. (usePerConfigPing uses 3s for the
-// background per-config sweep; the launch path is latency-sensitive, so it uses a tighter bound.)
-const LAUNCH_PING_TIMEOUT_MS = 1500;
 
 // G-32-8: the launch auto-connect used to write NOTHING — not to activity.log, not to app.log,
 // not even to the console. It has five terminal outcomes (toggle off / cancelled / a live status
@@ -147,7 +130,6 @@ export function useAutoConnect({
   status,
   setStatus,
   setError,
-  seedConfigPing,
   notify,
   armLastUsedStamp,
   dropLastUsedStamp,
@@ -282,13 +264,62 @@ export function useAutoConnect({
       };
 
       const waitStartedAt = Date.now();
+      // «Отмена» during the waits below: the window says "disconnecting" while the backend has
+      // nothing to stop, so waiting on would only keep the user on a spinner.
+      const cancelledByUser = () => statusRef.current === "disconnecting";
+      // The backend's own word, or undefined when it cannot be asked.
+      const backendStatus = async (): Promise<VpnStatus | undefined> => {
+        try {
+          const snapshot = await invoke<{ status?: VpnStatus } | null>("check_vpn_status_full");
+          return snapshot?.status;
+        } catch {
+          return undefined;
+        }
+      };
+      const stopped = () => cancelled || cancelledByUser();
+      // Every exit that started nothing ends here: the backend sends no event for a connect it never
+      // saw, so the window's own mark is taken back, unless the backend is busy with a connect of
+      // somebody else.
+      const standDown = async (line: string) => {
+        logAutoConnect(line);
+        const backend = await backendStatus();
+        if (backend !== undefined && backend !== "disconnected" && backend !== "error") return;
+        setStatus((s) => (s === "connecting" || s === "disconnecting" ? "disconnected" : s));
+      };
 
       // First check is immediate; subsequent checks are spaced by the poll interval.
       // Loop only while the probe explicitly reports the network is NOT ready and the
       // bounded budget has not elapsed.
-      while (!cancelled && !(await probeReady()) && Date.now() < deadline) {
+      while (
+        !cancelled &&
+        !cancelledByUser() &&
+        !(await probeReady()) &&
+        Date.now() < deadline
+      ) {
         await new Promise((r) => setTimeout(r, NETWORK_READY_POLL_MS));
       }
+
+      const adguardWaitStartedAt = Date.now();
+      const adguardSettled = async (): Promise<boolean> => {
+        try {
+          return (await invoke<boolean>("adguard_settled")) !== false;
+        } catch {
+          return true; // cannot ask: never a reason not to connect
+        }
+      };
+      let settled = cancelled || cancelledByUser() || (await adguardSettled());
+      const waitedForAdguard = !settled;
+      setAdguardWait(waitedForAdguard);
+      while (
+        !cancelled &&
+        !cancelledByUser() &&
+        !settled &&
+        Date.now() < adguardWaitStartedAt + ADGUARD_MAX_WAIT_MS
+      ) {
+        await new Promise((r) => setTimeout(r, NETWORK_READY_POLL_MS));
+        settled = await adguardSettled();
+      }
+      setAdguardWait(false);
 
       if (cancelled) {
         // AUDIT-2026-06-11 #23: cancelled mid network-wait (config path changed /
@@ -298,8 +329,7 @@ export function useAutoConnect({
         // functional updater leaves the status untouched if a live vpn-status event
         // already moved it (the backend remains the sole status owner — we never
         // synthesize a status it didn't have).
-        logAutoConnect("autoconnect.stood_down reason=cancelled stage=network_wait");
-        setStatus((s) => (s === "connecting" ? "disconnected" : s));
+        await standDown("autoconnect.stood_down reason=cancelled stage=network_wait");
         return;
       }
 
@@ -311,8 +341,15 @@ export function useAutoConnect({
           ? "autoconnect.network_timeout"
           : "autoconnect.network_ready",
         "STATE",
-        `probe=${networkProbe} waited_ms=${Date.now() - waitStartedAt}`,
+        `probe=${networkProbe} waited_ms=${adguardWaitStartedAt - waitStartedAt}`,
       );
+      if (waitedForAdguard) {
+        logAutoConnect(
+          "autoconnect.adguard_wait",
+          "STATE",
+          `settled=${settled} waited_ms=${Date.now() - adguardWaitStartedAt}`,
+        );
+      }
 
       // AUDIT-2026-06-11 #15: last-moment live-status re-check. During the bounded
       // network wait the mount snapshot / a live vpn-status event may have surfaced
@@ -325,8 +362,22 @@ export function useAutoConnect({
       if (liveStatus !== "disconnected" && liveStatus !== "connecting") {
         // G-32-8: a CORRECT stand-down that was invisible. Something else already owns the
         // session; the status value is the whole explanation, so it is written down.
-        logAutoConnect(
+        await standDown(
           `autoconnect.stood_down reason=status_not_idle stage=pre_connect status=${liveStatus}`,
+        );
+        return;
+      }
+
+      // The window's "connecting" may be the tray's connect and not our own mark: the wait can last
+      // half a minute. The backend knows; a second vpn_connect would only put an error over it.
+      const backend = await backendStatus();
+      if (stopped()) {
+        await standDown("autoconnect.stood_down reason=cancelled stage=pre_connect");
+        return;
+      }
+      if (backend !== undefined && backend !== "disconnected" && backend !== "error") {
+        logAutoConnect(
+          `autoconnect.stood_down reason=backend_busy stage=pre_connect status=${backend}`,
         );
         return;
       }
@@ -338,6 +389,7 @@ export function useAutoConnect({
       // (we roll our own optimistic "connecting" mark back, exactly like the cancelled
       // path, so the UI does not stick on a spinner with nothing connecting).
       let lastUsedPath: string | undefined;
+      let target: "last_used" | "active" = "last_used";
       try {
         const list = await invoke<LastUsedCandidate[]>("list_configs");
         lastUsedPath = list?.find((c) => c.last_used)?.path;
@@ -353,7 +405,24 @@ export function useAutoConnect({
         // the manifest still lists it — keeping "what auto-connect reconnects to" equal to
         // "what the UI shows active". Fall back to the manifest last-used only when no
         // app-level active path exists (cold start before any in-session switch).
-        const activePath = config.configPath;
+        let activePath = config.configPath;
+        // WR-02 (38-20): the startup move can rename the active profile (a 3.2.0 import kept as
+        // `client.conf` becomes `client.toml`) before the window loads. The app-level pointer still
+        // names the old file until useConfigLifecycle repoints it, and this run can resolve its
+        // target first. The old path is then absent from the list, so the preference below would be
+        // skipped and the manifest's last-used entry, possibly a different server, would connect.
+        // Ask where the file went before falling back. A failed lookup keeps the stored path, which
+        // falls back exactly as before; it must not reach the outer catch and drop the target.
+        if (activePath && !list?.some((c) => samePath(c.path, activePath))) {
+          try {
+            const moved = await invoke<string | null>("moved_profile_path", {
+              configPath: activePath,
+            });
+            if (moved) activePath = moved;
+          } catch {
+            // Lookup unavailable: keep the stored path (the fallback below is unchanged).
+          }
+        }
         // Raw-path-comparison class (30.1 class sweep — site 2 of 3). Two comparisons live here
         // and they deliberately use DIFFERENT helpers:
         //
@@ -375,13 +444,14 @@ export function useAutoConnect({
           list?.some((c) => samePath(c.path, activePath))
         ) {
           lastUsedPath = activePath;
+          target = "active";
         }
       } catch {
         // Manifest unreadable → treat as "no target": stand down without an error.
         lastUsedPath = undefined;
       }
-      if (cancelled) {
-        logAutoConnect("autoconnect.stood_down reason=cancelled stage=resolve_target");
+      if (stopped()) {
+        await standDown("autoconnect.stood_down reason=cancelled stage=resolve_target");
         return;
       }
       if (!lastUsedPath) {
@@ -427,36 +497,14 @@ export function useAutoConnect({
         // consumes + resets the origin on the connected, so any later MANUAL connect reads Manual
         // and shows «Подключено». No secret crosses (a bare enum — D-29).
         await invoke("set_pending_connect_origin", { origin: "autoConnectLaunch" });
-        // Phase 13 (13-09, Fix 1): measure the launch connect-time PING the plate shows. Previously
-        // (13-08b) this pushed a bare `null` because there is no per-config ping map at launch
-        // (usePerConfigPing never pings the ACTIVE config, and at startup nothing is active) — so the
-        // plate always rendered «—» for AUTO-CONNECT-ON-LAUNCH. But the last-used config is still
-        // DISCONNECTED at this point, so we CAN probe its endpoint reachability directly here: a fresh
-        // `ping_config_endpoint` against a not-yet-active endpoint returns a real number (this is the
-        // exact case that reads Unreachable ONLY once the endpoint is the live tunnel). We use a SHORT
-        // timeout (LAUNCH_PING_TIMEOUT_MS) so a slow/unreachable endpoint does not stall the connect —
-        // on any non-`ok` result we push null (honest «—»). Pushed right before vpn_connect so the
-        // Rust Connected edge reads it (mirrors the origin push above). A bare number|null crosses —
-        // no config content / password (D-29).
-        let launchPingMs: number | null = null;
-        try {
-          const pingResult = await invoke<PingResult>("ping_config_endpoint", {
-            configPath: lastUsedPath,
-            timeoutMs: LAUNCH_PING_TIMEOUT_MS,
-          });
-          launchPingMs = pingResult.status === "ok" ? pingResult.ms : null;
-        } catch {
-          // Probe unavailable (older backend / test mock) or threw → push null («—»), never block.
-          launchPingMs = null;
+        // The last look before the connect: «Отмена» was live during the call above.
+        if (stopped()) {
+          // The origin set above belongs to a connect that will not happen: the next one is the
+          // user's own.
+          await invoke("set_pending_connect_origin", { origin: "manual" });
+          await standDown("autoconnect.stood_down reason=cancelled stage=pre_connect");
+          return;
         }
-        if (cancelled) return;
-        await invoke("set_pending_connect_ping", { ms: launchPingMs });
-        // F29: also deliver this honest pre-connect number into the CARD freeze cache (lastGoodByPath),
-        // not just the notification plate. On autostart the background probe loop has no warm reading yet,
-        // so without this the connected card shows «—» or a cold-boot 200/500 for the whole session;
-        // seeding it here (the same number the plate shows, measured after `network_ready`) makes the card
-        // show the real ping. null → no seed (honest «—», never a fabricated number).
-        if (launchPingMs !== null) seedConfigPing?.(lastUsedPath, launchPingMs);
         // WR-01: this connect is now committed — arm the pending «last used» stamp for the config
         // it targets. An accepted `vpn_connect` proves nothing about the server (it answers before
         // routing, spawn and handshake), so the marker moves only when the status effect sees
@@ -471,14 +519,17 @@ export function useAutoConnect({
         // G-32-8: the success line — WHICH config was chosen (the reconciliation above can pick
         // the app-level active path over the manifest marker, and «it connected to the wrong
         // server» is a real report) and that `vpn_connect` was actually invoked and returned.
-        // Only the path: no config content, no credentials (D-29).
-        logAutoConnect(`autoconnect.connect_invoked path=${lastUsedPath}`);
+        // Never the path (D-29): the wizard names the file of a profile after the VPN login.
+        logAutoConnect(`autoconnect.connect_invoked target=${target}`);
       } catch (e) {
         // IN-01: if the refusal came after the arm, drop the stamp BEFORE the cancelled check: a
         // cancelled run writes no status below, so App's status effect would see no edge and the
         // stamp would linger. App drops it only while it still names this path.
         if (armedPath) dropLastUsedStamp?.(armedPath);
-        if (cancelled) return;
+        if (cancelled) {
+          await standDown("autoconnect.stood_down reason=cancelled stage=connect_refused");
+          return;
+        }
         // G-32-8: the core refused. The same text already reaches the banner through setError, so
         // writing it down exposes nothing new — but the banner is gone by the time anyone asks.
         logAutoConnect("autoconnect.connect_failed", "ERROR", String(e).slice(0, 200));

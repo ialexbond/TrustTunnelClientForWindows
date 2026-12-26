@@ -105,12 +105,12 @@ describe("reduceVpnStatus — CA-1 exhaustive transition matrix (RED until 17-05
   });
 
   // ── Snackbar routing on the disconnected edge ────────────────────────────────────────
-  // Fable F1: the cancel is routed by the EXPLICIT `connectCancelled` guard, NOT by `prev`. Without
+  // F1: the cancel is routed by the EXPLICIT `connectCancelled` guard, NOT by `prev`. Without
   // the flag, a connecting → disconnected (non-error) edge is a BACKEND settle → the pre-BUG-A2 neutral
   // «VPN отключён» (F5: no false «отменено»). WITH the flag it is the user's «Отмена» → «Подключение
   // отменено» (+ the flag is consumed). The flag is set by App's handleUserCancel ONLY for an in-flight
   // connect/recovery; handleDisconnect sets `disconnecting` first, so by this terminal edge `prev` is
-  // `disconnecting` — a prev-based cancel test would be unreachable from every real button (Fable F1).
+  // `disconnecting` — a prev-based cancel test would be unreachable from every real button (F1).
   it("connecting → disconnected WITHOUT the cancel flag shows neutral «VPN отключён» (backend settle, F5)", () => {
     const { effects } = reduceVpnStatus("connecting", payload("disconnected"), guards());
     expect(effects).toContain("snack:disconnected");
@@ -133,7 +133,7 @@ describe("reduceVpnStatus — CA-1 exhaustive transition matrix (RED until 17-05
   it("disconnecting → disconnected WITH the cancel flag shows «Подключение отменено» (the REAL button path, F1)", () => {
     // THIS is the real button path: handleUserCancel sets the flag, then handleDisconnect sets
     // `disconnecting` optimistically, so the terminal edge arrives with prev="disconnecting". The flag
-    // (not prev) carries the cancel intent — the exact case a prev-based test missed (Fable F1).
+    // (not prev) carries the cancel intent — the exact case a prev-based test missed (F1).
     const { effects } = reduceVpnStatus(
       "disconnecting",
       payload("disconnected"),

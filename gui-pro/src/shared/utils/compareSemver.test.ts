@@ -34,6 +34,14 @@ describe("compareSemver (PANEL-04 dedup — one ascending direction)", () => {
     expect(compareSemver("2.1.2-rc1", "2.1.1")).toBeGreaterThan(0);
   });
 
+  it("puts our own server build between its official release and the next one", () => {
+    const sorted = ["1.3.1", "1.3.1-mod.1", "1.3.1-mod.2", "1.3.1-mod.10", "1.3.2"];
+    for (let i = 1; i < sorted.length; i++) {
+      expect(compareSemver(sorted[i], sorted[i - 1])).toBeGreaterThan(0);
+    }
+    expect(compareSemver("v1.3.1-mod.2", "1.3.1-mod.2")).toBe(0);
+  });
+
   it("treats missing trailing segments as 0", () => {
     expect(compareSemver("1.0", "1.0.0")).toBe(0);
     expect(compareSemver("1.0.1", "1.0")).toBeGreaterThan(0);

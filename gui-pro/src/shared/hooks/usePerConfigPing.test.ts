@@ -59,6 +59,27 @@ describe("bandForMs — owner-set ping thresholds (IN-22 / TA-1 boundary lock)",
   });
 });
 
+describe("usePerConfigPing: a number that is no longer the newest", () => {
+  it("forgets the one of the named config until the next round", async () => {
+    mockInvoke.mockImplementation(async () => ({ status: "ok", ms: 42 }));
+    const { result } = renderHook(() => usePerConfigPing(TARGETS));
+    await act(() => result.current.refreshPings());
+
+    act(() => result.current.dropPing("/A.toml"));
+    expect(Object.keys(result.current.pings)).toEqual(["b"]);
+
+    const before = result.current.pings;
+    act(() => {
+      result.current.dropPing("/a.toml");
+      result.current.dropPing("/unknown.toml");
+    });
+    expect(result.current.pings).toBe(before);
+
+    await act(() => result.current.refreshPings());
+    expect(result.current.pings.a).toEqual({ band: "green", valueMs: 42 });
+  });
+});
+
 describe("usePerConfigPing — manual round + pinging flag", () => {
   it("resolves a band for each target on a manual refreshPings round", async () => {
     mockInvoke.mockImplementation(async (cmd: string) => {

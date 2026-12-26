@@ -15,8 +15,21 @@ static vpn_client::Event last_raised_vpn_event;
 static std::optional<ClientConnectResult> last_client_connect_result;
 static std::optional<VpnConnectAction> last_tunnel_connect_action;
 
+// Observations of the DNS proxy listener start, reset in `VpnClientTest::TearDown()`
+static int socks_listener_inits;
+// `update_dns_handler_parameters()` calls made while the DNS proxy listener already existed
+static int dns_handler_param_updates_with_proxy;
+static bool fail_dns_proxy_listener_init;
+// `Tunnel::on_exclusions_updated()` calls, and how many of them ran while the DNS proxy listener already existed.
+// The exclusion lookups queued there go to the profile DNS only when the listener is up first.
+static int exclusions_updates;
+static int exclusions_updates_with_proxy;
+
 static void vpn_handler(void *, vpn_client::Event what, void *) {
     last_raised_vpn_event = what;
+}
+
+static void noop_client_handler(void *, ClientEvent, void *) {
 }
 
 static int cert_verify_handler(
@@ -40,6 +53,18 @@ public:
     ClientListener *client_listener = nullptr;
 
     void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(init_and_connect());
+
+        open_session();
+        run_event_loop_once();
+        ASSERT_EQ(last_raised_vpn_event, vpn_client::EVENT_CONNECTED);
+
+        VpnListenerConfig listener_config = {};
+        VpnError error = listen(listener_config);
+        ASSERT_EQ(error.code, VPN_EC_NOERROR) << error.text;
+    }
+
+    void init_and_connect() {
         vpn.parameters = {
                 .ev_loop = this->ev_loop.get(),
                 .network_manager = this->network_manager.get(),
@@ -53,16 +78,18 @@ public:
 
         error = vpn.connect(vpn_client::EndpointConnectionConfig{});
         ASSERT_EQ(error.code, VPN_EC_NOERROR) << error.text;
+    }
 
+    // The endpoint connector reports the opened session. The FSM moves to CONNECTED only
+    // after the event loop runs the deferred finalizer.
+    void open_session() const {
         this->redirect_upstream->handler.func(
                 this->redirect_upstream->handler.arg, SERVER_EVENT_SESSION_OPENED, nullptr);
-        run_event_loop_once();
-        ASSERT_EQ(last_raised_vpn_event, vpn_client::EVENT_CONNECTED);
+    }
 
-        VpnListenerConfig listener_config = {};
+    VpnError listen(const VpnListenerConfig &listener_config) {
         VpnSocksListenerConfig socks_listener_config = {};
-        error = vpn.listen(std::make_unique<SocksListener>(&socks_listener_config), &listener_config);
-        ASSERT_EQ(error.code, VPN_EC_NOERROR) << error.text;
+        return vpn.listen(std::make_unique<SocksListener>(&socks_listener_config), &listener_config);
     }
 
     void TearDown() override {
@@ -73,6 +100,11 @@ public:
         vpn.kill_switch_on = false;
         last_client_connect_result.reset();
         last_tunnel_connect_action.reset();
+        socks_listener_inits = 0;
+        dns_handler_param_updates_with_proxy = 0;
+        fail_dns_proxy_listener_init = false;
+        exclusions_updates = 0;
+        exclusions_updates_with_proxy = 0;
     }
 
     void run_event_loop_once() { // NOLINT(readability-make-member-function-const)
@@ -181,26 +213,6 @@ VpnConnectionStats UpstreamMultiplexer::get_connection_stats() const {
 }
 void UpstreamMultiplexer::child_upstream_handler(void *, ServerEvent, void *) {
 }
-MultiplexableUpstream *UpstreamMultiplexer::get_upstream_by_conn(uint64_t) const {
-    return nullptr;
-}
-std::optional<int> UpstreamMultiplexer::select_existing_upstream(std::optional<int>, bool) const {
-    return std::nullopt;
-}
-int UpstreamMultiplexer::select_upstream_for_connection() {
-    return 0;
-}
-bool UpstreamMultiplexer::open_new_upstream(int, std::optional<Millis>) {
-    return true;
-}
-bool UpstreamMultiplexer::open_connection(int, uint64_t, const TunnelAddressPair *, int, std::string_view) {
-    return true;
-}
-void UpstreamMultiplexer::proceed_pending_connection(int, uint64_t, const PendingConnection *) {
-}
-size_t UpstreamMultiplexer::connections_num_by_upstream(int) const {
-    return 0;
-}
 void UpstreamMultiplexer::on_icmp_request(IcmpEchoRequestEvent &) {
 }
 void UpstreamMultiplexer::handle_sleep() {
@@ -221,6 +233,10 @@ const SocketAddress &SocksListener::get_listen_address() const {
 ClientListener::InitResult SocksListener::init(VpnClient *vpn, ClientHandler handler) {
     if (auto result = this->ClientListener::init(vpn, handler); result != InitResult::SUCCESS) {
         return result;
+    }
+    ++socks_listener_inits;
+    if (fail_dns_proxy_listener_init && this == vpn->dns_proxy_listener.get()) {
+        return InitResult::FAILURE;
     }
     auto *test = (VpnClientTest *) vpn->parameters.handler.arg;
     test->client_listener = this;
@@ -248,10 +264,15 @@ void SocksListener::socks_handler(void *arg, Socks5ListenerEvent what, void *dat
 
 Tunnel::Tunnel() = default;
 Tunnel::~Tunnel() = default;
-bool Tunnel::init(VpnClient *) {
+bool Tunnel::init(VpnClient *vpn) {
+    this->vpn = vpn;
+    // `VpnClient::do_dns_upstream_health_check()` queues a lookup on the resolver
+    this->dns_resolver = std::make_shared<VpnDnsResolver>();
+    this->dns_resolver->ClientListener::init(vpn, {&noop_client_handler, nullptr});
     return true;
 }
 void Tunnel::deinit() {
+    this->dns_resolver.reset();
 }
 void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &, ServerEvent, void *) {
 }
@@ -274,12 +295,21 @@ void Tunnel::on_before_endpoint_disconnect(ServerUpstream *) {
 void Tunnel::on_after_endpoint_disconnect(ServerUpstream *) {
 }
 void Tunnel::on_exclusions_updated() {
+    ++exclusions_updates;
+    if (this->vpn->dns_proxy_listener != nullptr) {
+        ++exclusions_updates_with_proxy;
+    }
 }
 bool Tunnel::should_complete_immediately(uint64_t) const {
     return false;
 }
 bool Tunnel::update_dns_handler_parameters() {
+    if (this->vpn->dns_proxy_listener != nullptr) {
+        ++dns_handler_param_updates_with_proxy;
+    }
     return true;
+}
+void Tunnel::on_bypass_availability_recomputed() {
 }
 void Tunnel::on_network_change() {
 }
@@ -297,6 +327,90 @@ TEST_F(VpnClientTest, Error) {
     run_event_loop_once();
 
     ASSERT_EQ(last_raised_vpn_event, vpn_client::EVENT_ERROR);
+}
+
+// `VpnClient` starts the user DNS proxy listener (SOCKS5 with the profile DNS upstreams) in places that depend on
+// the order of three events: the endpoint session opens, `listen()` runs, the deferred finalizer raises CONNECTED.
+// Whatever the order, a non-empty `dns_upstreams` must end with exactly one DNS proxy listener, the DNS handler
+// parameters updated while it exists, and the DNS upstream health check issued.
+class VpnClientDnsOrderTest : public VpnClientTest {
+public:
+    static constexpr const char *USER_DNS_UPSTREAM = "tls://dns.example.test";
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(init_and_connect());
+    }
+
+    VpnError listen_with_dns_upstream() {
+        const char *upstreams[] = {USER_DNS_UPSTREAM};
+        VpnListenerConfig listener_config = {.dns_upstreams = {.data = upstreams, .size = 1}};
+        return listen(listener_config);
+    }
+
+    // One client listener, plus the DNS proxy listener
+    void expect_dns_proxy_started_once() const {
+        EXPECT_EQ(socks_listener_inits, 2);
+        EXPECT_NE(vpn.dns_proxy_listener, nullptr);
+        EXPECT_GE(dns_handler_param_updates_with_proxy, 1);
+        EXPECT_TRUE(vpn.dns_health_check_id.has_value());
+        EXPECT_EQ(last_raised_vpn_event, vpn_client::EVENT_CONNECTED);
+    }
+};
+
+// `listen()` runs before the endpoint session opens
+TEST_F(VpnClientDnsOrderTest, ListenBeforeSessionOpened) {
+    ASSERT_EQ(listen_with_dns_upstream().code, VPN_EC_NOERROR);
+    open_session();
+    run_event_loop_once();
+
+    expect_dns_proxy_started_once();
+}
+
+// The session opens and CONNECTED is raised before `listen()` runs
+TEST_F(VpnClientDnsOrderTest, ConnectedBeforeListen) {
+    open_session();
+    run_event_loop_once();
+    ASSERT_EQ(last_raised_vpn_event, vpn_client::EVENT_CONNECTED);
+    ASSERT_EQ(listen_with_dns_upstream().code, VPN_EC_NOERROR);
+
+    expect_dns_proxy_started_once();
+}
+
+// The session opens, `listen()` runs, and only then the deferred finalizer raises CONNECTED
+TEST_F(VpnClientDnsOrderTest, SessionOpenedThenListenThenConnected) {
+    open_session();
+    ASSERT_EQ(listen_with_dns_upstream().code, VPN_EC_NOERROR);
+    ASSERT_EQ(vpn.dns_proxy_listener, nullptr) << "the FSM is not CONNECTED yet, `listen()` must not start the proxy";
+    run_event_loop_once();
+
+    expect_dns_proxy_started_once();
+    // The background exclusion lookups are queued by `on_exclusions_updated()`; the profile DNS must already be up
+    ASSERT_EQ(exclusions_updates, 1);
+    EXPECT_EQ(exclusions_updates_with_proxy, 1);
+}
+
+// Same order, but the DNS proxy listener cannot start: the failure is reported, never silent
+TEST_F(VpnClientDnsOrderTest, SessionOpenedThenListenThenConnectedProxyStartFails) {
+    fail_dns_proxy_listener_init = true;
+    open_session();
+    ASSERT_EQ(listen_with_dns_upstream().code, VPN_EC_NOERROR);
+    run_event_loop_once();
+
+    EXPECT_EQ(last_raised_vpn_event, vpn_client::EVENT_DNS_UPSTREAM_UNAVAILABLE);
+    EXPECT_EQ(vpn.dns_proxy_listener, nullptr);
+    EXPECT_FALSE(vpn.dns_health_check_id.has_value());
+}
+
+// Without profile DNS upstreams no DNS proxy listener is started in any order
+TEST_F(VpnClientDnsOrderTest, NoDnsUpstreamsNoProxy) {
+    open_session();
+    VpnListenerConfig listener_config = {};
+    ASSERT_EQ(listen(listener_config).code, VPN_EC_NOERROR);
+    run_event_loop_once();
+
+    EXPECT_EQ(socks_listener_inits, 1);
+    EXPECT_EQ(vpn.dns_proxy_listener, nullptr);
+    EXPECT_FALSE(vpn.dns_health_check_id.has_value());
 }
 
 // Check that init() overwrites the intentionally nonsensical default field values with

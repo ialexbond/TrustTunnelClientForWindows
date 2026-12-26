@@ -40,6 +40,20 @@ These are NOT covered by the Apache License above and carry their own terms:
   * lwIP — Copyright (c) 2001, 2002 Swedish Institute of Computer Science,
     BSD 3-clause. Licence text: third-party/lwip/lwip/COPYING (release branch).
 
+  * MEKO connection fix ("фикс v3") — Copyright (c) 2026 MEKO, MEKO Public
+    License v3. Project: https://github.com/Mekotofeuka/MTPROTO_FIX_By_MEKO,
+    source commit ceee3668b5597bd6af4e618474e7e60070adec9a.
+    Licence text: third-party/meko-fix/LICENSE.txt (verbatim copy).
+    The MTProto connection fix in this product is adapted from the MEKO method:
+    a per-source SYN rate limit (54 per minute, burst 1), a TCP reset instead
+    of a silent drop, and an extra layer for iOS client fingerprints.
+    Changes made in this adaptation: the rules are written as an nftables
+    `inet` table instead of iptables/u32 rules; they are kept by a systemd
+    unit owned by this application; they apply to one proxy port only; no rule
+    is added for SSH; no sysctl tuning is applied.
+    This is an unofficial adaptation, not an official MEKO release, and it is
+    not endorsed by MEKO.
+
   * Rust crates and npm packages, resolved at build time and enumerated in
     `gui-pro/src-tauri/Cargo.lock` and `gui-pro/package-lock.json`,
     predominantly MIT, BSD and ISC.

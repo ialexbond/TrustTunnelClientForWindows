@@ -2,20 +2,33 @@ use super::super::*;
 use russh::client;
 
 /// Fetch service logs from the remote server.
+///
+/// SR-06 (E-08, D-29): the read is quiet, so the server's lines (client addresses among them)
+/// never reach stderr, the `deploy-log` event or app.log, and every line is sanitised and its
+/// client addresses masked before it leaves Rust, as in the drop-window view. The viewer copies
+/// and saves this text, so both of its modes now give the same masked lines.
 pub async fn server_get_logs(
     app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
 ) -> Result<String, String> {
     let sudo = detect_sudo(handle, app).await;
 
-    let (logs, _) = exec_command(
+    let (logs, _) = exec_command_quiet(
         handle,
-        app,
-        &format!("{sudo}journalctl -u trusttunnel --no-pager -n 100 2>/dev/null || {sudo}tail -100 {dir}/logs/*.log 2>/dev/null || echo 'No logs found'", dir = ENDPOINT_DIR),
+        &format!("{sudo}journalctl -u trusttunnel --no-pager -q -n 100 2>/dev/null || {sudo}tail -100 {dir}/logs/*.log 2>/dev/null || echo 'No logs found'", dir = ENDPOINT_DIR),
     )
     .await?;
 
-    Ok(logs)
+    Ok(render_server_logs(&logs))
+}
+
+/// The «last 100 lines» text as the viewer shows it: each line through the journal window's own
+/// line renderer (sanitise, then mask IPv4 and IPv6 addresses).
+pub(crate) fn render_server_logs(raw: &str) -> String {
+    raw.lines()
+        .map(super::server_journal::render_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Get server resource stats: CPU, RAM, disk, active VPN connections.
@@ -23,33 +36,65 @@ pub async fn server_get_stats(
     app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
 ) -> Result<serde_json::Value, String> {
-    // Single compound command to minimize SSH roundtrips
-    // CPU: two /proc/stat samples 1s apart for actual current usage
-    let cmd = format!(concat!(
-        "echo '---CPU---' && ",
-        "C1=$(grep 'cpu ' /proc/stat) && sleep 1 && C2=$(grep 'cpu ' /proc/stat) && echo \"$C1\" && echo \"$C2\" && ",
-        "echo '---LOAD---' && ",
-        "cat /proc/loadavg && ",
-        "echo '---MEM---' && ",
-        "free -b | grep Mem && ",
-        "echo '---DISK---' && ",
-        "df -B1 / | tail -1 && ",
-        "echo '---CONNS---' && ",
-        "TT_PID=$(pgrep -f '{dir}/bin/trusttunnel' 2>/dev/null | head -1); ",
-        "if [ -n \"$TT_PID\" ]; then ",
-        "  ss -tnp state established 2>/dev/null | grep \"pid=$TT_PID\" | awk '{{print $NF}}' | rev | cut -d: -f2- | rev | sort -u | wc -l; ",
-        "else echo 0; fi && ",
-        "echo '---CONNS_TOTAL---' && ",
-        "if [ -n \"$TT_PID\" ]; then ",
-        "  ss -tnp state established 2>/dev/null | grep \"pid=$TT_PID\" | wc -l; ",
-        "else echo 0; fi && ",
-        "echo '---UPTIME---' && ",
-        "cat /proc/uptime"
-    ), dir = ENDPOINT_DIR);
+    let sudo = detect_sudo(handle, app).await;
+    let cmd = build_stats_command(sudo);
+    let (output, _) = ended(exec_command(handle, app, &cmd).await?)?;
+    Ok(parse_stats_output(&output))
+}
 
-    let (output, _) = exec_command(handle, app, &cmd).await?;
+/// Build the stats probe: constant text plus the sudo prefix, no user input.
+///
+/// The endpoint is found by the systemd unit's MainPID, then by exact process name.
+/// Never a full-command-line match: the SSH exec wrapper shell carries the whole command line in its
+/// argv, so a full-command-line match can pick the wrapper instead of the endpoint.
+/// `trusttunnel_endpoint` is 19 characters and the kernel keeps 15 in `comm`, hence
+/// `trusttunnel_end`; plain `trusttunnel` covers older layouts.
+///
+/// On a relay the relay's program stands in for the endpoint. Its connections to the main server
+/// belong to the same process, so only those on the port the clients come to are counted.
+pub(crate) fn build_stats_command(sudo: &str) -> String {
+    format!(
+        concat!(
+            "PID=$({sudo}systemctl show trusttunnel -p MainPID --value 2>/dev/null); ",
+            "case \"$PID\" in ''|0) PID=$(pgrep -x trusttunnel_end 2>/dev/null | head -1);; esac; ",
+            "case \"$PID\" in ''|0) PID=$(pgrep -x trusttunnel 2>/dev/null | head -1);; esac; ",
+            "AT=; case \"$PID\" in ''|0) PID=$({sudo}systemctl show {unit} -p MainPID --value 2>/dev/null); ",
+            "AT=$({sudo}sed -n 's/^ *bind [^ ]*:\\([0-9][0-9]*\\).*/\\1/p' {dir}/haproxy.cfg 2>/dev/null | head -1);; esac; ",
+            "echo '---RUNNING---'; ",
+            // No /proc/<pid> directory test: MainPID is 0 for a stopped unit and `pgrep -x`
+            // lists only live processes, while /proc/<pid> of a root process is invisible to a
+            // non-root SSH user under hidepid and would show a running endpoint as stopped.
+            "if [ -n \"$PID\" ] && [ \"$PID\" != 0 ]; then echo 1; else echo 0; fi; ",
+            // CPU: two /proc/stat samples 1s apart for actual current usage
+            "echo '---CPU---' && ",
+            "C1=$(grep 'cpu ' /proc/stat) && sleep 1 && C2=$(grep 'cpu ' /proc/stat) && echo \"$C1\" && echo \"$C2\" && ",
+            "echo '---LOAD---' && ",
+            "cat /proc/loadavg && ",
+            "echo '---MEM---' && ",
+            "LC_ALL=C free -b | grep Mem && ",
+            "echo '---DISK---' && ",
+            "df -B1 / | tail -1; ",
+            // Established TCP sockets of the endpoint; `pid=$PID,` (trailing comma) stops
+            // pid=12 matching pid=123. Counting happens in parse_stats_output.
+            "echo '---CONNS---'; ",
+            // IN-06: CONNS_OK says the socket list was read, so an empty list means zero clients
+            // and a missing marker means the counts are unknown.
+            "if [ -n \"$PID\" ] && [ \"$PID\" != 0 ]; then SS=$({sudo}ss -tnp state established ${{AT:+sport = :$AT}} 2>/dev/null) && echo CONNS_OK && printf '%s\\n' \"$SS\" | grep \"pid=$PID,\" || true; fi; ",
+            "echo '---UPTIME---'; ",
+            "cat /proc/uptime"
+        ),
+        sudo = sudo,
+        unit = super::server_relay::RELAY_UNIT,
+        dir = super::server_relay::RELAY_DIR,
+    )
+}
 
-    // Parse output
+/// Parse the probe output into the JSON the UI consumes. Pure: unit-tested on fixtures.
+///
+/// `unique_ips` counts distinct peer hosts (IPv4 and bracketed IPv6) and
+/// `total_connections` counts established TCP sockets. QUIC sessions are UDP and are
+/// not counted.
+pub(crate) fn parse_stats_output(output: &str) -> serde_json::Value {
     let mut cpu_usage: f64 = 0.0;
     let mut cpu_samples: Vec<Vec<f64>> = Vec::new();
     let mut load_1m: f64 = 0.0;
@@ -59,8 +104,10 @@ pub async fn server_get_stats(
     let mut mem_used: u64 = 0;
     let mut disk_total: u64 = 0;
     let mut disk_used: u64 = 0;
-    let mut unique_ips: u64 = 0;
+    let mut endpoint_running = false;
+    let mut peers: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut total_conns: u64 = 0;
+    let mut connections_known = false;
     let mut server_uptime: f64 = 0.0;
 
     let mut section = "";
@@ -71,11 +118,19 @@ pub async fn server_get_stats(
             continue;
         }
         match section {
+            "---RUNNING---" => {
+                if trimmed == "1" {
+                    endpoint_running = true;
+                }
+            }
             "---CPU---" => {
                 // Two samples: cpu  user nice system idle iowait irq softirq steal
                 let parts: Vec<&str> = trimmed.split_whitespace().collect();
                 if parts.len() >= 5 && parts[0] == "cpu" {
-                    let vals: Vec<f64> = parts[1..].iter().map(|s| s.parse().unwrap_or(0.0)).collect();
+                    let vals: Vec<f64> = parts[1..]
+                        .iter()
+                        .map(|s| s.parse().unwrap_or(0.0))
+                        .collect();
                     cpu_samples.push(vals);
                     if cpu_samples.len() == 2 {
                         let total1: f64 = cpu_samples[0].iter().sum();
@@ -85,7 +140,9 @@ pub async fn server_get_stats(
                         let total_diff = total2 - total1;
                         let idle_diff = idle2 - idle1;
                         if total_diff > 0.0 {
-                            cpu_usage = (((total_diff - idle_diff) / total_diff) * 100.0 * 10.0).round() / 10.0;
+                            cpu_usage = (((total_diff - idle_diff) / total_diff) * 100.0 * 10.0)
+                                .round()
+                                / 10.0;
                         }
                     }
                 }
@@ -113,10 +170,21 @@ pub async fn server_get_stats(
                 }
             }
             "---CONNS---" => {
-                unique_ips = trimmed.parse().unwrap_or(0);
-            }
-            "---CONNS_TOTAL---" => {
-                total_conns = trimmed.parse().unwrap_or(0);
+                if trimmed == "CONNS_OK" {
+                    connections_known = true;
+                    continue;
+                }
+                // `ss -tnp state established`: Recv-Q Send-Q Local Peer Process. The peer is
+                // the field before the process column (the last one), so `$NF` would be wrong.
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if parts.len() >= 5 {
+                    let peer = parts[parts.len() - 2];
+                    let host = peer.rsplit_once(':').map(|(h, _)| h).unwrap_or(peer);
+                    if !host.is_empty() {
+                        peers.insert(host);
+                        total_conns += 1;
+                    }
+                }
             }
             "---UPTIME---" => {
                 let parts: Vec<&str> = trimmed.split_whitespace().collect();
@@ -128,7 +196,7 @@ pub async fn server_get_stats(
         }
     }
 
-    Ok(serde_json::json!({
+    serde_json::json!({
         "cpu_percent": cpu_usage,
         "load_1m": load_1m,
         "load_5m": load_5m,
@@ -137,10 +205,12 @@ pub async fn server_get_stats(
         "mem_used": mem_used,
         "disk_total": disk_total,
         "disk_used": disk_used,
-        "unique_ips": unique_ips,
+        "unique_ips": peers.len() as u64,
         "total_connections": total_conns,
+        "endpoint_running": endpoint_running,
+        "connections_known": connections_known,
         "uptime_seconds": server_uptime,
-    }))
+    })
 }
 
 /// Phase 16 — Pure helper extracts cert fields from `openssl x509` output.
@@ -200,21 +270,28 @@ pub async fn get_cert_info(
     let sudo = detect_sudo(handle, app).await;
 
     // Get hostname from hosts.toml
-    let (hostname_raw, _) = exec_command(
-        handle,
-        app,
-        &format!(r#"{sudo}grep -oP 'hostname\s*=\s*"\K[^"]+' {dir}/hosts.toml 2>/dev/null | head -1"#, dir = ENDPOINT_DIR),
-    )
-    .await?;
+    let (hostname_raw, _) = ended(
+        exec_command(
+            handle,
+            app,
+            &format!(
+                r#"{sudo}grep -oP 'hostname\s*=\s*"\K[^"]+' {dir}/hosts.toml 2>/dev/null | head -1"#,
+                dir = ENDPOINT_DIR
+            ),
+        )
+        .await?,
+    )?;
     let hostname = hostname_raw.trim().to_string();
 
     // Get cert path from hosts.toml
-    let (cert_path_raw, _) = exec_command(
-        handle,
-        app,
-        &format!(r#"{sudo}grep -oP 'cert_chain_path\s*=\s*"\K[^"]+' {dir}/hosts.toml 2>/dev/null | head -1"#, dir = ENDPOINT_DIR),
-    )
-    .await?;
+    let (cert_path_raw, _) = ended(
+        exec_command(
+            handle,
+            app,
+            &format!(r#"{sudo}grep -oP 'cert_chain_path\s*=\s*"\K[^"]+' {dir}/hosts.toml 2>/dev/null | head -1"#, dir = ENDPOINT_DIR),
+        )
+        .await?,
+    )?;
     let cert_path = cert_path_raw.trim().to_string();
 
     // Resolve cert path (relative paths are relative to ENDPOINT_DIR)
@@ -226,12 +303,14 @@ pub async fn get_cert_info(
 
     // Phase 16: extended openssl call — добавляет -fingerprint -sha256 + -startdate.
     // Path A (RESEARCH.md CQ-4) — extend existing openssl call vs separate cert_probe.rs roundtrip.
-    let (cert_info, cert_code) = exec_command(
-        handle,
-        app,
-        &format!("{sudo}openssl x509 -in {resolved_cert_path} -noout -fingerprint -sha256 -subject -issuer -startdate -enddate 2>&1"),
-    )
-    .await?;
+    let (cert_info, cert_code) = ended(
+        exec_command(
+            handle,
+            app,
+            &format!("{sudo}openssl x509 -in {resolved_cert_path} -noout -fingerprint -sha256 -subject -issuer -startdate -enddate 2>&1"),
+        )
+        .await?,
+    )?;
 
     // Parse via pure helper (testable без SSH setup).
     let parsed = if cert_code == 0 {
@@ -251,12 +330,16 @@ pub async fn get_cert_info(
         .expect("parse_openssl_cert_output returns object");
 
     // Check auto-renewal cron
-    let (renew_check, _) = exec_command(
-        handle,
-        app,
-        &format!("{sudo}test -f /etc/cron.d/trusttunnel-cert-renew && echo \"true\" || echo \"false\""),
-    )
-    .await?;
+    let (renew_check, _) = ended(
+        exec_command(
+            handle,
+            app,
+            &format!(
+                "{sudo}test -f /etc/cron.d/trusttunnel-cert-renew 2>/dev/null && echo \"true\" || echo \"false\""
+            ),
+        )
+        .await?,
+    )?;
     let auto_renew = renew_check.trim() == "true";
 
     Ok(serde_json::json!({
@@ -301,6 +384,37 @@ pub async fn renew_cert(
     renew_cert_core(sudo, &run, &log).await
 }
 
+/// The rule that opens port 80 for a certificate, in the words `ufw allow` and `ufw delete allow`
+/// take, going by all of `ufw status`; none where ufw does not keep the port closed. Afterwards the
+/// app takes the rule away again, and `ufw delete` finds a rule by its port, whoever wrote it. Reads
+/// the same lines as [`crate::ssh::deploy::open_in_ufw`].
+pub(crate) fn rule_to_open_port_80(status: &str) -> Option<&'static str> {
+    // `"inactive".contains("active")` is true, so the whole word is compared.
+    let active = status
+        .lines()
+        .next()
+        .and_then(|line| line.split(':').nth(1))
+        .is_some_and(|word| word.trim() == "active");
+    if !active {
+        return None;
+    }
+    let mut rule = "80/tcp";
+    for line in status.lines() {
+        if line.contains(crate::ssh::deploy::RENEWAL_RULE_TAG) {
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words[..] {
+            ["80" | "80/tcp", "ALLOW" | "LIMIT" | "DENY" | "REJECT", "Anywhere", ..] => {
+                return None
+            }
+            ["80/tcp", "(v6)", ..] => rule = "proto tcp from 0.0.0.0/0 to any port 80",
+            _ => {}
+        }
+    }
+    Some(rule)
+}
+
 /// Pure orchestration core of [`renew_cert`].
 ///
 /// Generic over a command runner `run` and a logger `log` so unit tests can stub the
@@ -314,11 +428,7 @@ pub async fn renew_cert(
 /// once, so a temporarily-opened port 80 is NEVER left open on the user's server. Only a
 /// port WE opened is closed (`temporarily_opened_80` guard) — a pre-existing open port is
 /// left untouched.
-async fn renew_cert_core<R, Fut, L>(
-    sudo: &str,
-    run: &R,
-    log: &L,
-) -> Result<String, String>
+async fn renew_cert_core<R, Fut, L>(sudo: &str, run: &R, log: &L) -> Result<String, String>
 where
     R: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<(String, i32), String>>,
@@ -327,30 +437,19 @@ where
     // If UFW is active and port 80 is not currently open, temporarily open it for the
     // HTTP-01 challenge — and remove the rule afterwards. This lets users keep port 80
     // closed in normal operation while still allowing certbot renewals.
-    let (ufw_status, _) = run(format!("{sudo}ufw status 2>/dev/null | head -20"))
+    let (ufw_status, _) = run(format!("LANGUAGE=C {sudo}ufw status 2>/dev/null"))
         .await
         .unwrap_or_default();
-    // NOTE: `"inactive".contains("active")` is true — must parse exact value.
-    let ufw_active = ufw_status
-        .lines()
-        .next()
-        .and_then(|l| l.split(':').nth(1))
-        .map(|s| s.trim() == "active")
-        .unwrap_or(false);
-    let port80_already_open = ufw_active && ufw_status.lines().any(|l| {
-        let t = l.trim();
-        t.starts_with("80/tcp") || t.starts_with("80 ") || t.contains(" 80/tcp ")
-    });
-    let temporarily_opened_80 = if ufw_active && !port80_already_open {
+    let temporarily_opened_80 = rule_to_open_port_80(&ufw_status);
+    if let Some(rule) = temporarily_opened_80 {
         log("info", "UFW: temporarily opening 80/tcp for cert renewal");
         let _ = run(format!(
-            "{sudo}ufw allow 80/tcp comment 'cert renewal (temporary)'"
+            // The nightly job closes a port with this comment, should this connection break here.
+            "{sudo}ufw allow {rule} comment '{tag}'",
+            tag = crate::ssh::deploy::RENEWAL_RULE_TAG,
         ))
         .await;
-        true
-    } else {
-        false
-    };
+    }
 
     // The single port-80 close guard. D-09: this MUST run on every exit path after the
     // `ufw allow` above. We can't ride a synchronous `Drop` (the close is an async
@@ -359,10 +458,10 @@ where
     // one place that returns success, each preceded by this close. Only closes a port WE
     // opened (`temporarily_opened_80`).
     let close_temp_port_80 = || async {
-        if temporarily_opened_80 {
+        if let Some(rule) = temporarily_opened_80 {
             log("info", "UFW: closing 80/tcp after cert renewal");
             let _ = run(format!(
-                "{sudo}ufw --force delete allow 80/tcp 2>/dev/null; true"
+                "{sudo}ufw --force delete allow {rule} 2>/dev/null; true"
             ))
             .await;
         }
@@ -391,8 +490,30 @@ where
     // timeout 180s prevents certbot from hanging indefinitely (DNS resolution,
     // ACME server unreachable, rate-limit retry loops). 180 hard cap > typical
     // HTTP-01 challenge timing (5-30s) plus headroom для ACME slow responses.
+    //
+    // Only the certificate the server shows under its own name: with a second one on the server,
+    // such as that of a relay that is gone, `certbot renew` fails as a whole although this one was
+    // renewed. A certificate that certbot keeps under another name is renewed with all the others.
+    // Use sed instead of grep -P for POSIX compatibility (grep -P requires PCRE, not
+    // available on all minimal server installs).
+    let (hostname_raw, _) = run(format!(
+        r#"{sudo}sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' {dir}/hosts.toml 2>/dev/null | head -1"#,
+        dir = ENDPOINT_DIR
+    ))
+    .await
+    .unwrap_or_default();
+    let hostname = Some(hostname_raw.trim())
+        .filter(|name| crate::ssh::sanitize::validate_tls_domain(name).is_ok())
+        .unwrap_or_default();
+    let only_own = if hostname.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " $({sudo}test -f /etc/letsencrypt/renewal/{hostname}.conf && echo --cert-name {hostname})"
+        )
+    };
     let renew_result = run(format!(
-        "{sudo}timeout 180 certbot renew --no-random-sleep-on-renew"
+        "{sudo}timeout 180 certbot renew --no-random-sleep-on-renew{only_own}"
     ))
     .await;
     let certbot_ok = renew_result
@@ -411,17 +532,6 @@ where
     // in this phase — an already-deployed server fixes its CERT PATH on its next manual
     // "Renew". The broader existing-server migration (ICMP/cron helper rewrite) stays
     // BACKLOG T-20. New installs get the live/ paths directly from deploy.rs (Plan 03).
-    //
-    // Use sed instead of grep -P for POSIX compatibility (grep -P requires PCRE, not
-    // available on all minimal server installs).
-    let (hostname_raw, _) = run(format!(
-        r#"{sudo}sed -n 's/^[[:space:]]*hostname[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' {dir}/hosts.toml 2>/dev/null | head -1"#,
-        dir = ENDPOINT_DIR
-    ))
-    .await
-    .unwrap_or_default();
-    let hostname = hostname_raw.trim();
-
     if !hostname.is_empty() {
         // Idempotent self-heal: only rewrite hosts.toml cert paths that still point at the
         // local `certs/` copy. `sed` is a no-op when the path is already the live/ symlink,
@@ -437,10 +547,13 @@ where
         // look (`[^/]` first char OR a non-letsencrypt absolute path) is approximated by
         // only rewriting when the current value differs — `sed` substitution is idempotent
         // because the replacement equals the target, so re-running changes nothing.
+        // Only the first entry is the server's own name; the entry of a relay (Phase 42) has a
+        // certificate of its own. And only while the files are there: the endpoint ends itself
+        // on a certificate it cannot read.
         let self_heal = format!(
-            "{sudo}sed -i \
-                -e 's#^\\([[:space:]]*cert_chain_path[[:space:]]*=[[:space:]]*\\)\"[^\"]*\"#\\1\"{live_chain}\"#' \
-                -e 's#^\\([[:space:]]*private_key_path[[:space:]]*=[[:space:]]*\\)\"[^\"]*\"#\\1\"{live_key}\"#' \
+            "{sudo}test -s {live_chain} && {sudo}test -s {live_key} && {sudo}sed -i \
+                -e '0,\\|^[[:space:]]*cert_chain_path[[:space:]]*=|s#^\\([[:space:]]*cert_chain_path[[:space:]]*=[[:space:]]*\\)\"[^\"]*\"#\\1\"{live_chain}\"#' \
+                -e '0,\\|^[[:space:]]*private_key_path[[:space:]]*=|s#^\\([[:space:]]*private_key_path[[:space:]]*=[[:space:]]*\\)\"[^\"]*\"#\\1\"{live_key}\"#' \
                 {dir}/hosts.toml 2>/dev/null; true",
             dir = ENDPOINT_DIR
         );
@@ -450,6 +563,12 @@ where
             "warn",
             "Could not detect hostname from hosts.toml — cert-path self-heal skipped",
         );
+    }
+
+    // A server set up by an older build gets the reload after every later renewal too.
+    if certbot_ok {
+        let _ = run(crate::ssh::deploy::build_renewal_hook(sudo)).await;
+        let _ = run(crate::ssh::deploy::build_renewal_helper_refresh(sudo)).await;
     }
 
     // Step 3 (CONF-H-03 + A2 gate): gracefully RELOAD TrustTunnel so an active VPN session
@@ -483,7 +602,10 @@ where
     if !certbot_ok {
         close_temp_port_80().await;
         let code = renew_result.as_ref().map(|(_, c)| *c).unwrap_or(-1);
-        let output = renew_result.as_ref().map(|(out, _)| out.as_str()).unwrap_or("");
+        let output = renew_result
+            .as_ref()
+            .map(|(out, _)| out.as_str())
+            .unwrap_or("");
         // Take last 30 lines (где обычно error cause) and trim длину.
         let tail: Vec<&str> = output.lines().rev().take(30).collect();
         let tail_text = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
@@ -511,11 +633,185 @@ fn emit_renew_started<L: Fn(&str, &str)>(log: &L) {
 mod tests {
     use super::*;
 
+    // ── SR-06: the «last 100 lines» view masks what the drop-window view masks ─────
+
+    #[test]
+    fn the_last_lines_view_masks_client_addresses_and_secrets() {
+        let raw = "Oct 27 10:00:01 vps trusttunnel[812]: client 203.0.113.7 connected\n\
+                   Oct 27 10:00:02 vps trusttunnel[812]: client [2001:db8::7]:50120 gone\n\
+                   Oct 27 10:00:03 vps trusttunnel[812]: peer fe80::1%eth0 up\n\
+                   password = \"hunter2\"\n";
+        let shown = render_server_logs(raw);
+        for leaked in ["203.0.113.7", "2001:db8::7", "fe80::1", "hunter2"] {
+            assert!(!shown.contains(leaked), "{leaked} leaked:\n{shown}");
+        }
+        assert!(
+            shown.contains("Oct 27 10:00:01 vps trusttunnel[812]: client *** connected"),
+            "the time and the text around an address stay:\n{shown}"
+        );
+        assert_eq!(shown.lines().count(), 4);
+    }
+
+    #[test]
+    fn the_last_lines_read_is_quiet_and_masked_before_it_leaves_rust() {
+        let source = include_str!("server_monitoring.rs").replace("\r\n", "\n");
+        let body = source
+            .split("pub async fn server_get_logs(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("server_get_logs body")
+            .split_whitespace()
+            .collect::<String>();
+        assert!(body.contains("exec_command_quiet("), "{body}");
+        assert!(!body.contains("exec_command(handle"), "{body}");
+        assert!(body.contains("render_server_logs(&logs)"), "{body}");
+    }
+
     /// Read fixture relative to crate root (cargo test sets cwd = src-tauri/).
     fn read_fixture(name: &str) -> String {
         let path = format!("tests/fixtures/{name}");
         std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("fixture {name} unreadable from cwd: {e}"))
+    }
+
+    #[test]
+    fn stats_running_endpoint_reports_real_counts() {
+        let v = parse_stats_output(&read_fixture("stats_running.txt"));
+        assert_eq!(v["endpoint_running"], serde_json::json!(true));
+        // two IPv4 peers (two sockets each) and one IPv6 peer
+        assert_eq!(v["unique_ips"], serde_json::json!(3));
+        assert_eq!(v["total_connections"], serde_json::json!(5));
+        assert_eq!(v["cpu_percent"], serde_json::json!(16.2));
+        assert_eq!(v["load_1m"], serde_json::json!(0.15));
+        assert_eq!(v["mem_total"], serde_json::json!(2084773888u64));
+        assert_eq!(v["mem_used"], serde_json::json!(612368384u64));
+        assert_eq!(v["disk_total"], serde_json::json!(50000000000u64));
+        assert_eq!(v["disk_used"], serde_json::json!(12000000000u64));
+        assert_eq!(v["uptime_seconds"], serde_json::json!(86400.55));
+        assert_eq!(v["connections_known"], serde_json::json!(true));
+    }
+
+    /// IN-06 (whole-phase review): a running endpoint whose sockets could not be listed has
+    /// unknown counts, which is not the same as zero clients.
+    #[test]
+    fn stats_without_the_socket_list_marker_has_unknown_counts() {
+        let output = "---RUNNING---
+1
+---CONNS---
+---UPTIME---
+10.0 20.0
+";
+        let v = parse_stats_output(output);
+        assert_eq!(v["endpoint_running"], serde_json::json!(true));
+        assert_eq!(v["connections_known"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn stats_command_marks_a_successful_socket_list() {
+        let cmd = build_stats_command("");
+        assert!(cmd.contains("echo CONNS_OK"), "{cmd}");
+    }
+
+    #[test]
+    fn stats_stopped_endpoint_is_not_running_with_zero_counts() {
+        let v = parse_stats_output(&read_fixture("stats_stopped.txt"));
+        assert_eq!(v["endpoint_running"], serde_json::json!(false));
+        assert_eq!(v["unique_ips"], serde_json::json!(0));
+        assert_eq!(v["total_connections"], serde_json::json!(0));
+        // host resources stay real even when the endpoint is down
+        assert_eq!(v["mem_total"], serde_json::json!(2084773888u64));
+    }
+
+    #[test]
+    fn stats_missing_running_section_means_not_running() {
+        let v = parse_stats_output("");
+        assert_eq!(v["endpoint_running"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn stats_command_finds_endpoint_by_main_pid_then_exact_name() {
+        let cmd = build_stats_command("sudo ");
+        assert!(cmd.contains("sudo systemctl show trusttunnel -p MainPID --value"));
+        assert!(cmd.contains("pgrep -x trusttunnel_end"));
+        assert!(
+            cmd.contains("pgrep -x trusttunnel "),
+            "older layout fallback"
+        );
+        assert!(
+            cmd.contains("pid=$PID,"),
+            "trailing comma keeps pid=12 from matching pid=123"
+        );
+        assert!(cmd.contains("sudo ss -tnp state established"));
+        assert!(
+            !cmd.contains("pgrep -f"),
+            "pgrep -f matches the SSH wrapper shell"
+        );
+    }
+
+    #[test]
+    fn stats_running_flag_does_not_depend_on_a_proc_directory() {
+        // IN-05: under hidepid a non-root SSH user cannot see /proc/<pid> of a root process, so
+        // a directory test would show a running endpoint as stopped.
+        let proc_dir_test = ["/proc/", "$PID"].concat();
+        for sudo in ["", "sudo "] {
+            let cmd = build_stats_command(sudo);
+            assert!(
+                !cmd.contains(&proc_dir_test),
+                "no /proc/<pid> directory test"
+            );
+            assert!(cmd.contains("pid=$PID,"));
+            assert!(cmd.contains("systemctl show trusttunnel -p MainPID --value"));
+            assert!(cmd.contains("pgrep -x trusttunnel_end"));
+            assert!(cmd.contains("pgrep -x trusttunnel "));
+        }
+    }
+
+    /// The part of the command that looks for the program and lists its sockets.
+    fn stats_program_part(h: &super::super::script_harness::ScriptHarness) -> Vec<String> {
+        let cmd = build_stats_command("");
+        let (find, rest) = cmd.split_once("echo '---CPU---'").expect("the CPU part");
+        let sockets = rest
+            .split_once("echo '---CONNS---'; ")
+            .expect("the socket part")
+            .1;
+        let sockets = sockets
+            .split_once("echo '---UPTIME---'")
+            .expect("the end")
+            .0;
+        let run = h.run(&format!(
+            "systemctl() {{ case \"$*\" in 'show tt-relay '*) echo 77;; *) echo 0;; esac; }}\n\
+             pgrep() {{ return 1; }}\n{find}\n{sockets}\necho \"$PID\""
+        ));
+        assert_eq!(run.status, 0, "{run:?}");
+        assert!(run.printed("77"), "{run:?}");
+        run.calls
+    }
+
+    #[test]
+    fn a_relay_is_counted_on_the_port_its_clients_come_to() {
+        let Some(h) = super::super::script_harness::ScriptHarness::new() else {
+            return;
+        };
+        let cfg = "/etc/tt-relay/haproxy.cfg";
+        h.write(cfg, "frontend tls\n    mode tcp\n    bind :::8443 v4v6\nfrontend web\n    bind :::80 v4v6\n");
+        let calls = stats_program_part(&h);
+        assert!(
+            calls.contains(&"ss -tnp state established sport = :8443".to_string()),
+            "{calls:?}"
+        );
+        h.write(cfg, "frontend tls\n    mode tcp\n    bind *:443\n");
+        let calls = stats_program_part(&h);
+        assert!(
+            calls.contains(&"ss -tnp state established sport = :443".to_string()),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn stats_command_for_root_has_no_sudo() {
+        let cmd = build_stats_command("");
+        assert!(!cmd.contains("sudo"));
+        assert!(cmd.contains("ss -tnp state established"));
     }
 
     #[test]
@@ -619,7 +915,9 @@ mod tests {
 
         /// Build a `run` closure over this recorder. Default result is ("", 0)
         /// (success) unless the command matches `fail_substr`.
-        fn runner(&self) -> impl Fn(String) -> std::future::Ready<Result<(String, i32), String>> + '_ {
+        fn runner(
+            &self,
+        ) -> impl Fn(String) -> std::future::Ready<Result<(String, i32), String>> + '_ {
             move |cmd: String| {
                 let result = if let Some(sub) = self.fail_substr {
                     if cmd.contains(sub) {
@@ -673,7 +971,9 @@ mod tests {
             }
         }
 
-        fn runner(&self) -> impl Fn(String) -> std::future::Ready<Result<(String, i32), String>> + '_ {
+        fn runner(
+            &self,
+        ) -> impl Fn(String) -> std::future::Ready<Result<(String, i32), String>> + '_ {
             move |cmd: String| {
                 let result = if cmd.contains("ufw status") {
                     // Active, with no port-80 rule → core opens 80 temporarily.
@@ -748,7 +1048,9 @@ mod tests {
             "must not open port 80 when ufw is inactive"
         );
         assert!(
-            !cmds.iter().any(|c| c.contains("ufw --force delete allow 80/tcp")),
+            !cmds
+                .iter()
+                .any(|c| c.contains("ufw --force delete allow 80/tcp")),
             "must not close a port we never opened"
         );
     }
@@ -804,6 +1106,58 @@ mod tests {
         );
     }
 
+    /// The endpoint ends itself on a certificate it cannot read, so the rewrite never touches the
+    /// second name (the relay of Phase 42) and never names a file that is not there.
+    #[test]
+    fn the_self_heal_leaves_the_name_of_a_relay_alone() {
+        use crate::ssh::server::script_harness::ScriptHarness;
+        let Some(h) = ScriptHarness::new() else {
+            return;
+        };
+        let commands = RefCell::new(Vec::new());
+        let run = |cmd: String| {
+            let asks_name = cmd.contains("hostname") && cmd.contains("hosts.toml");
+            commands.borrow_mut().push(cmd);
+            let out = if asks_name { "vpn.example.com" } else { "" };
+            std::future::ready(Ok::<_, String>((out.to_string(), 0)))
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(renew_cert_core("", &run, &noop_log));
+        let heal = commands
+            .borrow()
+            .iter()
+            .find(|c| c.contains("sed -i"))
+            .cloned()
+            .expect("the rewrite");
+
+        let entry = |name: &str, folder: &str| {
+            format!("[[main_hosts]]\nhostname = \"{name}\"\ncert_chain_path = \"{folder}/fullchain.pem\"\nprivate_key_path = \"{folder}/privkey.pem\"\n")
+        };
+        let hosts = "/opt/trusttunnel/hosts.toml";
+        let relay = entry(
+            "relay.example.net",
+            "/etc/letsencrypt/live/relay.example.net",
+        );
+        let before = entry("vpn.example.com", "certs") + &relay;
+        h.write(hosts, &before);
+        h.run(&heal);
+        assert_eq!(h.read(hosts), before, "no certificate, no rewrite");
+
+        for file in ["fullchain.pem", "privkey.pem"] {
+            h.write(
+                &format!("/etc/letsencrypt/live/vpn.example.com/{file}"),
+                "PEM",
+            );
+        }
+        h.run(&heal);
+        // The harness moves server paths below its own root, in the script's texts too.
+        let healed = h.read(hosts).replace(h.root_posix(), "");
+        let own = entry("vpn.example.com", "/etc/letsencrypt/live/vpn.example.com");
+        assert_eq!(healed, own + &relay);
+    }
+
     /// CONF-H-03 + A2 + MAINPID guard: the renew reloads (not restarts) the service,
     /// gated on `ExecReload`, with a GUARDED `kill -HUP $MAINPID` fallback. The guard
     /// MUST include the `-gt 0` check and MUST NOT issue a bare `kill -HUP 0` (which
@@ -815,7 +1169,9 @@ mod tests {
         let cmds = rec.recorded();
         // No hard restart.
         assert!(
-            !cmds.iter().any(|c| c.contains("systemctl") && c.contains("restart trusttunnel")),
+            !cmds
+                .iter()
+                .any(|c| c.contains("systemctl") && c.contains("restart trusttunnel")),
             "CONF-H-03: renew must NOT `systemctl restart`; commands: {cmds:#?}"
         );
         let reload = cmds
@@ -853,5 +1209,33 @@ mod tests {
             !renew.contains("--force-renewal"),
             "CONF-M-06: manual renew must not use --force-renewal: {renew}"
         );
+    }
+
+    /// SF5: a certificate of something else on the server, such as a relay that is gone, must not
+    /// turn the renewal of the server's own one into a failure.
+    #[test]
+    fn renew_asks_for_the_servers_own_certificate_only() {
+        let renewal = |hostname: &str| {
+            let mut rec = Recorder::new();
+            rec.fail_substr = Some("hosts.toml 2>/dev/null | head -1");
+            rec.fail_with = (format!("{hostname}\n"), 0);
+            let _ = drive_renew(&rec);
+            rec.recorded()
+                .into_iter()
+                .find(|c| c.contains("certbot renew"))
+                .expect("a renewal")
+        };
+        let own = renewal("vpn.example.com");
+        assert!(
+            own.ends_with(
+                " $(sudo test -f /etc/letsencrypt/renewal/vpn.example.com.conf \
+                 && echo --cert-name vpn.example.com)"
+            ),
+            "{own}"
+        );
+        // No name, or one that is no name: all of them, as before.
+        for other in ["", "x; reboot"] {
+            assert!(renewal(other).ends_with("--no-random-sleep-on-renew"));
+        }
     }
 }

@@ -1,11 +1,10 @@
-import { useState, useEffect, useMemo, useId } from "react";
+import { forwardRef, useImperativeHandle, useState, useEffect, useMemo, useId } from "react";
 import { useTranslation } from "react-i18next";
 import {
   FAIL2BAN_PRESETS,
   type Fail2banPresetId,
   type SecurityState,
 } from "./useSecurityState";
-import { Button } from "../../shared/ui/Button";
 import { Input } from "../../shared/ui/Input";
 import { useConfirm } from "../../shared/ui/useConfirm";
 import { durationsEqual, normalizeDurationToSeconds } from "./fail2banUtils";
@@ -59,7 +58,19 @@ interface Fail2banSettingsTabProps {
   onCustomActiveChange?: (active: boolean) => void;
 }
 
-export function Fail2banSettingsTab({ state, jail, onDirtyChange, onCustomActiveChange }: Fail2banSettingsTabProps) {
+/**
+ * What the parent window can call. The pinned footer of Fail2banModal owns the «Применить настройки»
+ * button and the unsaved note, but validation, the optimistic preset and the revert stay here with
+ * the draft. Resolves true when the draft was applied, false on a validation error or a failed apply.
+ */
+export interface Fail2banSettingsTabHandle {
+  applyCustom: () => Promise<boolean>;
+}
+
+export const Fail2banSettingsTab = forwardRef<Fail2banSettingsTabHandle, Fail2banSettingsTabProps>(function Fail2banSettingsTab(
+  { state, jail, onDirtyChange, onCustomActiveChange },
+  ref,
+) {
   const { t } = useTranslation();
   const confirm = useConfirm();
   // BUG-22 fix: useId() для unique ids (не "f2b-maxretry" hardcode'ы).
@@ -186,7 +197,6 @@ export function Fail2banSettingsTab({ state, jail, onDirtyChange, onCustomActive
         message: t("server.security.fail2ban.strict_confirm_message"),
         variant: "warning",
         confirmText: t("server.security.fail2ban.strict_confirm_action"),
-        cancelText: t("buttons.cancel"),
       });
       if (!ok) return;
     }
@@ -235,11 +245,11 @@ export function Fail2banSettingsTab({ state, jail, onDirtyChange, onCustomActive
 
   const [customError, setCustomError] = useState<string | null>(null);
 
-  const handleApplyCustom = () => {
+  const handleApplyCustom = async (): Promise<boolean> => {
     const err = validateCustom();
     if (err) {
       setCustomError(err);
-      return;
+      return false;
     }
     setCustomError(null);
     setSelectedPreset("custom");
@@ -252,10 +262,13 @@ export function Fail2banSettingsTab({ state, jail, onDirtyChange, onCustomActive
     // E-5 mirror: gate the revert on the run() success boolean (applyFail2banCustom
     // no longer throws — it resolves false on backend failure). A false result
     // reverts the optimistic "custom" selection so the radio snaps back.
-    void state.applyFail2banCustom(payload).then((ok) => {
-      if (!ok) setSelectedPreset(null);
-    });
+    const ok = await state.applyFail2banCustom(payload);
+    if (!ok) setSelectedPreset(null);
+    return ok;
   };
+
+  // The parent footer calls the newest closure, so the draft it applies is always the one on screen.
+  useImperativeHandle(ref, () => ({ applyCustom: handleApplyCustom }));
 
   // Custom radio handler: when user explicitly picks "Своя конфигурация",
   // open Accordion + flip optimistic override so UI reflects custom mode
@@ -361,20 +374,6 @@ export function Fail2banSettingsTab({ state, jail, onDirtyChange, onCustomActive
           }}
           data-testid="custom-fields-section"
         >
-          {isCustomDirty && (
-            <p
-              className="text-caption flex items-center gap-1.5"
-              style={{ color: "var(--color-status-warning)" }}
-            >
-              <span
-                aria-hidden="true"
-                className="inline-block w-1.5 h-1.5 rounded-full"
-                style={{ backgroundColor: "var(--color-status-warning)" }}
-                data-testid="custom-dirty-indicator"
-              />
-              {t("server.security.fail2ban.custom_dirty_aria")}
-            </p>
-          )}
           <div>
             <label
               htmlFor={`${idPrefix}-maxretry`}
@@ -459,25 +458,15 @@ export function Fail2banSettingsTab({ state, jail, onDirtyChange, onCustomActive
           {customError && (
             <p
               className="text-caption"
-              style={{ color: "var(--color-status-danger)" }}
+              style={{ color: "var(--color-status-error)" }}
               role="alert"
               data-testid="custom-validation-error"
             >
               {customError}
             </p>
           )}
-          <Button
-            onClick={handleApplyCustom}
-            loading={state.isBusy("f2b-preset-custom")}
-            disabled={state.isBusy("f2b-preset-custom")}
-            variant="primary"
-            size="sm"
-            data-testid="apply-custom-button"
-          >
-            {t("server.security.fail2ban.custom_apply_button")}
-          </Button>
         </div>
       )}
     </div>
   );
-}
+});

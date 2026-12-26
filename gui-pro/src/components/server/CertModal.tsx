@@ -4,12 +4,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { ShieldCheck, RefreshCw, RotateCw } from "lucide-react";
 import { Modal } from "../../shared/ui/Modal";
 import { Button } from "../../shared/ui/Button";
+import { ActionRow } from "../../shared/ui/ActionRow";
 import { Badge } from "../../shared/ui/Badge";
 import { useConfirm } from "../../shared/ui/useConfirm";
+import { CopyDetailsButton } from "../../shared/ui/CopyDetailsButton";
 import { formatError } from "../../shared/utils/formatError";
+import { presentError, redactErrorDetail, type PresentedError } from "../../shared/utils/presentError";
 import type { ServerState } from "./useServerState";
 import type { useSecurityState } from "./useSecurityState";
-import { parseCertInfo, daysUntil, type CertInfo } from "./certUtils";
+import { certExpiryTone, parseCertInfo, daysUntil, type CertInfo } from "./certUtils";
 import { pluralRu } from "../../shared/lib/pluralRu";
 
 // P UAT 2026-05-04 — formatDateHuman + formatDaysHuman moved to module-level
@@ -102,9 +105,14 @@ export interface CertModalProps {
   onClose: () => void;
   state: ServerState;
   security: ReturnType<typeof useSecurityState>;
+  /**
+   * Storybook-only: opens the modal already in the failed-renewal state so the
+   * copy-details control can be shown without driving the confirm dialog.
+   */
+  _forceRenewError?: PresentedError;
 }
 
-export function CertModal({ isOpen, onClose, state, security }: CertModalProps) {
+export function CertModal({ isOpen, onClose, state, security, _forceRenewError }: CertModalProps) {
   const { t, i18n } = useTranslation();
   const confirm = useConfirm();
   // H-04 (Plan 15): tracks whether the modal is still mounted. handleRenew's
@@ -116,6 +124,15 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
   const [renewLoading, setRenewLoading] = useState(false);
   const { sshParams, certRaw: preloadedCert, setCertRaw: setPreloadedCert } = state;
   const certInfo: CertInfo | null = preloadedCert ? parseCertInfo(preloadedCert) : null;
+
+  // D-09: a caught error is shown as an action sentence or a known translation, never as
+  // raw text. The raw text travels as `detail` for the clipboard only. The typed SSH
+  // password, host and user are removed by exact value BEFORE the shape passes, so a
+  // password shaped like an IPv4 address or a drive path leaves no fragment (IN-12). This
+  // surface writes nothing to the activity log (D-29).
+  const secrets = [sshParams.password, sshParams.host, sshParams.user];
+  const present = (e: unknown, actionKey: string): PresentedError =>
+    presentError(e, t, actionKey, { secrets });
 
   // H-04 (Plan 15): mark unmounted so the post-renew 2s settle in handleRenew's
   // `finally` cannot fire setters on a dead modal. Runs once for the component
@@ -149,7 +166,10 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
       // closed modal's parent.
       if (isMountedRef.current) setPreloadedCert(raw);
     } catch (e) {
-      if (isMountedRef.current) state.pushSuccess(formatError(e), "error");
+      if (isMountedRef.current) {
+        const p = present(e, "errors.action.load_cert");
+        state.pushSuccess(p.text, "error", p.detail ? { detail: p.detail } : undefined);
+      }
     }
   };
 
@@ -157,15 +177,22 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
   // Если auto-renewal toggle зелёный, значит systemd timer activated. Дополнительная
   // dry-run кнопка дублирует уже видимый success state.
 
-  // P UAT 2026-05-04: показываем certbot output (success + error) в Modal'е.
-  // Default closed — user сам открывает «Подробности» если хочет посмотреть.
+  // D-09: the certbot output is never rendered. A failed renewal keeps its sentence and
+  // the redacted output as `detail`, reachable only through «Скопировать подробности».
   // UAT-F09 (owner 6.11): the renew result can be one of three outcomes.
   // `not_due` is a CORRECT no-op — certbot renew without --force-renewal does
   // nothing while >30 days remain (commit cb7adb2c dropped --force-renewal to
   // spare Let's Encrypt rate limits). We must NOT claim a renewal happened in
   // that case; we show a neutral message instead of the green success toast.
-  const [renewOutput, setRenewOutput] = useState<{ kind: "success" | "error" | "not_due"; text: string } | null>(null);
-  const [renewDetailsOpen, setRenewDetailsOpen] = useState(false);
+  const [renewOutput, setRenewOutput] = useState<{
+    kind: "success" | "error" | "not_due";
+    text: string;
+    detail?: string;
+  } | null>(
+    _forceRenewError
+      ? { kind: "error", text: _forceRenewError.text, detail: _forceRenewError.detail }
+      : null,
+  );
 
   const handleRenew = async () => {
     const ok = await confirm({
@@ -173,12 +200,10 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
       message: t("server.cert.renew_confirm_message"),
       variant: "warning",
       confirmText: t("server.cert.renew"),
-      cancelText: t("buttons.cancel"),
     });
     if (!ok) return;
     setRenewLoading(true);
     setRenewOutput(null);
-    setRenewDetailsOpen(false);
     let succeeded = false;
     // UAT-F09 (owner 6.11): distinguish an actual renewal from a correct no-op.
     // Only an actual renewal gets the green success toast; a no-op gets a
@@ -197,29 +222,26 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
       const raw = formatError(e);
       // Backend now returns "SSH_CERT_RENEW_FAILED|<code><output_tail>".
       // Separator  (Information Separator One) — ASCII 31.
-      let detailsText: string;
       let toastMsg: string;
+      let detail: string | undefined = redactErrorDetail(raw.split("\u001F").join("\n"), secrets);
       // eslint-disable-next-line no-control-regex -- ASCII 31 (Unit Separator) intentional delimiter
       const m = /SSH_CERT_RENEW_FAILED\|(-?\d+)\x1F([\s\S]*)$/.exec(raw);
       if (m) {
         const exitCode = m[1];
-        detailsText = m[2];
         if (exitCode === "1") toastMsg = t("server.cert.error_certbot_failed");
         else if (exitCode === "2" || exitCode === "124") toastMsg = t("server.cert.error_rate_limit");
         else toastMsg = t("server.cert.error_with_code", { code: exitCode });
       } else if (raw.includes("CERT_RENEW_FAILED|1")) {
         toastMsg = t("server.cert.error_certbot_failed");
-        detailsText = raw;
       } else if (raw.includes("CERT_RENEW_FAILED|2") || raw.includes("CERT_RENEW_FAILED|124")) {
         toastMsg = t("server.cert.error_rate_limit");
-        detailsText = raw;
       } else {
-        toastMsg = t("server.cert.error_generic", { detail: raw });
-        detailsText = raw;
+        const p = present(e, "errors.action.renew_cert");
+        toastMsg = p.text;
+        detail = p.detail;
       }
-      state.pushSuccess(toastMsg, "error");
-      setRenewOutput({ kind: "error", text: detailsText || raw });
-      // Default closed — user click'ает «Подробности» если хочет посмотреть лог.
+      state.pushSuccess(toastMsg, "error", detail ? { detail } : undefined);
+      setRenewOutput({ kind: "error", text: toastMsg, detail });
     } finally {
       // H-04 (Plan 15): wait out the 2s settle so the server has applied the new
       // cert before we re-read it — but bail if the modal unmounted in the
@@ -278,11 +300,32 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
   const validityTone: string =
     daysLeft === null
       ? "var(--color-text-muted)"
-      : daysLeft <= 7
-        ? "var(--color-status-error)"
-        : daysLeft <= 30
-          ? "var(--color-status-warning)"
-          : "var(--color-status-connected)";
+      : {
+          danger: "var(--color-status-error)",
+          warning: "var(--color-status-warning)",
+          ok: "var(--color-status-connected)",
+        }[certExpiryTone(daysLeft)];
+
+  // Pinned footer (Phase 37, D-18): Renew (Let's Encrypt only — certbot cannot renew other certs)
+  // stays in view under a long body. No action means no footer row: null keeps the pinned layout.
+  const footer =
+    certInfo && certInfo.certType === "lets_encrypt" ? (
+      <ActionRow
+        surface="dialog"
+        actions={[
+          {
+            key: "renew",
+            label: t("server.cert.renew"),
+            variant: "secondary",
+            icon: <RefreshCw className="w-3.5 h-3.5" />,
+            loading: renewLoading,
+            disabled: renewLoading,
+            onClick: () => void handleRenew(),
+            testId: "cert-renew-button",
+          },
+        ]}
+      />
+    ) : null;
 
   return (
     <Modal
@@ -296,15 +339,19 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
       role="dialog"
       ariaModal
       ariaLabelledby="cert-modal-title"
+      // Pinned layout (Phase 37): the header and the footer stay in view, only the body scrolls.
+      header={
+        <div className="flex items-center gap-2 pr-[var(--space-7)]">
+          <ShieldCheck
+            className="w-5 h-5"
+            style={{ color: "var(--color-accent-interactive)" }}
+            aria-hidden="true"
+          />
+          <h2 id="cert-modal-title" className="text-title">{t("server.cert.title")}</h2>
+        </div>
+      }
+      footer={footer}
     >
-      <div className="flex items-center gap-2 mb-3">
-        <ShieldCheck
-          className="w-5 h-5"
-          style={{ color: "var(--color-accent-interactive)" }}
-          aria-hidden="true"
-        />
-        <h2 id="cert-modal-title" className="text-title">{t("server.cert.title")}</h2>
-      </div>
 
       {!certInfo ? (
         <p className="text-body-sm" style={{ color: "var(--color-text-muted)" }}>
@@ -456,7 +503,29 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
             <div className="text-caption mb-1" style={{ color: "var(--color-text-secondary)" }}>
               {t("server.cert.auto_renew")}
             </div>
-            {security.certbotTimerStatus?.auto_renewal_active ? (
+            {!security.certbotTimerStatus ? (
+              <div
+                className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between"
+                data-testid="auto-renewal-unread"
+              >
+                <span className="text-body-sm" style={{ color: "var(--color-text-muted)" }}>
+                  {t(
+                    security.certbotTimerLoading
+                      ? "server.security.summary.checking"
+                      : "server.security.summary.unread",
+                  )}
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="shrink-0 whitespace-nowrap"
+                  onClick={() => void security.loadCertbotTimerStatus()}
+                  loading={security.certbotTimerLoading}
+                >
+                  {t("server.security.summary.retry")}
+                </Button>
+              </div>
+            ) : security.certbotTimerStatus.auto_renewal_active ? (
               <div
                 className="flex items-center gap-2 text-body-sm"
                 style={{ color: "var(--color-status-connected)" }}
@@ -497,7 +566,7 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
           </section>
           )}
 
-          {/* Action footer — Renew (Let's Encrypt only) */}
+          {/* Renew hint + failure details (the Renew button itself lives in the pinned footer) */}
           {certInfo.certType === "lets_encrypt" && (
             <div className="border-t pt-3" style={{ borderColor: "var(--color-border)" }}>
               {/* R2-F04 (Plan 09-36): STATIC pre-click renew hint. Shown on every
@@ -507,34 +576,17 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
                   to learn the cert is still valid. The post-click `not_due`
                   confirmation below is kept as an inline confirmation. */}
               <p
-                className="mb-3 text-body-sm"
+                className="text-body-sm"
                 style={{ color: "var(--color-text-secondary)" }}
                 data-testid="cert-renew-hint"
               >
                 {renewHint}
               </p>
-              <div className="flex justify-end">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<RefreshCw className="w-3.5 h-3.5" />}
-                  loading={renewLoading}
-                  disabled={renewLoading}
-                  onClick={() => void handleRenew()}
-                  data-testid="cert-renew-button"
-                >
-                  {t("server.cert.renew")}
-                </Button>
-              </div>
-
-              {/* UAT 2026-05-23: expandable «Подробности» shows certbot output
-                  ONLY for the ERROR case. The success path used to render the
-                  same toggle ("server.cert.renew_success_details_label") but
-                  (a) the i18n key was never localized and leaked as a raw
-                  string, and (b) the certbot success log is unrelated noise
-                  to the user (they see the new validity period in the card
-                  above). Errors still need the details — that's where the
-                  user finds rate-limit / DNS / port-conflict diagnostics. */}
+              {/* UAT 2026-05-23 + FIX-03: only the ERROR case has details. The
+                  certbot output (rate-limit / DNS / port-conflict diagnostics) is
+                  never rendered (D-09): the user copies it with «Скопировать
+                  подробности». The success log is unrelated noise (the new validity
+                  period is visible in the card above). */}
               {/* R3-F04 (Plan 09-39, owner 2026-06-23): the post-click no-op
                   («ещё действителен, обновление не требуется») inline block was
                   DROPPED as redundant — the pre-click `cert-renew-hint` above
@@ -546,33 +598,14 @@ export function CertModal({ isOpen, onClose, state, security }: CertModalProps) 
                   Only this VISUAL block is removed; the suppression stays. */}
 
               {renewOutput && renewOutput.kind === "error" && (
-                <div className="mt-3" data-testid="cert-renew-details">
-                  <button
-                    type="button"
-                    className="text-caption flex items-center gap-1.5"
-                    style={{ color: "var(--color-status-danger)" }}
-                    onClick={() => setRenewDetailsOpen((v) => !v)}
-                    aria-expanded={renewDetailsOpen}
-                  >
-                    <span aria-hidden="true">{renewDetailsOpen ? "▾" : "▸"}</span>
-                    {t("server.cert.renew_error_details_label")}
-                  </button>
-                  {renewDetailsOpen && (
-                    <pre
-                      className="mt-2 p-3 rounded-[var(--radius-sm)] text-mono-sm overflow-auto"
-                      style={{
-                        backgroundColor: "var(--color-bg-elevated)",
-                        color: "var(--color-text-secondary)",
-                        border: "1px solid var(--color-border)",
-                        maxHeight: "240px",
-                        whiteSpace: "pre-wrap",
-                        wordBreak: "break-word",
-                      }}
-                      data-testid="cert-renew-output"
-                    >
-                      {renewOutput.text}
-                    </pre>
-                  )}
+                <div
+                  className="mt-3 flex flex-wrap items-center gap-2"
+                  data-testid="cert-renew-details"
+                >
+                  <span className="text-caption" style={{ color: "var(--color-status-error)" }}>
+                    {renewOutput.text}
+                  </span>
+                  {renewOutput.detail ? <CopyDetailsButton detail={renewOutput.detail} /> : null}
                 </div>
               )}
             </div>

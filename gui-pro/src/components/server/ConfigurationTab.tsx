@@ -1,18 +1,19 @@
-/* eslint-disable react-refresh/only-export-components -- module-level configTabDirtyRef preserved для ServerTabs navigate-away guard backwards-compat (всегда false в raw-view режиме). */
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { open as openExternalUrl } from "@tauri-apps/plugin-shell";
 import { ExternalLink, AlertCircle, RotateCcw } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 
 import { Button } from "../../shared/ui/Button";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { Skeleton } from "../../shared/ui/Skeleton";
+import { CopyDetailsButton } from "../../shared/ui/CopyDetailsButton";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
 import { cn } from "../../shared/lib/cn";
+import { usePresentError, type PresentedError } from "../../shared/utils/presentError";
+import { useOpenExternalLink } from "../../shared/utils/openExternalLink";
 
 import { LazyAccordionSection } from "./config/LazyAccordionSection";
-import type { SshParams } from "./config/useTomlConfigState";
+import type { SshParams } from "./config/types";
 import type { ConfigBundle } from "./config/types";
 
 /**
@@ -22,19 +23,15 @@ import type { ConfigBundle } from "./config/types";
  * пользователь хочет видеть raw TOML файлы как технический лог. Каждый аккордеон
  * показывает содержимое одного файла как `<pre className="text-mono">`.
  *
- * Schema-driven компоненты (SchemaFieldRenderer, QuickSettingsCard, useTomlConfigState
- * с dirty-tracking, SaveFlowDialog) пока сохранены в кодовой базе для будущей
- * итерации, но не используются здесь — этот orchestrator делает один invoke
- * и рендерит raw content.
+ * The schema-driven editor (SchemaFieldRenderer, QuickSettingsCard, useTomlConfigState,
+ * SaveFlowDialog) was never wired in and was removed after the phase 35 review (IN-16);
+ * this orchestrator makes one invoke and renders the raw content.
  *
  * Storybook escape hatch (D-PRE-4 single Screen story):
  *   - _storybook flag bypasses real invoke + uses _mockBundle
  *   - _forceLoading shows skeleton
  *   - _forceError shows error state
  */
-
-/** Module-level ref for ServerTabs navigate-away guard. Raw-view режим = always false. */
-export const configTabDirtyRef: { current: boolean } = { current: false };
 
 export interface ConfigurationTabProps {
   sshParams: SshParams;
@@ -51,17 +48,19 @@ export interface ConfigurationTabProps {
   _storybook?: boolean;
   _mockBundle?: ConfigBundle;
   _forceLoading?: boolean;
-  _forceError?: string;
+  _forceError?: string | PresentedError;
 }
 
-const MASK_PASSWORD_LINE = /^(\s*password\s*=\s*)("[^"]*"|'[^']*'|\S+)/m;
+// IN-12: a `password =` value anywhere (an inline table too), matched by TOML string rules:
+// multi-line basic/literal strings, basic strings with escapes, literal strings, an unterminated
+// string to the end of its line, then a bare value. A plain `"[^"]*"` stopped at an escaped
+// quote and left the tail of the password on screen.
+const PASSWORD_VALUE =
+  /(\bpassword\s*=\s*)("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|["'][^\n]*|[^\s,}\n]+)/g;
 
 /** D-29 / D-11.1: маскирует password строки в credentials.toml для display. */
 function maskCredentialsToml(raw: string): string {
-  return raw
-    .split("\n")
-    .map((line) => line.replace(MASK_PASSWORD_LINE, '$1"••••••••"'))
-    .join("\n");
+  return raw.replace(PASSWORD_VALUE, '$1"••••••••"');
 }
 
 export function ConfigurationTab({
@@ -75,10 +74,13 @@ export function ConfigurationTab({
 }: ConfigurationTabProps) {
   const { t } = useTranslation();
   const { log: activityLog } = useActivityLog();
+  const presentErr = usePresentError();
+  const openExternalLink = useOpenExternalLink();
 
   const [fetchedBundle, setFetchedBundle] = useState<ConfigBundle | null>(null);
   const [loading, setLoading] = useState<boolean>(!_storybook);
-  const [error, setError] = useState<string | null>(null);
+  // FIX-03: the sentence is shown; the raw text only travels as the copyable detail.
+  const [error, setError] = useState<PresentedError | null>(null);
 
   // Live bundle: prop в Storybook, fetch state в production.
   const bundle = _storybook ? _mockBundle ?? null : fetchedBundle;
@@ -111,11 +113,15 @@ export function ConfigurationTab({
       .then((b) => {
         if (token.current) return;
         setFetchedBundle(b);
+        // A silent refresh that worked ends the error of the load before it.
+        setError(null);
       })
       .catch((e) => {
         if (token.current) return;
         // Silent refresh: don't tear down the current view on a transient error.
-        if (!silent) setError(e instanceof Error ? e.message : String(e));
+        if (!silent) setError(presentErr(e, "errors.action.load_server_config", {
+          secrets: [sshParams.password, sshParams.host, sshParams.user],
+        }));
       })
       .finally(() => {
         if (!token.current && !silent) setLoading(false);
@@ -164,13 +170,18 @@ export function ConfigurationTab({
   };
 
   const handleDocsClick = () => {
-    void openExternalUrl(
+    void openExternalLink(
       "https://github.com/TrustTunnel/TrustTunnel/blob/master/CONFIGURATION.md",
-    ).catch(() => {});
+    );
   };
 
   const finalLoading = _forceLoading ?? loading;
-  const finalError = _forceError ?? error;
+  const finalError: PresentedError | null =
+    _forceError
+      ? typeof _forceError === "string"
+        ? { text: _forceError }
+        : _forceError
+      : error;
 
   if (finalLoading) {
     return (
@@ -190,12 +201,15 @@ export function ConfigurationTab({
         heading={t("server.config.error_load", {
           defaultValue: "Не удалось загрузить конфигурацию",
         })}
-        body={finalError}
+        body={finalError.text}
         action={
-          <Button variant="secondary" onClick={reload}>
-            <RotateCcw size={16} className="mr-1.5" aria-hidden="true" />
-            {t("errors.retry", { defaultValue: "Повторить" })}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={reload}>
+              <RotateCcw size={16} className="mr-1.5" aria-hidden="true" />
+              {t("errors.retry", { defaultValue: "Повторить" })}
+            </Button>
+            {finalError.detail && <CopyDetailsButton detail={finalError.detail} />}
+          </div>
         }
       />
     );
@@ -224,9 +238,7 @@ export function ConfigurationTab({
         <LazyAccordionSection key={file.name} title={file.title}>
           {file.content.trim().length === 0 ? (
             <p className="text-body-sm text-[var(--color-text-muted)] italic">
-              {t("server.config.empty_file", {
-                defaultValue: "Файл пуст",
-              })}
+              {t("server.config.empty_file")}
             </p>
           ) : (
             <pre

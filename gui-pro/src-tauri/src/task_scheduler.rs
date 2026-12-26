@@ -45,12 +45,12 @@ use windows::Win32::System::Services::{
     SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
 };
 use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::TaskScheduler::{
     IExecAction, ILogonTrigger, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler,
     TASK_ACTION_EXEC, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST,
     TASK_TRIGGER_LOGON,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::VARIANT;
 
 use crate::logging::log_app;
@@ -112,6 +112,10 @@ pub(crate) fn autostart_task_name() -> Result<String, String> {
 /// and a VPN client left connected is exactly that. It is set and then read back off the
 /// registered task, because «we asked for it» and «the task carries it» are different facts.
 pub(crate) const RUN_INDEFINITELY: &str = "PT0S";
+
+/// The priority in the scheduler's own scale at which a task runs like a program that the user
+/// starts.
+const USUAL_PRIORITY: i32 = 5;
 
 /// The scheduler's root folder, spelled the way the interface wants it.
 const ROOT_FOLDER: &str = "\\";
@@ -179,10 +183,7 @@ fn with_scheduler<T>(
 ///
 /// # Safety
 /// `root` must be a live `ITaskFolder` for the scheduler's root.
-unsafe fn autostart_folder(
-    root: &ITaskFolder,
-    create: bool,
-) -> windows::core::Result<ITaskFolder> {
+unsafe fn autostart_folder(root: &ITaskFolder, create: bool) -> windows::core::Result<ITaskFolder> {
     unsafe {
         let path = BSTR::from(format!("\\{AUTOSTART_TASK_FOLDER}"));
         match root.GetFolder(&path) {
@@ -212,7 +213,9 @@ unsafe fn autostart_folder(
 /// `task` must be a live `IRegisteredTask`.
 unsafe fn limit_of(task: &IRegisteredTask) -> windows::core::Result<String> {
     let mut limit = BSTR::new();
-    task.Definition()?.Settings()?.ExecutionTimeLimit(&mut limit)?;
+    task.Definition()?
+        .Settings()?
+        .ExecutionTimeLimit(&mut limit)?;
     Ok(limit.to_string())
 }
 
@@ -646,6 +649,9 @@ pub(crate) fn register_logon_task(task_name: &str, exe: &Path) -> Result<String,
         // silent lie this whole module exists to end.
         settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
         settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
+        // The scheduler's own value is 7, one step below every other program, and the core gets
+        // what the app has (`own_process.rs`).
+        settings.SetPriority(USUAL_PRIORITY)?;
 
         let trigger = def.Triggers()?.Create(TASK_TRIGGER_LOGON)?;
         let logon: ILogonTrigger = trigger.cast()?;
@@ -1168,8 +1174,7 @@ mod tests {
     ///
     /// Two counters rather than one, because «4 skipped» means nothing without «out of how many»,
     /// and the pair is what makes the summary line comparable between two runs on two machines.
-    static MEASURED_HALVES: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
+    static MEASURED_HALVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static UNMEASURED_HALVES: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
@@ -1226,41 +1231,44 @@ mod tests {
         let exe = protected_target();
         let exe_str = exe.to_string_lossy().into_owned();
 
-        with_scheduler("self-test fixture RegisterTaskDefinition", |service, root| unsafe {
-            let def = service.NewTask(0)?;
+        with_scheduler(
+            "self-test fixture RegisterTaskDefinition",
+            |service, root| unsafe {
+                let def = service.NewTask(0)?;
 
-            // No `SetRunLevel`. The platform default is the unprivileged one, and that is the
-            // single deliberate difference from the production definition.
-            let principal = def.Principal()?;
-            principal.SetId(&BSTR::from("Author"))?;
-            principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+                // No `SetRunLevel`. The platform default is the unprivileged one, and that is the
+                // single deliberate difference from the production definition.
+                let principal = def.Principal()?;
+                principal.SetId(&BSTR::from("Author"))?;
+                principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
 
-            let settings = def.Settings()?;
-            settings.SetEnabled(VARIANT_TRUE)?;
-            settings.SetExecutionTimeLimit(&BSTR::from(limit))?;
+                let settings = def.Settings()?;
+                settings.SetEnabled(VARIANT_TRUE)?;
+                settings.SetExecutionTimeLimit(&BSTR::from(limit))?;
 
-            let trigger = def.Triggers()?.Create(TASK_TRIGGER_LOGON)?;
-            let logon: ILogonTrigger = trigger.cast()?;
-            logon.SetId(&BSTR::from("LogonTrigger"))?;
-            logon.SetUserId(&BSTR::from(identity.account.as_str()))?;
+                let trigger = def.Triggers()?.Create(TASK_TRIGGER_LOGON)?;
+                let logon: ILogonTrigger = trigger.cast()?;
+                logon.SetId(&BSTR::from("LogonTrigger"))?;
+                logon.SetUserId(&BSTR::from(identity.account.as_str()))?;
 
-            let action = def.Actions()?.Create(TASK_ACTION_EXEC)?;
-            let exec: IExecAction = action.cast()?;
-            exec.SetPath(&BSTR::from(exe_str.as_str()))?;
+                let action = def.Actions()?.Create(TASK_ACTION_EXEC)?;
+                let exec: IExecAction = action.cast()?;
+                exec.SetPath(&BSTR::from(exe_str.as_str()))?;
 
-            let empty = VARIANT::default();
-            let folder = autostart_folder(root, true)?;
-            folder.RegisterTaskDefinition(
-                &BSTR::from(name),
-                &def,
-                TASK_CREATE_OR_UPDATE.0,
-                &empty,
-                &empty,
-                TASK_LOGON_INTERACTIVE_TOKEN,
-                &empty,
-            )?;
-            Ok(())
-        })
+                let empty = VARIANT::default();
+                let folder = autostart_folder(root, true)?;
+                folder.RegisterTaskDefinition(
+                    &BSTR::from(name),
+                    &def,
+                    TASK_CREATE_OR_UPDATE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &empty,
+                )?;
+                Ok(())
+            },
+        )
     }
 
     /// Why an arm that must reach the REAL Task Scheduler cannot be measured in this service
@@ -1563,10 +1571,19 @@ mod tests {
         // Everything the read must NOT swallow. Each of these once came back as «not enabled».
         for (code, what) in [
             (0x8007_0005u32, "E_ACCESSDENIED — the OS refused the read"),
-            (0x8007_0424, "ERROR_SERVICE_DOES_NOT_EXIST — the scheduler service is not there"),
-            (0x8007_042C, "ERROR_SERVICE_DEPENDENCY_FAIL — it could not start"),
+            (
+                0x8007_0424,
+                "ERROR_SERVICE_DOES_NOT_EXIST — the scheduler service is not there",
+            ),
+            (
+                0x8007_042C,
+                "ERROR_SERVICE_DEPENDENCY_FAIL — it could not start",
+            ),
             (0x8000_4005, "E_FAIL — an unclassified COM failure"),
-            (0x8000_401A, "CO_E_RUNAS_LOGON_FAILURE — the activation failed"),
+            (
+                0x8000_401A,
+                "CO_E_RUNAS_LOGON_FAILURE — the activation failed",
+            ),
         ] {
             assert!(
                 !is_absent(&of(code)),
@@ -1653,7 +1670,10 @@ mod tests {
             return;
         }
 
-        assert!(!task_exists(T_ABSENT), "an unregistered task must not exist");
+        assert!(
+            !task_exists(T_ABSENT),
+            "an unregistered task must not exist"
+        );
         assert_eq!(
             task_is_enabled(T_ABSENT),
             Ok(false),
@@ -1781,6 +1801,13 @@ mod tests {
             RUN_INDEFINITELY,
             "the registered task must carry the run-indefinitely limit"
         );
+        let priority = with_scheduler("ITaskFolder::GetTask", |_service, root| unsafe {
+            let task = autostart_folder(root, false)?.GetTask(&BSTR::from(name))?;
+            let mut priority = 0;
+            task.Definition()?.Settings()?.Priority(&mut priority)?;
+            Ok(priority)
+        });
+        assert_eq!(priority.expect("readable"), USUAL_PRIORITY);
     }
 
     // ── The install-directory gate (CR-01, D-10 item 2) ──────────────────────────────────────
@@ -2027,10 +2054,12 @@ mod tests {
     /// does not change, and two accounts can never share one.
     #[test]
     fn two_users_never_share_one_registration() {
-        let first =
-            autostart_task_path(&autostart_task_name_for("S-1-5-21-1111111111-1111111111-1001"));
-        let second =
-            autostart_task_path(&autostart_task_name_for("S-1-5-21-1111111111-1111111111-1002"));
+        let first = autostart_task_path(&autostart_task_name_for(
+            "S-1-5-21-1111111111-1111111111-1001",
+        ));
+        let second = autostart_task_path(&autostart_task_name_for(
+            "S-1-5-21-1111111111-1111111111-1002",
+        ));
 
         assert_ne!(
             first, second,
@@ -2052,8 +2081,9 @@ mod tests {
     /// executable, which is the orphan `installer-hooks.nsh` § 4 exists to prevent.
     #[test]
     fn every_registration_lives_where_the_uninstaller_sweeps() {
-        let path =
-            autostart_task_path(&autostart_task_name_for("S-1-5-21-1111111111-1111111111-1001"));
+        let path = autostart_task_path(&autostart_task_name_for(
+            "S-1-5-21-1111111111-1111111111-1001",
+        ));
         let prefix = format!("\\{AUTOSTART_TASK_FOLDER}\\");
 
         assert!(
@@ -2169,8 +2199,10 @@ mod tests {
 
     #[test]
     fn a_failure_while_the_service_is_stopped_leads_with_the_scheduler_code() {
-        let classified =
-            classify_scheduler_failure(RAW_PATH_NOT_FOUND.to_string(), SchedulerService::NotRunning);
+        let classified = classify_scheduler_failure(
+            RAW_PATH_NOT_FOUND.to_string(),
+            SchedulerService::NotRunning,
+        );
 
         assert!(
             classified.starts_with("AUTOSTART_REFUSED_SCHEDULER_UNAVAILABLE:"),
@@ -2318,7 +2350,12 @@ mod tests {
                 )
             });
 
-            let line = verdict_line(false, "an_arm_that_needed_the_scheduler", Half::Privileged, &why);
+            let line = verdict_line(
+                false,
+                "an_arm_that_needed_the_scheduler",
+                Half::Privileged,
+                &why,
+            );
             assert!(
                 line.starts_with("NOT MEASURED"),
                 "the verdict must LEAD with the words a reader greps for: {line}"

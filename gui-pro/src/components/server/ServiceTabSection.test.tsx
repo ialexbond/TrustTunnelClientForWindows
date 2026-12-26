@@ -15,37 +15,25 @@
  *   - BBR loading state → spinner, NO Toggle (re-mock useBbrState loading=true)
  *   - BBR enabled state → switch aria-checked=true
  *   - BBR toggle invoked → clicking the switch calls bbr.toggle()
- *   - onSidecarUpdateSeen FIRES when an update is available (mock useSidecarVersions returning
- *     a newer release than state.serverInfo.version)
- *   - onSidecarUpdateSeen does NOT fire when installed === latest (no update available)
  *   - handleAppliedWithRefresh → after a successful update the orchestrator calls
  *     state.loadServerInfo(true) TWICE (0ms + 2500ms) — the post-update re-probe window.
  *
- * ## Wiring note (RESEARCH §3 stream 5 + ServiceTabSection.tsx:112-167)
- *
- * ServiceTabSection IGNORES its underscore-prefixed `currentVersion / sidecarAvailable /
- * latestVersion` props. The real version source is `state.serverInfo.version` +
- * the local `useSidecarVersions(sshParams)` GitHub list, which together drive both
- * `onSidecarUpdateSeen` (cascade signal) and `computedSidecarAvailable`. Therefore the
- * update-related cases mock `useSidecarVersions` (the real source) — NOT a blanket mock
- * of `ProtocolUpdateSection`'s update logic.
- *
- * `ProtocolUpdateSection` is mocked to a light stub ONLY to (a) keep its Modal portal /
- * Select listbox / Tauri calls out of these orchestrator tests, and (b) expose the
- * `onSidecarUpdateApplied` prop so the `handleAppliedWithRefresh` 0ms+2500ms timing
- * contract can be asserted deterministically. The stub still carries the real
- * `protocol-update-card` testid so block-order assertions remain meaningful.
+ * `ProtocolUpdateSection` is a light stub here: it keeps the window's portal, the list and its
+ * Tauri calls out of these tests, and hands out its props. It still carries the real
+ * `protocol-update-card` testid, so the order of the blocks stays checked.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { screen, waitFor, act } from "@testing-library/react";
+import { fireEvent, screen, waitFor, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import i18n from "../../shared/i18n";
 import { renderWithProviders as render } from "../../test/test-utils";
 import { makeState } from "../../test/fixtures";
 import { ServiceTabSection } from "./ServiceTabSection";
 import { useBbrState } from "./useBbrState";
-import { useSidecarVersions } from "./useSidecarVersions";
-import type { SidecarReleaseInfo } from "./useSidecarVersions";
+import { useMtProtoState } from "./useMtProtoState";
+import { useCamouflageState } from "./useCamouflageState";
+import { useIpv6State } from "./useIpv6State";
+import type { ProtocolUpdateSectionProps } from "./ProtocolUpdateSection";
 
 // ── Mock hooks that make SSH calls on mount ──────────────────────────────────
 
@@ -57,7 +45,8 @@ vi.mock("./useBbrState", () => ({
   })),
 }));
 
-vi.mock("./useMtProtoState", () => ({
+vi.mock("./useMtProtoState", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./useMtProtoState")>()),
   useMtProtoState: vi.fn(() => ({
     status: null,
     loading: false,
@@ -68,6 +57,30 @@ vi.mock("./useMtProtoState", () => ({
     installSteps: [],
     currentStep: 0,
     stepStatus: "pending" as const,
+  })),
+}));
+
+// Phase 39 (CAM-02): the camouflage hook reads the server on mount; the card itself stays real.
+vi.mock("./useCamouflageState", () => ({
+  useCamouflageState: vi.fn(() => ({
+    status: { status: "off", domain: "vpn.example.org", managedByUs: true },
+    loading: false,
+    busy: false,
+    step: null,
+    progress: 0,
+    failure: null,
+    refresh: vi.fn(async () => {}),
+    enable: vi.fn(async () => {}),
+    disable: vi.fn(async () => {}),
+    replaceManual: vi.fn(async () => {}),
+  })),
+}));
+
+// Phase 40 (D-23a): the IPv6 hook reads the server on mount; the card itself stays real.
+vi.mock("./useIpv6State", () => ({
+  useIpv6State: vi.fn(() => ({
+    state: "offer" as const,
+    requestEnable: vi.fn(async () => {}),
   })),
 }));
 
@@ -89,36 +102,11 @@ vi.mock("./DangerZoneSection", () => ({
   DangerZoneSection: () => <div data-testid="danger-zone-section">DangerZoneSection</div>,
 }));
 
-// `useSidecarVersions` is the REAL version source for the update cascade (the
-// component ignores its update-related props). Mock it so we can drive the
-// "update available / not available" branches deterministically without Tauri.
-vi.mock("./useSidecarVersions", () => ({
-  useSidecarVersions: vi.fn(() => ({
-    versions: [],
-    loading: false,
-    error: null,
-    refresh: vi.fn(async () => {}),
-  })),
-}));
-
-// ProtocolUpdateSection light stub — keeps the real card testid (block-order
-// assertions stay meaningful) AND captures the `onSidecarUpdateApplied` prop so
-// the orchestrator's `handleAppliedWithRefresh` double-refresh timing can be
-// asserted. The stub does NOT replace the update DETECTION logic — that lives in
-// ServiceTabSection itself (driven by useSidecarVersions, mocked above).
-let capturedOnApplied: (() => void) | undefined;
-let capturedLatestVersion: string | undefined;
-let capturedSidecarAvailable: boolean | undefined;
+let versionCard: ProtocolUpdateSectionProps;
 
 vi.mock("./ProtocolUpdateSection", () => ({
-  ProtocolUpdateSection: (props: {
-    onSidecarUpdateApplied?: () => void;
-    latestVersion?: string;
-    sidecarAvailable?: boolean;
-  }) => {
-    capturedOnApplied = props.onSidecarUpdateApplied;
-    capturedLatestVersion = props.latestVersion;
-    capturedSidecarAvailable = props.sidecarAvailable;
+  ProtocolUpdateSection: (props: ProtocolUpdateSectionProps) => {
+    versionCard = props;
     return <div data-testid="protocol-update-card">ProtocolUpdateSection(stub)</div>;
   },
 }));
@@ -126,36 +114,24 @@ vi.mock("./ProtocolUpdateSection", () => ({
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 const mockedUseBbrState = vi.mocked(useBbrState);
-const mockedUseSidecarVersions = vi.mocked(useSidecarVersions);
 
 function bbr(
-  overrides: Partial<{ enabled: boolean; loading: boolean; toggle: () => Promise<void> }> = {},
+  overrides: Partial<{
+    enabled: boolean;
+    unread: boolean;
+    loading: boolean;
+    detect: () => Promise<void>;
+    toggle: () => Promise<void>;
+  }> = {},
 ) {
   return {
     enabled: false,
+    unread: false,
     loading: false,
+    detect: vi.fn(async () => {}),
     toggle: vi.fn(async () => {}),
     ...overrides,
   } as unknown as ReturnType<typeof useBbrState>;
-}
-
-function sidecar(versions: SidecarReleaseInfo[]) {
-  return {
-    versions,
-    loading: false,
-    error: null,
-    refresh: vi.fn(async () => {}),
-  };
-}
-
-function release(version: string): SidecarReleaseInfo {
-  return {
-    version,
-    tag: `v${version}`,
-    assetDownloadUrl: "",
-    assetSizeBytes: 0,
-    publishedAt: "",
-  };
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -164,12 +140,8 @@ describe("ServiceTabSection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     void i18n.changeLanguage("ru");
-    capturedOnApplied = undefined;
-    capturedLatestVersion = undefined;
-    capturedSidecarAvailable = undefined;
     // Restore sane defaults after clearAllMocks wiped the implementations.
     mockedUseBbrState.mockImplementation(() => bbr());
-    mockedUseSidecarVersions.mockImplementation(() => sidecar([]));
   });
 
   afterEach(() => {
@@ -200,6 +172,29 @@ describe("ServiceTabSection", () => {
 
     // Danger Zone Accordion present (title text)
     expect(screen.getByText(i18n.t("server.danger.title"))).toBeInTheDocument();
+  });
+
+  it("ipv6_card_sits_after_bbr_and_before_mtproto and the hook gets the SSH parameters and snackbar", () => {
+    const state = makeState();
+    render(<ServiceTabSection state={state} />);
+
+    const bbrCard = screen.getByTestId("bbr-card");
+    const ipv6Card = screen.getByTestId("ipv6-card");
+    const mtprotoCard = screen.getByTestId("mtproto-section-card");
+    const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(bbrCard.compareDocumentPosition(ipv6Card) & FOLLOWING).toBeTruthy();
+    expect(ipv6Card.compareDocumentPosition(mtprotoCard) & FOLLOWING).toBeTruthy();
+    expect(vi.mocked(useIpv6State)).toHaveBeenCalledWith(state.sshParams, state.pushSuccess);
+  });
+
+  it("ipv6_card_absent_for_a_server_without_usable_ipv6 (D-23a)", () => {
+    vi.mocked(useIpv6State).mockImplementation(() => ({
+      state: "hidden",
+      requestEnable: vi.fn(async () => {}),
+    }));
+    render(<ServiceTabSection state={makeState()} />);
+    expect(screen.queryByTestId("ipv6-card")).toBeNull();
+    expect(screen.queryByText(i18n.t("server.service.ipv6.title"))).toBeNull();
   });
 
   it("restart_button_not_in_service (W5 explicit anti-presence) — overview-restart-service-button MUST NOT be in Utilities", () => {
@@ -259,6 +254,51 @@ describe("ServiceTabSection", () => {
     expect(bbrToggle).not.toBeNull();
   });
 
+  it("a BBR state that was not read is said so, cannot be switched, and is read again on return to the tab", () => {
+    const detect = vi.fn(async () => {});
+    mockedUseBbrState.mockImplementation(() => bbr({ unread: true, detect }));
+    const { rerender } = render(<ServiceTabSection state={makeState()} active={false} />);
+    const card = screen.getByTestId("bbr-card");
+    expect(within(card).getByText("Не удалось проверить состояние")).toBeVisible();
+    expect(within(card).queryByRole("switch")).not.toBeInTheDocument();
+    expect(detect).not.toHaveBeenCalled();
+
+    rerender(<ServiceTabSection state={makeState()} active />);
+    expect(detect).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(card).getByRole("button", { name: "Повторить" }));
+    expect(detect).toHaveBeenCalledTimes(2);
+
+    // Asked again: the button keeps its place, so nothing jumps when no answer comes once more.
+    mockedUseBbrState.mockImplementation(() => bbr({ unread: true, loading: true, detect }));
+    rerender(<ServiceTabSection state={makeState()} active />);
+    expect(within(card).getByRole("button", { name: "Повторить" })).toBeDisabled();
+    expect(within(card).getByText(i18n.t("server.service.bbr.detecting"))).toBeVisible();
+  });
+
+  it("an MTProto state that was not read is read again on return to the tab", () => {
+    const load = vi.fn(async () => {});
+    const usual = vi.mocked(useMtProtoState).getMockImplementation()!;
+    const mtproto = (status: unknown) =>
+      vi.mocked(useMtProtoState).mockImplementation((...args) => ({
+        ...usual(...args),
+        status: status as ReturnType<typeof useMtProtoState>["status"],
+        statusSettled: true,
+        load,
+      }));
+    mtproto(null);
+    const { rerender } = render(<ServiceTabSection state={makeState()} active={false} />);
+    expect(load).not.toHaveBeenCalled();
+    rerender(<ServiceTabSection state={makeState()} active />);
+    expect(load).toHaveBeenCalledTimes(1);
+
+    mtproto({ installed: false, active: false });
+    rerender(<ServiceTabSection state={makeState()} active={false} />);
+    rerender(<ServiceTabSection state={makeState()} active />);
+    expect(load).toHaveBeenCalledTimes(1);
+    vi.mocked(useMtProtoState).mockImplementation(usual);
+  });
+
   it("bbr_loading_keeps_switch_mounted_with_aria_busy — no Loader2/Toggle swap, no flicker (B-2.5/A-1)", () => {
     // B-2.5/A-1: the loading transition must NOT unmount the switch. The shared
     // Toggle now renders the spinner INSIDE the thumb (loading prop), so the
@@ -312,92 +352,31 @@ describe("ServiceTabSection", () => {
     expect(toggleSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("latest_derives_by_semver_max_not_publish_order — older release first still yields the semver-max (E-17)", () => {
-    // E-17: the GitHub releases feed is ordered by PUBLISH time, not semver.
-    // Here [0] (1.0.30) is an OLDER version than [1] (1.0.34) — the old
-    // `githubReleases[0]?.version` would wrongly pick 1.0.30. With latestSemver
-    // the derived "latest" is the semver-max (1.0.34), so the ProtocolUpdate
-    // card receives 1.0.34 as latestVersion and the update is detected.
-    mockedUseSidecarVersions.mockImplementation(() =>
-      sidecar([release("1.0.30"), release("1.0.34"), release("1.0.33")]),
-    );
-
-    render(
+  it("the version card gets what the panel's probe says about the server", () => {
+    const shippedVersions = ["1.3.1", "1.3.1-mod.2"];
+    const { rerender } = render(
       <ServiceTabSection
-        state={makeState({ serverInfo: { version: "1.0.20" } as never })}
+        state={makeState({ serverInfo: { version: "1.1.0", shippedVersions } as never })}
       />,
     );
+    expect(versionCard.currentVersion).toBe("1.1.0");
+    expect(versionCard.shippedVersions).toEqual(shippedVersions);
 
-    // The stub captured the latestVersion forwarded to ProtocolUpdateSection.
-    expect(capturedLatestVersion).toBe("1.0.34");
-    // …and an update is available (installed 1.0.20 < semver-max 1.0.34).
-    expect(capturedSidecarAvailable).toBe(true);
-  });
-
-  it("no_update_when_installed_is_semver_max — installed === highest release (E-17)", () => {
-    // Installed 1.0.34 equals the semver-max of the (publish-ordered) feed →
-    // no update available, even though [0] is the older 1.0.30.
-    mockedUseSidecarVersions.mockImplementation(() =>
-      sidecar([release("1.0.30"), release("1.0.34"), release("1.0.33")]),
-    );
-
-    render(
-      <ServiceTabSection
-        state={makeState({ serverInfo: { version: "1.0.34" } as never })}
-      />,
-    );
-
-    expect(capturedLatestVersion).toBe("1.0.34");
-    expect(capturedSidecarAvailable).toBe(false);
-  });
-
-  it("mounting_does_not_fire_onSidecarUpdateSeen — E-15 mount-effect removed (dismissal moved to ServerTabs in 09-13)", async () => {
-    // E-15: the one-shot mount-effect that fired onSidecarUpdateSeen is gone.
-    // Dismissal of the «Панель управления» dot is now ServerTabs' visit-keyed
-    // effect (Plan 09-13). Even with an update available and the prop supplied,
-    // mounting ServiceTabSection must NOT call it.
-    mockedUseSidecarVersions.mockImplementation(() =>
-      sidecar([release("1.0.34"), release("1.0.33")]),
-    );
-    const onSeen = vi.fn();
-
-    render(
-      <ServiceTabSection
-        state={makeState({ serverInfo: { version: "1.0.20" } as never })}
-        onSidecarUpdateSeen={onSeen}
-      />,
-    );
-
-    // Flush effects, then assert the signal never fired on mount.
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(onSeen).not.toHaveBeenCalled();
+    // No version means no program on the server, not a version called "".
+    rerender(<ServiceTabSection state={makeState({ serverInfo: { version: "" } as never })} />);
+    expect(versionCard.currentVersion).toBe("unknown");
+    expect(versionCard.shippedVersions).toBeUndefined();
   });
 
   it("handleAppliedWithRefresh_double_loadServerInfo — update applied re-probes loadServerInfo(true) at 0ms and 2500ms", () => {
     vi.useFakeTimers();
     const loadServerInfo = vi.fn().mockResolvedValue(undefined);
-    const onApplied = vi.fn();
+    render(<ServiceTabSection state={makeState({ loadServerInfo })} />);
 
-    render(
-      <ServiceTabSection
-        state={makeState({ loadServerInfo })}
-        onSidecarUpdateApplied={onApplied}
-      />,
-    );
-
-    // The orchestrator passes a wrapped callback (handleAppliedWithRefresh) down
-    // to ProtocolUpdateSection — captured by the stub above.
-    expect(capturedOnApplied).toBeTypeOf("function");
-
-    // Simulate the child firing its update-success cascade.
     act(() => {
-      capturedOnApplied!();
+      void versionCard.onSidecarUpdateApplied!();
     });
 
-    // Parent's own re-probe pipeline triggered immediately + first loadServerInfo at 0ms.
-    expect(onApplied).toHaveBeenCalledTimes(1);
     expect(loadServerInfo).toHaveBeenCalledTimes(1);
     expect(loadServerInfo).toHaveBeenLastCalledWith(true);
 
@@ -412,6 +391,23 @@ describe("ServiceTabSection", () => {
     });
     expect(loadServerInfo).toHaveBeenCalledTimes(2);
     expect(loadServerInfo).toHaveBeenLastCalledWith(true);
+  });
+
+  it("handleAppliedWithRefresh_settles_with_the_read — the progress window waits for the new version", async () => {
+    let read!: () => void;
+    const loadServerInfo = vi.fn(() => new Promise<void>((resolve) => { read = resolve; }));
+    render(<ServiceTabSection state={makeState({ loadServerInfo })} />);
+
+    const settled = vi.fn();
+    const applied = versionCard.onSidecarUpdateApplied!() as Promise<void>;
+    void applied.then(settled);
+    await act(async () => {});
+    expect(settled).not.toHaveBeenCalled();
+
+    await act(async () => {
+      read();
+    });
+    expect(settled).toHaveBeenCalledTimes(1);
   });
 
   it("no_danger_start_stop_button_at_orchestrator_level — FIXED false green (was :160 name-vs-assertion mismatch)", () => {
@@ -436,5 +432,44 @@ describe("ServiceTabSection", () => {
       dangerAccordion?.getAttribute("aria-controls") ?? "",
     );
     expect(region?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("D-07: the MTProto hook gets a callback that reloads the server info silently after an upgrade", () => {
+    const loadServerInfo = vi.fn().mockResolvedValue(undefined);
+    render(<ServiceTabSection state={makeState({ loadServerInfo })} />);
+
+    const onServerChanged = vi.mocked(useMtProtoState).mock.calls[0]?.[2];
+    expect(onServerChanged).toBeTypeOf("function");
+    expect(loadServerInfo).not.toHaveBeenCalled();
+    onServerChanged?.();
+    expect(loadServerInfo).toHaveBeenCalledTimes(1);
+    expect(loadServerInfo).toHaveBeenCalledWith(true);
+  });
+
+  it("D-14: the camouflage card sits directly after the MTProto card and before Benchmark", () => {
+    render(<ServiceTabSection state={makeState()} />);
+
+    const mtprotoCard = document.querySelector('[data-testid="mtproto-section-card"]');
+    const camouflageCard = document.querySelector('[data-testid="camouflage-section-card"]');
+    const benchmarkCard = document.querySelector('[data-testid="benchmark-section-card"]');
+    expect(camouflageCard).not.toBeNull();
+
+    const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(mtprotoCard!.compareDocumentPosition(camouflageCard!) & FOLLOWING).toBeTruthy();
+    expect(camouflageCard!.compareDocumentPosition(benchmarkCard!) & FOLLOWING).toBeTruthy();
+    // The card is a status line with one «Настроить» (39-57): no switch of its own.
+    expect(within(camouflageCard as HTMLElement).getByRole("button", { name: "Настроить" })).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Маскировка под сайт" })).not.toBeInTheDocument();
+  });
+
+  it("CAM-02: the camouflage hook gets the SSH parameters and the tab's visibility", () => {
+    const state = makeState();
+    const { rerender } = render(<ServiceTabSection state={state} active={false} />);
+    expect(vi.mocked(useCamouflageState).mock.calls[0]?.[0]).toBe(state.sshParams);
+    expect(vi.mocked(useCamouflageState).mock.calls[0]?.[2]).toBe(false);
+
+    rerender(<ServiceTabSection state={state} active />);
+    const calls = vi.mocked(useCamouflageState).mock.calls;
+    expect(calls[calls.length - 1]?.[2]).toBe(true);
   });
 });

@@ -36,6 +36,18 @@ export interface ConnectionToastDetailRow {
   valueColor?: string;
 }
 
+/**
+ * One short note line shown UNDER the body (Phase 36): a fact about the connect that the body does
+ * not carry, e.g. «Kill Switch оставлен включённым». Wraps instead of truncating, so a long
+ * translated note stays readable at the plate width. Display text only (D-29).
+ */
+export interface ConnectionToastNote {
+  /** The note text, already translated. Rendered as React text (auto-escaped). */
+  text: string;
+  /** Optional colour token (`var(--…)`, no hex); defaults to the muted text colour. */
+  color?: string;
+}
+
 export interface ConnectionToastProps {
   /** State icon (Lucide element). Rendered in the state colour. */
   icon: ReactNode;
@@ -45,6 +57,8 @@ export interface ConnectionToastProps {
   title: string;
   /** Quiet one-line body — what happened, in plain Russian. Rendered as text (never markup). */
   body: string;
+  /** Optional note lines shown right under the body, above the detail block (Phase 36). */
+  notes?: ConnectionToastNote[];
   /**
    * Optional detail rows shown UNDER the body (13-08 — richer CONNECT notifications). When present,
    * a hairline-separated block lists the endpoint address / login / connect-time ping. Only the
@@ -52,6 +66,14 @@ export interface ConnectionToastProps {
    * values are display strings only — never the password.
    */
   details?: ConnectionToastDetailRow[];
+  /**
+   * Optional action under the body and notes (Phase 40, S3) — one button for a plate that asks the
+   * user for a decision, e.g. «Отключить» on the hold plate. Same name and type as
+   * `ServiceCard.action`. It sits in its own right-aligned row as wide as the toast and STOPS click
+   * propagation, so pressing it never also restores the main window (the body-click). Colours and
+   * sizes come from the passed element (design-system tokens).
+   */
+  action?: ReactNode;
   /** Show the × close affordance (default true). */
   closable?: boolean;
   /**
@@ -96,7 +118,9 @@ export function ConnectionToast({
   iconColor,
   title,
   body,
+  notes,
   details,
+  action,
   closable = true,
   closeLabel = "Закрыть уведомление",
   closeTooltip = "Закрыть",
@@ -154,6 +178,28 @@ export function ConnectionToast({
             the toast is width-capped, not text-clipped, so long config names stay readable.
             Rendered as React text (V5 — no dangerouslySetInnerHTML). */}
         <p className="mt-0.5 text-xs text-[var(--color-text-secondary)]">{body}</p>
+        {/* Phase 36: note lines (Kill Switch kept, all servers failed, DNS facts). Muted by default and
+            wrapped, never truncated — they carry a consequence the user must be able to read. */}
+        {notes?.map((n, i) => (
+          <p
+            key={i}
+            className="mt-0.5 text-caption leading-snug text-[var(--color-text-muted)]"
+            style={n.color ? { color: n.color } : undefined}
+          >
+            {n.text}
+          </p>
+        ))}
+        {/* Phase 40 (S3): the optional action row. The stopPropagation keeps a press from also
+            reaching the plate's body-click (restore the window). It reaches under the icon and the
+            × (each takes --space-7 with its gap): two buttons do not fit the text column. */}
+        {action && (
+          <div
+            className={`-ml-[var(--space-7)] mt-[var(--space-2)] flex justify-end ${closable ? "-mr-[var(--space-7)]" : ""}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {action}
+          </div>
+        )}
         {/* 13-08: optional detail rows (address / login / ping) under the body for CONNECT plates.
             A hairline separator sets them apart from the body; each row is a small muted icon + a
             value (mono for addresses/pings). Rendered as text (D-29 — display values only, never

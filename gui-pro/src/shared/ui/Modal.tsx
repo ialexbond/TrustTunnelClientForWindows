@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useState, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useCallback, useId, useState, useRef, type ButtonHTMLAttributes, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -56,13 +56,104 @@ interface ModalProps {
    * sharing the canonical close button. Undefined = nothing extra rendered.
    */
   header?: ReactNode;
+  /**
+   * Opt-in initial focus target. By default focus lands on the first focusable control, which is the
+   * close cross when `showCloseButton` is on; a dialog whose main answer is a button further down
+   * passes that button's ref (a `useRef` object, so its identity is stable). Read when the content box mounts. Undefined (or a ref that is
+   * still empty) keeps the first-focusable behaviour, so existing modals do not change.
+   */
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  /**
+   * Opt-in pinned layout (Phase 37 UI-01). Undefined = byte-stable: the panel scrolls as a whole
+   * exactly as before. Any other value (null included) pins header and footer and scrolls only the
+   * body; null or false renders no footer row.
+   */
+  footer?: ReactNode;
+  /**
+   * Opt-in file-drop target (G-39-39b). Every open window marks its portal root `data-modal-open`
+   * and the document-level drop hook (useFileDrop) ignores dragged files while any marked window is
+   * open, because a file dropped behind a window would import into a screen the user cannot see.
+   * A window that exists to RECEIVE files (the config import window) sets this to also carry
+   * `data-accepts-file-drop`, which lifts the block for that window alone. Default `false`: every
+   * other window and dialog keeps blocking drops.
+   */
+  acceptsFileDrop?: boolean;
 }
+
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * Focusable controls inside the panel. Controls under an aria-hidden wrapper are skipped: a user
+ * cannot reach them (ActionRow keeps an invisible copy of its buttons to measure them), so they
+ * must never become the first or last stop of the focus trap or the initial focus target.
+ */
+function focusablesIn(box: HTMLElement | null): HTMLElement[] {
+  if (!box) return [];
+  return Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => {
+    const hidden = el.closest('[aria-hidden="true"]');
+    return !(hidden && hidden !== box && box.contains(hidden));
+  });
+}
+
+/**
+ * Whether the pinned body overflows. Keyboard users need a stop on the scrolling body then. Content
+ * grows inside the children, so they are observed as well as the body itself.
+ */
+function useOverflow(ref: RefObject<HTMLElement | null>, enabled: boolean): boolean {
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    const body = ref.current;
+    if (!enabled || !body || typeof ResizeObserver === "undefined") return;
+    const measure = () => setOverflows(body.scrollHeight > body.clientHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    for (const child of Array.from(body.children)) observer.observe(child);
+    return () => observer.disconnect();
+  });
+  return overflows;
+}
+
+// Visible modals in opening order. Escape belongs to the one opened last: the quit question opens
+// over an open editor, and one Escape must cancel only the question, not also start the editor's
+// own close question. A single open modal is unaffected.
+const visibleModals: string[] = [];
 
 const sizeClasses: Record<ModalSize, string> = {
   sm: "max-w-sm",
   md: "max-w-md",
   lg: "max-w-lg",
 };
+
+/**
+ * The cross that closes a window, in its upper right corner. `Modal` draws it with
+ * `showCloseButton`; a window that is no `Modal` (the welcome tour) puts it in by itself and has to
+ * be positioned.
+ */
+export function CornerClose({ className, ...props }: ButtonHTMLAttributes<HTMLButtonElement>) {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      aria-label={t("buttons.close")}
+      className={cn(
+        "absolute top-3 right-3 p-1 rounded",
+        "text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]",
+        "focus-visible:shadow-[var(--focus-ring)] outline-none",
+        "transition-colors",
+        // Mirror the hand-rolled buttons' disabled styling so modals that
+        // block close during an in-flight operation (UserConfigModal
+        // download, UserModal submit) keep their exact look (09-23).
+        "disabled:opacity-[var(--opacity-disabled)] disabled:cursor-not-allowed disabled:hover:text-[var(--color-text-muted)]",
+        className,
+      )}
+      {...props}
+    >
+      <X className="w-4 h-4" />
+    </button>
+  );
+}
 
 /**
  * Modal primitive — lifecycle contract.
@@ -120,8 +211,10 @@ export function Modal({
   closeButtonDisabled = false,
   closeButtonTestId,
   header,
+  initialFocusRef,
+  footer,
+  acceptsFileDrop = false,
 }: ModalProps) {
-  const { t } = useTranslation();
   const isVisible = isOpen ?? open ?? false;
   const [mounted, setMounted] = useState(false);
   const [animating, setAnimating] = useState(false);
@@ -131,6 +224,15 @@ export function Modal({
   // The element that had focus before the modal opened. Focus is returned here
   // on close so keyboard users land back on the trigger (focus-restore).
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const modalId = useId();
+  const titleId = `${modalId}-title`;
+  // Pinned layout only: header hairline once the body scrolled, and whether the body overflows.
+  const pinned = footer !== undefined;
+  const [scrolled, setScrolled] = useState(false);
+  const bodyOverflows = useOverflow(bodyRef, pinned);
+  // The overflowing body is a focus stop, so it needs a name: the caller's label, else the title.
+  const bodyLabelId = ariaLabelledby ?? (title ? titleId : undefined);
 
   useEffect(() => {
     if (isVisible) {
@@ -146,10 +248,21 @@ export function Modal({
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (closeOnEscape && e.key === "Escape" && onClose) onClose();
+      if (!closeOnEscape || e.key !== "Escape" || !onClose) return;
+      if (visibleModals[visibleModals.length - 1] !== modalId) return;
+      onClose();
     },
-    [closeOnEscape, onClose]
+    [closeOnEscape, onClose, modalId]
   );
+
+  useEffect(() => {
+    if (!isVisible) return;
+    visibleModals.push(modalId);
+    return () => {
+      const at = visibleModals.indexOf(modalId);
+      if (at !== -1) visibleModals.splice(at, 1);
+    };
+  }, [isVisible, modalId]);
 
   useEffect(() => {
     if (!isVisible) return;
@@ -179,17 +292,17 @@ export function Modal({
     restoreFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const box = contentRef.current;
-    const FOCUSABLE =
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-    const first = box?.querySelector<HTMLElement>(FOCUSABLE);
+    // The scrolling body of a pinned modal can be a focus stop itself; it is never where focus
+    // should start, so initial focus keeps landing on the first real control.
+    const first = focusablesIn(box).find((el) => el !== bodyRef.current);
     // Fall back to the content box itself (tabIndex=-1) when there are no
     // focusable children, so focus still enters the dialog.
     //
     // G-32-20: through `placeFocus`, because the dialog is placing this focus — the user asked for
     // a dialog, not for this particular control. Without it, a first focusable that carries a
     // tooltip pops its tip the instant the dialog opens.
-    placeFocus(first ?? box);
-  }, [mounted]);
+    placeFocus(initialFocusRef?.current ?? first ?? box);
+  }, [mounted, initialFocusRef]);
 
   useEffect(() => {
     if (isVisible) return;
@@ -211,9 +324,7 @@ export function Modal({
     if (e.key !== "Tab") return;
     const box = contentRef.current;
     if (!box) return;
-    const FOCUSABLE =
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-    const focusables = Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE));
+    const focusables = focusablesIn(box);
     if (focusables.length === 0) return;
     const firstEl = focusables[0];
     const lastEl = focusables[focusables.length - 1];
@@ -245,6 +356,10 @@ export function Modal({
   return (
     <ModalBackdrop
       animating={animating}
+      // The marker follows the requested state, not the 200ms exit animation: a window that was
+      // just closed must stop blocking drops at once.
+      markOpen={isVisible}
+      acceptsFileDrop={acceptsFileDrop}
       closeOnBackdrop={closeOnBackdrop}
       onClose={onClose}
     >
@@ -261,13 +376,14 @@ export function Modal({
           "border border-[var(--color-border)]",
           "rounded-[var(--radius-lg)]",
           "shadow-[var(--shadow-lg)]",
-          "p-[var(--space-6)]",
-          "max-h-[calc(100vh-var(--space-8))] overflow-y-auto scroll-visible",
+          !pinned && "p-[var(--space-6)]",
+          "max-h-[calc(100vh-var(--space-8))]",
+          pinned ? "flex flex-col overflow-hidden p-0" : "overflow-y-auto scroll-visible",
           "transition-all duration-200 ease-out",
           animating ? "opacity-100 scale-100 translate-y-0" : "opacity-0 scale-95 translate-y-2",
           // `relative` only when the absolutely-positioned close button is on,
           // so default-off modals keep their exact current class string.
-          showCloseButton && "relative",
+          (showCloseButton || pinned) && "relative",
           className,
         )}
         // a11y: opt-in dialog role + accessible name (Users H-06). Undefined for
@@ -283,36 +399,63 @@ export function Modal({
             hand-rolled markup so the 9-modal adoption (09-23) gets one source
             of truth. Off by default → un-migrated modals render nothing here. */}
         {showCloseButton && (
-          <button
-            type="button"
-            aria-label={t("buttons.close")}
-            onClick={onClose}
-            disabled={closeButtonDisabled}
-            data-testid={closeButtonTestId}
-            className={cn(
-              "absolute top-3 right-3 p-1 rounded",
-              "text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]",
-              "focus-visible:shadow-[var(--focus-ring)] outline-none",
-              "transition-colors",
-              // Mirror the hand-rolled buttons' disabled styling so modals that
-              // block close during an in-flight operation (UserConfigModal
-              // download, UserModal submit) keep their exact look (09-23).
-              "disabled:opacity-[var(--opacity-disabled)] disabled:cursor-not-allowed disabled:hover:text-[var(--color-text-muted)]",
+          <CornerClose onClick={onClose} disabled={closeButtonDisabled} data-testid={closeButtonTestId} />
+        )}
+        {pinned ? (
+          <>
+            <div
+              data-testid="modal-header"
+              className={cn(
+                "shrink-0 px-[var(--space-6)] pt-[var(--space-6)] pb-[var(--space-4)]",
+                "[@media(max-height:320px)]:pt-[var(--space-2)]",
+                scrolled ? "border-b border-[var(--color-border)]" : "border-b border-transparent",
+              )}
+            >
+              {header}
+              {title && (
+                <h2
+                  id={titleId}
+                  className="text-lg font-semibold pr-[var(--space-7)]"
+                  style={{ color: "var(--color-text-primary)" }}
+                >
+                  {title}
+                </h2>
+              )}
+            </div>
+            <div
+              ref={bodyRef}
+              data-testid="modal-body"
+              onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}
+              tabIndex={bodyOverflows ? 0 : undefined}
+              role={bodyOverflows && bodyLabelId ? "region" : undefined}
+              aria-labelledby={bodyOverflows && bodyLabelId ? bodyLabelId : undefined}
+              className="min-h-16 flex-1 overflow-y-auto scroll-visible px-[var(--space-6)] py-[var(--space-2)] [scrollbar-gutter:stable]"
+            >
+              {children}
+            </div>
+            {footer ? (
+              <div
+                data-testid="modal-footer"
+                className="shrink-0 px-[var(--space-6)] py-[var(--space-4)] border-t border-[var(--color-border)] bg-[var(--color-bg-surface)] flex flex-wrap items-center justify-end gap-[var(--space-2)]"
+              >
+                {footer}
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <>
+            {header}
+            {title && (
+              <h2
+                className="text-lg font-semibold mb-[var(--space-4)]"
+                style={{ color: "var(--color-text-primary)" }}
+              >
+                {title}
+              </h2>
             )}
-          >
-            <X className="w-4 h-4" />
-          </button>
+            {children}
+          </>
         )}
-        {header}
-        {title && (
-          <h2
-            className="text-lg font-semibold mb-[var(--space-4)]"
-            style={{ color: "var(--color-text-primary)" }}
-          >
-            {title}
-          </h2>
-        )}
-        {children}
       </div>
     </ModalBackdrop>
   );
@@ -320,6 +463,8 @@ export function Modal({
 
 interface ModalBackdropProps {
   animating: boolean;
+  markOpen: boolean;
+  acceptsFileDrop: boolean;
   closeOnBackdrop: boolean;
   onClose?: () => void;
   children: ReactNode;
@@ -327,6 +472,8 @@ interface ModalBackdropProps {
 
 function ModalBackdrop({
   animating,
+  markOpen,
+  acceptsFileDrop,
   closeOnBackdrop,
   onClose,
   children,
@@ -365,6 +512,10 @@ function ModalBackdrop({
         "transition-opacity duration-200 ease-out",
         animating ? "opacity-100 bg-[var(--color-glass-bg)]" : "opacity-0 bg-transparent",
       )}
+      // Read by useFileDrop (a DOM query), so every window built on Modal is covered without wiring
+      // each caller. See the `acceptsFileDrop` prop.
+      data-modal-open={markOpen ? "" : undefined}
+      data-accepts-file-drop={markOpen && acceptsFileDrop ? "" : undefined}
       onMouseDown={handleMouseDown}
       onMouseUp={handleMouseUp}
     >

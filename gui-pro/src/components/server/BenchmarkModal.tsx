@@ -34,7 +34,6 @@ import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open as shellOpen } from "@tauri-apps/plugin-shell";
 import { ExternalLink } from "lucide-react";
 import { Modal } from "../../shared/ui/Modal";
 import { Button } from "../../shared/ui/Button";
@@ -42,6 +41,9 @@ import { useConfirm } from "../../shared/ui/useConfirm";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
 import { formatError } from "../../shared/utils/formatError";
+import { errorLogCode, redactErrorDetail } from "../../shared/utils/presentError";
+import { useOpenExternalLink } from "../../shared/utils/openExternalLink";
+import { CopyDetailsButton } from "../../shared/ui/CopyDetailsButton";
 import {
   parseBenchmarkOutput,
   type ParsedSections,
@@ -73,7 +75,7 @@ type BenchmarkModalState =
   // so the timed flip to "completed" carries them through.
   | { kind: "finishing"; record: BenchmarkRecord; parsed: ParsedSections }
   | { kind: "completed"; record: BenchmarkRecord; parsed: ParsedSections }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string; detail?: string };
 
 // ── Props ──
 export interface BenchmarkModalProps {
@@ -275,26 +277,18 @@ function renderReportLink(
 }
 
 interface CompletedViewProps {
-  record: BenchmarkRecord;
   parsed: ParsedSections;
   onRerun: () => void;
 }
-function CompletedView({ record, parsed, onRerun }: CompletedViewProps) {
+function CompletedView({ parsed, onRerun }: CompletedViewProps) {
   const { t } = useTranslation();
-
-  // record.duration_seconds is intentionally NOT rendered anymore (F01-d) — it
-  // stays in the saved record for history/diagnostics. Reference it once so the
-  // prop is not flagged unused while documenting the deliberate keep.
-  void record.duration_seconds;
+  // The duration is no longer shown (F01-d); it stays in the saved record for history.
 
   // D-29: the report link URL is NEVER logged — it only flows to the OS shell.
+  // SEC-01: the helper opens https:// only and tells the user when a link is refused.
+  const openExternalLink = useOpenExternalLink();
   const openLink = async (url?: string) => {
-    if (!url) return;
-    try {
-      await shellOpen(url);
-    } catch {
-      // silent
-    }
+    await openExternalLink(url);
   };
 
   // F01-e: classify-by-header-IP links. A dual-stack run yields both; a
@@ -354,15 +348,22 @@ function CompletedView({ record, parsed, onRerun }: CompletedViewProps) {
 
 interface ErrorViewProps {
   message: string;
+  /** Redacted raw error text; reachable only through the copy button (D-09). */
+  detail?: string;
   onRetry: () => void;
 }
-function ErrorView({ message, onRetry }: ErrorViewProps) {
+function ErrorView({ message, detail, onRetry }: ErrorViewProps) {
   const { t } = useTranslation();
   return (
     <div className="flex flex-col gap-4">
       <p className="text-body-sm" style={{ color: "var(--color-status-error)" }}>
         {t("server.service.benchmark.error_prefix")} {message}
       </p>
+      {detail && (
+        <div className="flex items-center gap-2">
+          <CopyDetailsButton detail={detail} />
+        </div>
+      )}
       {/* Modal standard (F01-a): right-aligned, primary «Повторить» LAST; the
           labeled «Закрыть» is gone (the corner × closes). */}
       <div className="flex justify-end gap-2">
@@ -451,9 +452,16 @@ export function BenchmarkModal({
         setDisplayPercent((cur) => Math.max(cur, combineProgress(0, next)));
         return next;
       });
-    }).then((fn) => {
-      unlistenFn = fn;
-    });
+    })
+      .then((fn) => {
+        // WR-12: the effect may already be cleaned up (window closed, run ended) when the
+        // listener arrives; remove it at once instead of keeping it for the session.
+        if (mounted) unlistenFn = fn;
+        else fn();
+      })
+      .catch(() => {
+        // No live progress: the time estimate still drives the bar.
+      });
 
     return () => {
       mounted = false;
@@ -540,7 +548,7 @@ export function BenchmarkModal({
   // ── handleStart — invoke server_run_benchmark (B7: camelCase keys) ──
   const handleStart = async () => {
     // D-29: log ONLY metadata — no password, no raw_stdout content
-    activityLog("USER", `benchmark.start host=${sshParams.host}`);
+    activityLog("USER", "benchmark.start");
     setProgress(initialProgress());
     // Reset the estimate bar to 0 on every fresh run (re-run goes completed→
     // running directly, so the idle-reset effect would not fire here).
@@ -580,10 +588,7 @@ export function BenchmarkModal({
       setDisplayPercent(100);
       setState({ kind: "finishing", record, parsed });
       // D-29: log only metadata — no raw_stdout, no reportLink
-      activityLog(
-        "STATE",
-        `benchmark.complete host=${sshParams.host} dur=${record.duration_seconds}s`
-      );
+      activityLog("STATE", `benchmark.complete dur=${record.duration_seconds}s`);
       pushSnack(t("server.service.benchmark.snack.completed"));
     } catch (e) {
       const msg = formatError(e);
@@ -595,18 +600,24 @@ export function BenchmarkModal({
       if (msg.includes("BENCHMARK_CANCELLED")) {
         activityLog(
           "USER",
-          `benchmark.cancelled host=${sshParams.host}${msg.includes("|forced") ? " forced=true" : ""}`
+          `benchmark.cancelled${msg.includes("|forced") ? " forced=true" : ""}`
         );
         onClose();
       } else if (msg.includes("BENCHMARK_TIMEOUT")) {
         // F16 display half: the 300s overall timeout (09-31) is DISTINCT from a
         // user cancel. Show the dedicated timeout message, not the cancel path.
         setState({ kind: "error", message: t("server.service.benchmark.error_timeout") });
-        activityLog("ERROR", `benchmark.timeout host=${sshParams.host}`);
+        activityLog("ERROR", "benchmark.timeout");
       } else {
-        setState({ kind: "error", message: msg });
-        activityLog("ERROR", `benchmark.failed host=${sshParams.host} err=${msg}`);
-        pushSnack(t("server.service.benchmark.snack.failed", { error: msg }), "error");
+        // FIX-03: the user reads a sentence; the raw text is copy-only and redacted.
+        const sentence = t("server.service.benchmark.snack.failed");
+        // WR-17: the copied detail must not carry the typed SSH values.
+        const detail =
+          redactErrorDetail(msg, [sshParams.password, sshParams.host, sshParams.user]) || undefined;
+        setState({ kind: "error", message: sentence, detail });
+        // D-29: a stable code only; the error text is reachable through the copy button.
+        activityLog("ERROR", `benchmark.failed code=${errorLogCode(e)}`);
+        pushSnack(sentence, "error", detail ? { detail } : undefined);
       }
     }
   };
@@ -620,12 +631,10 @@ export function BenchmarkModal({
       title: t("server.service.benchmark.cancel_confirm_title"),
       message: t("server.service.benchmark.cancel_confirm_message"),
       variant: "warning",
-      // §K CTA-04: distinct, unambiguous action labels. The generic
-      // buttons.confirm/buttons.cancel («Подтвердить»/«Отмена») both read as
-      // "cancel" on a "cancel the benchmark?" question — a double-negative the
-      // user cannot parse. Spell out each side's outcome instead.
+      // §K CTA-04: the confirm word spells out its outcome («Отменить проверку»); the generic
+      // «Подтвердить» would read as a double negative on a "cancel the benchmark?" question.
+      // The decline is the dialog's own «Отмена» (owner rule 8), so no cancelText here.
       confirmText: t("server.service.benchmark.cancel_confirm_yes"),
-      cancelText: t("server.service.benchmark.cancel_confirm_no"),
     });
     if (!ok) return;
     // E-18 cancel race: the run can FINISH while the async confirm dialog is open.
@@ -646,7 +655,7 @@ export function BenchmarkModal({
         keyData: sshParams.keyData,
       });
     } catch (e) {
-      activityLog("ERROR", `benchmark.cancel_call_failed err=${formatError(e)}`);
+      activityLog("ERROR", `benchmark.cancel_call_failed code=${errorLogCode(e)}`);
     }
   };
 
@@ -732,7 +741,6 @@ export function BenchmarkModal({
       )}
       {state.kind === "completed" && (
         <CompletedView
-          record={state.record}
           parsed={state.parsed}
           onRerun={() => void handleStart()}
         />
@@ -740,6 +748,7 @@ export function BenchmarkModal({
       {state.kind === "error" && (
         <ErrorView
           message={state.message}
+          detail={state.detail}
           onRetry={() => setState({ kind: "idle" })}
         />
       )}

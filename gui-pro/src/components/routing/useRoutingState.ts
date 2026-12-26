@@ -4,7 +4,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { useAutoSave } from "../../shared/hooks/useAutoSave";
-import { formatError } from "../../shared/utils/formatError";
+import { usePresentError } from "../../shared/utils/presentError";
+import { isLiveStatus } from "../../shared/utils/vpnStatus";
+import {
+  publishUnsaved,
+  registerPeerDiscard,
+  registerPeerSave,
+  type PeerResult,
+} from "../../shared/utils/saveCoordinator";
 
 // ═══════════════════════════════════════════════════════
 // Types
@@ -167,6 +174,11 @@ export interface UseRoutingStateOptions {
   status: VpnStatus;
   vpnMode: string;
   onReconnect: () => Promise<void>;
+  /**
+   * Called when a discard writes the saved VPN mode back to the profile (D-09), so the owner of
+   * the mode state can follow. Optional: a caller that does not track the mode needs nothing.
+   */
+  onVpnModeChange?: (mode: string) => void;
 }
 
 export interface UseRoutingStateReturn {
@@ -238,6 +250,11 @@ export interface UseRoutingStateReturn {
 
   // Save & Apply
   handleSave: (reconnect?: boolean) => Promise<void>;
+  /**
+   * Return to what is on disk (D-09): re-reads the rules and writes the saved VPN mode back.
+   * Never throws; the coordinator's `discardAll` calls it too.
+   */
+  revert: () => Promise<PeerResult>;
   isVpnActive: boolean;
   markDirty: () => void;
 
@@ -265,8 +282,27 @@ const emptyGeoIndex: GeoDataIndex = {
   geosite: [],
 };
 
-export function useRoutingState({ configPath, status, vpnMode, onReconnect }: UseRoutingStateOptions): UseRoutingStateReturn {
-  const isVpnActive = status === "connected" || status === "connecting";
+// The raw document the backend returns, turned into the editor's shape. Shared by load, import and
+// revert so a fix to the normalization (item 17) reaches every door at once.
+function normalizeRawRules(raw: RoutingRules): RoutingRules {
+  return {
+    direct: normalizeEntries(raw.direct),
+    proxy: normalizeEntries(raw.proxy),
+    process_mode: raw.process_mode || "exclude",
+    processes: raw.processes || [],
+  };
+}
+
+export function useRoutingState({
+  configPath,
+  status,
+  vpnMode,
+  onReconnect,
+  onVpnModeChange,
+}: UseRoutingStateOptions): UseRoutingStateReturn {
+  // D-02: the one "VPN on" rule. While it holds, edits wait for the user's choice; while it does
+  // not (off, disconnecting, error) they save themselves.
+  const isVpnActive = isLiveStatus(status);
   const [rules, setRules] = useState<RoutingRules>(emptyRules);
   const [geodataStatus, setGeodataStatus] = useState<GeoDataStatus>(emptyGeoStatus);
   const [geodataCategories, setGeodataCategories] = useState<GeoDataIndex>(emptyGeoIndex);
@@ -293,14 +329,36 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
   const [geodataBusy, setGeodataBusy] = useState(false);
 
   const pushSuccess = useSnackBar();
+  const presentErr = usePresentError();
   const { t } = useTranslation();
+
+  // A caught error shows the action sentence; the redacted raw text rides along as the copyable
+  // detail (D-09). Raw backend text never reaches the screen.
+  const pushPresented = useCallback(
+    (e: unknown, actionKey: string) => {
+      const presented = presentErr(e, actionKey);
+      pushSuccess(presented.text, "error", presented.detail ? { detail: presented.detail } : undefined);
+    },
+    [presentErr, pushSuccess],
+  );
 
   const baselineRef = useRef<string>("");
   const baselineVpnModeRef = useRef<string>(vpnMode);
 
   // ─── Load ───────────────────────────────────────────
 
+  // The newest mode and its owner, for a load that ends in a later render than it began in.
+  const latestVpnModeRef = useRef(vpnMode);
+  latestVpnModeRef.current = vpnMode;
+  const onVpnModeChangeRef = useRef(onVpnModeChange);
+  onVpnModeChangeRef.current = onVpnModeChange;
+  // Counts the loads. The answer of an earlier one belongs to a profile that is no longer the
+  // active one, so it is dropped.
+  const loadCountRef = useRef(0);
+
   const load = useCallback(async () => {
+    loadCountRef.current += 1;
+    const thisLoad = loadCountRef.current;
     if (!configPath) {
       setLoading(false);
       return;
@@ -309,14 +367,17 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
     setError("");
     try {
       // Backend returns RoutingRules with RuleEntry[] (not string[])
-      const raw = await invoke<RoutingRules>("load_routing_rules");
+      const [raw, profile] = await Promise.all([
+        invoke<RoutingRules>("load_routing_rules"),
+        // The rules belong to the app, the mode to the profile. After a change of the server the
+        // window went on showing the mode of the one before, and «Отменить» or a save wrote it
+        // into the new profile. A profile that does not read leaves the mode as it is.
+        invoke<{ vpn_mode?: string } | null>("read_client_config", { configPath }).catch(() => null),
+      ]);
+      if (thisLoad !== loadCountRef.current) return;
+      const mode = profile?.vpn_mode || latestVpnModeRef.current;
 
-      const loaded: RoutingRules = {
-        direct: normalizeEntries(raw.direct),
-        proxy: normalizeEntries(raw.proxy),
-        process_mode: raw.process_mode || "exclude",
-        processes: raw.processes || [],
-      };
+      const loaded = normalizeRawRules(raw);
 
       setRules(loaded);
       baselineRef.current = JSON.stringify({
@@ -325,12 +386,17 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
         process_mode: loaded.process_mode,
         processes: loaded.processes.sort(),
       });
-      baselineVpnModeRef.current = vpnMode;
+      baselineVpnModeRef.current = mode;
+      if (mode !== latestVpnModeRef.current) {
+        latestVpnModeRef.current = mode;
+        onVpnModeChangeRef.current?.(mode);
+      }
       setDirty(false);
       // D-02: a fact about the LAST load, not a latch — a successful reload after a reset has to
       // give the user their panel back.
       setLoadFailed(false);
     } catch (e) {
+      if (thisLoad !== loadCountRef.current) return;
       // D-02 (30.1 blocker 2). This arm used to raise a snackbar and leave `rules` at the empty
       // baseline, so the panel rendered its ordinary body with nothing in it — indistinguishable
       // from somebody who has no rules. Two problems in one: the user was told «пусто» about a
@@ -343,9 +409,8 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
       console.error("Failed to load routing rules:", e);
       setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (thisLoad === loadCountRef.current) setLoading(false);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [configPath]);
 
   /**
@@ -435,12 +500,12 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
           await invoke<string[]>("fetch_iplist_group_domains", { groupId });
         }
       } catch (e) {
-        pushSuccess(formatError(e), "error");
+        pushPresented(e, "errors.action.load_routing_list");
       } finally {
         setGroupFetching(false);
       }
     },
-    [iplistGroups, pushSuccess]
+    [iplistGroups, pushPresented]
   );
 
   useEffect(() => {
@@ -504,6 +569,25 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
     const modeChanged = vpnMode !== baselineVpnModeRef.current;
     setDirty(rulesChanged || modeChanged);
   }, [vpnMode, rules, computeSnapshot]);
+
+  // Newest edits, read after a write finishes: an edit made while the write was in flight is not in
+  // what was written, so the write must not mark it saved (WR-12).
+  const latestRulesRef = useRef(rules);
+  latestRulesRef.current = rules;
+  // Moves the baseline to what was written and keeps `dirty` true when the newest edits differ.
+  const settleDirtyAfterWrite = useCallback(
+    (written: RoutingRules, writtenMode: string) => {
+      baselineRef.current = computeSnapshot(written);
+      baselineVpnModeRef.current = writtenMode;
+      const stillDirty =
+        computeSnapshot(latestRulesRef.current) !== baselineRef.current ||
+        latestVpnModeRef.current !== baselineVpnModeRef.current;
+      dirtyRef.current = stillDirty;
+      setDirty(stillDirty);
+    },
+    [computeSnapshot],
+  );
+
 
   // ─── CRUD ──────────────────────────────────────────
 
@@ -708,34 +792,33 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
     setSaving(true);
     setError("");
     try {
-      await invoke("save_routing_rules", { rules: toBackendPayload(rules) });
-      baselineRef.current = computeSnapshot(rules);
-      baselineVpnModeRef.current = vpnMode;
-      setDirty(false);
+      const written = rules;
+      const writtenMode = vpnMode;
+      await invoke("save_routing_rules", { rules: toBackendPayload(written) });
+      settleDirtyAfterWrite(written, writtenMode);
       pushSuccess(t("routing.rulesSaved"));
     } catch (e) {
       console.error("Failed to save routing rules:", e);
-      pushSuccess(formatError(e), "error");
+      pushPresented(e, "errors.action.save_settings");
     } finally {
       setSaving(false);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configPath, rules, computeSnapshot, pushSuccess, toBackendPayload, t]);
+  }, [configPath, rules, vpnMode, settleDirtyAfterWrite, pushSuccess, pushPresented, toBackendPayload, t]);
 
   // ─── Export / Import ────────────────────────────────
 
   const exportRules = useCallback(async () => {
     try {
-      // Save current rules first so export has data to read
-      await invoke("save_routing_rules", { rules: toBackendPayload(rules) });
-      const result = await invoke<string | null>("export_routing_rules");
+      // What the window holds goes to the picked file and nowhere else: a save on the way would
+      // leave «Отменить» nothing to go back to.
+      const result = await invoke<string | null>("export_routing_rules", { rules: toBackendPayload(rules) });
       if (result) {
         pushSuccess(t("routing.rulesExported"));
       }
     } catch (e) {
-      pushSuccess(formatError(e), "error");
+      pushPresented(e, "errors.action.export_rules");
     }
-  }, [rules, pushSuccess, toBackendPayload, t]);
+  }, [rules, pushSuccess, pushPresented, toBackendPayload, t]);
 
   const importRules = useCallback(async () => {
     try {
@@ -745,12 +828,7 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
       // Item 17: the SAME `normalizeEntries` the load path uses. These were two byte-identical
       // inline copies, and the import door is precisely how a fix applied to `load` alone gets
       // undone — the user re-imports their own export and every legacy group is re-typed again.
-      const imported: RoutingRules = {
-        direct: normalizeEntries(raw.direct),
-        proxy: normalizeEntries(raw.proxy),
-        process_mode: raw.process_mode || "exclude",
-        processes: raw.processes || [],
-      };
+      const imported = normalizeRawRules(raw);
 
       setRules(imported);
       markDirty(imported);
@@ -758,11 +836,15 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
     } catch (e) {
       // IN-57: the «Импорт» button now shares the drag door's 64 KiB cap; the backend returns
       // i18n key codes (routing.import_too_large / routing.import_invalid) so the error shows
-      // localized instead of raw English. Other failures fall back to formatError.
+      // localized instead of raw English. Other failures show the action sentence.
       const msg = e instanceof Error ? e.message : String(e);
-      pushSuccess(msg.startsWith("routing.import_") ? t(msg) : formatError(e), "error");
+      if (msg.startsWith("routing.import_")) {
+        pushSuccess(t(msg), "error");
+      } else {
+        pushPresented(e, "errors.action.import_rules");
+      }
     }
-  }, [markDirty, pushSuccess, t]);
+  }, [markDirty, pushSuccess, pushPresented, t]);
 
   // ─── GeoData download ──────────────────────────────
 
@@ -781,31 +863,63 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
       // code must never reach the screen — a collision with a background cycle is a "try again in a
       // moment", not an error the user can act on.
       const msg = e instanceof Error ? e.message : String(e);
-      pushSuccess(
-        msg.includes("GEODATA_ALREADY_UPDATING") ? t("routing.geodataAlreadyUpdating") : formatError(e),
-        "error",
-      );
+      if (msg.includes("GEODATA_ALREADY_UPDATING")) {
+        pushSuccess(t("routing.geodataAlreadyUpdating"), "error");
+      } else {
+        pushPresented(e, "errors.action.download_geodata");
+      }
     } finally {
       setGeodataDownloading(false);
     }
-  }, [loadGeoStatus, pushSuccess, t]);
+  }, [loadGeoStatus, pushSuccess, pushPresented, t]);
 
   // ─── Silent save (auto-save when VPN inactive) ─────
+
+  // ONE save path for the silent save, the manual save and the coordinator peer: the rules file,
+  // then the resolved policy files the sidecar reads at spawn. Throws on failure; on success the
+  // baseline moves and `dirty` clears (the ref too, so a coalesced second cycle sees it at once).
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  // Before the first load finishes, and after a failed load, `rules` is the empty placeholder and
+  // reads as dirty against the empty baseline. That is not an edit: publishing it, saving it
+  // through the peer saver or auto-saving it would replace the user's file with an empty list (CR-02).
+  const holdsEdits = dirty && !loading && !loadFailed;
+  const persistRules = useCallback(async () => {
+    const written = rules;
+    const writtenMode = vpnMode;
+    const payload = toBackendPayload(written);
+    await invoke("save_routing_rules", { rules: payload });
+    await invoke("resolve_and_apply", { configPath, rules: payload });
+    settleDirtyAfterWrite(written, writtenMode);
+  }, [configPath, rules, vpnMode, settleDirtyAfterWrite, toBackendPayload]);
+
+  // A failed save shows the action sentence with copyable details (D-09). With a reconnect
+  // requested it says so: the VPN stays as it was (D-12).
+  const pushSaveError = useCallback(
+    (e: unknown, reconnectIntent: boolean) => {
+      if (!reconnectIntent) {
+        pushPresented(e, "errors.action.save_settings");
+        return;
+      }
+      const presented = presentErr(e, "errors.action.save_settings");
+      pushSuccess(
+        t("errors.save_failed_not_reconnected"),
+        "error",
+        presented.detail ? { detail: presented.detail } : undefined,
+      );
+    },
+    [presentErr, pushPresented, pushSuccess, t],
+  );
 
   const silentSave = useCallback(async () => {
     if (!configPath) return;
     try {
-      const payload = toBackendPayload(rules);
-      await invoke("save_routing_rules", { rules: payload });
-      await invoke("resolve_and_apply", { configPath, rules: payload });
-      baselineRef.current = computeSnapshot(rules);
-      baselineVpnModeRef.current = vpnMode;
-      setDirty(false);
+      await persistRules();
       pushSuccess(t("routing.settingsSaved"));
     } catch (e) {
-      pushSuccess(formatError(e), "error");
+      pushSaveError(e, false);
     }
-  }, [configPath, rules, vpnMode, computeSnapshot, pushSuccess, toBackendPayload, t]);
+  }, [configPath, persistRules, pushSuccess, pushSaveError, t]);
 
   // ─── Manual save (with reconnect) ─────────────────
 
@@ -814,35 +928,131 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
     setApplying(true);
     setError("");
     try {
-      const payload = toBackendPayload(rules);
-      await invoke("save_routing_rules", { rules: payload });
-      await invoke("resolve_and_apply", { configPath, rules: payload });
-      baselineRef.current = computeSnapshot(rules);
-      baselineVpnModeRef.current = vpnMode;
-      setDirty(false);
-
+      try {
+        await persistRules();
+      } catch (e) {
+        pushSaveError(e, reconnect);
+        return;
+      }
       pushSuccess(t("routing.settingsSaved"));
       if (reconnect && isVpnActive) {
-        await onReconnect();
+        // The write worked: a reconnect failure must not read as a failed save (IN-08).
+        try {
+          await onReconnect();
+        } catch {
+          pushSuccess(t("messages.saved_reconnect_failed"), "error");
+        }
       }
-    } catch (e) {
-      pushSuccess(formatError(e), "error");
     } finally {
       setApplying(false);
     }
-  }, [configPath, rules, vpnMode, computeSnapshot, pushSuccess, toBackendPayload, isVpnActive, onReconnect, t]);
+  }, [configPath, persistRules, pushSuccess, pushSaveError, isVpnActive, onReconnect, t]);
 
-  // ─── Peer-save: when Settings panel saves, save our rules too ───
+  // ─── Save coordinator peer (UI-04) ─────────────────
+  // «Сохранить и переподключить» in ANY panel awaits this saver before reconnecting. It runs
+  // through a ref (stable registration, latest edits) and writes only when something is unsaved.
+  const peerSaverRef = useRef<() => Promise<PeerResult>>(async () => ({ ok: true, saved: false }));
+  peerSaverRef.current = async () => {
+    if (!configPath || !dirtyRef.current || loading || loadFailed) return { ok: true, saved: false };
+    try {
+      await persistRules();
+      return { ok: true, saved: true };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  };
+  useEffect(() => registerPeerSave("routing", () => peerSaverRef.current()), []);
+
+  // ─── Discard (D-09) ────────────────────────────────
+  // Brings back what is on disk. The rules are READ again rather than restored from an in-memory
+  // snapshot, so a file changed elsewhere (an import, a reset) is what the user gets back. The VPN
+  // mode is part of the routing draft because RoutingPanel writes it to the profile at once; the
+  // saved mode is written back the same way, and the owner of the mode state is told. `load()` is
+  // not reused: it takes the mode from the profile, where the edit already is.
+  const revert = useCallback(async (): Promise<PeerResult> => {
+    if (!configPath) return { ok: true };
+    try {
+      const loaded = normalizeRawRules(await invoke<RoutingRules>("load_routing_rules"));
+      const savedMode = baselineVpnModeRef.current;
+      if (latestVpnModeRef.current !== savedMode) {
+        await invoke("update_vpn_mode", { configPath, mode: savedMode });
+        onVpnModeChangeRef.current?.(savedMode);
+      }
+      setRules(loaded);
+      latestRulesRef.current = loaded;
+      latestVpnModeRef.current = savedMode;
+      // The baseline moves only through this function (STATE 35-20).
+      settleDirtyAfterWrite(loaded, savedMode);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  }, [configPath, settleDirtyAfterWrite]);
+  const discardRef = useRef(revert);
+  discardRef.current = revert;
+  useEffect(() => registerPeerDiscard("routing", () => discardRef.current()), []);
+
+  // Tell the shared unsaved store (floating bar, switch and quit guards) whether Routing holds
+  // edits. Every routing change affects the tunnel, and Routing never holds an invalid draft, so
+  // the flags are fixed. Booleans only: no rule text leaves this hook (D-29).
   useEffect(() => {
-    const handler = () => { if (dirty) silentSave(); };
-    window.addEventListener("tt-peer-save", handler);
-    return () => window.removeEventListener("tt-peer-save", handler);
-  }, [dirty, silentSave]);
+    publishUnsaved("routing", holdsEdits ? { dirty: true, affectsTunnel: true, invalid: false } : null);
+  }, [holdsEdits]);
+  useEffect(() => () => publishUnsaved("routing", null), []);
+
+  // Rust keeps a copy of the pending edit. It writes that copy when the app exits without the user
+  // answering a question (the updater, a Windows shutdown or sign-out) and on every tray quit with
+  // the VPN off, where Routing edits never ask and are saved on the way out (owner's scope, D-01).
+  // `quit_app` drops it only when the VPN is on and the user chose to quit without saving. No
+  // debounce: edits are clicks, and an exit right after one must already see it.
+  //
+  // The copy belongs to this hook instance (CR-01). The panel remounts without the window closing
+  // (a dropped routing file bumps its key, the error boundary can rebuild it) and a reload starts a
+  // new instance; a copy left behind by an earlier instance would overwrite the newer rules file on
+  // exit. So a new instance clears Rust's copy when it mounts, and an instance that goes away
+  // clears it again. Closing the window to the tray does not unmount the panel, and a page teardown
+  // runs no React cleanup, so the exit-time write still sees the edits of a live panel.
+  // The payload is the one a save writes; rejections log a fixed text, never the rules (D-29).
+  //
+  // The empty placeholder (see `holdsEdits`) is never stashed: it would overwrite the user's file on exit.
+  const stashedRef = useRef(false);
+  // Declared before the stash effect so that, on mount, the clear is sent before any new copy.
+  useEffect(() => {
+    const clear = () => {
+      Promise.resolve(invoke("stash_unsaved_routing", { draft: null })).catch(() => {
+        // Keep trying on the next change: a stale copy would be written on the way out.
+        stashedRef.current = true;
+        console.error("routing stash failed");
+      });
+    };
+    clear();
+    return () => {
+      stashedRef.current = false;
+      clear();
+    };
+  }, []);
+  useEffect(() => {
+    const report = () => console.error("routing stash failed");
+    if (holdsEdits && configPath) {
+      stashedRef.current = true;
+      Promise.resolve(
+        invoke("stash_unsaved_routing", { draft: { configPath, rules: toBackendPayload(rules) } }),
+      ).catch(report);
+      return;
+    }
+    if (holdsEdits || !stashedRef.current) return;
+    stashedRef.current = false;
+    Promise.resolve(invoke("stash_unsaved_routing", { draft: null })).catch(() => {
+      // Keep trying on the next change: a stale copy would be written on the way out.
+      stashedRef.current = true;
+      report();
+    });
+  }, [holdsEdits, rules, configPath, toBackendPayload]);
 
   // ─── Auto-save when VPN not active ────────────────
 
   useAutoSave({
-    dirty,
+    dirty: holdsEdits,
     canSave: !!configPath,
     isActive: isVpnActive,
     onSave: silentSave,
@@ -880,6 +1090,7 @@ export function useRoutingState({ configPath, status, vpnMode, onReconnect }: Us
     ensureGroupCache,
     groupFetching,
     handleSave,
+    revert,
     isVpnActive,
     markDirty: useCallback(() => markDirty(), [markDirty]),
     isDuplicate,

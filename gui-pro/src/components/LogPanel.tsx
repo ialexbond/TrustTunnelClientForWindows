@@ -1,10 +1,14 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { Terminal, Trash2, Copy, Check, Search, ScrollText, X } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { Terminal, Trash2, Copy, Check, Search, ScrollText, X, FileWarning, Info } from "lucide-react";
 import { Button } from "../shared/ui/Button";
 import { Card, CardHeader } from "../shared/ui/Card";
+import { errorBannerVariants } from "../shared/ui/ErrorBanner";
 import { Select } from "../shared/ui/Select";
 import { useSnackBar } from "../shared/ui/SnackBarContext";
+import { copyText } from "../shared/utils/copyText";
+import { IncidentReportDialog } from "./connection/IncidentReportDialog";
 import type { LogEntry } from "../shared/types";
 
 interface LogPanelProps {
@@ -47,7 +51,23 @@ function LogPanel({ logs, onClear, isConnected }: LogPanelProps) {
   const [copied, setCopied] = useState(false);
   const [levelFilter, setLevelFilter] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [reportOpen, setReportOpen] = useState(false);
+  // D-19: the detailed client log is on until the owner turns it off; the Logs tab says so.
+  const [clientVerbose, setClientVerbose] = useState(false);
   const pushSuccess = useSnackBar();
+
+  useEffect(() => {
+    let live = true;
+    invoke<unknown>("get_client_verbose")
+      .then((value) => {
+        if (live) setClientVerbose(value === true);
+      })
+      // An unreadable answer says nothing rather than something wrong.
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const levelOptions = useMemo(
     () =>
@@ -100,10 +120,14 @@ function LogPanel({ logs, onClear, isConnected }: LogPanelProps) {
     const text = filteredLogs
       .map((l) => `${l.timestamp} [${l.level.toUpperCase()}] ${l.message}`)
       .join("\n");
-    navigator.clipboard.writeText(text).then(() => {
+    void copyText(text).then((done) => {
+      if (!done) {
+        pushSuccess(t("errors.copy_failed"), "error");
+        return;
+      }
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-      pushSuccess(t("logs.copied", "Логи скопированы"));
+      pushSuccess(t("logs.copied"));
     });
   }, [filteredLogs, pushSuccess, t]);
 
@@ -129,6 +153,16 @@ function LogPanel({ logs, onClear, isConnected }: LogPanelProps) {
               >
                 {t("buttons.copy_logs")}
               </Button>
+              {/* D-20: the report reads the files, not this list, so it works with an empty view. */}
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<FileWarning className="w-3.5 h-3.5" />}
+                onClick={() => setReportOpen(true)}
+                data-testid="incident-report-button"
+              >
+                {t("buttons.incident_report")}
+              </Button>
               <Button
                 variant="ghost"
                 size="sm"
@@ -141,7 +175,24 @@ function LogPanel({ logs, onClear, isConnected }: LogPanelProps) {
             </div>
           }
         />
+        {/* D-14: «Копировать логи» stays a raw local tool; the hint points to the private report. */}
+        <p className="text-caption mt-1 mb-2" style={{ color: "var(--color-text-muted)" }}>
+          {t("logs.privacy_hint")}
+        </p>
       </div>
+
+      {clientVerbose && (
+        <div className="px-4 pb-3">
+          <div
+            role="status"
+            data-testid="client-verbose-note"
+            className={errorBannerVariants({ variant: "info" })}
+          >
+            <Info className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span className="min-w-0 break-words">{t("logs.client_verbose_on")}</span>
+          </div>
+        </div>
+      )}
 
       {/* Filter bar */}
       <div className="px-4 pb-3 flex items-center gap-3">
@@ -237,6 +288,7 @@ function LogPanel({ logs, onClear, isConnected }: LogPanelProps) {
           ))
         )}
       </div>
+      <IncidentReportDialog open={reportOpen} onClose={() => setReportOpen(false)} />
     </Card>
   );
 }

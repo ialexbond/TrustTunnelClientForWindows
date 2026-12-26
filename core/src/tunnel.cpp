@@ -27,7 +27,7 @@
             (int64_t) (conn_)->server_id, ##__VA_ARGS__)
 
 // TODO: either remove quic blocking code or fix it to correctly tell QUIC libraries that connection is unreachable.
-#define BLOCK_OLD_QUIC_CONNS 0
+#define BLOCK_OLD_QUIC_CONNS 1
 
 namespace ag {
 
@@ -102,6 +102,32 @@ static void cancel_destination_resolve(Tunnel *self, VpnConnection *conn) {
     }
 }
 
+// A direct connect that took this long to fail is counted as slow (mg_bad_slow); it is also the last time bucket.
+static constexpr std::chrono::milliseconds SLOW_DIRECT_CONNECT{3000};
+
+// True when `upstream` is the direct path. A missing upstream is never the direct path, so a torn-down
+// session cannot make every connection look direct.
+static bool is_bypass_upstream(const Tunnel *tunnel, const std::shared_ptr<ServerUpstream> &upstream) {
+    return upstream != nullptr && upstream == tunnel->vpn->bypass_upstream;
+}
+
+// Time since the connect request of `conn` was raised. A connection that never got a request time reads as zero.
+static std::chrono::milliseconds elapsed_since_request(const VpnConnection *conn) {
+    if (conn == nullptr || conn->requested_at == std::chrono::high_resolution_clock::time_point{}) {
+        return std::chrono::milliseconds{0};
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::high_resolution_clock::now() - conn->requested_at);
+}
+
+// A direct connection that opened and was closed without a single byte coming back.
+static void count_direct_connection_without_reply(Tunnel *tunnel, const VpnConnection *conn) {
+    bool opened = conn->state == CONNS_WAITING_ACCEPT || conn->state == CONNS_CONNECTED;
+    if (opened && conn->incoming_bytes == 0 && is_bypass_upstream(tunnel, conn->upstream.lock())) {
+        ++tunnel->direct_stats.dc_noreply;
+    }
+}
+
 static void destroy_connection(Tunnel *tunnel, uint64_t client_id, uint64_t server_id) {
     assert(client_id != NON_ID || server_id != NON_ID);
 
@@ -127,6 +153,7 @@ static void destroy_connection(Tunnel *tunnel, uint64_t client_id, uint64_t serv
         }
 
         log_conn(tunnel, conn, dbg, "Destroyed (download={}, upload={})", conn->incoming_bytes, conn->outgoing_bytes);
+        count_direct_connection_without_reply(tunnel, conn);
 
         if (conn->flags.test(CONNF_MONITOR_STATS)) {
             tunnel->statistics_monitor->unregister_conn(conn->client_id, /*do_report*/ true);
@@ -264,6 +291,32 @@ static void close_client_side_connection(Tunnel *self, VpnConnection *conn, int 
     }
 }
 
+// Block a QUIC/UDP connection whose domain the scanner couldn't determine. Instead of bypassing it,
+// reject the client side as unreachable so the client application is notified with an ICMP/ICMPv6
+// destination-unreachable message for its following packets (see the unreachable handling in
+// `ip_hooks`). This lets QUIC apps like Instagram recover from NAT rebinding instead of hanging. The
+// server-side connection is torn down and the tunnel stops tracking the connection; the TCP/IP stack
+// keeps the client side briefly to answer retransmits and then times it out.
+static void block_client_side_connection_unreachable(Tunnel *self, VpnConnection *conn) {
+    std::shared_ptr<ClientListener> listener = conn->listener.lock();
+    if (listener == nullptr) {
+        log_conn(self, conn, dbg, "Listener was deleted");
+        destroy_connection(self, conn->client_id, conn->server_id);
+        return;
+    }
+
+    listener->turn_read(conn->client_id, false);
+    listener->reject_connection_unreachable(conn->client_id);
+
+    if (std::shared_ptr<ServerUpstream> upstream = conn->upstream.lock();
+            upstream != nullptr && conn->server_id != NON_ID) {
+        upstream->update_flow_control(conn->server_id, {});
+        upstream->close_connection(conn->server_id, false, true);
+    }
+
+    destroy_connection(self, conn->client_id, conn->server_id);
+}
+
 static void close_client_side(Tunnel *tunnel, ServerUpstream *upstream) {
     if (tunnel->connections.by_client_id == nullptr) {
         return;
@@ -298,6 +351,29 @@ enum TunnelDomainLookupAction {
     TDLA_WANT_MORE, // the same as `ALUA_PASS`, but waiting for a packet divided by AntiDpi
 };
 
+#if BLOCK_OLD_QUIC_CONNS
+// RFC 9000 section 17.3.1: header form 0 and the fixed bit 1. The smallest packet worth reading holds the flags
+// byte, a connection ID and the packet number with the protected payload, so shorter data is not taken for QUIC.
+// OpenVPN with a key of its own for every client (tls-crypt-v2) opens with a byte that a QUIC short header can begin
+// with as well. Behind it stand the 8 bytes of the session and the number of the packet, which starts at 1, or at
+// 0x0f000001 since OpenVPN 2.6. In a QUIC packet these bytes are encrypted, so they look like that by chance only.
+static bool is_openvpn_v3_reset(U8View packet) {
+    static constexpr uint8_t CONTROL_HARD_RESET_CLIENT_V3 = 10 << 3;
+    static constexpr size_t PACKET_NUMBER_POS = 1 + 8;
+    return packet.size() > PACKET_NUMBER_POS + 2 && packet[0] == CONTROL_HARD_RESET_CLIENT_V3
+            && (packet[PACKET_NUMBER_POS] & 0xF0) == 0 && packet[PACKET_NUMBER_POS + 1] == 0
+            && packet[PACKET_NUMBER_POS + 2] == 0;
+}
+
+static bool is_quic_short_header(U8View packet) {
+    static constexpr size_t MIN_SHORT_HEADER_PACKET_LEN = 21;
+    static constexpr uint8_t FORM_AND_FIXED_BITS = 0xC0;
+    static constexpr uint8_t SHORT_HEADER_BITS = 0x40;
+    return packet.size() >= MIN_SHORT_HEADER_PACKET_LEN && (packet[0] & FORM_AND_FIXED_BITS) == SHORT_HEADER_BITS
+            && !is_openvpn_v3_reset(packet);
+}
+#endif
+
 static std::variant<TunnelDomainLookupAction, DomainExtractorResult> domain_lookup_process_udp(
         Tunnel *tunnel, VpnConnection *conn, DomainExtractorPacketDirection dir, const uint8_t *data, size_t length) {
     // parse quic header
@@ -313,7 +389,17 @@ static std::variant<TunnelDomainLookupAction, DomainExtractorResult> domain_look
                 // no data for domain lookup
                 return TDLA_DONE;
             }
-            return conn->domain_extractor.proceed(dir, conn->proto, quic_data->data(), quic_data->size());
+            DomainExtractorResult result =
+                    conn->domain_extractor.proceed(dir, conn->proto, quic_data->data(), quic_data->size());
+            if (result.status == DES_NOTFOUND) {
+                // The QUIC/domain scanner examined the connection and gave up finding a domain. Block
+                // it instead of bypassing it, so that the client gets an ICMP unreachable and QUIC apps
+                // (e.g. Instagram) can recover from NAT rebinding instead of hanging.
+                log_conn(tunnel, conn, dbg, "QUIC domain scanner returned unknown, blocking connection");
+                ++tunnel->direct_stats.quic_rej_unknown;
+                return TDLA_BLOCK;
+            }
+            return result;
         }
     }
 
@@ -330,9 +416,20 @@ static std::variant<TunnelDomainLookupAction, DomainExtractorResult> domain_look
     const SocketAddress *dst = std::get_if<SocketAddress>(&conn->addr.dst);
     assert(dst != nullptr);
     auto dst_port = dst->port();
-    // Check if destination is default quic port
-    if (dst_port == ag::quic_utils::DEFAULT_QUIC_PORT) {
-        // expected to get quic initial, but got wrong data, block it
+    // Check if destination is default quic port. Only what the client sends with a QUIC short header is judged here:
+    // WireGuard, OpenVPN, DTLS, STUN and the own protocols of programs use UDP/443 too, and refusing everything
+    // that is no Initial cut them off without a word.
+    if (dst_port == ag::quic_utils::DEFAULT_QUIC_PORT && dir == DEPD_OUTGOING
+            && is_quic_short_header({data, length})) {
+        // A resumed stream (new source port or a long idle) has no Initial to read a name from. When the program
+        // reached this server under a direct-list name, the stream goes the same way instead of being cut.
+        if (auto name = tunnel->vpn->domain_filter.known_direct_host(*dst, conn->app_name)) {
+            log_conn(tunnel, conn, dbg, "Resumed QUIC stream follows the direct name of the same program");
+            ++tunnel->direct_stats.quic_known;
+            return DomainExtractorResult{.status = DES_FOUND, .domain = std::move(*name)};
+        }
+        // expected to get quic initial, but got a stream nobody can name, block it
+        ++tunnel->direct_stats.quic_rej_old;
         return TDLA_BLOCK;
     }
 #endif
@@ -368,6 +465,8 @@ static TunnelDomainLookupAction pass_through_domain_lookup(
         if (conn->flags.test(CONNF_SUSPECT_EXCLUSION)) {
             conn->action = VPN_CA_FORCE_REDIRECT;
             action = TDLA_SHUTDOWN;
+        } else {
+            ++tunnel->direct_stats.noname;
         }
         break;
     case DES_FOUND: {
@@ -525,6 +624,7 @@ static std::optional<DnsHandlerParameters> make_dns_handler_parameters(Tunnel *s
     DnsHandlerParameters parameters{
             .cert_verify_handler = self->vpn->parameters.cert_verify_handler,
             .alt_exclusions_route = self->vpn->listener_config.dns_alt_exclusions_route,
+            .stats = &self->dns_stats,
     };
     if (self->vpn->listener_config.dns_upstreams.size && self->vpn->dns_proxy_listener) {
         for (size_t i = 0; i < self->vpn->listener_config.dns_upstreams.size; ++i) {
@@ -558,7 +658,173 @@ static void schedule_send_buffered_data(Tunnel *tunnel, VpnConnection *conn) {
             });
 }
 
+// Forgets the probe in flight and returns its id. The id is kept as retired, so a callback that arrives after the
+// verdict is ignored instead of tripping the unknown-id checks of the generic handlers.
+static uint64_t retire_direct_probe(Tunnel *self) {
+    uint64_t id = std::exchange(self->direct_probe_id, NON_ID);
+    self->direct_probe_task.reset();
+    self->direct_probe_is_reprobe = false;
+    if (id != NON_ID) {
+        self->direct_probe_retired_id = id;
+        self->vpn->own_sockets.remove(id);
+    }
+    return id;
+}
+
+static void close_direct_probe(Tunnel *self, bool async) {
+    uint64_t id = retire_direct_probe(self);
+    if (id == NON_ID) {
+        return;
+    }
+    if (const std::shared_ptr<ServerUpstream> &bypass = self->vpn->bypass_upstream; bypass != nullptr) {
+        bypass->close_connection(id, false, async);
+    }
+}
+
+// A re-probe that ends without a loop: direct IPv6 is back, until a connection loops after all. Called before the probe
+// is retired, and only for the endings that are not a loop (a loop clears the flag first) and not a cancellation
+// (recompute, deinit).
+static void note_clean_direct_probe(Tunnel *self) {
+    if (!self->direct_probe_is_reprobe) {
+        return;
+    }
+    self->direct_probe_is_reprobe = false;
+    ++self->direct_stats.v6_back;
+    self->direct_ipv6_back_at = std::chrono::steady_clock::now();
+}
+
+// The answer stays in the stats: the listener is gone by the time a session prints its last line.
+static bool tun_setting_loops_direct_ipv6(const Tunnel *self) {
+    if (self->vpn == nullptr || self->vpn->client_listener == nullptr) {
+        return false;
+    }
+    bool loops = self->vpn->client_listener->loops_direct_ipv6();
+    self->direct_stats.v6_set = loops ? 1 : 0;
+    return loops;
+}
+
+static void switch_direct_ipv6_off(Tunnel *self);
+
+// Opens the one loop probe, replacing any in flight. EC-78: when a profile's IPv6 routes do not cover the prefix of
+// `DIRECT_IPV6_PROBE_TARGET` the probe does not loop, and the guard on the first real direct connect is then the
+// safety net. `reprobe` marks a probe run after a loop verdict, so a clean end
+// counts `v6_back`.
+static void start_direct_probe(Tunnel *self, bool reprobe) {
+    close_direct_probe(self, true);
+
+    const std::shared_ptr<ServerUpstream> &bypass = self->vpn->bypass_upstream;
+    // Without a listener there is no TUN to loop the probe into: the first recompute runs before it exists,
+    // so its answer cannot reflect a loop. The listener's start probes instead (EC-74).
+    if (bypass == nullptr || !bypass->ip_version_availability.test(IPV6) || self->vpn->client_listener == nullptr) {
+        return;
+    }
+    if (tun_setting_loops_direct_ipv6(self)) {
+        // Nothing to find out, and the probe would miss it
+        switch_direct_ipv6_off(self);
+        return;
+    }
+
+    TunnelAddressPair addr(SocketAddress{}, SocketAddress(DIRECT_IPV6_PROBE_TARGET));
+    uint64_t id = bypass->open_connection(&addr, IPPROTO_TCP, {});
+    if (id == NON_ID) {
+        // The socket could not be opened or protected: there is nothing to learn. A re-probe has put direct IPv6 back.
+        if (reprobe) {
+            self->direct_ipv6_back_at = std::chrono::steady_clock::now();
+        }
+        return;
+    }
+    self->direct_probe_id = id;
+    self->direct_probe_is_reprobe = reprobe;
+    ++self->direct_stats.probe_q;
+    // A probe that does not loop is closed after the window and leaves no trace but the counter.
+    self->direct_probe_task = event_loop::schedule(self->vpn->parameters.ev_loop,
+            {
+                    self,
+                    [](void *arg, TaskId) {
+                        auto *self = (Tunnel *) arg;
+                        self->direct_probe_task.release();
+                        note_clean_direct_probe(self);
+                        close_direct_probe(self, true);
+                    },
+            },
+            self->direct_probe_window);
+}
+
+// Puts back only the IPv6 bit a loop verdict switched off. IPv4 is never touched.
+static void restore_direct_ipv6_bit(Tunnel *self) {
+    if (!self->direct_ipv6_looped || self->vpn->bypass_upstream == nullptr) {
+        return;
+    }
+    IpVersionSet availability = self->vpn->bypass_upstream->ip_version_availability;
+    availability.set(IPV6);
+    self->vpn->bypass_upstream->update_ip_availability(availability);
+}
+
+// After a loop verdict, try direct IPv6 again later: the loop may come from a setting Windows switched back on,
+// which the TUN layer switches off again.
+static void schedule_direct_reprobe(Tunnel *self, std::chrono::milliseconds delay) {
+    self->direct_reprobe_task.reset();
+    self->direct_reprobe_task = event_loop::schedule(self->vpn->parameters.ev_loop,
+            {
+                    self,
+                    [](void *arg, TaskId) {
+                        auto *self = (Tunnel *) arg;
+                        self->direct_reprobe_task.release();
+                        // A recompute already voided the verdict: nothing to give back.
+                        if (!self->direct_ipv6_looped) {
+                            return;
+                        }
+                        if (tun_setting_loops_direct_ipv6(self)) {
+                            // Reading a setting disturbs nobody, so this pause does not grow
+                            schedule_direct_reprobe(self, self->direct_reprobe_delays.front());
+                            return;
+                        }
+                        restore_direct_ipv6_bit(self);
+                        self->direct_ipv6_looped = false;
+                        start_direct_probe(self, true);
+                    },
+            },
+            delay);
+}
+
+// The probe belongs to no client flow, so the lookups of the generic handlers would not find it. Returns `true`
+// when the event was the probe's and is fully handled.
+static bool handle_direct_probe_event(Tunnel *self, ServerEvent what, void *data) {
+    uint64_t id = NON_ID;
+    switch (what) {
+    case SERVER_EVENT_CONNECTION_OPENED:
+    case SERVER_EVENT_CONNECTION_CLOSED:
+        id = *(uint64_t *) data;
+        break;
+    case SERVER_EVENT_ERROR:
+        id = ((const ServerError *) data)->id;
+        break;
+    default:
+        return false;
+    }
+    if (id == NON_ID) {
+        return false;
+    }
+    if (id != self->direct_probe_id) {
+        return id == self->direct_probe_retired_id;
+    }
+    if (what == SERVER_EVENT_CONNECTION_OPENED) {
+        // The connect completed, so nothing looped it back. The probe has nothing to say: close it.
+        note_clean_direct_probe(self);
+        close_direct_probe(self, true);
+    } else {
+        // The upstream has dropped the probe itself (an error, or a close it was asked for). A looped probe's own
+        // error arrives here too, but the loop match cleared the re-probe flag first.
+        note_clean_direct_probe(self);
+        retire_direct_probe(self);
+    }
+    return true;
+}
+
 void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, ServerEvent what, void *data) {
+    if (handle_direct_probe_event(this, what, data)) {
+        return;
+    }
     switch (what) {
     case SERVER_EVENT_SESSION_OPENED:
         if (upstream.get() == this->vpn->endpoint_upstream.get()) {
@@ -606,6 +872,10 @@ void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, S
                             : upstream.get() == this->fake_upstream.get()        ? "fake upstream"
                             : upstream.get() == this->dns_handler.get()          ? "DNS handler upstream"
                                                                                  : "unknown upstream");
+            if (is_bypass_upstream(this, upstream)) {
+                ++this->direct_stats.dc_ok;
+                add_direct_connect_time(this->direct_stats, elapsed_since_request(conn));
+            }
             report_connection_info(this, conn, conn->domain_extractor_result.domain.c_str());
             conn->state = CONNS_WAITING_ACCEPT;
             listener->complete_connect_request(conn->client_id, CCR_PASS);
@@ -614,6 +884,13 @@ void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, S
         case CONNS_WAITING_RESPONSE_MIGRATING: {
             VpnConnection *src_conn =
                     vpn_connection_get_by_id(this->connections.by_client_id, conn->migrating_client_id);
+            if (is_bypass_upstream(this, upstream)) {
+                // The switched connection has no request time of its own: time the source connection.
+                ++this->direct_stats.mg_ok;
+                if (src_conn != nullptr) {
+                    add_direct_connect_time(this->direct_stats, elapsed_since_request(src_conn));
+                }
+            }
             if (src_conn == nullptr) {
                 log_conn(this, conn, dbg, "Migrating connection closed while had being connecting to another upstream");
                 upstream->close_connection(id, false, true);
@@ -730,9 +1007,8 @@ void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, S
                 close_client_side_connection(this, conn, 0, false);
                 return;
             case TDLA_BLOCK:
-                log_conn(this, conn, dbg, "Dropped QUIC connection");
-                upstream->update_flow_control(event->id, {});
-                close_client_side_connection(this, conn, -1, /* async */ false);
+                log_conn(this, conn, dbg, "Blocking QUIC connection (unknown domain), rejecting as unreachable");
+                block_client_side_connection_unreachable(this, conn);
                 return;
             }
         }
@@ -832,6 +1108,10 @@ void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, S
         case CONNS_WAITING_RESPONSE: {
             log_conn(this, conn, dbg, "Failed to make tunnel: {} ({})", safe_to_string_view(event->error.text),
                     event->error.code);
+            if (is_bypass_upstream(this, conn->upstream.lock())) {
+                ++this->direct_stats.dc_bad;
+                add_direct_connect_time(this->direct_stats, elapsed_since_request(conn));
+            }
             break;
         }
         case CONNS_WAITING_RESPONSE_MIGRATING: {
@@ -840,14 +1120,45 @@ void Tunnel::upstream_handler(const std::shared_ptr<ServerUpstream> &upstream, S
 
             VpnConnection *src_conn =
                     vpn_connection_get_by_id(this->connections.by_client_id, conn->migrating_client_id);
-            if (src_conn == nullptr) {
-                // do nothing
-            } else {
-                upstream->close_connection(src_conn->server_id, false, true);
+            if (is_bypass_upstream(this, conn->upstream.lock())) {
+                // EC-24: a migration to the direct path that fails only after seconds shows a stalled direct path.
+                ++this->direct_stats.mg_bad;
+                if (src_conn != nullptr) {
+                    std::chrono::milliseconds elapsed = elapsed_since_request(src_conn);
+                    add_direct_connect_time(this->direct_stats, elapsed);
+                    if (elapsed >= SLOW_DIRECT_CONNECT) {
+                        ++this->direct_stats.mg_bad_slow;
+                    }
+                }
+            }
+            // EC-73: the source connection is on its own upstream, which is usually not the one that raised
+            // the error. Take it out of the server table first, so its later close event cannot act twice.
+            std::shared_ptr<ServerUpstream> src_upstream;
+            uint64_t src_client_id = NON_ID;
+            if (src_conn != nullptr) {
+                src_upstream = src_conn->upstream.lock();
+                src_client_id = src_conn->client_id;
+                uint64_t src_server_id = src_conn->server_id;
+                vpn_connection_remove(this->connections.by_server_id, src_server_id);
+                if (src_upstream != nullptr) {
+                    src_upstream->close_connection(src_server_id, false, true);
+                }
             }
 
+            uint64_t failed_server_id = conn->server_id;
             if (std::shared_ptr<ServerUpstream> conn_upstream = conn->upstream.lock(); conn_upstream != nullptr) {
-                conn_upstream->close_connection(conn->server_id, false, true);
+                conn_upstream->close_connection(failed_server_id, false, true);
+            }
+            // No client side knows this connection, and an upstream that has raised an error for it may have forgotten
+            // it already and send no close event: nothing else would take it out of the server table.
+            destroy_connection(this, NON_ID, failed_server_id);
+
+            // The early-acked client side must not hang waiting for a connection that failed: reset it at once.
+            // Closing may delete the source connection, so look it up again and do this last.
+            if (src_client_id != NON_ID) {
+                if (VpnConnection *src = vpn_connection_get_by_id(this->connections.by_client_id, src_client_id)) {
+                    close_client_side_connection(this, src, event->error.code != 0 ? event->error.code : -1, false);
+                }
             }
             need_close_client_side = false;
             break;
@@ -927,7 +1238,7 @@ static std::shared_ptr<ServerUpstream> select_upstream(
             }
         }
         if (const SocketAddress *dst; // NOLINT(cppcoreguidelines-init-variables)
-                conn != nullptr && conn->flags.test(CONNF_LOOKINGUP_DOMAIN)
+                conn != nullptr && conn->flags.test(CONNF_LOOKINGUP_DOMAIN) && !conn->flags.test(CONNF_FAKE_CONNECTION)
                 && (conn->flags.test(CONNF_SUSPECT_EXCLUSION) || self->vpn->exclusions_tcp_early_ack_enabled)
                 && nullptr != (dst = std::get_if<SocketAddress>(&conn->addr.dst))
                 && is_domain_scannable_port(self, dst->port())) {
@@ -962,6 +1273,18 @@ static std::shared_ptr<ServerUpstream> select_upstream(
                     : (upstream.get() == self->vpn->bypass_upstream.get()) ? "direct"
                     : (upstream.get() == self->fake_upstream.get())        ? "fake"
                                                                            : "unknown");
+
+    // EC-75: the direct path cannot carry this flow (no native IPv6, or a loop switched it off). A connect could
+    // only fail, after seconds, while the early-acked browser flow hangs. Fail now: both callers reset the client
+    // side at once and the browser falls back to IPv4. The name is already cached for this program, so its next
+    // flow to this address is refused at SYN by `is_destination_reachable`. The flow is never moved to the VPN.
+    // Known limit: one fast reset per address and program per tag-cache lifetime.
+    if (const auto *dst = std::get_if<SocketAddress>(&conn->addr.dst); is_bypass_upstream(self, upstream)
+            && dst != nullptr && get_ip_version(*dst) == IPV6 && !upstream->ip_version_availability.test(IPV6)) {
+        log_conn(self, conn, dbg, "Direct path lacks IPv6, failing the migration before any connect");
+        ++self->direct_stats.mg_rej_v6;
+        return -1;
+    }
 
     uint64_t server_id = upstream->open_connection(&conn->addr, conn->proto, {});
     if (server_id == NON_ID) {
@@ -1007,6 +1330,39 @@ static std::shared_ptr<ServerUpstream> select_upstream(
     return static_cast<ssize_t>(processed);
 }
 
+// A site rule that says "default" leaves the requested action in force, with one exception: in the selective
+// mode a program the client tried and failed to identify goes into the tunnel instead of direct. This runs after
+// the site rules on purpose, so an exclusion or a default-route override keeps its meaning.
+// The suspect path (an address that may hide an excluded host) decides later, once the on-wire name is known,
+// and applies the same rule through `suspect_default_action`.
+static std::optional<VpnConnectAction> default_site_action(const Tunnel *self, const VpnConnection *conn,
+        std::optional<VpnConnectAction> requested, bool owner_unknown, VpnMode mode) {
+    if (owner_unknown && mode == VPN_MODE_SELECTIVE) {
+        log_conn(self, conn, dbg, "Unknown owner, routing through the tunnel");
+        return VPN_CA_FORCE_REDIRECT;
+    }
+    return requested;
+}
+
+// The action of a suspect connection whose on-wire name matched no site rule ("default"): the selective-mode
+// rule of `default_site_action` for an unidentified owner, otherwise the plain default.
+static VpnConnectAction suspect_default_action(const Tunnel *self, const VpnConnection *conn) {
+    if (conn->flags.test(CONNF_OWNER_UNKNOWN) && self->vpn->domain_filter.get_mode() == VPN_MODE_SELECTIVE) {
+        log_conn(self, conn, dbg, "Unknown owner, routing through the tunnel");
+        return VPN_CA_FORCE_REDIRECT;
+    }
+    return VPN_CA_DEFAULT;
+}
+
+// D-06 (EC-25): a direct route that was read from a name in the tag cache must not send a new connection direct
+// unread when the rules also route sites through the VPN, because that name may sit on a shared address. Where the
+// port allows a scan, the new connection's own name decides (a scan that finds none goes through the VPN).
+static bool rescan_cached_direct_name(const Tunnel *self, const DomainFilterMatchResult &match,
+        std::optional<VpnConnectAction> route, uint16_t dst_port) {
+    return route == VPN_CA_FORCE_BYPASS && match.name_from_cache && is_domain_scannable_port(self, dst_port)
+            && self->vpn->domain_filter.has_vpn_domain_rules();
+}
+
 std::optional<VpnConnectAction> Tunnel::finalize_connect_action(ConnectRequestResult request_result) const {
     VpnConnection *conn = vpn_connection_get_by_id(this->connections.by_client_id, request_result.id);
     if (conn == nullptr) {
@@ -1035,23 +1391,46 @@ std::optional<VpnConnectAction> Tunnel::finalize_connect_action(ConnectRequestRe
         DomainFilterMatchResult filter_result = filter->match_tag(conn->make_tag());
         switch (filter_result.status) {
         case DFMS_DEFAULT:
-            conn->action = request_result.action;
+            conn->action = default_site_action(
+                    this, conn, request_result.action, request_result.owner_unknown, filter->get_mode());
             break;
         case DFMS_DEFAULT_OVERRIDE:
             conn->action = vpn_mode_to_action(filter->get_mode());
+            if (rescan_cached_direct_name(this, filter_result, conn->action, dst->port())) {
+                conn->action.reset();
+                conn->flags.set(CONNF_SUSPECT_EXCLUSION);
+                conn->flags.set(CONNF_OWNER_UNKNOWN, request_result.owner_unknown);
+                break;
+            }
             report_connection_info(this, conn, filter_result.domain ? filter_result.domain->c_str() : nullptr);
+            if (filter_result.domain.has_value() && conn->action == VPN_CA_FORCE_BYPASS) {
+                ++this->direct_stats.tag_direct;
+            }
             break;
         case DFMS_EXCLUSION: {
             log_conn(this, conn, dbg, "Connection will be excluded");
             conn->action = invert_action(vpn_mode_to_action(this->vpn->domain_filter.get_mode()));
+            if (rescan_cached_direct_name(this, filter_result, conn->action, dst->port())) {
+                conn->action.reset();
+                conn->flags.set(CONNF_SUSPECT_EXCLUSION);
+                conn->flags.set(CONNF_OWNER_UNKNOWN, request_result.owner_unknown);
+                break;
+            }
             report_connection_info(
                     this, conn, filter_result.domain.has_value() ? filter_result.domain->c_str() : nullptr);
+            // A remembered name sends the flow direct without scanning it again. Known limit (D-19, owner-approved):
+            // in a profile without VPN domain rules this fast path stays for the 60 s of the tag cache, so an
+            // unlisted second name on a shared address may go direct for that long; `tag_direct` counts it.
+            if (filter_result.domain.has_value() && conn->action == VPN_CA_FORCE_BYPASS) {
+                ++this->direct_stats.tag_direct;
+            }
             break;
         }
         case DFMS_SUSPECT_EXCLUSION:
             if (is_domain_scannable_port(this, dst->port())) {
                 log_conn(this, conn, dbg, "Connection may target excluded host");
                 conn->flags.set(CONNF_SUSPECT_EXCLUSION);
+                conn->flags.set(CONNF_OWNER_UNKNOWN, request_result.owner_unknown);
             } else {
                 // An unidentifiable target might be an explicit VPN exception; prefer VPN.
                 conn->action = VPN_CA_FORCE_REDIRECT;
@@ -1068,7 +1447,8 @@ std::optional<VpnConnectAction> Tunnel::finalize_connect_action(ConnectRequestRe
             [[fallthrough]];
 #endif
         case DFMS_DEFAULT:
-            conn->action = request_result.action;
+            conn->action = default_site_action(
+                    this, conn, request_result.action, request_result.owner_unknown, filter->get_mode());
             break;
         case DFMS_DEFAULT_OVERRIDE:
             conn->action = vpn_mode_to_action(filter->get_mode());
@@ -1260,6 +1640,40 @@ static bool need_resolve_hostname(const Tunnel *self, VpnConnectAction action, c
     }
 }
 
+/**
+ * The fake upstream advertises every IP version and the migration to a real upstream after the first
+ * packet has no availability check. Without refusing here, an early-acknowledged flow that no real
+ * upstream can carry is accepted and then closed with no data, so a browser (secure DNS over IPv6)
+ * does not fall back to IPv4. A null real upstream means "unknown" and never counts as "lacks".
+ *
+ * In General mode the default route is the endpoint, so an endpoint without the version is enough
+ * even when the direct path has it. The accepted cost: a direct-listed site that has only IPv6
+ * addresses is refused over IPv6 on a PC with native IPv6, as the suspect-exclusion rule in
+ * is_destination_reachable already does.
+ *
+ * The refusal is kept for an address that is known as direct too (a DNS answer of a direct-list name, or an
+ * address rule that a "through the VPN" domain rule defers). Accepting such a flow is not safe either: an IPv6
+ * address shared by a direct site and a VPN-routed site (common on CDNs) would be accepted, scanned to the
+ * VPN-routed name and closed with no data, and that site would then never fall back to IPv4.
+ * Known limit: a direct-list site reachable only over IPv6 does not open while the VPN server lacks IPv6.
+ * Every such refusal is counted in `v6_rej`.
+ *
+ * Selective mode defaults to the direct path, so there both real upstreams must lack the version.
+ * The decision never reads Kill Switch.
+ *
+ * @return True if the flow must be refused with the unreachable status instead of being accepted
+ */
+static bool early_ack_flow_unservable(const Tunnel *self, IpVersion ipv) {
+    const auto &endpoint = self->vpn->endpoint_upstream;
+    const auto &bypass = self->vpn->bypass_upstream;
+    bool endpoint_lacks = endpoint != nullptr && !endpoint->ip_version_availability.test(ipv);
+    bool bypass_lacks = bypass != nullptr && !bypass->ip_version_availability.test(ipv);
+    if (self->vpn->domain_filter.get_mode() == VPN_MODE_GENERAL) {
+        return endpoint_lacks;
+    }
+    return endpoint_lacks && bypass_lacks;
+}
+
 static bool is_destination_reachable(const Tunnel *self, VpnConnection *conn, ServerUpstream *upstream) {
     const SocketAddress *dst = std::get_if<SocketAddress>(&conn->addr.dst);
     if (!dst) {
@@ -1288,10 +1702,31 @@ static bool is_destination_reachable(const Tunnel *self, VpnConnection *conn, Se
         //
         // To avoid that, all suspicious connections are rejected with the unreachable
         // status if an IP version is not available on any of the "real" upstreams.
+        if (*ipv == IPV6) {
+            // Two causes, two counters: `v6_rej` is the VPN server lacking IPv6, `v6_dir_rej` the direct path
+            // lacking it while the VPN server has it (a loop verdict or a PC without native IPv6).
+            if (self->vpn->endpoint_upstream != nullptr
+                    && !self->vpn->endpoint_upstream->ip_version_availability.test(*ipv)) {
+                ++self->direct_stats.v6_rej;
+            } else {
+                ++self->direct_stats.v6_dir_rej;
+            }
+        }
+        return false;
+    }
+
+    if (upstream != nullptr && upstream == self->fake_upstream.get() && early_ack_flow_unservable(self, *ipv)) {
+        if (*ipv == IPV6) {
+            ++self->direct_stats.v6_rej;
+        }
         return false;
     }
 
     if (upstream != nullptr && !upstream->ip_version_availability.test(*ipv)) {
+        if (*ipv == IPV6 && upstream == self->vpn->bypass_upstream.get()) {
+            // An explicit direct route (a process rule, a cached direct name) that the direct path cannot carry.
+            ++self->direct_stats.v6_dir_rej;
+        }
         return false;
     }
 
@@ -1549,6 +1984,61 @@ static VpnAddress tunnel_to_vpn_address(const TunnelAddress *tunnel) {
     return vpn;
 }
 
+// EC-71: the answer to a looped SYN goes back through the TUN to an address of the physical adapter and is
+// dropped, so the core's own socket would only fail after its connect timeout. Fail it here, in the same turn,
+// through the same error path a real connect error takes, then close the socket.
+static void fail_own_direct_connection(Tunnel *self, uint64_t server_id) {
+    self->vpn->own_sockets.remove(server_id);
+    std::shared_ptr<ServerUpstream> bypass = self->vpn->bypass_upstream;
+    if (bypass == nullptr) {
+        return;
+    }
+    ServerError error = {server_id, {AG_ENETUNREACH, "no route"}};
+    self->upstream_handler(bypass, SERVER_EVENT_ERROR, &error);
+    bypass->close_connection(server_id, false, true);
+}
+
+// A loop of an IPv6 direct socket shows that the direct path cannot carry IPv6 on this PC right now. Say so for
+// the rest of the session, so the next IPv6 flow is refused at SYN and the browser falls back to IPv4.
+// IPv4 is never switched off: a loop there only fails fast, a browser has no other family to fall back to.
+static void switch_direct_ipv6_off(Tunnel *self) {
+    const std::shared_ptr<ServerUpstream> &bypass = self->vpn->bypass_upstream;
+    // Only a loop that finds direct IPv6 on is a verdict. A stale socket's loop that arrives after a recompute
+    // already switched IPv6 off (no native IPv6) must not make a network change give IPv6 back. A second loop
+    // after a verdict keeps the flag the first one set.
+    if (bypass == nullptr || !bypass->ip_version_availability.test(IPV6)) {
+        return;
+    }
+    self->direct_ipv6_looped = true;
+    IpVersionSet availability = bypass->ip_version_availability;
+    availability.reset(IPV6);
+    bypass->update_ip_availability(availability);
+    ++self->direct_stats.v6_off;
+    // A re-probe still in flight no longer tests anything: the verdict is back.
+    self->direct_probe_is_reprobe = false;
+    // Direct IPv6 that lasted was no mistake: the delays start anew. A loop soon after it came back is one the probe
+    // did not find, and the next try would cost a program a connection again: the delays go on growing.
+    if (auto back_at = std::exchange(self->direct_ipv6_back_at, std::nullopt);
+            back_at.has_value() && std::chrono::steady_clock::now() - *back_at >= self->direct_ipv6_held) {
+        self->direct_reprobe_step = 0;
+    }
+    size_t index = std::min(self->direct_reprobe_step, self->direct_reprobe_delays.size() - 1);
+    ++self->direct_reprobe_step;
+    schedule_direct_reprobe(self, self->direct_reprobe_delays[index]);
+}
+
+// The connect request is the core's own direct socket looping into the TUN. Refuse it as unreachable, never
+// route it anywhere else: a flow the user put on the direct path must not ride the VPN (D-06).
+static void refuse_looped_own_connection(Tunnel *self, VpnConnection *conn, uint64_t own_server_id, bool ipv6) {
+    log_conn(self, conn, dbg, "Refusing a flow that is the core's own direct connection looping into the TUN");
+    ++self->direct_stats.loop_rej;
+    close_client_side_connection(self, conn, AG_ENETUNREACH, true);
+    fail_own_direct_connection(self, own_server_id);
+    if (ipv6) {
+        switch_direct_ipv6_off(self);
+    }
+}
+
 // @note: close server-side connections with a context switch here to avoid calling server-side
 // close while we are still in its handler
 // no need to do it in `upstream_handler`, it's safe to do it on one side
@@ -1572,9 +2062,8 @@ void Tunnel::listener_handler(const std::shared_ptr<ClientListener> &listener, C
         conn->listener = listener;
         conn->app_name = client_event->app_name;
         conn->flags.set(CONNF_FIRST_PACKET);
-        if (vpn_handler_profiling_enabled()) {
-            conn->requested_at = std::chrono::high_resolution_clock::now();
-        }
+        // The request time feeds the profiling log and the direct connect time counters.
+        conn->requested_at = std::chrono::high_resolution_clock::now();
 
         log_conn(this, conn, dbg, "New client connection request: {}->{} (proto: {})", *client_event->src,
                 tunnel_addr_to_str(&client_event_addr.dst), client_event->protocol);
@@ -1596,6 +2085,22 @@ void Tunnel::listener_handler(const std::shared_ptr<ClientListener> &listener, C
                     (client_event->flags & CCRF_DNS_HANDLER_BYPASS) ? VPN_CA_FORCE_BYPASS : VPN_CA_FORCE_REDIRECT;
             this->complete_connect_request(conn->client_id, action);
             return;
+        }
+
+        // EC-71 / EC-72: the connect request of one of the core's own connecting direct sockets, read back from the
+        // TUN. The tuple decides, not the owner: the owner lookup runs only with process rules and names every
+        // unresolved flow with the core's own name, so a name or PID check would miss loops or refuse real flows.
+        if (const auto *flow_dst = std::get_if<SocketAddress>(&client_event_addr.dst); flow_dst != nullptr) {
+            if (std::optional<uint64_t> own = this->vpn->own_sockets.match(
+                        client_event->protocol, *client_event->src, *flow_dst)) {
+                if (*own == this->direct_probe_id) {
+                    ++this->direct_stats.probe_loop;
+                    // Not a clean end any more, even if the probe's own error is handled before the verdict.
+                    this->direct_probe_is_reprobe = false;
+                }
+                refuse_looped_own_connection(this, conn, *own, get_ip_version(*flow_dst) == IPV6);
+                return;
+            }
         }
 
         // Plain DNS connections are routed by `PlainDnsManager`
@@ -1730,10 +2235,11 @@ void Tunnel::listener_handler(const std::shared_ptr<ClientListener> &listener, C
                 migrate_to_another_upstream = true;
                 break;
             case TDLA_BLOCK:
-                log_conn(this, conn, dbg, "Dropped QUIC connection");
-                listener->turn_read(conn->client_id, false);
-                close_client_side_connection(this, conn, -1, true);
-                event->result = -1;
+                log_conn(this, conn, dbg, "Blocking QUIC connection (unknown domain), rejecting as unreachable");
+                block_client_side_connection_unreachable(this, conn);
+                // Report the packet as consumed so the TCP/IP stack keeps the (now unreachable) client
+                // connection instead of closing it; retransmits are answered with ICMP by `ip_hooks`.
+                event->result = static_cast<int>(event->length);
                 return;
             }
 
@@ -1776,19 +2282,27 @@ void Tunnel::listener_handler(const std::shared_ptr<ClientListener> &listener, C
             log_conn(this, conn, dbg,
                     "Couldn't find domain name for suspect-to-be-exclusion connection, routing it as usual ({})",
                     encode_to_hex({event->data, std::min(event->length, size_t(517))}));
-            conn->flags.reset(CONNF_FAKE_CONNECTION);
             conn->flags.reset(CONNF_SUSPECT_EXCLUSION);
+            // The domain lookup is over, so the re-selection must not pick the fake upstream again with early ack
+            // on (37.2 D-22; a TLS client that dials an IP literal sends no SNI, RFC 6066 section 3)
+            conn->flags.reset(CONNF_LOOKINGUP_DOMAIN);
+            VpnConnectAction fallback_action = suspect_default_action(this, conn);
+            if (fallback_action != VPN_CA_DEFAULT) {
+                // Keep the reported action in step with the chosen upstream.
+                conn->action = fallback_action;
+            }
             event->result = static_cast<int>(initiate_connection_migration(
-                    this, conn, select_upstream(this, VPN_CA_DEFAULT, conn), {event->data, event->length}));
+                    this, conn, select_upstream(this, fallback_action, conn), {event->data, event->length}));
             if (event->result < 0) {
                 listener->turn_read(conn->client_id, false);
                 close_client_side_connection(this, conn, utils::AG_ECONNRESET, /*async*/ true);
             }
+            // Do not trigger migration on further reads.
+            conn->flags.reset(CONNF_FAKE_CONNECTION);
             break;
         }
 
         conn->flags.reset(CONNF_FIRST_PACKET);
-        conn->flags.reset(CONNF_FAKE_CONNECTION);
 
         switch (conn->state) {
         case CONNS_CONNECTED: {
@@ -1814,6 +2328,9 @@ void Tunnel::listener_handler(const std::shared_ptr<ClientListener> &listener, C
                 size_t server_can_send = upstream->available_to_send(conn->server_id);
                 log_conn(this, conn, trace, "Can send to server side: {} bytes", server_can_send);
                 listener->turn_read(conn->client_id, server_can_send > 0);
+                // Refresh the upstream read state like `send_buffered_data` does, so that a
+                // pending destination EOF is processed when the client sends data.
+                upstream->update_flow_control(conn->server_id, listener->flow_control_info(conn->client_id));
             } else if (event->result == 0) {
                 listener->turn_read(conn->client_id, false);
             } else if (event->result < 0) {
@@ -1927,10 +2444,24 @@ bool Tunnel::update_dns_handler_parameters() {
     return this->dns_handler->update_parameters(std::move(*parameters));
 }
 
+void Tunnel::on_bypass_availability_recomputed() {
+    // A recompute replaced the availability the loop verdict was written into, so the verdict is void, and so is
+    // the backoff that followed it.
+    this->direct_ipv6_looped = false;
+    this->direct_reprobe_task.reset();
+    this->direct_reprobe_step = 0;
+    this->direct_ipv6_back_at.reset();
+    start_direct_probe(this, false);
+}
+
 void Tunnel::on_network_change() {
     if (this->dns_handler) {
         this->dns_handler->on_network_change();
     }
+    // The network the loop was seen on may be gone. Put back only the IPv6 bit the loop switched off (never
+    // touch IPv4), then probe again: a network where direct IPv6 works gets it back, a looping one loses it again.
+    restore_direct_ipv6_bit(this);
+    this->on_bypass_availability_recomputed();
 }
 
 void Tunnel::do_health_check(const std::shared_ptr<ServerUpstream> &upstream, bool force) {
@@ -1997,6 +2528,53 @@ static void raise_statistics(Tunnel *self, const ConnectionStatistics &stats) {
     handler.func(handler.arg, vpn_client::EVENT_CONNECTION_STATS, &event);
 }
 
+// `v6_dir` and `v6_set` are states, not counts: read them right before every print. An unchanged state leaves the
+// periodic snapshot equal, so an idle session still prints nothing. A torn-down direct path or listener keeps the last
+// value, so the final line reports the state of the session instead of an empty one.
+static void refresh_direct_session_facts(const Tunnel &tunnel) {
+    if (tunnel.vpn != nullptr && tunnel.vpn->bypass_upstream != nullptr) {
+        tunnel.direct_stats.v6_dir = tunnel.vpn->bypass_upstream->ip_version_availability.test(IPV6) ? 1 : 0;
+    }
+    tun_setting_loops_direct_ipv6(&tunnel);
+}
+
+// The periodic pair of lines without the end marker, to tell whether anything changed since the last print.
+static std::string periodic_stats_snapshot(const Tunnel &tunnel, uint64_t ks) {
+    refresh_direct_session_facts(tunnel);
+    return format_dnsstat_line(tunnel.dns_stats, ks, false) + '\n' + format_dirstat_line(tunnel.direct_stats, false);
+}
+
+void Tunnel::print_stats(bool end) {
+    uint64_t ks = (this->vpn != nullptr && this->vpn->kill_switch_on) ? 1 : 0;
+    if (!end) {
+        std::string snapshot = periodic_stats_snapshot(*this, ks);
+        if (snapshot == this->last_printed_stats) {
+            return;
+        }
+        this->last_printed_stats = std::move(snapshot);
+    }
+    if (end) {
+        refresh_direct_session_facts(*this);
+    }
+    // Numbers only: both formatters take integers and literal keys, never a name or an address.
+    log_tun(this, info, "{}", format_dnsstat_line(this->dns_stats, ks, end));
+    log_tun(this, info, "{}", format_dirstat_line(this->direct_stats, end));
+}
+
+static void schedule_stats_task(Tunnel *self) {
+    self->stats_task = event_loop::schedule(self->vpn->parameters.ev_loop,
+            {
+                    self,
+                    [](void *arg, TaskId) {
+                        auto *tunnel = (Tunnel *) arg;
+                        tunnel->stats_task.release();
+                        tunnel->print_stats(false);
+                        schedule_stats_task(tunnel);
+                    },
+            },
+            Tunnel::STATS_PERIOD);
+}
+
 bool Tunnel::init(VpnClient *vpn) {
     this->vpn = vpn;
     if (!this->icmp_manager.init({vpn->parameters.ev_loop}, {on_icmp_reply_ready, this})) {
@@ -2039,6 +2617,10 @@ bool Tunnel::init(VpnClient *vpn) {
                 raise_statistics(this, stats);
             });
 
+    // An idle session prints nothing: the first periodic print compares against the all-zero state.
+    this->last_printed_stats = periodic_stats_snapshot(*this, vpn->kill_switch_on ? 1 : 0);
+    schedule_stats_task(this);
+
     return true;
 }
 
@@ -2055,6 +2637,11 @@ void Tunnel::deinit() {
 
     this->endpoint_upstream_connected = false;
 
+    // Before the tables are cleaned: no late callback may find a probe, and no re-probe may start after the session.
+    this->direct_reprobe_task.reset();
+    if (this->vpn != nullptr) {
+        close_direct_probe(this, false);
+    }
     clean_connection_table(this, this->connections.by_client_id);
     clean_connection_table(this, this->connections.by_server_id);
 
@@ -2063,11 +2650,16 @@ void Tunnel::deinit() {
         this->dns_resolver.reset();
     }
     this->repeat_exclusions_resolve_task.reset();
+    this->stats_task.reset();
     if (this->fake_upstream != nullptr) {
         this->fake_upstream->deinit();
         this->fake_upstream.reset();
     }
     this->icmp_manager.deinit();
+    if (this->vpn != nullptr) {
+        // The session total, after the connection tables are cleaned so closing connections are counted.
+        this->print_stats(true);
+    }
     this->dns_handler.reset();
     this->statistics_monitor.reset();
 

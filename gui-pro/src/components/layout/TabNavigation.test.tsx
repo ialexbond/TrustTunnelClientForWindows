@@ -398,4 +398,40 @@ describe("TabNavigation", () => {
     render(<TabNavigation {...defaultProps} hasSidecarUpdate />);
     expect(screen.queryByTestId("control-update-dot")).toBeNull();
   });
+
+  // ─── Phase 37 (D-12, E-05, UI-14) — unsaved-changes dot on the Routing tab only ───
+  describe("unsavedTabs dot (Routing tab)", () => {
+    it("shows one warning dot inside the Routing tab with an accessible name", () => {
+      render(<TabNavigation {...defaultProps} unsavedTabs={["routing"]} />);
+      const dot = screen.getByTestId("routing-unsaved-dot");
+      expect(dot).toBeVisible();
+      expect(dot).toHaveAttribute("role", "img");
+      expect(dot).toHaveAttribute("aria-label", "Есть несохранённые изменения");
+      expect(dot.style.backgroundColor).toBe("var(--color-warning-marker)");
+      const tab = dot.closest('[role="tab"]') as HTMLElement;
+      expect(tab).toBe(screen.getByRole("tab", { name: /^Маршрутизация/ }));
+      expect(tab).toHaveAccessibleName(/Есть несохранённые изменения/);
+    });
+
+    it("renders no unsaved dot on the Connection tab, whatever unsavedTabs holds", () => {
+      render(<TabNavigation {...defaultProps} unsavedTabs={["connection"]} />);
+      expect(screen.queryByTestId("routing-unsaved-dot")).toBeNull();
+      expect(screen.queryByRole("img", { name: "Есть несохранённые изменения" })).toBeNull();
+    });
+
+    it("renders no unsaved dot when unsavedTabs is omitted", () => {
+      render(<TabNavigation {...defaultProps} />);
+      expect(screen.queryByTestId("routing-unsaved-dot")).toBeNull();
+    });
+
+    it("keeps the unsaved dot and both update dots, each on its own tab", () => {
+      render(<TabNavigation {...defaultProps} hasAppUpdate hasSidecarUpdate unsavedTabs={["routing"]} />);
+      expect(screen.getByTestId("routing-unsaved-dot").closest('[role="tab"]')).toHaveAttribute("id", "tab-routing");
+      expect(screen.getByTestId("about-update-dot").closest('[role="tab"]')).toHaveAttribute("id", "tab-about");
+      expect(screen.getByTestId("control-sidecar-update-dot").closest('[role="tab"]')).toHaveAttribute(
+        "id",
+        "tab-control",
+      );
+    });
+  });
 });

@@ -119,6 +119,34 @@ describe("DangerZoneSection", () => {
     });
   });
 
+  it("FIX-03: a failed uninstall pushes the sentence with detail and never renders the raw text", async () => {
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "uninstall_server") return Promise.reject("rm: cannot remove '/opt/trusttunnel': Device busy");
+      return Promise.resolve(null);
+    });
+    const state = makeState();
+    render(<DangerZoneSection state={state} />);
+    fireEvent.click(
+      screen.getByRole("button", { name: new RegExp(i18n.t("server.danger.uninstall")) }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: i18n.t("server.uninstall.confirm") }),
+    );
+
+    await waitFor(() => {
+      expect(state.pushSuccess).toHaveBeenCalledWith(
+        "Не удалось удалить TrustTunnel с сервера",
+        "error",
+        { detail: expect.stringContaining("Device busy") },
+      );
+    });
+    expect(state.setActionResult).toHaveBeenCalledWith({
+      type: "error",
+      message: "Не удалось удалить TrustTunnel с сервера",
+    });
+    expect(screen.queryByText(/Device busy/)).not.toBeInTheDocument();
+  });
+
   // ── Phase 17 Plan 06: Stop/Start conditional toggle (D-3.3) ──
 
   it("renders_stop_button_when_service_active — Stop visible, Start absent", () => {

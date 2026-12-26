@@ -71,9 +71,16 @@ describe("CertificateFingerprintCard", () => {
     expect(screen.queryByTestId("cert-fetch-btn")).toBeNull();
   });
 
-  it("renders error state via _forceError prop", () => {
-    render(<CertificateFingerprintCard {...defaultProps} _forceError="Connection refused" />);
+  it("renders error state via _forceError prop with copyable details", () => {
+    render(
+      <CertificateFingerprintCard
+        {...defaultProps}
+        _forceError={{ text: "Connection refused", detail: "tcp connect timed out" }}
+      />,
+    );
     expect(screen.getByText("Connection refused")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+    expect(screen.queryByText("tcp connect timed out")).toBeNull();
     // Retry button should appear
     expect(screen.getByRole("button", { name: /попробовать снова/i })).toBeInTheDocument();
   });
@@ -162,19 +169,188 @@ describe("CertificateFingerprintCard", () => {
     mockInvokeByCommand({ server_fetch_endpoint_cert: new Error("timeout") });
     render(<CertificateFingerprintCard {...defaultProps} />);
     fireEvent.click(screen.getByTestId("cert-fetch-btn"));
-    // Localized (RU): «Превышено время ожидания (10с) — endpoint не отвечает»
     await waitFor(() => {
-      expect(screen.getByText(/превышено время ожидания|endpoint не отвечает/i)).toBeInTheDocument();
+      expect(screen.getByText("Сервер не ответил за 10 секунд")).toBeInTheDocument();
     });
   });
 
-  it("shows generic localized error with raw text for unmatched failures", async () => {
-    mockInvokeByCommand({ server_fetch_endpoint_cert: new Error("unexpected failure") });
+  // FIX-03 / D-09: an unmatched failure shows the generic sentence only; the raw text
+  // is reachable through the copy button, redacted.
+  it("unmatched failure shows the generic sentence without the raw text and offers copyable details", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    mockInvokeByCommand({
+      server_fetch_endpoint_cert: new Error("unexpected failure at 10.1.2.3"),
+    });
     render(<CertificateFingerprintCard {...defaultProps} />);
     fireEvent.click(screen.getByTestId("cert-fetch-btn"));
-    await waitFor(() => {
-      // Generic key interpolates the raw error — "Ошибка при загрузке сертификата: unexpected failure"
-      expect(screen.getByText(/ошибка при загрузке сертификата/i)).toBeInTheDocument();
+    expect(await screen.findByText(i18n.t("server.users.cert_fetch_error_generic"))).toBeVisible();
+    expect(screen.queryByText(/unexpected failure/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copied = String(writeText.mock.calls[0][0]);
+    expect(copied).toContain("unexpected failure");
+    expect(copied).not.toContain("10.1.2.3");
+  });
+
+  it("known SSH code shows its translation, never the raw suffix", async () => {
+    mockInvokeByCommand({
+      server_fetch_endpoint_cert: new Error("SSH_INVALID_HOST|SSH host contains invalid characters"),
+    });
+    render(<CertificateFingerprintCard {...defaultProps} />);
+    fireEvent.click(screen.getByTestId("cert-fetch-btn"));
+    expect(await screen.findByText(i18n.t("sshErrors.invalidHost"))).toBeVisible();
+    expect(screen.queryByText(/contains invalid characters/)).toBeNull();
+    expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+  });
+
+  it("a mapped failure keeps its sentence and carries the redacted raw text as detail", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    mockInvokeByCommand({
+      server_fetch_endpoint_cert: new Error("tcp connect: connection refused (os error 10061)"),
+    });
+    render(<CertificateFingerprintCard {...defaultProps} />);
+    fireEvent.click(screen.getByTestId("cert-fetch-btn"));
+    expect(
+      await screen.findByText(i18n.t("server.users.cert_fetch_error_connection_refused")),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+    expect(String(writeText.mock.calls[0][0])).toContain("os error 10061");
+  });
+
+  // IN-10 (whole-phase review): the sentence is chosen from the text with the typed values
+  // removed, so a host name that happens to contain "timeout" cannot pick the timeout sentence.
+  it("classifies the failure without the typed host", async () => {
+    mockInvokeByCommand({
+      server_fetch_endpoint_cert: new Error(
+        "tcp connect: connection refused (timeout-node.example.net)",
+      ),
+    });
+    render(
+      <CertificateFingerprintCard
+        {...defaultProps}
+        sshParams={{ ...mockSshParams, host: "timeout-node.example.net" }}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("cert-fetch-btn"));
+    expect(
+      await screen.findByText(i18n.t("server.users.cert_fetch_error_connection_refused")),
+    ).toBeVisible();
+    expect(screen.queryByText(i18n.t("server.users.cert_fetch_error_timeout"))).toBeNull();
+  });
+
+  it("D-29: a failed fetch writes no path or raw server text into the activity log", async () => {
+    mockInvokeByCommand({
+      server_fetch_endpoint_cert: new Error("unexpected failure reading C:\\Users\\Alice\\pin.pem"),
+    });
+    render(<CertificateFingerprintCard {...defaultProps} />);
+    fireEvent.click(screen.getByTestId("cert-fetch-btn"));
+    await screen.findByText(i18n.t("server.users.cert_fetch_error_generic"));
+    const logged = activityLogSpy.mock.calls
+      .flat()
+      .filter((a): a is string => typeof a === "string");
+    expect(logged.some((s) => s.includes("user.cert.fetch_failed"))).toBe(true);
+    expect(logged.some((s) => s.includes("Alice"))).toBe(false);
+  });
+
+  // FIX-03 / D-29 / T-35-55: typed values (SSH password shaped like an IPv4 address, host,
+  // user, SNI) never reach the log, and the copied detail is scrubbed by value first.
+  describe("typed values on the certificate fetch path", () => {
+    const typed = {
+      sshParams: { host: "vpn.example.com", port: 22, user: "admin", password: "Sx7pw-10.0.0.5" },
+      customSni: "cdn.example.net",
+    };
+    const loggedStrings = () =>
+      activityLogSpy.mock.calls.flat().filter((a): a is string => typeof a === "string");
+
+    it("the fetch-initiated line keeps the port and carries no host or SNI", async () => {
+      mockInvokeByCommand({ server_fetch_endpoint_cert: new Error("timeout") });
+      render(<CertificateFingerprintCard {...defaultProps} {...typed} endpointPort={8443} />);
+      fireEvent.click(screen.getByTestId("cert-fetch-btn"));
+      await screen.findByText(i18n.t("server.users.cert_fetch_error_timeout"));
+      const initiated = loggedStrings().filter((s) => s.includes("user.cert.fetch_initiated"));
+      expect(initiated).toHaveLength(1);
+      expect(initiated[0]).toContain("port=8443");
+      expect(initiated[0]).not.toContain("vpn.example.com");
+      expect(initiated[0]).not.toContain("cdn.example.net");
+    });
+
+    it("a failed fetch logs only a code and the copied detail holds no typed value", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.assign(navigator, { clipboard: { writeText } });
+      mockInvokeByCommand({
+        server_fetch_endpoint_cert: new Error(
+          "TLS handshake failed for vpn.example.com via cdn.example.net auth Sx7pw-10.0.0.5 as admin",
+        ),
+      });
+      render(<CertificateFingerprintCard {...defaultProps} {...typed} />);
+      fireEvent.click(screen.getByTestId("cert-fetch-btn"));
+      // The mapped TLS sentence still appears.
+      expect(
+        await screen.findByText(i18n.t("server.users.cert_fetch_error_tls_handshake")),
+      ).toBeVisible();
+      const failed = loggedStrings().filter((s) => s.includes("user.cert.fetch_failed"));
+      expect(failed).toEqual(["user.cert.fetch_failed code=UNMAPPED"]);
+      for (const needle of ["Sx7pw", "vpn.example.com", "cdn.example.net", "admin", "handshake"]) {
+        expect(loggedStrings().some((s) => s.includes(needle))).toBe(false);
+      }
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+      const copied = String(writeText.mock.calls[0][0]);
+      expect(copied).toContain("TLS handshake failed");
+      for (const needle of ["Sx7pw", "10.0.0.5", "vpn.example.com", "cdn.example.net", "admin"]) {
+        expect(copied).not.toContain(needle);
+      }
+    });
+
+    it("the generic sentence's copied detail holds no typed value either", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.assign(navigator, { clipboard: { writeText } });
+      mockInvokeByCommand({
+        server_fetch_endpoint_cert: new Error("odd failure on vpn.example.com sni cdn.example.net pw Sx7pw-10.0.0.5"),
+      });
+      render(<CertificateFingerprintCard {...defaultProps} {...typed} />);
+      fireEvent.click(screen.getByTestId("cert-fetch-btn"));
+      await screen.findByText(i18n.t("server.users.cert_fetch_error_generic"));
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+      const copied = String(writeText.mock.calls[0][0]);
+      expect(copied).toContain("odd failure");
+      for (const needle of ["Sx7pw", "10.0.0.5", "vpn.example.com", "cdn.example.net"]) {
+        expect(copied).not.toContain(needle);
+      }
+    });
+
+    it("a drive-shaped password leaves no fragment in the copied detail", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.assign(navigator, { clipboard: { writeText } });
+      mockInvokeByCommand({
+        server_fetch_endpoint_cert: new Error("odd failure auth D:\\keys\\Qz9pw rejected"),
+      });
+      render(
+        <CertificateFingerprintCard
+          {...defaultProps}
+          sshParams={{ ...typed.sshParams, password: "D:\\keys\\Qz9pw" }}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("cert-fetch-btn"));
+      await screen.findByText(i18n.t("server.users.cert_fetch_error_generic"));
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+      const copied = String(writeText.mock.calls[0][0]);
+      expect(copied).toContain("odd failure");
+      expect(copied).not.toContain("Qz9pw");
+      expect(copied).not.toContain("keys");
+    });
+
+    it("a clipboard failure on fingerprint copy logs a code and no error text", async () => {
+      const writeText = vi.fn().mockRejectedValue(new Error("clipboard denied for vpn.example.com"));
+      Object.assign(navigator, { clipboard: { writeText } });
+      render(<CertificateFingerprintCard {...defaultProps} {...typed} _forceFingerprint="AA:BB:CC:DD" />);
+      fireEvent.click(screen.getByTestId("cert-fp-copy-btn"));
+      await waitFor(() =>
+        expect(loggedStrings().some((s) => s.includes("fingerprint_copy_failed"))).toBe(true),
+      );
+      const line = loggedStrings().find((s) => s.includes("fingerprint_copy_failed"));
+      expect(line).toBe("user.cert.fingerprint_copy_failed code=CLIPBOARD_WRITE_FAILED");
     });
   });
 

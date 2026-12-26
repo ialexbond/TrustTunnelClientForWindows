@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { isDirty, createSnapshot, type DirtySnapshot } from "../../shared/utils/dirtyTracker";
 import { generateUsername, generatePassword } from "../../shared/utils/credentialGenerator";
@@ -10,6 +11,11 @@ import {
 import { parseCertInfo } from "./certUtils";
 import { formatError } from "../../shared/utils/formatError";
 import { sanitizeLogMessage } from "../../shared/utils/sanitizeLogMessage";
+import {
+  errorLogCode,
+  presentError,
+  type PresentedError,
+} from "../../shared/utils/presentError";
 import type { ActivityTag } from "../../shared/hooks/useActivityLog";
 import {
   readAddUserDraft,
@@ -141,6 +147,23 @@ function isIpv4Literal(value: string): boolean {
 }
 
 /**
+ * IN-03 (19-fix): a DEV-gated, SANITIZED one-liner for the best-effort self-signed pin recovery
+ * degrade — mirrors `logImportFailure`'s D-29 discipline. The bare `catch {}` left no way to see
+ * WHY a pin did not recover (wrong port, SNI rejected, offline), so diagnosing the Manual-Only UAT
+ * (D7) item was blind. Only a short reason LABEL (routed through the shared sanitizer, which also
+ * length-caps) ever reaches the console; NEVER the SSH password, cert private material, or any
+ * secret. Gated behind `import.meta.env.DEV` (same gate as the vpn-log F12 mirror) so a release
+ * build never streams it.
+ */
+function logSelfSignedDeriveDegrade(reason: unknown): void {
+  if (!import.meta.env.DEV) return;
+  // console.error is permitted by the no-console rule (only console.log is flagged).
+  console.error(
+    `[user-edit] self-signed pin recovery degraded: ${sanitizeLogMessage(formatError(reason))}`,
+  );
+}
+
+/**
  * Phase 19 (19-02, D-07) — is the stored `users-advanced.toml` entry the
  * un-persisted install DEFAULT that the self-signed retro-correction targets?
  *
@@ -164,23 +187,6 @@ function isIpv4Literal(value: string): boolean {
  * other change remains the documented residual ambiguity.) `cidr`/`antiDpi` are
  * deliberately EXCLUDED: they come from rules.toml, not the advanced entry.
  */
-/**
- * IN-03 (19-fix): a DEV-gated, SANITIZED one-liner for the best-effort self-signed pin recovery
- * degrade — mirrors `logImportFailure`'s D-29 discipline. The bare `catch {}` left no way to see
- * WHY a pin did not recover (wrong port, SNI rejected, offline), so diagnosing the Manual-Only UAT
- * (D7) item was blind. Only a short reason LABEL (routed through the shared sanitizer, which also
- * length-caps) ever reaches the console; NEVER the SSH password, cert private material, or any
- * secret. Gated behind `import.meta.env.DEV` (same gate as the vpn-log F12 mirror) so a release
- * build never streams it.
- */
-function logSelfSignedDeriveDegrade(reason: unknown): void {
-  if (!import.meta.env.DEV) return;
-  // console.error is permitted by the no-console rule (only console.log is flagged).
-  console.error(
-    `[user-edit] self-signed pin recovery degraded: ${sanitizeLogMessage(formatError(reason))}`,
-  );
-}
-
 function isUnpersistedInstallDefault(base: DeeplinkFields): boolean {
   return (
     !base.skipVerification &&
@@ -384,9 +390,12 @@ function toSnapshot(f: DeeplinkFields): DirtySnapshot {
  * "auto" stays in the UserAdvancedParams TS union for back-compat — old
  * users-advanced.toml entries with `upstream_protocol="auto"` still load,
  * they just normalize to `"h2"` in state (see Edit-load path below).
+ *
+ * `antiDpi` is the personal mark (`client_random_prefix`): the same bytes begin every connection of
+ * the user. Only the limit by IP address needs it, so a new user gets none.
  */
 export const DEFAULT_DEEPLINK: DeeplinkFields = {
-  antiDpi: true,
+  antiDpi: false,
   displayName: "",
   customSni: "",
   upstreamProtocol: "h2",
@@ -422,6 +431,7 @@ export function useUserFormState({
   activityLog,
   _storybook,
 }: UseUserFormStateArgs) {
+  const { t } = useTranslation();
   // ── Credentials state ──────────────────────────────────────────────────
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -440,7 +450,10 @@ export function useUserFormState({
 
   // ── Server config load (Edit mode) ────────────────────────────────────
   const [configLoading, setConfigLoading] = useState(false);
-  const [configError, setConfigError] = useState<string | null>(null);
+  const [configError, setConfigError] = useState<PresentedError | null>(null);
+  // «Попробовать снова» after a failed read runs the open effect once more.
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const retryConfigLoad = useCallback(() => setLoadAttempt((n) => n + 1), []);
 
   // M-01: `[[main_hosts]]` entries from hosts.toml — suggestions for Custom
   // SNI. Non-blocking: fetch failure leaves the list empty and the validator
@@ -449,7 +462,7 @@ export function useUserFormState({
 
   // ── Submit state ──────────────────────────────────────────────────────
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<PresentedError | null>(null);
 
   // ── Password rotation (Edit mode, FIX-OO-11c) ────────────────────────
   // UX pass: instead of a separate sub-modal, clicking «Сменить пароль»
@@ -509,14 +522,19 @@ export function useUserFormState({
   }, [existingUsers]);
 
   // ── Open/close effects ────────────────────────────────────────────────
+  // WR-14.1-UAT-10: log modal open for observability (mode + user in edit). An effect of its own:
+  // a repeated read of the settings is no second opening.
   useEffect(() => {
     if (!isOpen) return;
-
-    // WR-14.1-UAT-10: log modal open for observability (mode + user in edit).
     activityLog(
       "USER",
-      `user.modal.opened mode=${mode}${mode === "edit" && editUsername ? ` user=${editUsername}` : ""}`,
+      `user.modal.opened mode=${mode}`,
     );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, mode, editUsername]);
+
+  useEffect(() => {
+    if (!isOpen) return;
 
     // WR-03: track cancellation for the in-flight server_get_user_config invoke
     // so a quick close → re-open with a different user does not let stale data
@@ -565,6 +583,9 @@ export function useUserFormState({
       setSubmitError(null);
       setPasswordEditing(false);
       setNewPassword("");
+      // An edit window that was closed before its settings came leaves this on, and the personal
+      // mark and the address limit stayed locked here.
+      setConfigLoading(false);
     } else if (mode === "edit" && editUsername) {
       // Load current config from server
       setUsername(editUsername);
@@ -590,9 +611,9 @@ export function useUserFormState({
         // the optional prefix string — earlier code keyed off `cfg.has_prefix`,
         // which never existed and made anti-DPI toggle stuck ON.
         //
-        // `server_get_user_advanced` can soft-fail (file missing, malformed,
-        // older server pre-FIX-NN) — we catch-per-promise and fall back to
-        // defaults rather than blocking the whole load.
+        // A server without the file, or without an entry for this user, answers
+        // with null. An error says that the settings could not be read: showing
+        // defaults instead would let a save write them over the real ones.
         Promise.all([
           invoke<UserRuleResponse | null>("server_get_user_config", {
             ...sshParams,
@@ -601,7 +622,7 @@ export function useUserFormState({
           invoke<unknown>("server_get_user_advanced", {
             ...sshParams,
             username: editUsername,
-          }).catch(() => null),
+          }),
         ])
           .then(([cfg, advancedRaw]) => {
             if (cancelled) return;
@@ -702,17 +723,15 @@ export function useUserFormState({
                   initialDeeplinkFieldsRef.current = snapshotWithFp;
                   activityLog(
                     "STATE",
-                    `user.edit.cert_fp_derived user=${editUsername} fp_prefix=${fp.slice(0, 8)}`,
+                    `user.edit.cert_fp_derived fp_prefix=${fp.slice(0, 8)}`,
                   );
                 })
                 .catch((err) => {
                   if (cancelled) return;
                   activityLog(
                     "ERROR",
-                    // SAFETY-02/D-29: route through the shared sanitizer (which
-                    // also truncates to MAX_LOG_LEN, replacing the bespoke
-                    // inline .slice(0, 80) precedent that seeded this helper).
-                    `user.edit.cert_fp_derive_failed user=${editUsername} err=${sanitizeLogMessage(formatError(err))}`,
+                    // D-29: the code only; the error text never reaches the log.
+                    `user.edit.cert_fp_derive_failed code=${errorLogCode(err)}`,
                   );
                 });
             }
@@ -759,7 +778,18 @@ export function useUserFormState({
           })
           .catch((e) => {
             if (cancelled) return;
-            setConfigError(formatError(e));
+            // FIX-03 / D-09: the action sentence (or a known-code sentence) is shown;
+            // the redacted raw text is only the copy-details payload, scrubbed of the
+            // typed SSH values and the user name first.
+            activityLog(
+              "ERROR",
+              `user.config.load_failed code=${errorLogCode(e)}`,
+            );
+            setConfigError(
+              presentError(e, t, "errors.action.load_user_config", {
+                secrets: [sshParams.password, sshParams.host, sshParams.user, editUsername],
+              }),
+            );
           })
           .finally(() => {
             if (cancelled) return;
@@ -771,7 +801,7 @@ export function useUserFormState({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, mode, editUsername]);
+  }, [isOpen, mode, editUsername, loadAttempt]);
 
   // FIX-K: persist draft on every change while the Add modal is open. Cheap
   // sync write — sessionStorage at ~kB scale is near-instant and spares us
@@ -879,7 +909,10 @@ export function useUserFormState({
       if (!password.trim()) return false;
       return true;
     }
-    // Edit mode: password editor must have no validation error.
+    // Edit mode: what could not be read is not on the screen, and a save would
+    // write the defaults over it.
+    if (configError) return false;
+    // Password editor must have no validation error.
     if (passwordEditing && localNewPasswordError) return false;
     // CRIT-1: if the inline password editor is OPEN, the user intends to
     // rotate the password — empty input is not a valid commit state, even
@@ -904,6 +937,7 @@ export function useUserFormState({
     username,
     password,
     isEditMode,
+    configError,
     passwordEditing,
     localNewPasswordError,
     newPassword,
@@ -951,6 +985,7 @@ export function useUserFormState({
     // Server config load (Edit mode)
     configLoading,
     configError,
+    retryConfigLoad,
 
     // Custom SNI suggestions / allowlist
     sniSuggestions,

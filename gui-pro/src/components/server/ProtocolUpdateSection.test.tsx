@@ -1,27 +1,10 @@
 /**
- * ProtocolUpdateSection tests (Phase 19 Plan 19-03 Task 2, TDD RED).
- *
- * Covers UI-SPEC §Block 2 states A-G + 3 D-29 spy assertions:
- *   1. renders_title
- *   2. dropdown_options_merge — current + 3 latest
- *   3. dropdown_dedup — current already in list, no duplicate
- *   4. dropdown_only_current_when_no_versions
- *   5. install_disabled_when_selected_equals_current
- *   6. install_enabled_when_selected_differs
- *   7. install_click_triggers_modal
- *   8. refresh_button_invokes_hook
- *   9. badge_visible_when_sidecar_available
- *  10. badge_hidden_when_not_available
- *  11. D-29 — no password in DOM
- *  12. D-29 — no asset URLs in DOM either
- *  13. D-29 — no GitHub URL substrings in console.warn
- *  14. T-03 — UpdateProgressModal mounted unconditionally (no early-return null)
- *  15. not_installed_label_when_unknown — State G
- *  16. loading_skeletons_when_initial_fetch — State A
- *  17. error_no_versions_label — State F
+ * The card with the server's version (Phase 19, 43): what the list holds and calls the versions,
+ * when the button works, what an update asks the backend for, and that neither the password nor a
+ * download address shows up anywhere (D-29).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -103,8 +86,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -119,8 +100,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.20"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -151,8 +130,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -187,8 +164,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -213,8 +188,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -236,8 +209,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -276,8 +247,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -327,8 +296,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -352,40 +319,21 @@ describe("ProtocolUpdateSection", () => {
     });
   });
 
-  // ─── 9: badge visible when sidecarAvailable (FIXED false green :362) ───
-  it("badge_visible_when_sidecar_available — Badge rendered with i18n text scoped to the badge testid", async () => {
-    render(
-      <ProtocolUpdateSection
-        sshParams={SSH_PARAMS}
-        currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
-      />,
+  // ─── 9: the badge says that the line of the installed version has a newer one ───
+  it("badge_for_an_update — with the text of the locale, and none on the newest version", async () => {
+    const card = (currentVersion: string) => (
+      <ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion={currentVersion} />
     );
-
-    // FIX false green :362 — was an unscoped page-wide `/доступно обновление/i`
-    // regex that would pass even if the text leaked anywhere else on the page.
-    // Now scoped to the actual badge element + asserted against the i18n value
-    // (locale-driven, not a hardcoded RU substring).
-    const badge = screen.getByTestId("protocol-update-badge");
+    const { rerender } = render(card("1.0.33"));
+    const badge = await screen.findByTestId("protocol-update-badge");
     expect(badge).toBeVisible();
-    expect(badge).toHaveTextContent(
-      i18n.t("server.service.protocol.update_available_badge"),
-    );
-  });
+    expect(badge).toHaveTextContent(i18n.t("server.service.protocol.update_available_badge"));
 
-  // ─── 10: badge hidden when not available ───
-  it("badge_hidden_when_not_available — Badge not in DOM", () => {
-    render(
-      <ProtocolUpdateSection
-        sshParams={SSH_PARAMS}
-        currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
-      />,
-    );
-
+    // The update is installed: the card is told the new version and the badge goes.
+    rerender(card("1.0.34"));
     expect(screen.queryByTestId("protocol-update-badge")).not.toBeInTheDocument();
+    rerender(card("1.0.31"));
+    expect(screen.getByTestId("protocol-update-badge")).toBeVisible();
   });
 
   // ─── 11: D-29 — no password in DOM ───
@@ -394,8 +342,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -417,8 +363,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -446,8 +390,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -469,8 +411,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -489,48 +429,37 @@ describe("ProtocolUpdateSection", () => {
     );
   });
 
-  // ─── 15: State G — not installed label when currentVersion === "unknown" ───
-  it("not_installed_label_when_unknown — State G shows «Протокол не установлен»", async () => {
+  // ─── 15: State G — the program on the server does not say its version ───
+  it("unknown_label_when_unknown — State G shows «Версия не определена»", async () => {
     render(
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="unknown"
-        sidecarAvailable={false}
-        latestVersion="1.0.34"
       />,
     );
 
-    expect(screen.getByText(/протокол не установлен/i)).toBeVisible();
+    expect(screen.getByText(/версия не определена/i)).toBeVisible();
   });
 
   // ─── 16: State A — Loading skeletons when initial fetch ───
-  it("loading_skeletons_when_initial_fetch — Skeletons rendered during first fetch", async () => {
-    // Never-resolving promise to keep loading=true
+  it("loading — placeholders only while there is nothing to show", async () => {
+    // The first fetch never ends.
     vi.mocked(invoke).mockImplementation((cmd: string) => {
       if (cmd === "list_sidecar_versions") return new Promise(() => {});
       return Promise.resolve(null);
     });
-
-    render(
-      <ProtocolUpdateSection
-        sshParams={SSH_PARAMS}
-        currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
-      />,
+    const card = (currentVersion: string) => (
+      <ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion={currentVersion} />
     );
-
-    // Loading state present — refresh button disabled (shows Loader2 spinner).
-    const refresh = await screen.findByTestId("protocol-refresh-button");
-    expect(refresh).toBeDisabled();
-
-    // FIX false green :513 — the original test asserted ONLY the disabled refresh
-    // button, which is a weak signal. State A (initial fetch, no versions) must
-    // render the action-row Skeletons INSTEAD of the dropdown + install button.
-    // Assert the dropdown + install controls are absent so a refactor that leaks
-    // a half-dead dropdown during loading flips this red.
+    const { rerender } = render(card(""));
+    expect(screen.getByTestId("protocol-refresh-button")).toBeDisabled();
     expect(screen.queryByTestId("protocol-version-select")).not.toBeInTheDocument();
     expect(screen.queryByTestId("protocol-install-button")).not.toBeInTheDocument();
+
+    // The server has answered before GitHub: its version is in the list, nothing to install yet.
+    rerender(card("1.0.33"));
+    expect(within(screen.getByTestId("protocol-version-select")).getByRole("combobox")).toHaveTextContent("1.0.33");
+    expect(screen.getByTestId("protocol-install-button")).toBeDisabled();
   });
 
   // ─── 17: State F — when GitHub fails AND current is unknown → fallback shown ───
@@ -544,8 +473,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="unknown"
-        sidecarAvailable={false}
-        latestVersion=""
       />,
     );
 
@@ -568,8 +495,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -599,8 +524,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -630,65 +553,12 @@ describe("ProtocolUpdateSection", () => {
   // Phase 3 safety-net Stream 5 (Plan 03-06) — KEY cascade gap + remaining gaps
   // ════════════════════════════════════════════════════════════════════════
 
-  // ─── 19 (KEY cascade gap): badge DYNAMIC reactivity via rerender() ───
-  //
-  // The badge appear/disappear was previously tested STATICALLY only (cases 9 +
-  // 10 — two separate renders). The actual REACTIVITY — that flipping
-  // `sidecarAvailable` false→true makes the badge APPEAR, and true→false (the
-  // post-update state) makes it DISAPPEAR — was never pinned. This is exactly the
-  // slice of the Card #8 cascade a Phase 4 refactor could silently break.
-  it("badge_dynamic_transition — false→true APPEARS, true→false DISAPPEARS via rerender()", async () => {
-    const { rerender } = render(
-      <ProtocolUpdateSection
-        sshParams={SSH_PARAMS}
-        currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
-      />,
-    );
-
-    // Initial: no update available → badge absent.
-    expect(screen.queryByTestId("protocol-update-badge")).not.toBeInTheDocument();
-
-    // An update becomes available (newer GitHub release) → badge APPEARS, scoped
-    // to its testid and asserted against the i18n value.
-    rerender(
-      <ProtocolUpdateSection
-        sshParams={SSH_PARAMS}
-        currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
-      />,
-    );
-    const appeared = await screen.findByTestId("protocol-update-badge");
-    expect(appeared).toBeVisible();
-    expect(appeared).toHaveTextContent(
-      i18n.t("server.service.protocol.update_available_badge"),
-    );
-
-    // After the update is applied the parent re-probes and `sidecarAvailable`
-    // returns to false (now on latest) → badge DISAPPEARS.
-    rerender(
-      <ProtocolUpdateSection
-        sshParams={SSH_PARAMS}
-        currentVersion="1.0.34"
-        sidecarAvailable={false}
-        latestVersion="1.0.34"
-      />,
-    );
-    await waitFor(() => {
-      expect(screen.queryByTestId("protocol-update-badge")).not.toBeInTheDocument();
-    });
-  });
-
   // ─── 20: caption shows current version (mono) when known ───
   it("caption_shows_current_version — «Текущая версия: 1.0.33» rendered", async () => {
     render(
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -707,8 +577,6 @@ describe("ProtocolUpdateSection", () => {
         // "" = SSH probe in flight (NOT "unknown" = State G). Component shows a
         // Skeleton in the caption row instead of an empty "Текущая версия: ".
         currentVersion=""
-        sidecarAvailable={false}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -716,10 +584,10 @@ describe("ProtocolUpdateSection", () => {
     expect(
       screen.getByText(i18n.t("server.service.protocol.current_label_prefix")),
     ).toBeVisible();
-    // ... but the «не установлен» State-G label is NOT shown (this is loading,
+    // ... but the «не определена» State-G label is NOT shown (this is loading,
     // not not-installed).
     expect(
-      screen.queryByText(i18n.t("server.service.protocol.not_installed_label")),
+      screen.queryByText(i18n.t("server.service.protocol.unknown_label")),
     ).not.toBeInTheDocument();
   });
 
@@ -730,8 +598,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -760,8 +626,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="unknown"
-        sidecarAvailable={false}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -769,8 +633,7 @@ describe("ProtocolUpdateSection", () => {
       expect(invoke).toHaveBeenCalledWith("list_sidecar_versions", { maxCount: 3 }),
     );
 
-    // selectedVersion defaults to the newest GitHub release (current is "unknown",
-    // so the re-sync effect falls back to versions[0]). Install is enabled.
+    // Nothing is installed, so the list stands on the newest release.
     const install = await screen.findByTestId("protocol-install-button");
     await waitFor(() => {
       expect(install).not.toBeDisabled();
@@ -790,8 +653,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -822,8 +683,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -840,8 +699,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={false}
-        latestVersion="1.0.33"
       />,
     );
 
@@ -858,6 +715,53 @@ describe("ProtocolUpdateSection", () => {
     );
   });
 
+  // Owner, 2026-11-20 (build z3nkip): after a successful run the card still showed the old version
+  // and offered the update for about two seconds.
+  it("the_window_closes_over_the_new_version — it stays, with the versions of the run, until the re-read", async () => {
+    const user = userEvent.setup();
+    let read!: () => void;
+    const onApplied = vi.fn(() => new Promise<void>((resolve) => { read = resolve; }));
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === "list_sidecar_versions" ? RELEASES : null,
+    );
+    const card = (currentVersion: string) => (
+      <ProtocolUpdateSection
+        sshParams={SSH_PARAMS}
+        currentVersion={currentVersion}
+        onSidecarUpdateApplied={onApplied}
+      />
+    );
+    const { rerender } = render(card("1.0.33"));
+
+    const wrapper = await screen.findByTestId("protocol-version-select");
+    await user.click(within(wrapper).getByRole("combobox"));
+    const newer = within(await screen.findByRole("listbox"))
+      .getAllByRole("option")
+      .find((o) => (o.textContent ?? "").trim().startsWith("1.0.34"));
+    await user.click(newer!);
+    await user.click(screen.getByTestId("protocol-install-button"));
+    await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(1));
+
+    // The server is done, the version is not read yet: the window is still there.
+    const transition = i18n.t("app.update.modal.version_transition", { from: "1.0.33", to: "1.0.34" });
+    expect(screen.getByTestId("update-progress-modal")).toBeVisible();
+    expect(screen.getByText(transition)).toBeVisible();
+
+    // The re-read lands: the card behind has the new version, the window keeps its own two.
+    rerender(card("1.0.34"));
+    expect(screen.getByText(transition)).toBeVisible();
+    expect(screen.queryByTestId("protocol-update-badge")).not.toBeInTheDocument();
+
+    await act(async () => {
+      read();
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("update-progress-modal")).not.toBeInTheDocument(),
+    );
+    expect(onApplied).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("protocol-install-button")).toBeDisabled();
+  });
+
   // ─── 27: modal success → onSidecarUpdateApplied fires + GitHub list re-fetched ───
   it("modal_success_triggers_callback_and_refresh — onSidecarUpdateApplied + extra list_sidecar_versions", async () => {
     const user = userEvent.setup();
@@ -872,8 +776,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
         onSidecarUpdateApplied={onApplied}
       />,
     );
@@ -916,18 +818,13 @@ describe("ProtocolUpdateSection", () => {
   // Phase 9 Plan 09-20 — E-16 / E-7 / E-8 / §K CTA-03 regression net
   // ════════════════════════════════════════════════════════════════════════
 
-  // ─── E-16: clicking Refresh must NOT snap the chosen version back to the
-  //          installed one. The re-sync effect previously listed `versions`
-  //          in its deps; a refresh returns a NEW array ref (equal content),
-  //          which re-fired the effect → setSelectedVersion(currentVersion).
+  // ─── E-16: the refresh button brings a new list, not a new choice. ───
   it("E-16: refresh preserves the chosen target version (does not snap to installed)", async () => {
     const user = userEvent.setup();
     render(
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.31"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -979,8 +876,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.31"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -994,8 +889,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.34"
-        sidecarAvailable={false}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -1023,8 +916,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="unknown"
-        sidecarAvailable={false}
-        latestVersion=""
       />,
     );
 
@@ -1049,8 +940,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="unknown"
-        sidecarAvailable={false}
-        latestVersion="1.0.34"
       />,
     );
 
@@ -1058,7 +947,7 @@ describe("ProtocolUpdateSection", () => {
       expect(invoke).toHaveBeenCalledWith("list_sidecar_versions", { maxCount: 3 }),
     );
 
-    // State G: selection defaults to the newest GitHub release (versions[0]).
+    // Nothing is installed, so the list stands on the newest release.
     const install = await screen.findByTestId("protocol-install-button");
     await waitFor(() => expect(install).not.toBeDisabled());
 
@@ -1080,23 +969,20 @@ describe("ProtocolUpdateSection", () => {
   });
 
   // ─── E-8: a FAILED probe ("") must show the loading/retry affordance, NOT the
-  //          «Протокол не установлен» caption. Empty string ≠ not-installed —
-  //          those are three distinct states ("" loading, "unknown" not
-  //          installed, real semver). ───
-  it("E-8: failed probe ('') shows loading, NOT the «не установлен» caption", async () => {
+  //          «Версия не определена» caption. Three distinct states: "" loading,
+  //          "unknown" a program that does not say its version, real semver. ───
+  it("E-8: failed probe ('') shows loading, NOT the «не определена» caption", async () => {
     render(
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion=""
-        sidecarAvailable={false}
-        latestVersion="1.0.34"
       />,
     );
 
-    // The not-installed caption is reserved for the genuine not-installed signal
+    // The caption is reserved for a program that does not say its version
     // (currentVersion === "unknown") — never for an in-flight/failed probe ("").
     expect(
-      screen.queryByText(i18n.t("server.service.protocol.not_installed_label")),
+      screen.queryByText(i18n.t("server.service.protocol.unknown_label")),
     ).not.toBeInTheDocument();
     // The loading/retry affordance is present: the «Текущая версия:» prefix is
     // shown (this is not State G), and the Refresh control lets the user retry.
@@ -1106,20 +992,123 @@ describe("ProtocolUpdateSection", () => {
     expect(screen.getByTestId("protocol-refresh-button")).toBeInTheDocument();
   });
 
-  it("E-8 positive control: a genuinely not-installed server shows the caption", () => {
+  it("E-8 positive control: a program that does not say its version shows the caption", () => {
     render(
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
-        // "unknown" = sidecar binary missing on the server (State G).
+        // State G.
         currentVersion="unknown"
-        sidecarAvailable={false}
-        latestVersion="1.0.34"
       />,
     );
 
     expect(
-      screen.getByText(i18n.t("server.service.protocol.not_installed_label")),
+      screen.getByText(i18n.t("server.service.protocol.unknown_label")),
     ).toBeVisible();
+  });
+
+  // ─── Phase 43: our own build next to the official releases ───
+  describe("our build", () => {
+    const SHIPPED = ["1.3.1", "1.3.1-mod.2"];
+    const release = (version: string): SidecarReleaseInfo => ({
+      version,
+      tag: `v${version}`,
+      assetDownloadUrl: "",
+      assetSizeBytes: 0,
+      publishedAt: "",
+    });
+    const note = () => i18n.t("server.service.protocol.own_note");
+
+    async function openList(user: ReturnType<typeof userEvent.setup>) {
+      await user.click(within(screen.getByTestId("protocol-version-select")).getByRole("combobox"));
+      return within(await screen.findByRole("listbox")).getAllByRole("option");
+    }
+    const labels = (options: HTMLElement[]) => options.map((o) => (o.textContent ?? "").trim());
+
+    beforeEach(() => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+        cmd === "list_sidecar_versions" ? ["1.3.1", "1.1.0", "1.0.33"].map(release) : null,
+      );
+    });
+
+    it("stands in the list, named as unofficial, and one line says what it is", async () => {
+      const user = userEvent.setup();
+      render(<ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion="1.1.0" shippedVersions={SHIPPED} />);
+      await waitFor(() => expect(screen.getByTestId("protocol-refresh-button")).toBeEnabled());
+
+      expect(labels(await openList(user))).toEqual([
+        "1.3.1-mod.2 (неофициальный мод)",
+        "1.3.1 (новая)",
+        "1.1.0 (установлена)",
+        "1.0.33",
+      ]);
+      expect(screen.getByText(note())).toBeVisible();
+    });
+
+    it("is installed by the same button, and so is the way back", async () => {
+      const user = userEvent.setup();
+      const card = (currentVersion: string) => (
+        <ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion={currentVersion} shippedVersions={SHIPPED} />
+      );
+      const asked = () =>
+        vi.mocked(invoke).mock.calls
+          .filter(([cmd]) => cmd === "update_sidecar")
+          .map(([, args]) => (args as { targetVersion: string }).targetVersion);
+
+      const { rerender } = render(card("1.3.1"));
+      // The newest official release: our build is a choice, no update to call for.
+      await waitFor(() => expect(screen.getByTestId("protocol-refresh-button")).toBeEnabled());
+      expect(screen.queryByTestId("protocol-update-badge")).not.toBeInTheDocument();
+      expect(screen.getByTestId("protocol-install-button")).toBeDisabled();
+      await user.click((await openList(user))[0]);
+      await user.click(screen.getByTestId("protocol-install-button"));
+      await waitFor(() => expect(asked()).toEqual(["1.3.1-mod.2"]));
+      await waitFor(() => expect(screen.queryByTestId("update-progress-modal")).not.toBeInTheDocument());
+
+      rerender(card("1.3.1-mod.2"));
+      expect(screen.queryByTestId("protocol-update-badge")).not.toBeInTheDocument();
+      expect(screen.getByTestId("protocol-install-button")).toBeDisabled();
+      const options = await openList(user);
+      expect(labels(options).slice(0, 2)).toEqual(["1.3.1-mod.2 (неофициальный мод, установлен)", "1.3.1"]);
+      await user.click(options[1]);
+      await user.click(screen.getByTestId("protocol-install-button"));
+      await waitFor(() => expect(asked()).toEqual(["1.3.1-mod.2", "1.3.1"]));
+    });
+
+    it("a newer build of ours is an update of the older one", async () => {
+      const user = userEvent.setup();
+      render(<ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion="1.3.1-mod.1" shippedVersions={SHIPPED} />);
+      await waitFor(() => expect(screen.getByTestId("protocol-refresh-button")).toBeEnabled());
+      expect(screen.getByTestId("protocol-update-badge")).toBeVisible();
+      expect(labels(await openList(user)).slice(0, 3)).toEqual([
+        "1.3.1-mod.2 (неофициальный мод, новый)",
+        "1.3.1-mod.1 (неофициальный мод, установлен)",
+        "1.3.1",
+      ]);
+    });
+
+    it("both ways stay open when GitHub does not answer", async () => {
+      const user = userEvent.setup();
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "list_sidecar_versions") throw "UPDATE_CHECK_FAILED";
+        return null;
+      });
+      render(<ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion="1.3.1-mod.2" shippedVersions={SHIPPED} />);
+      await waitFor(() => expect(screen.getByTestId("protocol-refresh-button")).toBeEnabled());
+      expect(labels(await openList(user))).toEqual(["1.3.1-mod.2 (неофициальный мод, установлен)", "1.3.1"]);
+    });
+
+    it("an empty server is offered the official release first", async () => {
+      render(<ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion="unknown" shippedVersions={SHIPPED} />);
+      await waitFor(() => expect(screen.getByTestId("protocol-refresh-button")).toBeEnabled());
+      expect(within(screen.getByTestId("protocol-version-select")).getByRole("combobox")).toHaveTextContent(/^1\.3\.1$/);
+      expect(screen.getByTestId("protocol-install-button")).toBeEnabled();
+    });
+
+    it("a server it does not run on hears nothing of it", async () => {
+      render(<ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion="1.3.1" shippedVersions={["1.3.1"]} />);
+      await waitFor(() => expect(screen.getByTestId("protocol-refresh-button")).toBeEnabled());
+      expect(screen.queryByText(note())).not.toBeInTheDocument();
+    });
   });
 
   // ─── D-29 (09-VALIDATION.md asset-URL surface): drive the install path so the
@@ -1137,8 +1126,6 @@ describe("ProtocolUpdateSection", () => {
       <ProtocolUpdateSection
         sshParams={SSH_PARAMS}
         currentVersion="1.0.33"
-        sidecarAvailable={true}
-        latestVersion="1.0.34"
       />,
     );
 

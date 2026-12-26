@@ -1,0 +1,432 @@
+Subject: Keep HTTP/3 sessions alive under load
+
+diff --git a/lib/src/http3_codec.rs b/lib/src/http3_codec.rs
+index 37dec86..08eb67b 100644
+--- a/lib/src/http3_codec.rs
++++ b/lib/src/http3_codec.rs
+@@ -26,6 +26,9 @@ enum StreamMessage {
+     Fin(/* stream ID */ u64),
+     /// stream ID, shutdown direction (`None` means both directions)
+     Shutdown(u64, Option<quiche::Shutdown>),
++    /// stream ID, response headers a dropped [`StreamSink`] could not send yet (`StreamBlocked`).
++    /// The codec sends them with FIN once the stream is writable.
++    DeferredResponse(u64, ResponseHeaders),
+ }
+ 
+ struct Stream {
+@@ -35,6 +38,10 @@ struct Stream {
+     writable_event_tx: mpsc::Sender<()>,
+     read_shutdown: bool,
+     write_shutdown: bool,
++    /// See [`StreamMessage::DeferredResponse`]. While it is set the write side stays open: a FIN
++    /// before the response HEADERS is a connection error (`H3_FRAME_UNEXPECTED`) for an HTTP/3
++    /// client, which tears down every stream of the connection.
++    deferred_response: Option<ResponseHeaders>,
+ }
+ 
+ struct DetachedStream {
+@@ -97,6 +104,39 @@ impl Http3Codec {
+             StreamMessage::Shutdown(stream_id, direction) => {
+                 self.on_stream_shutdown(stream_id, direction)
+             }
++            StreamMessage::DeferredResponse(stream_id, response) => {
++                if let Some(stream) = self.streams.get_mut(&stream_id) {
++                    stream.deferred_response = Some(response);
++                }
++                self.flush_deferred_response(stream_id)
++            }
++        }
++    }
++
++    /// Sends the response headers a dropped sink left behind, with FIN, or waits for the stream
++    /// to become writable again.
++    fn flush_deferred_response(&mut self, stream_id: u64) -> io::Result<()> {
++        let Some(stream) = self.streams.get_mut(&stream_id) else {
++            return Ok(());
++        };
++        let Some(response) = stream.deferred_response.take() else {
++            return Ok(());
++        };
++
++        match self.socket.send_response(stream_id, &response, true) {
++            Ok(()) => {
++                stream.write_shutdown = true;
++                if stream.read_shutdown {
++                    self.streams.remove(&stream_id);
++                }
++                Ok(())
++            }
++            Err(e) if e.kind() == ErrorKind::WouldBlock => {
++                stream.deferred_response = Some(response);
++                self.socket.notify_stream_waiting_writable(stream_id);
++                Ok(())
++            }
++            Err(e) => Err(e),
+         }
+     }
+ 
+@@ -143,7 +183,8 @@ impl Http3Codec {
+                 .shutdown_stream(stream_id, quiche::Shutdown::Read);
+             stream.read_shutdown = true;
+         }
+-        if close_write && !stream.write_shutdown {
++        // With deferred response headers the FIN goes out together with them.
++        if close_write && !stream.write_shutdown && stream.deferred_response.is_none() {
+             self.socket
+                 .shutdown_stream(stream_id, quiche::Shutdown::Write);
+             stream.write_shutdown = true;
+@@ -200,6 +241,7 @@ impl Http3Codec {
+                 writable_event_tx: writable_tx,
+                 read_shutdown: false,
+                 write_shutdown: false,
++                deferred_response: None,
+             },
+         );
+ 
+@@ -244,8 +286,25 @@ impl Http3Codec {
+         }
+     }
+ 
+-    fn notify_writable_streams(&self, streams: Vec<u64>) {
++    fn notify_writable_streams(&mut self, streams: Vec<u64>) {
+         for stream_id in streams {
++            if self
++                .streams
++                .get(&stream_id)
++                .is_some_and(|s| s.deferred_response.is_some())
++            {
++                if let Err(e) = self.flush_deferred_response(stream_id) {
++                    log_id!(
++                        debug,
++                        self.parent_id_chain,
++                        "Failed to send deferred response: stream id={} error={}",
++                        stream_id,
++                        e
++                    );
++                }
++                continue;
++            }
++
+             let r = match self
+                 .streams
+                 .get(&stream_id)
+@@ -350,6 +409,7 @@ impl StreamMessage {
+             StreamMessage::WaitingWritable(stream_id) => *stream_id,
+             StreamMessage::Fin(stream_id) => *stream_id,
+             StreamMessage::Shutdown(stream_id, _) => *stream_id,
++            StreamMessage::DeferredResponse(stream_id, _) => *stream_id,
+         }
+     }
+ }
+@@ -433,23 +493,26 @@ impl Drop for StreamSource {
+     }
+ }
+ 
++/// How a sink that is done leaves the stream. Response headers still waiting for stream capacity go
++/// to the codec, which sends them with the FIN. A FIN before them would be a connection error for the
++/// client.
+ fn close_message(
+     is_body_allowed: bool,
+-    has_pending_response: bool,
++    pending_response: Option<ResponseHeaders>,
+     stream_id: u64,
+ ) -> StreamMessage {
+-    if is_body_allowed && !has_pending_response {
+-        StreamMessage::Fin(stream_id)
+-    } else {
+-        StreamMessage::Shutdown(stream_id, Some(quiche::Shutdown::Write))
++    match pending_response {
++        Some(response) => StreamMessage::DeferredResponse(stream_id, response),
++        None if is_body_allowed => StreamMessage::Fin(stream_id),
++        None => StreamMessage::Shutdown(stream_id, Some(quiche::Shutdown::Write)),
+     }
+ }
+ 
+ impl StreamSink {
+-    fn close_message(&self) -> StreamMessage {
++    fn close_message(&mut self) -> StreamMessage {
+         close_message(
+             self.is_body_allowed,
+-            self.pending_response.is_some(),
++            self.pending_response.take().map(|(response, _)| response),
+             self.stream_id,
+         )
+     }
+@@ -599,8 +662,9 @@ impl pipe::Sink for StreamSink {
+ 
+     fn eof(&mut self) -> io::Result<()> {
+         self.is_closed = true;
++        let message = self.close_message();
+         self.codec_tx
+-            .send(self.close_message())
++            .send(message)
+             .map_err(|_| io::Error::from(ErrorKind::UnexpectedEof))
+     }
+ 
+@@ -624,6 +688,13 @@ impl pipe::Sink for StreamSink {
+ 
+ impl http_codec::DroppingSink for StreamSink {
+     fn write(&mut self, data: Bytes) -> io::Result<datagram_pipe::SendStatus> {
++        // Datagrams must not reach the stream before its response headers: quiche refuses DATA
++        // before HEADERS, and the multiplexer would close on that error.
++        self.try_send_pending_response()?;
++        if self.pending_response.is_some() {
++            return Ok(datagram_pipe::SendStatus::Dropped);
++        }
++
+         match self.socket.stream_capacity(self.stream_id) {
+             Ok(n) if n >= net_utils::http3_data_frame_overhead(data.len()) + data.len() => (),
+             Ok(_) => return Ok(datagram_pipe::SendStatus::Dropped),
+@@ -645,7 +716,8 @@ impl Drop for StreamSink {
+             return;
+         }
+ 
+-        match self.codec_tx.send(self.close_message()) {
++        let message = self.close_message();
++        match self.codec_tx.send(message) {
+             Ok(_) => (),
+             Err(e) => log_id!(debug, self.id, "Failed to notify of write shutdown: {}", e),
+         }
+@@ -656,23 +728,38 @@ impl Drop for StreamSink {
+ mod tests {
+     use super::*;
+ 
++    fn headers() -> ResponseHeaders {
++        http::Response::builder()
++            .status(200)
++            .body(())
++            .unwrap()
++            .into_parts()
++            .0
++    }
++
+     #[test]
+     fn close_message_uses_fin_for_body_responses() {
+         assert!(matches!(
+-            close_message(true, false, 4),
++            close_message(true, None, 4),
+             StreamMessage::Fin(4)
+         ));
+     }
+ 
+     #[test]
+-    fn close_message_uses_shutdown_for_bodyless_or_pending_headers() {
+-        assert!(matches!(
+-            close_message(false, false, 4),
+-            StreamMessage::Shutdown(4, Some(quiche::Shutdown::Write))
+-        ));
++    fn close_message_uses_shutdown_for_bodyless_responses() {
+         assert!(matches!(
+-            close_message(true, true, 4),
++            close_message(false, None, 4),
+             StreamMessage::Shutdown(4, Some(quiche::Shutdown::Write))
+         ));
+     }
++
++    #[test]
++    fn headers_that_still_wait_leave_before_the_fin() {
++        for is_body_allowed in [true, false] {
++            assert!(matches!(
++                close_message(is_body_allowed, Some(headers()), 4),
++                StreamMessage::DeferredResponse(4, _)
++            ));
++        }
++    }
+ }
+diff --git a/lib/src/quic_multiplexer.rs b/lib/src/quic_multiplexer.rs
+index 36ae23f..2f6030b 100644
+--- a/lib/src/quic_multiplexer.rs
++++ b/lib/src/quic_multiplexer.rs
+@@ -26,6 +26,18 @@ const SOCKET_ID_FMT: &str = "QSOCK={}";
+ 
+ const QUIC_CONNECTION_CLOSE_CODE: u64 = 0x42;
+ 
++/// Connection send capacity that response body data leaves free while some stream's response
++/// headers are pending. Without it a single bulk transfer fills the whole congestion window, the
++/// response HEADERS of every new stream are refused with `StreamBlocked`, and new tunnels wait
++/// for seconds behind it (header starvation). Streams whose response headers are still pending
++/// may use it.
++const HEADERS_RESERVE: usize = 4096;
++
++/// quiche's CUBIC fills the queue of a slow link, and every new stream of the connection then waits
++/// for seconds behind a download. BBR keeps that queue short. `TRUSTTUNNEL_QUIC_CC` takes another
++/// quiche name, for example `cubic`.
++const DEFAULT_CONGESTION_CONTROL: &str = "bbr2_gcongestion";
++
+ type QuicConnection = quiche::Connection;
+ 
+ pub(crate) struct QuicMultiplexer {
+@@ -60,6 +72,10 @@ pub(crate) struct QuicSocket {
+     /// TODO: remove after <https://github.com/cloudflare/quiche/pull/2804> is merged
+     /// and the dependency is updated.
+     pending_fin_streams: std::sync::Mutex<HashSet<u64>>,
++    /// Streams whose response headers were refused with `StreamBlocked` and are still pending:
++    /// they see the full capacity; while any is pending, every other stream sees it minus
++    /// [`HEADERS_RESERVE`].
++    headers_pending: std::sync::Mutex<HashSet<u64>>,
+     id: log_utils::IdChain<u64>,
+     tls_connection_meta: tls_demultiplexer::ConnectionMeta,
+     /// TLS client_random extracted from QUIC handshake
+@@ -565,6 +581,7 @@ impl QuicMultiplexer {
+             h3_conn,
+             waiting_writable_streams: Default::default(),
+             pending_fin_streams: Default::default(),
++            headers_pending: Default::default(),
+             id: self.id.extended(log_utils::IdItem::new(
+                 SOCKET_ID_FMT,
+                 self.next_socket_id.fetch_add(1, Ordering::Relaxed),
+@@ -797,23 +814,29 @@ impl QuicSocket {
+         )
+         .collect();
+ 
+-        self.h3_conn
+-            .lock()
+-            .unwrap()
+-            .send_response(
+-                &mut self.quic_conn.lock().unwrap(),
+-                stream_id,
+-                response.as_slice(),
+-                fin,
+-            )
+-            .map_err(|e| {
+-                let kind = if matches!(e, h3::Error::StreamBlocked) {
+-                    ErrorKind::WouldBlock
+-                } else {
+-                    ErrorKind::Other
+-                };
+-                io::Error::new(kind, e.to_string())
+-            })?;
++        let result = self.h3_conn.lock().unwrap().send_response(
++            &mut self.quic_conn.lock().unwrap(),
++            stream_id,
++            response.as_slice(),
++            fin,
++        );
++        {
++            let mut pending = self.headers_pending.lock().unwrap();
++            if matches!(result, Err(h3::Error::StreamBlocked)) {
++                pending.insert(stream_id);
++            } else {
++                pending.remove(&stream_id);
++            }
++        }
++
++        result.map_err(|e| {
++            let kind = if matches!(e, h3::Error::StreamBlocked) {
++                ErrorKind::WouldBlock
++            } else {
++                ErrorKind::Other
++            };
++            io::Error::new(kind, e.to_string())
++        })?;
+ 
+         self.flush_pending_data()
+     }
+@@ -852,28 +875,56 @@ impl QuicSocket {
+     }
+ 
+     pub fn write(&self, stream_id: u64, mut data: Bytes) -> io::Result<Bytes> {
+-        match self.h3_conn.lock().unwrap().send_body(
+-            &mut self.quic_conn.lock().unwrap(),
+-            stream_id,
+-            data.as_ref(),
+-            false,
+-        ) {
+-            Ok(n) => data.advance(n),
+-            Err(h3::Error::Done | h3::Error::StreamBlocked) => (),
+-            Err(e) => return Err(io::Error::other(e.to_string())),
++        {
++            // Same lock order as everywhere else: h3 first, then the QUIC connection.
++            let mut h3_conn = self.h3_conn.lock().unwrap();
++            let mut quic_conn = self.quic_conn.lock().unwrap();
++            let cap = self
++                .capacity_for(&mut quic_conn, stream_id)
++                .map_err(|e| io::Error::other(e.to_string()))?;
++            if cap >= net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY {
++                // Keep the body within the capacity this stream may use, so it never eats
++                // into [`HEADERS_RESERVE`].
++                let len = data
++                    .len()
++                    .min(cap - net_utils::http3_data_frame_overhead(cap));
++                match h3_conn.send_body(&mut quic_conn, stream_id, &data[..len], false) {
++                    Ok(n) => data.advance(n),
++                    Err(h3::Error::Done | h3::Error::StreamBlocked) => (),
++                    Err(e) => return Err(io::Error::other(e.to_string())),
++                }
++            }
+         }
+ 
+         self.flush_pending_data().map(|_| data)
+     }
+ 
+     pub fn stream_capacity(&self, stream_id: u64) -> io::Result<usize> {
+-        self.quic_conn
+-            .lock()
+-            .unwrap()
+-            .stream_capacity(stream_id)
++        let mut quic_conn = self.quic_conn.lock().unwrap();
++        self.capacity_for(&mut quic_conn, stream_id)
+             .map_err(|e| io::Error::other(e.to_string()))
+     }
+ 
++    /// The send capacity `stream_id` may use. While some stream's response headers are pending,
++    /// every other stream leaves [`HEADERS_RESERVE`] free for them; otherwise a body may use the
++    /// full capacity. A reserve held all the time keeps the connection below its congestion
++    /// window, quiche then treats it as application-limited and never grows the window, which
++    /// held downloads at about one initial window per round trip. Every capacity check and
++    /// writable notification goes through here, so a stream is only woken when it can write.
++    fn capacity_for(
++        &self,
++        quic_conn: &mut QuicConnection,
++        stream_id: u64,
++    ) -> quiche::Result<usize> {
++        let cap = quic_conn.stream_capacity(stream_id)?;
++        let pending = self.headers_pending.lock().unwrap();
++        if pending.is_empty() || pending.contains(&stream_id) {
++            Ok(cap)
++        } else {
++            Ok(cap.saturating_sub(HEADERS_RESERVE))
++        }
++    }
++
+     pub fn stream_finished(&self, stream_id: u64) -> bool {
+         self.quic_conn.lock().unwrap().stream_finished(stream_id)
+     }
+@@ -894,6 +945,8 @@ impl QuicSocket {
+                     .lock()
+                     .unwrap()
+                     .stream_send(stream_id, &[], true);
++                // A finished stream sends no more headers.
++                self.headers_pending.lock().unwrap().remove(&stream_id);
+             }
+             quiche::Shutdown::Read => {
+                 let _ = self
+@@ -913,6 +966,8 @@ impl QuicSocket {
+     /// See the `pending_fin_streams` comment for the removal condition.
+     pub fn finish_stream(&self, stream_id: u64) {
+         self.pending_fin_streams.lock().unwrap().insert(stream_id);
++        // A finished stream sends no more headers.
++        self.headers_pending.lock().unwrap().remove(&stream_id);
+         let _ = self.flush_pending_data();
+     }
+ 
+@@ -946,7 +1001,7 @@ impl QuicSocket {
+                             let writable_streams: Vec<_> = waiting_streams
+                                 .iter()
+                                 .filter(|id| {
+-                                    quic_conn.stream_capacity(**id).map_or(true, |x| {
++                                    self.capacity_for(&mut quic_conn, **id).map_or(true, |x| {
+                                         x >= net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY
+                                     })
+                                 })
+@@ -1290,6 +1345,10 @@ fn make_quic_config_with_domain_contexts(
+     if quic_settings.enable_early_data {
+         cfg.enable_early_data();
+     }
++    let cc_name = std::env::var("TRUSTTUNNEL_QUIC_CC");
++    let cc_name = cc_name.as_deref().unwrap_or(DEFAULT_CONGESTION_CONTROL);
++    // An unknown name keeps quiche's own default.
++    let _ = cfg.set_cc_algorithm_name(cc_name);
+     Ok(cfg)
+ }
+ 

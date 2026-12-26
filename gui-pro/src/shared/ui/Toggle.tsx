@@ -8,6 +8,11 @@ interface ToggleProps {
   onChange: (value: boolean) => void;
   label?: string;
   description?: string;
+  /**
+   * Id for the description element, so `aria-describedby` can point the switch at it (for example
+   * when the description says why the switch is disabled).
+   */
+  descriptionId?: string;
   icon?: ReactNode;
   labelExtra?: ReactNode;
   disabled?: boolean;
@@ -24,13 +29,18 @@ interface ToggleProps {
   /**
    * Explicit a11y name for the role="switch" button. Use this only when the
    * desired accessible name differs from the visible `label` (or when Toggle is
-   * rendered without a `label`, e.g. ToggleField wrapping schema-driven layout).
+   * rendered without a `label`).
    *
    * D-03.2: when a visible `label` is provided, it is now forwarded to the
    * switch accessible name automatically — so most call sites no longer need a
    * separate `aria-label`. An explicit `aria-label` still overrides the label.
    */
   "aria-label"?: string;
+  /**
+   * Id of an element that explains the switch (for example why it is disabled). Forwarded to the
+   * role="switch" button so a screen reader reads it after the name and state.
+   */
+  "aria-describedby"?: string;
 }
 
 export const Toggle = forwardRef<HTMLButtonElement, ToggleProps>(
@@ -41,12 +51,14 @@ export const Toggle = forwardRef<HTMLButtonElement, ToggleProps>(
       onChange,
       label,
       description,
+      descriptionId,
       icon,
       labelExtra,
       disabled,
       loading = false,
       className = "",
       "aria-label": ariaLabel,
+      "aria-describedby": ariaDescribedBy,
     },
     ref
   ) => {
@@ -93,6 +105,7 @@ export const Toggle = forwardRef<HTMLButtonElement, ToggleProps>(
               )}
               {description && (
                 <p
+                  id={descriptionId}
                   className="text-xs mt-0.5"
                   style={{ color: "var(--color-text-muted)" }}
                 >
@@ -109,6 +122,7 @@ export const Toggle = forwardRef<HTMLButtonElement, ToggleProps>(
           aria-checked={isChecked}
           aria-busy={loading || undefined}
           aria-label={switchAccessibleName}
+          aria-describedby={ariaDescribedBy}
           onClick={() => !interactionLocked && onChange(!isChecked)}
           disabled={interactionLocked}
           className={`

@@ -82,7 +82,12 @@ pub struct ProcessIcon {
 fn is_pseudo_process(lowercased: &str) -> bool {
     matches!(
         lowercased,
-        "[system process]" | "system" | "idle" | "registry" | "secure system" | "memory compression"
+        "[system process]"
+            | "system"
+            | "idle"
+            | "registry"
+            | "secure system"
+            | "memory compression"
     )
 }
 
@@ -96,7 +101,9 @@ fn is_pseudo_process(lowercased: &str) -> bool {
 /// First PID wins, not last: it is the earliest-started instance of that program, which for a
 /// multi-process app is the parent — the one most likely to still be alive by the time the icon
 /// batch runs.
-fn collect_process_pids<I: IntoIterator<Item = (String, u32)>>(entries: I) -> BTreeMap<String, u32> {
+fn collect_process_pids<I: IntoIterator<Item = (String, u32)>>(
+    entries: I,
+) -> BTreeMap<String, u32> {
     let mut by_name = BTreeMap::new();
     for (raw_name, pid) in entries {
         let name = raw_name.to_lowercase();
@@ -837,7 +844,10 @@ pub(crate) mod win_icon {
     pub(super) fn wide_nul(path: &str) -> Vec<u16> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
-        OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     /// Does this path's drive letter name storage attached to THIS machine?
@@ -873,7 +883,10 @@ pub(crate) mod win_icon {
         // SAFETY: `root` is a NUL-terminated wide string that outlives the call; the API only reads
         // from it and returns a plain integer.
         let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
-        matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK | DRIVE_CDROM)
+        matches!(
+            kind,
+            DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK | DRIVE_CDROM
+        )
     }
 }
 
@@ -1008,7 +1021,11 @@ pub async fn get_process_icon_for_path(path: String) -> Result<Option<String>, S
             "INFO",
             &format!(
                 "[processes] chosen-file icon {}",
-                if icon.is_some() { "resolved" } else { "unresolved" }
+                if icon.is_some() {
+                    "resolved"
+                } else {
+                    "unresolved"
+                }
             ),
         );
 
@@ -1027,6 +1044,122 @@ pub async fn get_process_icon_for_path(path: String) -> Result<Option<String>, S
         return Err("only an executable file is accepted here".into());
     }
     Ok(None)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Instances of this app (D-31).
+//
+// What an instance changed in Windows (the hotspot, DNS) it gives back itself, so another process
+// of the app must know whether that instance still runs. Anything unreadable counts as gone: the
+// startup sweeps then run as they did before.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// What Windows says about a process that is still running.
+pub(crate) struct RunningProcess {
+    /// When it was created, as Windows counts. Together with the id it names one process.
+    started: u64,
+    path: String,
+}
+
+/// `None` when the process cannot be opened, has ended, or does not give its start time or path.
+#[cfg(windows)]
+fn running_process(pid: u32) -> Option<RunningProcess> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+
+    // SAFETY: the handle is checked and closed once; the four times are out values of this frame.
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        let [created, exited, kernel, user] = &mut times;
+        // An ended process still opens while anyone holds a handle to it: only one whose wait
+        // runs out is running.
+        let runs = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+            && GetProcessTimes(handle, created, exited, kernel, user) != 0;
+        let path = runs
+            .then(|| crate::commands::vpn::image_path_of_handle(handle))
+            .flatten();
+        CloseHandle(handle);
+        let started =
+            (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+        path.map(|path| RunningProcess { started, path })
+    }
+}
+
+#[cfg(not(windows))]
+fn running_process(_pid: u32) -> Option<RunningProcess> {
+    None
+}
+
+/// The same executable and, when a start time is given, the same process: an id that Windows gave
+/// to somebody else has another time.
+fn same_program(found: &RunningProcess, own_path: &str, started: Option<u64>) -> bool {
+    use crate::commands::vpn::normalize_win_path;
+    started.is_none_or(|started| started == found.started)
+        && normalize_win_path(&found.path) == normalize_win_path(own_path)
+}
+
+/// Process id and creation time of this process.
+pub(crate) fn own_process() -> Option<(u32, u64)> {
+    let pid = std::process::id();
+    running_process(pid).map(|found| (pid, found.started))
+}
+
+/// Is that process still running, and is it this app? Never true for ourselves.
+pub(crate) fn our_app_runs(pid: u32, started: u64) -> bool {
+    let own_pid = std::process::id();
+    if pid == own_pid {
+        return false;
+    }
+    let Some(own) = running_process(own_pid) else {
+        return false;
+    };
+    running_process(pid).is_some_and(|found| same_program(&found, &own.path, Some(started)))
+}
+
+/// Does another process of this executable run in this Windows session? Another session has a user
+/// data folder of its own or restores on its own, so it does not count.
+#[cfg(windows)]
+pub(crate) fn another_instance_alive() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+    let session_of = |pid: u32| {
+        let mut session = 0u32;
+        // SAFETY: an out value of this frame.
+        (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
+    };
+    let own_pid = std::process::id();
+    let (Some(own), Some(own_session)) = (running_process(own_pid), session_of(own_pid)) else {
+        return false;
+    };
+    let Some(name) = std::path::Path::new(&own.path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+    else {
+        return false;
+    };
+    crate::install_helper::candidate_processes(&[name.as_str()])
+        .into_iter()
+        .any(|(pid, _)| {
+            pid != own_pid
+                && session_of(pid) == Some(own_session)
+                && running_process(pid).is_some_and(|found| same_program(&found, &own.path, None))
+        })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn another_instance_alive() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -1247,7 +1380,9 @@ mod tests {
     /// src>`, so the prefix is part of the contract, not cosmetic.
     #[test]
     fn encode_png_data_url_produces_a_base64_png_data_url() {
-        let rgba = vec![255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        let rgba = vec![
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
 
         let url = encode_png_data_url(&rgba, 2, 2).expect("a 2x2 RGBA buffer must encode");
 
@@ -1287,7 +1422,9 @@ mod tests {
 
     #[test]
     fn is_local_exe_path_accepts_the_punctuation_real_program_paths_actually_contain() {
-        assert!(is_local_exe_path("C:\\Program Files (x86)\\Steam\\steam.exe"));
+        assert!(is_local_exe_path(
+            "C:\\Program Files (x86)\\Steam\\steam.exe"
+        ));
         assert!(is_local_exe_path(
             "C:\\Users\\me\\AppData\\Local\\my-app_v2\\my-app.exe"
         ));
@@ -1408,7 +1545,9 @@ mod tests {
         // A NUL truncates a wide C string, so `evil.dll\0harmless.exe` would pass a naive suffix
         // check and then be handed to the OS as `evil.dll`. Rejecting it here keeps the string the
         // guard inspected and the string the OS receives the same string.
-        assert!(!is_local_exe_path("C:\\Users\\me\\evil.dll\u{0}\\harmless.exe"));
+        assert!(!is_local_exe_path(
+            "C:\\Users\\me\\evil.dll\u{0}\\harmless.exe"
+        ));
     }
 
     #[test]
@@ -1416,5 +1555,76 @@ mod tests {
         // Bounded before `wide_nul` is asked to build a buffer Windows would refuse anyway.
         let long = format!("C:\\{}\\app.exe", "a".repeat(MAX_PATH_CHARS));
         assert!(!is_local_exe_path(&long));
+    }
+
+    #[test]
+    fn our_own_process_is_running_and_is_never_the_owner() {
+        let (pid, started) = own_process().expect("this process");
+        assert_eq!(pid, std::process::id());
+        let found = running_process(pid).expect("we are running");
+        assert_eq!(found.started, started);
+        assert!(!found.path.is_empty());
+        assert!(!our_app_runs(pid, started));
+    }
+
+    #[test]
+    fn another_start_time_or_path_is_another_program() {
+        let found = RunningProcess {
+            started: 100,
+            path: r"C:\App\trusttunnel.exe".to_string(),
+        };
+        let own = r"C:\App\trusttunnel.exe";
+        assert!(same_program(&found, own, Some(100)));
+        assert!(same_program(&found, own, None), "no time to compare");
+        assert!(same_program(
+            &found,
+            r"\\?\c:\app\TrustTunnel.exe",
+            Some(100)
+        ));
+        assert!(!same_program(&found, own, Some(101)));
+        assert!(!same_program(
+            &found,
+            r"C:\Other\trusttunnel.exe",
+            Some(100)
+        ));
+        assert!(!same_program(&found, r"C:\App\trusttunnel2.exe", None));
+    }
+
+    /// The crash check leaves a record of a process that then ends. Windows still opens an ended
+    /// process while somebody holds a handle to it, as this test does.
+    #[test]
+    fn an_ended_process_that_is_still_held_is_not_running() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "exit"])
+            .spawn()
+            .expect("cmd");
+        child.wait().expect("it ends");
+        assert!(running_process(child.id()).is_none());
+    }
+
+    /// A second copy of this very program: the test starts itself once more and the copy waits.
+    #[test]
+    fn a_second_copy_of_this_program_is_another_instance() {
+        const WAITS: &str = "TT_TEST_WAITS_AS_A_SECOND_COPY";
+        if std::env::var_os(WAITS).is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            return;
+        }
+        let mut copy = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args([
+                "--exact",
+                "processes::tests::a_second_copy_of_this_program_is_another_instance",
+            ])
+            .env(WAITS, "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("the copy");
+        let alive = another_instance_alive();
+        let owner = running_process(copy.id()).map(|found| found.started);
+        let runs = owner.is_some_and(|started| our_app_runs(copy.id(), started));
+        let _ = copy.kill();
+        let _ = copy.wait();
+        assert!(alive, "the copy is another instance");
+        assert!(runs, "and as the writer of a record it is a living owner");
     }
 }

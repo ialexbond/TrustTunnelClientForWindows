@@ -16,6 +16,7 @@
 
 #include "common/error.h"
 #include "common/socket_address.h"
+#include "common/tls/make_ssl.h"
 #include "common/utils.h"
 #include "net/http_header.h"
 #include "vpn/utils.h"
@@ -53,21 +54,26 @@ struct VpnEndpoint {
     SocketAddressStorage address; // endpoint address
     const char *name;             // endpoint host name (used, for example, for TLS handshake)
     const char *remote_id; // if not NULL or empty, used for server TLS certificate verification instead of `name`
-    AG_ARRAY_OF(uint8_t) additional_data;        // additional data about the endpoint
-    AG_ARRAY_OF(uint8_t) tls_client_random;      // custom client random
-    AG_ARRAY_OF(uint8_t) tls_client_random_mask; // mask for custom client random
-    bool has_ipv6;                               // Whether IPv6 traffic can be routed through the endpoint
-    VpnUpstreamProtocol preferred_protocol;      // Protocol to use for the endpoint connection.
-                                                 // @see `VpnUpstreamConfig.main_protocol` for full description.
+    AG_ARRAY_OF(uint8_t) additional_data;            // additional data about the endpoint
+    AG_ARRAY_OF(uint8_t) tls_client_random;          // custom client random
+    AG_ARRAY_OF(uint8_t) tls_client_random_mask;     // mask for custom client random
+    AG_ARRAY_OF(uint8_t) tls_client_random_auth_key; // auth key for custom client random derivation
+    bool has_ipv6;                                   // Whether IPv6 traffic can be routed through the endpoint
+    VpnUpstreamProtocol preferred_protocol;          // Protocol to use for the endpoint connection.
+                                                     // @see `VpnUpstreamConfig.main_protocol` for full description.
+    VpnTlsProfile tls_profile;                       // TLS ClientHello fingerprint profile for this endpoint.
 };
 
 typedef AG_ARRAY_OF(VpnEndpoint) VpnEndpoints;
 
 struct VpnRelay {
-    SocketAddressStorage address;                // relay address
-    AG_ARRAY_OF(uint8_t) additional_data;        // additional data about the relay
-    AG_ARRAY_OF(uint8_t) tls_client_random;      // custom client random
-    AG_ARRAY_OF(uint8_t) tls_client_random_mask; // mask for custom client random
+    SocketAddressStorage address;                    // relay address
+    AG_ARRAY_OF(uint8_t) additional_data;            // additional data about the relay
+    AG_ARRAY_OF(uint8_t) tls_client_random;          // custom client random
+    AG_ARRAY_OF(uint8_t) tls_client_random_mask;     // mask for custom client random
+    AG_ARRAY_OF(uint8_t) tls_client_random_auth_key; // auth key for custom client random derivation
+    VpnTlsProfile tls_profile;                       // TLS ClientHello fingerprint profile for this relay.
+                                                     // Replaces the endpoint one when connecting through the relay.
 };
 
 typedef AG_ARRAY_OF(VpnRelay) VpnRelays;
@@ -166,9 +172,6 @@ constexpr std::string_view AG_UNFILTERED_DNS_IPS_V6[] = {
         "2a10:50c0::2:ff",
 };
 
-constexpr auto DPI_COOLDOWN_TIME = Millis{25}; // Time after the first part of the ClientHello is sent
-constexpr size_t DPI_SPLIT_SIZE = 1;           // Size of the first part of the ClientHello
-
 /**
  * Serializes HTTP headers structure to valid HTTP/1.1 message (request or response)
  * @param headers Pointer to HTTP headers structure
@@ -258,9 +261,22 @@ void dump_session_cache(const std::string &path);
  */
 void load_session_cache(const std::string &path);
 
+/**
+ * Map the C-API `VpnTlsProfile` enum onto the shared `ag::tls::TlsClientProfile`.
+ */
+ag::tls::TlsClientProfile to_tls_client_profile(VpnTlsProfile profile);
+
+/**
+ * Return the name of the TLS ClientHello profile that `make_ssl()` configured on the SSL object,
+ * e.g. "CHROME", or "unknown" if `make_ssl()` did not create the object.
+ */
+std::string_view ssl_get_tls_client_profile_name(const SSL *ssl);
+
 std::variant<SslPtr, std::string> make_ssl(int (*verification_callback)(X509_STORE_CTX *, void *), void *arg,
         ag::U8View alpn_protos, const char *sni, MakeSslProtocolType type, ag::U8View endpoint_data = ag::U8View{},
-        ag::Uint8View tls_client_random = ag::U8View{}, ag::Uint8View tls_client_random_mask = ag::U8View{});
+        ag::Uint8View tls_client_random = ag::U8View{}, ag::Uint8View tls_client_random_mask = ag::U8View{},
+        ag::Uint8View tls_client_random_auth_key = ag::U8View{},
+        ag::tls::TlsClientProfile profile = ag::tls::TlsClientProfile::CHROME);
 
 /**
  * Return name of the group function used in key exchange from OpenSSL NID

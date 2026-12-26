@@ -1,3 +1,12 @@
+/**
+ * Payload of the `vpn-held` event (see `VPN_HELD_EVENT`): the Kill Switch block is kept in place
+ * while the server is unreachable (K4, R-02). Mirrors Rust `VpnHeldPayload`. A flag only: no
+ * host, address, reason text or server answer travels with it (D-29).
+ */
+export interface VpnHeldPayload {
+  held: boolean;
+}
+
 export type VpnStatus =
   | "disconnected"
   | "connecting"
@@ -34,7 +43,7 @@ export interface ReconnectProgress {
    * What the two numbers above MEAN.
    *
    * Absent / false — retries of ONE server: «Попытка {attempt} из {max}».
-   * True — position in the failover QUEUE: «Пробуем сервер {attempt} из {max}».
+   * True — position in the failover QUEUE: «Пробую сервер {attempt} из {max}».
    *
    * On a walk every candidate gets exactly one attempt, so the retry counter read «Попытка 1 из 1»
    * on server after server — a number that never moved, describing a process the person could not
@@ -42,6 +51,18 @@ export interface ReconnectProgress {
    * flag is how the UI knows which sentence is true.
    */
   failover?: boolean;
+  /**
+   * True only on the one HTTP/2 attempt made on the lost server during a walk (D-07), and on the
+   * HTTP/2 attempts of the single-server reconnect loop (D-08); the label then says «по HTTP/2».
+   * A bool, never a protocol code or a name (D-29). Absent / false on every other event, so every
+   * existing label reads as before.
+   */
+  http2_retry?: boolean;
+  /**
+   * The app waits this many seconds before the next attempt: the tunnel breaks every time soon after
+   * it connected. Present only while it waits; the two numbers above mean nothing then.
+   */
+  pause_secs?: number;
 }
 
 /**
@@ -70,24 +91,14 @@ export interface UpdateInfo {
   releaseNotes: string;
   checking: boolean;
 
-  // NEW (Phase 18 — dual update detection, REQ-18-UPDATE-DETECTION-04)
-  // Optional, чтобы AboutPanel.test.tsx defaultProps без sidecar полей не падал.
-  // Production hook всегда возвращает все поля (initial state в useUpdateChecker).
+  // Optional for fixtures; `useUpdateChecker` always returns them.
   appAvailable?: boolean;
-  sidecarAvailable?: boolean;
-  sidecarCurrentVersion?: string;
-  sidecarLatestVersion?: string;
-  sidecarLatestTag?: string;
-  sidecarDownloadUrl?: string;
-  sidecarDismissed?: boolean;
-  sidecarChecking?: boolean;
   lastChecked?: string | null;
 
   /**
    * (Phase 30 — ABOUT-01) Why the LAST app-update check failed, or null.
    *
-   * Null means the last check succeeded, or none has run yet. Additive and
-   * optional in exactly the shape the Phase-18 sidecar fields above use: every
+   * Null means the last check succeeded, or none has run yet. Optional, so every
    * existing fixture and every prop-drill through `AboutPanel` / `ServerPanel` /
    * `ServiceTabSection` keeps compiling untouched.
    *

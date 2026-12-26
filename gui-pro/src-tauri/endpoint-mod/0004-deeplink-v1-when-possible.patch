@@ -1,0 +1,280 @@
+Subject: Emit v2 deeplinks only if they break the v1 constraints
+Upstream: https://github.com/TrustTunnel/TrustTunnel/commit/f2f876506c8642572cfc1c64ab95da4ee8a8ca69
+
+diff --git a/DEEP_LINK.md b/DEEP_LINK.md
+index 7ddf7d7..1981e0b 100644
+--- a/DEEP_LINK.md
++++ b/DEEP_LINK.md
+@@ -5,14 +5,17 @@ endpoint configurations between devices and applications.
+ 
+ Status: version 2
+ 
+-- version 2: Added the subscription_url field; static connection parameters
+-  are optional when it is present.
++- version 2: The static connection parameters (`hostname`, `addresses`,
++  `username`, `password`) may be omitted when tag `0x0E` (`subscription_url`)
++  is present.
+ - version 1: Added fields for version, server display name, and DNS upstreams.
+ - draft 2: Changed format to tt://? to use case-sensitive URL part (query) instead of case-insensitive (host)
+ - draft 1: Initial specification
+ 
+-Version 2 shipped with `subscription_url`. The optional tags `0x0F`
+-(`client_random_auth_key`) and `0x10` (`tls_profile`) were added later
++Tag `0x0E` (`subscription_url`) was introduced together with version 2, but
++the tag itself does not require version 2: a version-1 payload that carries all
++four static connection parameters may also carry `0x0E`. The optional tags
++`0x0F` (`client_random_auth_key`) and `0x10` (`tls_profile`) were added later
+ without changing the version. Clients that do not implement a tag ignore it
+ and fall back to their default behavior.
+ 
+@@ -110,10 +113,10 @@ in one or two bytes.
+ | `0x0F` | `client_random_auth_key` | String | UTF-8 hex-encoded auth key; the client derives its TLS `client_random` from it and the SNI | no |
+ | `0x10` | `tls_profile` | Byte | 1 byte: `0x00` = `chrome`, `0x01` = `chrome_canary`, `0x02` = `safari`, `0x03` = `firefox`, `0x04` = `okhttp`, `0x05` = `openssl`, `0x06` = `boringssl` (no mimicry) | no (default `chrome`) |
+ 
+-\* Required unless the `subscription_url` tag (`0x0E`) is present. When
+-`subscription_url` is present, all static connection parameters are OPTIONAL
+-and serve as a fallback for the initial connection attempt if the first
+-subscription fetch fails.
++\* Static connection parameters (`hostname`, `addresses`, `username`,
++`password`). Required unless the `subscription_url` tag (`0x0E`) is present.
++When `subscription_url` is present, they are OPTIONAL and serve as a fallback
++for the initial connection attempt if the first subscription fetch fails.
+ 
+ The `tls_profile` values are defined by this format and match
+ [`VpnTlsProfile`](https://github.com/TrustTunnel/TrustTunnelClient/blob/main/common/include/vpn/utils.h)
+@@ -130,13 +133,21 @@ tag is absent, the client uses `chrome`.
+ 3. Boolean fields that match their default value MAY be omitted to save space.
+ 4. A parser MUST reject a payload that is missing any required field and does
+    not contain a `subscription_url` tag.
+-5. Encoders conforming to this document MUST emit `version` = 2.
++5. Encoders conforming to this document MUST emit `version` = 1 when all four
++   static connection parameters (`hostname`, `addresses`, `username`,
++   `password`) are present and non-empty, even if `subscription_url` is also
++   present, so parsers that only support version 1 can import the link and
++   ignore tag `0x0E`. Encoders MUST emit `version` = 2 when any of them is
++   omitted, which is allowed only when `subscription_url` is present (for
++   example, a subscription-only payload).
+ 6. When tag `0x0E` (`subscription_url`) is present, any other tag MAY be
+    omitted. A "subscription-only" payload contains only tags `0x00` and
+    `0x0E`; clients importing it must complete a successful subscription fetch
+    before they can connect.
+ 7. A parser MUST reject a `subscription_url` value that does not start with
+    `https://`.
++8. A parser that implements tag `0x0E` MUST process it regardless of the
++   payload `version`, and MUST NOT gate subscription handling on the version.
+ 
+ ---
+ 
+@@ -204,6 +215,9 @@ The deep link format carries an explicit version number in tag `0x00`.
+ - A client MUST accept deep links that conform to this specification with a
+   version equal to or lower than the maximum version it supports (backward
+   compatibility).
++- The version states which required-field rules the payload relies on. It
++  does not indicate which optional tags are present, so a parser MUST NOT use
++  it to decide whether to process a tag it implements.
+ 
+ ---
+ 
+diff --git a/README.md b/README.md
+index 7bd03ff..12cedf9 100644
+--- a/README.md
++++ b/README.md
+@@ -337,8 +337,10 @@ Only the base URL (scheme, host, and path) is overridden; the credentials are
+ always embedded from `credentials.toml`.
+ 
+ With `--format deeplink` (the default), the subscription URL is embedded in
+-the deep link (deep-link format version 2). Clients that support it keep
+-their configuration current by fetching the URL.
++the deep link. Clients that support it keep their configuration current by
++fetching the URL. Because the static connection parameters are still present,
++the link remains deep-link format version 1, and older clients ignore the
++subscription URL and use the static parameters.
+ 
+ To export a minimal link that contains only the subscription URL (no static
+ connection parameters), pass `--subscription-only`:
+diff --git a/deeplink/README.md b/deeplink/README.md
+index 8df08c5..3fc449f 100644
+--- a/deeplink/README.md
++++ b/deeplink/README.md
+@@ -73,10 +73,13 @@ The `DeepLinkConfig` struct supports the following fields:
+ | `name` | `Option<String>` | No | None | Human-readable server name |
+ | `dns_upstreams` | `Vec<String>` | No | `[]` | DNS upstream addresses |
+ | `tls_profile` | `Option<TlsProfile>` | No | None | TLS ClientHello fingerprint profile (`chrome` when absent) |
+-| `subscription_url` | `Option<String>` | No | None | HTTPS subscription URL (v2) |
++| `subscription_url` | `Option<String>` | No | None | HTTPS subscription URL (tag `0x0E`) |
+ 
+-\* Required unless `subscription_url` is present (format version 2); when it
+-is, the static connection parameters are optional fallback.
++\* Required unless `subscription_url` is present; then the static connection
++parameters are optional fallback. When all four static parameters are present
++the encoder emits version 1 even if `subscription_url` is included, so
++version-1 parsers can import the link and ignore tag `0x0E`; otherwise it
++emits version 2.
+ 
+ The reference script `scripts/config_to_deeplink.py` also accepts the
+ deprecated client-config alias `default` for `boringssl`.
+diff --git a/deeplink/src/encode.rs b/deeplink/src/encode.rs
+index 3669e9c..a289988 100644
+--- a/deeplink/src/encode.rs
++++ b/deeplink/src/encode.rs
+@@ -1,5 +1,5 @@
+ use crate::error::Result;
+-use crate::types::{DeepLinkConfig, Protocol, TlvTag, CURRENT_VERSION};
++use crate::types::{DeepLinkConfig, Protocol, TlvTag};
+ use crate::varint::encode_varint;
+ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+ 
+@@ -50,8 +50,7 @@ pub fn encode_tlv_payload(config: &DeepLinkConfig) -> Result<Vec<u8>> {
+ 
+     let mut payload = Vec::new();
+ 
+-    // Version tag
+-    let version_bytes = encode_varint(CURRENT_VERSION)?;
++    let version_bytes = encode_varint(config.min_version())?;
+     payload.extend(encode_tlv(TlvTag::Version, &version_bytes)?);
+ 
+     // Static connection parameters: emitted when present (omitted in the
+@@ -131,7 +130,7 @@ pub fn encode_tlv_payload(config: &DeepLinkConfig) -> Result<Vec<u8>> {
+         payload.extend(encode_tlv(TlvTag::DnsUpstreams, &value)?);
+     }
+ 
+-    // subscription_url (optional, format v2)
++    // subscription_url (optional, tag 0x0E)
+     if let Some(ref url) = config.subscription_url {
+         payload.extend(encode_string_field(TlvTag::SubscriptionUrl, url)?);
+     }
+@@ -296,6 +295,49 @@ mod tests {
+         assert!(!uri.contains('='));
+     }
+ 
++    fn encoded_version(config: &DeepLinkConfig) -> u64 {
++        let payload = encode_tlv_payload(config).unwrap();
++        assert_eq!(payload[0], TlvTag::Version.as_u8());
++        let (len, after_len) = crate::varint::decode_varint(&payload, 1).unwrap();
++        let (version, _) =
++            crate::varint::decode_varint(&payload[after_len..after_len + len as usize], 0).unwrap();
++        version
++    }
++
++    fn static_builder() -> crate::types::DeepLinkConfigBuilder {
++        DeepLinkConfig::builder()
++            .hostname("vpn.example.com".to_string())
++            .addresses(vec!["1.2.3.4:443".to_string()])
++            .username("alice".to_string())
++            .password("secret".to_string())
++    }
++
++    #[test]
++    fn test_encode_emits_version_1_without_subscription() {
++        let config = static_builder().build().unwrap();
++        assert_eq!(encoded_version(&config), 1);
++    }
++
++    #[test]
++    fn test_encode_emits_version_1_for_subscription_with_static_fallback() {
++        let config = static_builder()
++            .subscription_url(Some("https://vpn.example.com/subscription".to_string()))
++            .build()
++            .unwrap();
++        assert_eq!(encoded_version(&config), 1);
++    }
++
++    #[test]
++    fn test_encode_emits_version_2_for_subscription_with_partial_static_fields() {
++        let config = DeepLinkConfig::builder()
++            .hostname("vpn.example.com".to_string())
++            .addresses(vec!["1.2.3.4:443".to_string()])
++            .subscription_url(Some("https://vpn.example.com/subscription".to_string()))
++            .build()
++            .unwrap();
++        assert_eq!(encoded_version(&config), 2);
++    }
++
+     #[test]
+     fn test_encode_tlv_payload_subscription_only() {
+         let url = "https://alice:s3cret@vpn.example.com/subscription";
+diff --git a/deeplink/src/types.rs b/deeplink/src/types.rs
+index 1a683c3..42b1965 100644
+--- a/deeplink/src/types.rs
++++ b/deeplink/src/types.rs
+@@ -176,8 +176,13 @@ impl fmt::Display for TlsProfile {
+     }
+ }
+ 
++/// Maximum deep-link format version this crate can decode.
+ pub const CURRENT_VERSION: u64 = 2;
+ 
++/// Version emitted when the payload carries every static connection field,
++/// so parsers predating format version 2 can still import it.
++const STATIC_FIELDS_VERSION: u64 = 1;
++
+ /// TrustTunnel deep-link configuration.
+ ///
+ /// This struct represents all configuration fields that can be encoded into
+@@ -204,7 +209,8 @@ pub struct DeepLinkConfig {
+     pub dns_upstreams: Vec<String>,
+     /// HTTPS subscription URL (may embed HTTP Basic Auth credentials).
+     /// When present, the static connection parameters are optional fallback
+-    /// for the initial connection attempt (format version 2).
++    /// for the initial connection attempt; omitting any of them requires
++    /// format version 2.
+     pub subscription_url: Option<String>,
+ }
+ 
+@@ -224,6 +230,21 @@ impl DeepLinkConfig {
+             }
+             return Ok(());
+         }
++        self.validate_static_fields()
++    }
++
++    /// Lowest format version able to import this configuration: version 2
++    /// is needed only when static connection fields are omitted in favor of
++    /// `subscription_url`.
++    pub fn min_version(&self) -> u64 {
++        if self.validate_static_fields().is_ok() {
++            STATIC_FIELDS_VERSION
++        } else {
++            CURRENT_VERSION
++        }
++    }
++
++    fn validate_static_fields(&self) -> Result<()> {
+         if self.hostname.as_deref().is_none_or(str::is_empty) {
+             return Err(DeepLinkError::MissingRequiredField("hostname"));
+         }
+diff --git a/scripts/config_to_deeplink.py b/scripts/config_to_deeplink.py
+index 2d20366..bea9d31 100644
+--- a/scripts/config_to_deeplink.py
++++ b/scripts/config_to_deeplink.py
+@@ -90,6 +90,10 @@ TAG_CLIENT_RANDOM_AUTH_KEY = 0x0F
+ TAG_TLS_PROFILE            = 0x10
+ 
+ CURRENT_VERSION = 2
++# Emitted when every static connection field is present, so parsers predating
++# format version 2 can still import the link.
++STATIC_FIELDS_VERSION = 1
++STATIC_FIELDS = ("hostname", "username", "password", "addresses")
+ 
+ PROTOCOL_MAP = {"http2": 0x01, "http3": 0x02}
+ 
+@@ -131,7 +135,9 @@ def encode_config(cfg: dict) -> bytes:
+         raise ValueError("subscription_url must be an https:// URL")
+ 
+     # Version tag
+-    buf += tlv(0x00, encode_varint(CURRENT_VERSION))
++    has_static_fields = all(cfg.get(key) for key in STATIC_FIELDS)
++    version = STATIC_FIELDS_VERSION if has_static_fields else CURRENT_VERSION
++    buf += tlv(0x00, encode_varint(version))
+ 
+     # Static connection parameters (required unless subscription_url is present)
+     for tag, key in [
+@@ -202,7 +208,7 @@ def encode_config(cfg: dict) -> bytes:
+     if dns:
+         buf += tlv(TAG_DNS_UPSTREAMS, encode_string_array(dns))
+ 
+-    # subscription_url (optional, format v2)
++    # subscription_url (optional, tag 0x0E)
+     if subscription_url:
+         buf += tlv(TAG_SUBSCRIPTION_URL, subscription_url.encode())
+ 

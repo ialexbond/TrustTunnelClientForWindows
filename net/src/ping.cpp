@@ -131,6 +131,7 @@ static void do_report(void *arg);
 static void on_timer(evutil_socket_t fd, short, void *arg);
 static void conn_protect_socket(PingConn *conn, SocketProtectEvent *event);
 static void conn_process_result(PingConn *conn, VpnError *error);
+static void conn_try_once_more(PingConn *conn);
 static void socket_handler(void *arg, TcpSocketEvent what, void *data);
 static void quic_connector_handler(void *arg, QuicConnectorEvent what, void *data);
 // clang-format on
@@ -283,7 +284,8 @@ next:
         // clang-format on
         task = event_loop::schedule(self->loop, {.arg = self, .action = action},
                 Millis{1} /*force libevent to poll/select between connect calls*/);
-    } else if (inprogress.empty() && !shortcut) {
+    } else if (self->pending.empty() && self->inprogress.empty() && self->pending_shortcut.empty()
+            && self->inprogress_shortcut.empty()) {
         // All failed (some may have started and already finished). Run `do_prepare` to decide what to do next.
         evtimer_del(self->timer.get());
         self->prepare_task_id = event_loop::submit(self->loop,
@@ -396,7 +398,9 @@ static void do_prepare(void *arg) {
         // direct connection did not. Replace the direct connection with the shortcut one.
         self->done.splice(orig_it, self->done_shortcut, it);
         self->done.erase(orig_it);
-        relay_snis.emplace(it->endpoint->name);
+        if (it->relay->address.sa_family != 0) { // see `conn_try_once_more` for the others
+            relay_snis.emplace(it->endpoint->name);
+        }
         it = next;
     }
     assert(self->done_shortcut.empty());
@@ -662,6 +666,13 @@ const char *ping_get_id(const Ping *ping) {
     return ping->id.c_str();
 }
 
+// Uint8View over an AG_ARRAY_OF byte array. AG_ARRAY_OF(T) expands to a fresh
+// anonymous struct at every use, so the helper is templated over the {data, size} shape.
+template <typename BytesArray>
+static U8View array_of_view(const BytesArray &arr) {
+    return {arr.data, arr.size};
+}
+
 bool conn_prepare(Ping *ping, PingConn *conn) {
     conn->socket_error = 0;
     if (!conn->use_quic) {
@@ -671,6 +682,7 @@ bool conn_prepare(Ping *ping, PingConn *conn) {
                 .timeout = Millis{ping->round_timeout_ms},
                 .socket_manager = ping->network_manager->socket,
                 .read_threshold = TCP_READ_THRESHOLD,
+                .log_prefix = ping->id,
 #ifdef _WIN32
                 .record_estats = TCP_RECORD_ESTATS,
 #endif // _WIN32
@@ -687,6 +699,7 @@ bool conn_prepare(Ping *ping, PingConn *conn) {
                 .ev_loop = ping->loop,
                 .handler = {quic_connector_handler, conn},
                 .socket_manager = ping->network_manager->socket,
+                .log_prefix = ping->id,
         };
         conn->quic_connector.reset(quic_connector_create(&parameters));
         if (!conn->quic_connector) {
@@ -697,17 +710,32 @@ bool conn_prepare(Ping *ping, PingConn *conn) {
     }
     Uint8View alpn_protos = conn->use_quic ? Uint8View{QUIC_H3_ALPN_PROTOS, std::size(QUIC_H3_ALPN_PROTOS)}
                                            : Uint8View{TCP_TLS_ALPN_PROTOS, std::size(TCP_TLS_ALPN_PROTOS)};
-    U8View endpoint_data = conn->relay->address.sa_family
-            ? Uint8View{conn->relay->additional_data.data, conn->relay->additional_data.size}
-            : Uint8View{conn->endpoint->additional_data.data, conn->endpoint->additional_data.size};
-    auto client_random_data = conn->relay->address.sa_family
-            ? Uint8View{conn->relay->tls_client_random.data, conn->relay->tls_client_random.size}
-            : Uint8View{conn->endpoint->tls_client_random.data, conn->endpoint->tls_client_random.size};
-    auto client_random_mask = conn->relay->address.sa_family
-            ? Uint8View{conn->relay->tls_client_random_mask.data, conn->relay->tls_client_random_mask.size}
-            : Uint8View{conn->endpoint->tls_client_random_mask.data, conn->endpoint->tls_client_random_mask.size};
+    // When the target has a relay address, the relay-specific TLS settings take
+    // over from the endpoint ones as a whole set.
+    U8View endpoint_data;
+    U8View client_random_data;
+    U8View client_random_mask;
+    U8View client_random_auth_key;
+    VpnTlsProfile tls_profile;
+    if (conn->relay->address.sa_family != 0) {
+        const VpnRelay &relay = *conn->relay;
+        endpoint_data = array_of_view(relay.additional_data);
+        client_random_data = array_of_view(relay.tls_client_random);
+        client_random_mask = array_of_view(relay.tls_client_random_mask);
+        client_random_auth_key = array_of_view(relay.tls_client_random_auth_key);
+        tls_profile = relay.tls_profile;
+    } else {
+        const VpnEndpoint &endpoint = *conn->endpoint;
+        endpoint_data = array_of_view(endpoint.additional_data);
+        client_random_data = array_of_view(endpoint.tls_client_random);
+        client_random_mask = array_of_view(endpoint.tls_client_random_mask);
+        client_random_auth_key = array_of_view(endpoint.tls_client_random_auth_key);
+        tls_profile = endpoint.tls_profile;
+    }
     auto ssl_result = make_ssl(nullptr, nullptr, alpn_protos, conn->endpoint->name,
-            conn->use_quic ? MSPT_NGTCP2 : MSPT_TLS, endpoint_data, client_random_data, client_random_mask);
+            conn->use_quic ? MSPT_NGTCP2 : MSPT_TLS, endpoint_data, client_random_data, client_random_mask,
+            client_random_auth_key, to_tls_client_profile(tls_profile));
+
     if (!std::holds_alternative<SslPtr>(ssl_result)) {
         assert(std::holds_alternative<std::string>(ssl_result));
         log_conn(ping, conn, dbg, "Failed to create an SSL object: {}", std::get<std::string>(ssl_result));
@@ -757,6 +785,11 @@ void socket_handler(void *arg, TcpSocketEvent what, void *data) {
         conn_process_result(conn, (VpnError *) data);
         break;
     case TCP_SOCKET_EVENT_READABLE:
+        if (std::holds_alternative<tcp_socket::Eof>(tcp_socket_peek(conn->tcp_socket.get()))) {
+            VpnError error = {ag::utils::AG_ECONNRESET, "Unexpected EOF"};
+            conn_process_result(conn, &error);
+        }
+        break;
     case TCP_SOCKET_EVENT_SENT:
     case TCP_SOCKET_EVENT_WRITE_FLUSH:
         // Ignored
@@ -764,6 +797,39 @@ void socket_handler(void *arg, TcpSocketEvent what, void *data) {
     case TCP_SOCKET_EVENT_PROTECT:
         conn_protect_socket(conn, (SocketProtectEvent *) data);
         break;
+    case TCP_SOCKET_EVENT_NO_ANSWER:
+        conn_try_once_more(conn);
+        break;
+    }
+}
+
+// The endpoint has accepted the connection, but does not answer the ClientHello. A new connection may get through a
+// filter, with another ClientHello if the endpoint accepts it. It goes beside the first one, which may be only slow, as a
+// shortcut through a relay does: whoever waits for the ping may leave the endpoint before the next round.
+void conn_try_once_more(PingConn *conn) {
+    Ping *self = conn->ping;
+    bool is_first = std::any_of(self->inprogress.begin(), self->inprogress.end(), [&](const PingConn &i) {
+        return std::addressof(i) == conn;
+    });
+    if (!is_first || conn->relay->address.sa_family != 0) {
+        return;
+    }
+
+    add_endpoint(self, self->pending_shortcut, *conn->endpoint, conn->bound_if, nullptr, /*use_quic=*/false,
+            conn->no_quic_fallback);
+    if (!conn_prepare(self, &self->pending_shortcut.back())) {
+        self->pending_shortcut.pop_back();
+        return;
+    }
+    if (!self->connect_shortcut_task_id.has_value()) {
+        self->connect_shortcut_task_id = event_loop::submit(self->loop,
+                {
+                        .arg = self,
+                        .action =
+                                [](void *arg, TaskId) {
+                                    do_connect(arg, /*shortcut*/ true);
+                                },
+                });
     }
 }
 

@@ -1,0 +1,80 @@
+/*@note
+  Template of the decoy page that the server wizard installs on users' servers. It is a public
+  web page, not app UI, so the colour-token rule of tokens.css does not apply to these values:
+  the palette is generated per server. The renderer drops this note before the file is served.
+@*/
+:root {
+  --{{v_bg}}: {{bg}};
+  --{{v_card}}: {{card}};
+  --{{v_line}}: {{line}};
+  --{{v_text}}: {{text}};
+  --{{v_muted}}: {{muted}};
+  --{{v_accent}}: {{accent}};
+  --{{v_accent_hi}}: {{accent_hi}};
+  --{{v_error}}: #ff8a8a;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font: 15px/1.45 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--{{v_text}});
+  background: radial-gradient(1200px 700px at 70% -10%, {{bg_hi}} 0%, var(--{{v_bg}}) 60%) fixed;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+.{{c_sky}} {
+  position: fixed; inset: 0; pointer-events: none; opacity: .55;
+  background-image:
+    {{stars}};
+}
+.{{c_boot}} { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; color: var(--{{v_muted}}); }
+.{{c_boot}} p { margin: 0; letter-spacing: .02em; }
+.{{c_spinner}} {
+  width: 36px; height: 36px; border-radius: 50%;
+  border: 3px solid var(--{{v_line}}); border-top-color: var(--{{v_accent}});
+  animation: {{k_spin}} .9s linear infinite;
+}
+@keyframes {{k_spin}} { to { transform: rotate(360deg); } }
+.{{c_card}} {
+  position: relative; width: 100%; max-width: {{card_width}}px;
+  background: var(--{{v_card}}); border: 1px solid var(--{{v_line}}); border-radius: {{radius}}px;
+  padding: 28px 26px 18px; backdrop-filter: blur(8px);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .45);
+  animation: {{k_rise}} .35s ease-out;
+}
+@keyframes {{k_rise}} { from { opacity: 0; transform: translateY(8px); } }
+.{{c_brand}} { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
+.{{c_logo}} { width: 46px; height: 46px; }
+h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: .01em; }
+.{{c_sub}} { margin: 2px 0 0; color: var(--{{v_muted}}); font-size: 13px; }
+form { display: grid; gap: 8px; }
+label { font-size: 13px; color: var(--{{v_muted}}); }
+input[type=text], input[type=password] {
+  width: 100%; padding: 11px 12px; margin-bottom: 6px;
+  color: var(--{{v_text}}); background: {{input_bg}};
+  border: 1px solid var(--{{v_line}}); border-radius: 10px; font: inherit; outline: none;
+  transition: border-color .15s, box-shadow .15s;
+}
+input:focus { border-color: var(--{{v_accent}}); box-shadow: 0 0 0 3px {{accent_glow}}; }
+.{{c_row}} { display: flex; justify-content: space-between; align-items: center; margin: 2px 0 6px; font-size: 13px; }
+.{{c_check}} { display: flex; align-items: center; gap: 6px; color: var(--{{v_muted}}); }
+a { color: var(--{{v_accent_hi}}); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.{{c_msg}} { margin: 0 0 4px; font-size: 13px; color: var(--{{v_error}}); }
+.{{c_msg}}.{{c_info}} { color: var(--{{v_muted}}); }
+button {
+  position: relative; height: 42px; border: 0; border-radius: 10px; cursor: pointer;
+  font: 600 15px/1 inherit; color: var(--{{v_bg}}); background: var(--{{v_accent}});
+  transition: background .15s, opacity .15s;
+}
+button:hover { background: var(--{{v_accent_hi}}); }
+button[disabled] { opacity: .7; cursor: progress; }
+button .{{c_dot}} {
+  display: none; position: absolute; right: 14px; top: 50%; width: 16px; height: 16px; margin-top: -8px;
+  border-radius: 50%; border: 2px solid {{input_bg}}; border-top-color: var(--{{v_bg}});
+  animation: {{k_spin}} .8s linear infinite;
+}
+button[disabled] .{{c_dot}} { display: block; }
+footer { margin-top: 18px; text-align: center; color: var(--{{v_muted}}); font-size: 12px; opacity: .8; }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

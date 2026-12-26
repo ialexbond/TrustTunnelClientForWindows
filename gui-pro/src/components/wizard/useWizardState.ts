@@ -1,5 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useReducer } from "react";
-import { useTranslation } from "react-i18next";
+import { useState, useEffect, useRef, useCallback, useMemo, useReducer } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -8,11 +7,14 @@ import { reducer, INITIAL_STATE, type Step } from "./machine";
 import { resolveResume, type ServerProbe } from "./resolveResume";
 import { loadSnapshot, saveSnapshot, migrateLegacySshPassword } from "./persist";
 import { formatError } from "../../shared/utils/formatError";
-import { translatePathError } from "../../shared/utils/translatePathError";
+import { redactErrorDetail, usePresentError, type PresentedError } from "../../shared/utils/presentError";
 import { sanitizeLogMessage } from "../../shared/utils/sanitizeLogMessage";
+import { isNonConnectAuthCode } from "../../shared/utils/validators";
 import { generateUsername, generatePassword } from "../../shared/utils/credentialGenerator";
 import { buildConfigFileName } from "../../shared/utils/configFileName";
 import { saveFileDialog } from "../../shared/utils/saveFileDialog";
+import { copyText } from "../../shared/utils/copyText";
+import i18n from "../../shared/i18n";
 import { readCachedCountryCode } from "../server/useServerGeoIp";
 import { DEFAULT_DEEPLINK, type DeeplinkFields } from "../server/useUserFormState";
 
@@ -51,7 +53,7 @@ async function computeLocalExportComplete(): Promise<boolean> {
 }
 
 // Build the finalized ServerProbe from the raw check_server_installation payload
-// plus the real local-export check + configDiverges (Codex #9 — one contract).
+// plus the real local-export check + configDiverges (one contract).
 function buildServerProbe(raw: RawServerProbe, localExportComplete: boolean): ServerProbe {
   return {
     installed: raw.installed,
@@ -70,7 +72,12 @@ function buildServerProbe(raw: RawServerProbe, localExportComplete: boolean): Se
   };
 }
 
-// ── Bounded silent whole-deploy retry on an SSH drop (WIZARD-03, D-03; Codex #6) ──
+// The CONNECT-request auth failure code. The core reports "wrong login or password" only
+// on 407, so new installs always send 407 here; the wizard chooser (camouflage for browsers
+// and scanners) travels in nonConnectAuthFailureStatusCode instead (D-08).
+const CONNECT_AUTH_FAILURE_STATUS_CODE = 407;
+
+// ── Bounded silent whole-deploy retry on an SSH drop (WIZARD-03, D-03) ──
 // deploy_server is a SINGLE RPC that owns all install stages internally — the
 // frontend CANNOT retry one stage (the backend exposes no per-stage retry API). So
 // the retry unit is the WHOLE idempotent deploy_server call: it relies on the
@@ -168,10 +175,10 @@ export function isIpv4Literal(value: string): boolean {
   return /^[0-9.]+$/.test(v) && v.split(".").length === 4;
 }
 
-// ── Resume secret: read the COARSE last-saved bundle, VALIDATE it (Codex #10 + F) ──
+// ── Resume secret: read the COARSE last-saved bundle, VALIDATE it (F) ──
 // load_ssh_credentials takes NO args and returns the LAST saved bundle
 // {host, port, user, password (from the keyring), keyPath} — it is NOT keyed per
-// host:port:user (Codex #10). On a machine that touched MULTIPLE servers the
+// host:port:user. On a machine that touched MULTIPLE servers the
 // last-saved bundle may belong to a DIFFERENT server than the one being resumed.
 // So before trusting the bundle's password we VALIDATE its host/port/user against
 // the current resume target (round-2 finding F); on mismatch the wizard asks the
@@ -233,7 +240,10 @@ function loadSaved<T>(key: string, fallback: T): T {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return fallback;
     const obj = JSON.parse(raw);
-    return obj[key] !== undefined ? obj[key] : fallback;
+    const value: unknown = obj?.[key];
+    // IN-30: a stored value of another type (null, a number, an object) falls back, so a
+    // damaged draft cannot crash a render that calls `.trim()` on a field.
+    return typeof value === typeof fallback && value !== null ? (value as T) : fallback;
   } catch {
     return fallback;
   }
@@ -326,15 +336,10 @@ interface UseWizardStateParams {
 }
 
 export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParams) {
-  // Phase 25 (FLOW-01): the hook needs translation access for handleSaveAs, which is
-  // the second `copy_file` door and must render the Rust path-validator codes in
-  // Russian rather than raw. Legal at the top of a hook body, and the test setup
-  // initialises the shared i18n instance globally so renderHook() resolves it.
-  const { t } = useTranslation();
   // ── Wizard navigation — reducer-driven (WIZARD-01, D-11) ──
   // The step is the machine's state, seeded from the persisted snapshot. There
   // is NO compatibility shim mapping checking/uninstalling/fetching onto other
-  // steps (Codex #8): the machine Step union holds them directly. setWizardStep
+  // steps: the machine Step union holds them directly. setWizardStep
   // keeps the same call surface SetupWizard.tsx + the existing tests depend on —
   // internally it dispatches a GOTO so the reducer owns the step.
   const [machineState, dispatch] = useReducer(reducer, INITIAL_STATE, () => ({
@@ -401,7 +406,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   // SAME per-user advanced composition every later Users-tab user has. These are
   // deeplink-TLV params applied at CONFIG-EXPORT time (DoneStep deeplink/QR), NOT at
   // install time — credentials.toml only carries username+password (deploy.rs:180-183).
-  // Default = DEFAULT_DEEPLINK (anti-DPI ON, useUserFormState.ts) so the first user
+  // Default = DEFAULT_DEEPLINK (useUserFormState.ts) so the first user
   // inherits the Users-tab DEFAULTS with NO silent weaker posture (C-04).
   //
   // SESSION-ONLY (D-29 / T-06-32): firstUserAdvanced may hold a pinned-cert DER blob,
@@ -423,9 +428,11 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   // ── Advanced server settings (D-10, 06-09) — persisted ──
-  // The 407/405 chooser for the auth-failure response disguise. Default 407 (matches
-  // the server's CONFIGURATION.md v1.0.33 default); the backend re-validates the value
-  // to the 405|407 enum (validate_auth_status_code), so this is just the chosen number.
+  // The 404/403/405/407 chooser for what the server answers to requests without a
+  // password (non-CONNECT auth failure code). Default 404; the backend re-validates the
+  // value (validate_auth_status_code), so this is just the chosen number. A draft saved
+  // before the split only knows authFailureStatusCode: that stored choice seeds the
+  // chooser (E-07).
   //
   // NOTE (06-uat install-wizard slimming): the Metrics (Prometheus), SOCKS5 upstream and
   // Allow-private-network toggles were REMOVED from the wizard end-to-end (rarely useful
@@ -433,7 +440,16 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   // and IPv6 toggles were HIDDEN — their state is gone here, but the backend still writes
   // the safe ON defaults (icmp_enable = true, ipv6_available = true) unconditionally in
   // deploy.rs's build_intended_vpn_toml, so the generated vpn.toml is unchanged.
-  const [authFailureStatusCode, setAuthFailureStatusCode] = useState<number>(() => loadSaved("authFailureStatusCode", 407));
+  // IN-11: the draft is JSON anyone (or a bad write) can change, and the value goes straight
+  // into the install payload. Only a number from the shared whitelist is kept; a valid legacy
+  // `authFailureStatusCode` still seeds the chooser (E-07), anything else starts at 404.
+  const [nonConnectAuthFailureStatusCode, setNonConnectAuthFailureStatusCode] = useState<number>(() => {
+    const stored: unknown = loadSaved<unknown>(
+      "nonConnectAuthFailureStatusCode",
+      loadSaved<unknown>("authFailureStatusCode", 404),
+    );
+    return isNonConnectAuthCode(stored) ? stored : 404;
+  });
 
   // ── Install-time server-protection toggles (WIZARD-06, D-01) ──
   // Both default ON: a non-technical operator gets a secure baseline (firewall closing
@@ -443,6 +459,11 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   // camelCase here → serde snake_case enable_firewall/enable_fail2ban in deploy.rs (Plan 01).
   const [enableFirewall, setEnableFirewall] = useState(true);
   const [enableFail2ban, setEnableFail2ban] = useState(true);
+  // Phase 39 / CAM-02 (D-14): «show a site to strangers on this server». Session-only like the
+  // toggles above, default OFF. It only means something with a real certificate, so an effect
+  // below (D-25) keeps it off unless the choice is Let's Encrypt with a valid domain.
+  // camelCase here → serde camouflage_enabled in EndpointSettings (deploy.rs).
+  const [camouflageEnabled, setCamouflageEnabled] = useState(false);
 
   // ── Server check state ──
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
@@ -456,7 +477,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   // its `configDiverges` to decide whether to offer the "apply my settings" action
   // (round-2 finding C).
   const [recoveryProbe, setRecoveryProbe] = useState<ServerProbe | null>(null);
-  // The cause that routed into recovery. "SSH_HOST_KEY_CHANGED" (D-09, Gemini #11 +
+  // The cause that routed into recovery. "SSH_HOST_KEY_CHANGED" (D-09 +
   // finding B) switches RecoveryStep to the reinstalled-server "trust the new key"
   // affordance; otherwise it is the partial-install fork. Empty = partial-install.
   const [recoveryCause, setRecoveryCause] = useState("");
@@ -502,6 +523,12 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   });
   const [showLogs, setShowLogs] = useState(false);
   const [errorMessage, setErrorMessage] = useState(() => loadSaved("errorMessage", ""));
+  // WR-25: the action sentence for `errorMessage` — every wizard operation shares the message,
+  // so the step names the one that failed (an uninstall is not "install failed").
+  // Saved with `errorMessage`, so a reopened wizard still names the operation that failed.
+  const [errorAction, setErrorAction] = useState(() =>
+    loadSaved("errorAction", "errors.action.install_server"),
+  );
   // ── Save-As failure, SESSION-ONLY and separate from `errorMessage` (Phase 25 round 2) ──
   // `errorMessage` is rendered by ErrorStep and RecoveryStep ONLY — never by DoneStep. So the
   // Save-As catch, which fires while the user is standing on Done, was writing into a field
@@ -512,6 +539,10 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   // of every attempt, so what DoneStep renders can only ever be THIS action's outcome. Not
   // persisted (no saveField): a stale save error must not survive a wizard reopen.
   const [saveAsError, setSaveAsError] = useState("");
+  // Redacted raw text of the same failure, offered to DoneStep only through «Скопировать
+  // подробности»; never rendered (FIX-03, D-09). Same lifetime as `saveAsError`.
+  const [saveAsDetail, setSaveAsDetail] = useState("");
+  const presentErr = usePresentError();
   const [configPath, setConfigPath] = useState(() => loadSaved("configPath", ""));
   const [copied, setCopied] = useState(false);
   // ── Post-install reachability warning (C-09 / D-16, 06-15) — SESSION-ONLY ──
@@ -598,19 +629,60 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   // navigation snapshot). The Metrics/SOCKS5/Allow-private persistence was removed with
   // those wizard settings; ICMP/IPv6 persistence was removed when those toggles were
   // hidden (their safe ON defaults are now hard-coded in deploy.rs, not user-driven).
-  useEffect(() => { saveField("authFailureStatusCode", authFailureStatusCode); }, [authFailureStatusCode]);
+  useEffect(() => {
+    saveField("nonConnectAuthFailureStatusCode", nonConnectAuthFailureStatusCode);
+  }, [nonConnectAuthFailureStatusCode]);
 
   // ── Persist deploy state ──
   useEffect(() => { saveField("deploySteps", JSON.stringify(deploySteps)); }, [deploySteps]);
   useEffect(() => { saveField("deployLogs", JSON.stringify(deployLogs.slice(-200))); }, [deployLogs]);
   useEffect(() => { saveField("configPath", configPath); }, [configPath]);
   useEffect(() => { saveField("errorMessage", errorMessage); }, [errorMessage]);
+  useEffect(() => { saveField("errorAction", errorAction); }, [errorAction]);
+
+  // WR-18 / D-09: every value typed into the wizard, handed to the error boundary so a
+  // copied log or detail loses them by exact value before any shape redaction. Derived from
+  // live state on each render and never persisted (persist.ts takes no secret).
+  const wizardSecrets = useMemo(
+    () => [
+      sshPassword,
+      vpnPassword,
+      newPassword,
+      host.trim(),
+      sshUser.trim(),
+      vpnUsername.trim(),
+      domain.trim(),
+      // WR-27: certbot echoes the e-mail; the new user name, a pasted key and the display name
+      // are typed too. redactSecretValues drops entries shorter than its floor, so empty ones cost nothing.
+      email.trim(),
+      newUsername.trim(),
+      sshKeyData,
+      firstUserAdvanced.displayName.trim(),
+    ],
+    [
+      sshPassword,
+      vpnPassword,
+      newPassword,
+      host,
+      sshUser,
+      vpnUsername,
+      domain,
+      email,
+      newUsername,
+      sshKeyData,
+      firstUserAdvanced.displayName,
+    ],
+  );
 
   // ── Copy logs to clipboard ──
   const copyLogsToClipboard = () => {
     const text = deployLogs.map((l) => `[${l.level}] ${l.message}`).join("\n");
     const full = errorMessage ? `ERROR: ${errorMessage}\n\n${text}` : text;
-    navigator.clipboard.writeText(full).then(() => {
+    // D-09 / D-29: the deploy stream and the raw error can quote Windows paths, the user
+    // name or credential-shaped values, and the server may echo a typed value in plain prose;
+    // scrub the typed values by exact value, then by shape, before the text leaves the app.
+    void copyText(redactErrorDetail(full, wizardSecrets)).then((done) => {
+      if (!done) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     });
@@ -768,6 +840,10 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     });
 
     const unlistenLog = listen<DeployLog>("deploy-log", (event) => {
+      // While a cancel is in flight the screen shows only the cancelling view. A dying run
+      // and the rollback both stream lines (the rollback's are unstamped, opId 0, so the
+      // op-id gates below let them through); none of them may reach the install screen.
+      if (cancellingRef.current) return;
       // Ignore logs from a cancelled/previous operation
       if (activeOpIdRef.current !== operationIdRef.current) return;
       // #22: same per-run opId gate as the deploy-step listener — a stale log line from a
@@ -838,6 +914,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
       onClose?.();
     } catch (e) {
       operationRef.current = null;
+      setErrorAction("errors.action.uninstall_server");
       setErrorMessage(formatError(e));
       setWizardStep("error");
     }
@@ -897,6 +974,10 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     // physically cannot re-click «Установить» until the rollback completes. The error-flash
     // that the old synchronous-endpoint fix was avoiding is instead prevented by the
     // cancellingRef listener gate (every deploy event is dropped while cancelling).
+    // R2-CAM-WR-07: the code of a rollback that stopped before touching the server, because a site
+    // step of this app was still running there or the server was installing its own updates; the
+    // user then sees the sentence instead of a silent return to the settings.
+    let rollbackBusy = "";
     try {
       // 06-uat cancel→reinstall race: abort the in-flight deploy_server FIRST. cancel_deploy
       // bumps the backend deploy generation so every cancellable server-side stage aborts
@@ -919,6 +1000,8 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
       // Uninstall failed (e.g. no internet) — proceed anyway. D-29: only the SANITIZED
       // error string is logged; uninstall_server's payload carries no password.
       console.warn(`cancel.uninstall_failed err=${sanitizeLogMessage(formatError(e))}`);
+      const code = formatError(e).split("|")[0];
+      if (code === "UNINSTALL_SITE_BUSY" || code === "SSH_DPKG_LOCKED") rollbackBusy = code;
     }
     // ONLY AFTER the rollback resolves: clear the cancelling state, wipe the deploy state,
     // and THEN return to the Endpoint SETTINGS (form data preserved). Now the old install
@@ -929,6 +1012,13 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     setDeployLogs([]);
     setErrorMessage("");
     setServerInfo(null);
+    if (rollbackBusy) {
+      // The server was not changed: say so and ask the user to wait and try the removal again.
+      setErrorAction("errors.action.uninstall_server");
+      setErrorMessage(rollbackBusy);
+      setWizardStep("error");
+      return;
+    }
     // UAT (06-uat fix 13): «Отмена» returns to the Endpoint SETTINGS (data preserved), not
     // a full close — cancelling is usually a "let me change a setting" moment. The overlay
     // × (App.tsx) remains the explicit full-close affordance.
@@ -950,6 +1040,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     operationRef.current = null;
     deferDoneToHandleDeployRef.current = false;
     setErrorMessage("");
+    setErrorAction("errors.action.install_server");
     setDeployLogs([]);
     setDeploySteps({});
     setWizardStep("endpoint");
@@ -1019,17 +1110,17 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   }, [runReachabilityProbe]);
 
   // 06-uat Option X: persist the first user's TRIMMED advanced posture to the real
-  // server-side user AFTER a successful deploy_server, via the SAME two existing-user
-  // side-store commands the Users-tab "Edit" path uses (UserModal.handleSave):
-  //   - server_update_user_config → rules.toml  (anti-DPI prefix; writes when antiDpi)
+  // server-side user AFTER a successful deploy_server, via the SAME existing-user
+  // side-store command the Users-tab "Edit" path uses (UserModal.handleSave):
   //   - server_set_user_advanced  → users-advanced.toml (display name, customSni=LE
   //     domain, dns upstreams; the trimmed first-user set never sets pin-cert /
   //     skip-verification / custom upstream-protocol, so those stay at safe defaults)
+  // rules.toml stays as it is: a new user has no personal mark and needs no rule.
   //
   // Why NOT server_add_user_advanced: its Step 1 (add_server_user_internal) ERRORS
   // SSH_USER_ALREADY_EXISTS for this just-created user and its rollback would DELETE
-  // the user from credentials.toml — corrupting the fresh install. These two commands
-  // never touch credentials.toml, so the D-02 no-clobber invariant is preserved.
+  // the user from credentials.toml — corrupting the fresh install. This command
+  // never touches credentials.toml, so the D-02 no-clobber invariant is preserved.
   //
   // BEST-EFFORT: any failure here is swallowed + warned (sanitized, D-29) — the install
   // already succeeded. customSni = the LE domain (only for letsencrypt): the LE domain
@@ -1040,22 +1131,9 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
       const adv = firstUserAdvanced;
       const leDomain = certType === "letsencrypt" ? domain.trim() : "";
 
-      // 1) rules.toml — anti-DPI prefix. regeneratePrefix=true so a fresh first user
-      //    gets a freshly-generated prefix (there is no prior prefix to preserve).
-      await invoke("server_update_user_config", {
-        host,
-        port: parseInt(port),
-        user: sshUser,
-        ...buildAuthArgs(),
-        username,
-        cidr: null,
-        antiDpi: adv.antiDpi,
-        regeneratePrefix: true,
-      });
-
-      // 2) users-advanced.toml — display name / SNI / DNS. Shape = UserAdvanced struct
-      //    (snake_case keys), matching server_set_user_advanced's `params`. The trimmed
-      //    first-user set has no pin-cert / skip-verify / custom upstream-protocol.
+      // users-advanced.toml — display name / SNI / DNS. Shape = UserAdvanced struct
+      // (snake_case keys), matching server_set_user_advanced's `params`. The trimmed
+      // first-user set has no pin-cert / skip-verify / custom upstream-protocol.
       await invoke("server_set_user_advanced", {
         host,
         port: parseInt(port),
@@ -1069,12 +1147,12 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
           skip_verification: false,
           pin_cert_der_b64: null,
           dns_upstreams: adv.dnsUpstreams,
-          anti_dpi: adv.antiDpi,
+          anti_dpi: false,
         },
       });
     } catch (err) {
       // D-29: only the SANITIZED error string reaches the log channel; no password is
-      // ever present in either command's payload. Never rethrow — install succeeded.
+      // ever present in the command's payload. Never rethrow — install succeeded.
       console.warn(
         `first_user.advanced_persist_failed err=${sanitizeLogMessage(formatError(err))}`,
       );
@@ -1105,7 +1183,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     operationIdRef.current += 1;
     activeOpIdRef.current = operationIdRef.current;
     // Capture THIS operation's generation so a stale retry from a superseded
-    // operation (cancel / a newer deploy) is dropped (Codex #6 generation guard).
+    // operation (cancel / a newer deploy) is dropped (generation guard).
     const myOpId = operationIdRef.current;
     operationRef.current = "deploy";
     // UAT (06-uat fix 5): own the "done" transition in handleDeploy (after the re-export
@@ -1117,6 +1195,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     setDeploySteps({});
     setDeployLogs([]);
     setErrorMessage("");
+    setErrorAction("errors.action.install_server");
     // C-09 / 06-15: a retry starts clean — clear any prior soft reachability warning so
     // a successful re-deploy is not haunted by an earlier probe's stale scare.
     setReachabilityWarning(false);
@@ -1149,17 +1228,24 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
         // keeps any legacy payload (which omits them) on the same ON default.
         certChainPath: effectiveCertType === "provided" ? certChainPath : "",
         certKeyPath: effectiveCertType === "provided" ? certKeyPath : "",
-        // D-10 (06-09): the 407/405 chooser (camelCase → serde auth_failure_status_code).
+        // D-10 (06-09) / CAM-01: the CONNECT code is fixed at 407 (a wrong VPN password is
+        // still recognised); the wizard chooser maps to non_connect_auth_failure_status_code.
         // The Metrics / SOCKS5 / Allow-private fields were removed with those wizard
         // settings; allow_private_network_connections is now a hard-coded `false` in
         // deploy.rs (safe default, opt-in exposure dropped from the install flow).
-        authFailureStatusCode,
+        authFailureStatusCode: CONNECT_AUTH_FAILURE_STATUS_CODE,
+        nonConnectAuthFailureStatusCode,
         // WIZARD-06 / D-01: install-time server-protection flags. Sent for EVERY cert
         // type (not gated like domain/email) — they describe firewall/fail2ban
         // provisioning, independent of the TLS choice. serde maps them to
         // enable_firewall / enable_fail2ban on the Rust side (Plan 01).
         enableFirewall,
         enableFail2ban,
+        // CAM-02 / D-25: the site needs a real certificate for a real name. Gated on the
+        // EFFECTIVE cert type too, so a same-tick overrideCertType (self-signed switch) can never
+        // send the flag. The backend refuses it again (camouflage_should_run).
+        camouflageEnabled:
+          camouflageEnabled && effectiveCertType === "letsencrypt" && domain.trim().length > 0,
         // IN-04 (filename branding): best-effort GeoIP country for this host so the
         // backend brands the on-disk config `[<CC>_]TrustTunnel_<login>.toml`, matching
         // the Save-As default. Read synchronously from the already-cached GeoIP (no
@@ -1169,7 +1255,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
       },
     };
 
-    // Codex #6 honest retry: deploy_server is a single RPC owning all stages — the
+    // Honest retry: deploy_server is a single RPC owning all stages — the
     // frontend retries the WHOLE idempotent call (slice-2 no-clobber + iptables
     // tag-on-install `-C` guard make it safe), NOT a per-stage retry the backend
     // doesn't expose; bounded + generation-guarded; on exhaustion stop at the fork —
@@ -1195,7 +1281,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
           setFinalizing(true);
           // 06-uat Option X: persist the FIRST user's advanced settings to the real
           // server-side user so they show up in the Users-tab editor + user config
-          // (anti-DPI → rules.toml, displayName/customSni/dnsUpstreams → users-advanced.toml),
+          // (displayName/customSni/dnsUpstreams → users-advanced.toml),
           // closing the gap where install wrote ONLY credentials.toml and those fields
           // stayed export-only (empty in the editor).
           //
@@ -1204,21 +1290,20 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
           // username is already present (it was just written by deploy_server for this
           // same user), and `server_add_user_advanced`'s rollback would then REMOVE the
           // user — corrupting the install. So we do NOT call the full add-user command.
-          // Instead we write ONLY the two side-stores the Users-tab "Edit" path uses for
-          // an EXISTING user, neither of which touches credentials.toml:
-          //   - server_update_user_config → rules.toml (anti-DPI prefix)
+          // Instead we write ONLY the side-store the Users-tab "Edit" path uses for
+          // an EXISTING user, which does not touch credentials.toml:
           //   - server_set_user_advanced  → users-advanced.toml (display name, SNI, DNS, …)
           //
           // BEST-EFFORT: a failure here must NOT fail the already-successful install —
           // the user is connected and credentials.toml is written. We swallow + warn
-          // (D-29: only the SANITIZED error string is logged; no password is ever in
-          // these payloads — neither command carries vpnPassword).
+          // (D-29: only the SANITIZED error string is logged; the payload never carries
+          // vpnPassword).
           await persistFirstUserAdvanced();
 
           // 06-uat (install advanced parity): the basic <login>.toml that deploy_server
           // just wrote (returned as `result`) carries ONLY the bare endpoint export —
-          // no anti-DPI / Custom SNI / DNS / display name. persistFirstUserAdvanced()
-          // above wrote those to the server-side rules.toml + users-advanced.toml, so
+          // no Custom SNI / DNS / display name. persistFirstUserAdvanced()
+          // above wrote those to the server-side users-advanced.toml, so
           // re-exporting NOW (the SAME command the Users-tab "save config" uses)
           // overlays them and overwrites the SAME per-login <login>.toml (server_config.rs
           // now targets client_config_filename(name), matching deploy). Result: the
@@ -1313,21 +1398,30 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     }
   };
 
-  const handleSkip = async () => {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: "TrustTunnel Config", extensions: ["toml"] }],
-    });
-    if (selected) {
+  // WR-06: resolves to the failure for the caller's snackbar (wizard hooks mount without a
+  // SnackBarProvider), or null when the file was imported or the dialog was cancelled.
+  const handleSkip = async (): Promise<PresentedError | null> => {
+    let selected: string | string[] | null;
+    try {
+      selected = await open({
+        multiple: false,
+        filters: [{ name: i18n.t("common.toml_file"), extensions: ["toml"] }],
+      });
+    } catch (e) {
+      return presentErr(e, "errors.action.import_config", { secrets: wizardSecrets });
+    }
+    if (!selected) return null;
+    try {
+      const copied = await invoke<string>("copy_config_to_app_dir", { sourcePath: selected as string });
       // Import → go to VPN settings, not control panel. register=true: a manual import is an
       // EXPLICIT «add this config», so it must appear as a card (unlike a plain install finish).
       localStorage.setItem("tt_navigate_after_setup", "settings");
-      try {
-        const copied = await invoke<string>("copy_config_to_app_dir", { sourcePath: selected as string });
-        onSetupComplete(copied, true);
-      } catch {
-        onSetupComplete(selected as string, true);
-      }
+      onSetupComplete(copied, true);
+      return null;
+    } catch (e) {
+      // A file outside the data folder is refused by every path-checked command, so a failed
+      // copy is reported and the original place is never registered.
+      return presentErr(e, "errors.action.import_config", { secrets: wizardSecrets });
     }
   };
 
@@ -1381,7 +1475,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     return next;
   };
 
-  // Resume secret read (Codex #10 + round-2 finding F; re-keyed per host in 06-19 /
+  // Resume secret read (round-2 finding F; re-keyed per host in 06-19 /
   // D-15 / C-23): on (re)open, if the SSH secret is not already in session state,
   // read it from the host-keyed `load_ssh_credentials_for(host,port,user)` command
   // — the per-host store now EXISTS (06-19), so the wizard asks for the EXACT
@@ -1532,6 +1626,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     try {
       await runResumeProbe();
     } catch (e) {
+      setErrorAction("errors.action.check_server");
       setErrorMessage(formatError(e));
     } finally {
       setRecoveryBusy(false);
@@ -1573,6 +1668,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
       onClose?.();
     } catch (e) {
       operationRef.current = null;
+      setErrorAction("errors.action.uninstall_server");
       setErrorMessage(formatError(e));
     } finally {
       setRecoveryBusy(false);
@@ -1596,7 +1692,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     await handleDeploy({ overwriteConfig: true });
   };
 
-  // Trust the new key (D-09 explicit-trust, Gemini #11 + finding B): forget the old
+  // Trust the new key (D-09 explicit-trust + finding B): forget the old
   // host key (re-arming TOFU) then re-run the probe so the new key is accepted on
   // the next connect. This is the ONLY place a changed key is forgotten — never
   // automatically from handleCheckServer (the silent auto-forget is removed).
@@ -1608,70 +1704,52 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
       setRecoveryCause("");
       await runResumeProbe();
     } catch (e) {
+      setErrorAction("errors.action.check_server");
       setErrorMessage(formatError(e));
     } finally {
       setRecoveryBusy(false);
     }
   };
 
-  const handleAddUser = async () => {
-    if (!newUsername.trim() || !newPassword.trim()) return;
-    setAddingUser(true);
-    setErrorMessage("");
-
+  // Resolves to the failure for the caller's snackbar, or null. The list is read again either way:
+  // a change can stand although the restart after it failed.
+  const changeUsers = async (
+    command: "add_server_user" | "server_remove_user",
+    vpnUser: { vpnUsername: string; vpnPassword?: string },
+    action: string,
+  ): Promise<PresentedError | null> => {
+    // CR-02/D-06: single chosen method via buildAuthArgs (see handleUninstall).
+    const login = { host, port: parseInt(port), user: sshUser, ...buildAuthArgs() };
+    let failure: PresentedError | null = null;
     try {
-      // CR-02/D-06: single chosen method via buildAuthArgs (see handleUninstall).
-      await invoke<string>("add_server_user", {
-        host,
-        port: parseInt(port),
-        user: sshUser,
-        ...buildAuthArgs(),
-        vpnUsername: newUsername.trim(),
-        vpnPassword: newPassword.trim(),
-      });
-      try {
-        const result = await invoke<ServerInfo>("check_server_installation", {
-          host,
-          port: parseInt(port),
-          user: sshUser,
-          ...buildAuthArgs(),
-        });
-        setServerInfo(result);
-      } catch { /* keep current serverInfo */ }
-      setNewUsername("");
-      setNewPassword("");
+      await invoke(command, { ...login, ...vpnUser });
     } catch (e) {
-      setErrorMessage(formatError(e));
-    } finally {
-      setAddingUser(false);
+      failure = presentErr(e, action, { secrets: [...wizardSecrets, vpnUser.vpnUsername] });
     }
+    try {
+      setServerInfo(await invoke<ServerInfo>("check_server_installation", login));
+    } catch { /* keep current serverInfo */ }
+    return failure;
   };
 
-  const handleDeleteUser = async (username: string) => {
-    setDeletingUser(username);
-    try {
-      // CR-02/D-06: single chosen method via buildAuthArgs (see handleUninstall).
-      await invoke("server_remove_user", {
-        host,
-        port: parseInt(port),
-        user: sshUser,
-        ...buildAuthArgs(),
-        vpnUsername: username,
-      });
-      try {
-        const result = await invoke<ServerInfo>("check_server_installation", {
-          host,
-          port: parseInt(port),
-          user: sshUser,
-          ...buildAuthArgs(),
-        });
-        setServerInfo(result);
-      } catch { /* keep current */ }
-    } catch (e) {
-      setErrorMessage(formatError(e));
-    } finally {
-      setDeletingUser(null);
+  const handleAddUser = async (): Promise<PresentedError | null> => {
+    if (!newUsername.trim() || !newPassword.trim()) return null;
+    setAddingUser(true);
+    const added = { vpnUsername: newUsername.trim(), vpnPassword: newPassword.trim() };
+    const failure = await changeUsers("add_server_user", added, "errors.action.add_user");
+    if (!failure) {
+      setNewUsername("");
+      setNewPassword("");
     }
+    setAddingUser(false);
+    return failure;
+  };
+
+  const handleDeleteUser = async (username: string): Promise<PresentedError | null> => {
+    setDeletingUser(username);
+    const failure = await changeUsers("server_remove_user", { vpnUsername: username }, "errors.action.delete_user");
+    setDeletingUser(null);
+    return failure;
   };
 
   const handleSaveAs = async () => {
@@ -1683,6 +1761,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     // The internal AppData file (configPath) is unchanged — this is the dialog default
     // name only.
     setSaveAsError("");
+    setSaveAsDetail("");
     try {
       const country = readCachedCountryCode(host);
       const fileName = buildConfigFileName(vpnUsername.trim(), country);
@@ -1695,36 +1774,22 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
       // T-41: `saveFileDialog`, not the plugin's bare `save()` — see the catch below.
       const dest = await saveFileDialog({
         defaultPath: fileName,
-        filters: [{ name: "TOML Config", extensions: ["toml"] }],
+        filters: [{ name: i18n.t("common.toml_file"), extensions: ["toml"] }],
       });
       // dest === null → the user cancelled the dialog. Not a failure: nothing to report.
       if (dest) {
         await invoke("copy_file", { source: configPath, destination: dest });
       }
     } catch (e) {
-      // WR-04: was a console-only swallow. Phase 25 round 1 captured it into state, but
-      // into `errorMessage`, which DoneStep does not render — so the failure was still
-      // invisible on the screen where it happens. It now lands in `saveAsError`, the field
-      // DoneStep displays (see the declaration for why this is not `errorMessage`).
-      //
-      // Phase 25 (FLOW-01 / D-05): this is the SECOND of the two `copy_file` doors (the
-      // other is UserConfigModal's download). The backend returns stable codes from the Rust
-      // path validators, so this catch is TRANSLATED rather than shown raw — otherwise the
-      // Done screen would render a bare machine code. `translatePathError` falls through to
-      // the raw string for anything it does not recognise, so nothing becomes less readable.
-      //
-      // WR-01 asked whether this door needs the same translateSshError chaining the Users-tab
-      // download got. It does NOT: the download wraps `fetch_server_config`, so SSH codes and
-      // path codes land in one catch there, whereas this try wraps only the dialog and the
-      // copy — the config was exported earlier in the wizard, by a different call with its own
-      // error handling, and no SSH-backed await is inside this try. Add the SSH translator if
-      // one is ever moved in.
-      //
-      // The one non-COPY_* thing that CAN arrive here is a rejection from the save dialog
-      // itself. T-41: it used to render verbatim, i.e. the plugin's English sentence on a
-      // Russian screen. `saveFileDialog` now stamps SAVE_DIALOG_FAILED on it, which
-      // `translatePathError` owns a case for, so this line covers it with no extra branch.
-      setSaveAsError(translatePathError(e, t));
+      // WR-04: the failure lands in `saveAsError`, the field DoneStep displays (it cannot reuse
+      // `errorMessage`, which holds a deploy-phase error at this moment). FIX-03: the user
+      // sees a sentence only. A COPY_* code or SAVE_DIALOG_FAILED (stamped by `saveFileDialog`)
+      // keeps its own translation; anything else gets the save sentence. The redacted raw text
+      // goes to `saveAsDetail` for the «Скопировать подробности» button. This try wraps only the
+      // dialog and the copy, so no SSH code can arrive here.
+      const presented = presentErr(e, "errors.action.save_config_as", { secrets: wizardSecrets });
+      setSaveAsError(presented.text);
+      setSaveAsDetail(presented.detail ?? "");
     }
   };
 
@@ -1761,6 +1826,14 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
   };
   // Inline error surfaced under the LE domain Input (only when a domain is typed).
   const leDomainError = certType === "letsencrypt" && domain.trim().length > 0 && isInvalidLeDomain(domain);
+
+  // D-25: the site option is only valid with a real certificate: Let's Encrypt, a typed domain
+  // and no domain error. When any of that stops being true the choice is dropped, and it does
+  // not come back by itself when the conditions return (it was made for another setup).
+  const siteOptionAllowed = certType === "letsencrypt" && domain.trim().length > 0 && !leDomainError;
+  useEffect(() => {
+    if (camouflageEnabled && !siteOptionAllowed) setCamouflageEnabled(false);
+  }, [camouflageEnabled, siteOptionAllowed]);
 
   // C-02 (06-13, D-11): on the reinstall-from-Found path serverInfo.users is populated,
   // so a first-user name that collides with an existing user would be rejected late by
@@ -1831,14 +1904,16 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     certChainPath, setCertChainPath,
     certKeyPath, setCertKeyPath,
     showAdvanced, setShowAdvanced,
-    // D-10 (06-09) advanced settings — 407/405 chooser. Metrics/SOCKS5/Allow-private
+    // D-10 (06-09) advanced settings — 404/403/405/407 chooser. Metrics/SOCKS5/Allow-private
     // were removed from the wizard; ICMP/IPv6 toggles were hidden (safe ON defaults
     // hard-coded in deploy.rs), so none of those are exported anymore.
-    authFailureStatusCode, setAuthFailureStatusCode,
+    nonConnectAuthFailureStatusCode, setNonConnectAuthFailureStatusCode,
     // WIZARD-06 / D-01: install-time firewall + fail2ban toggles (default ON),
     // consumed by EndpointStep's «Защита сервера» section.
     enableFirewall, setEnableFirewall,
     enableFail2ban, setEnableFail2ban,
+    // CAM-02 / D-25: «site for strangers» choice (off by default, forced off without a real cert).
+    camouflageEnabled, setCamouflageEnabled,
 
     // Server check
     serverInfo,
@@ -1868,8 +1943,10 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     finalizing,
     showLogs, setShowLogs,
     errorMessage,
+    errorAction,
     // Save-As outcome for DoneStep — deliberately NOT folded into `errorMessage`.
     saveAsError,
+    saveAsDetail,
     configPath,
     copied,
     logsEndRef,
@@ -1900,6 +1977,7 @@ export function useWizardState({ onSetupComplete, onClose }: UseWizardStateParam
     handleDeleteUser,
     handleSaveAs,
     copyLogsToClipboard,
+    wizardSecrets,
     saveField,
     onSetupComplete,
     // D-01: exposed so screens (ServerStep "Назад", Done/Found post-install nav)

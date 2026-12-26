@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
   classifySshFailure,
+  hostKeyProblem,
   sshErrorCode,
   retryOnSshTransport,
   type SshFailureClass,
@@ -26,6 +27,21 @@ import {
 
 // ─── Classification ──────────────────────────────────
 
+describe("hostKeyProblem", () => {
+  it.each([
+    ["SSH_HOST_KEY_CHANGED|vpn.example.com", "hostKeyChanged"],
+    ["SSH_CONNECT_FAILED|Unknown server key", "hostKeyChanged"],
+    ["SSH_HOST_KEY_NOT_ACCEPTED", "hostKeyNotAccepted"],
+    ["SSH_KNOWN_HOSTS_UNREADABLE", "hostKeysUnreadable"],
+    ["SSH_AUTH_FAILED", null],
+    ["SSH_CONNECT_FAILED|kex error", null],
+    ["Connection refused", null],
+  ])("%s is %s", (raw, problem) => {
+    expect(hostKeyProblem(raw)).toBe(problem);
+    expect(hostKeyProblem(new Error(raw))).toBe(problem);
+  });
+});
+
 describe("classifySshFailure", () => {
   // The server said "no". These are the codes ssh_connect returns when
   // authentication was REFUSED, plus the deterministic local/validation
@@ -38,10 +54,15 @@ describe("classifySshFailure", () => {
     "SSH_KEY_REENTER_REQUIRED|file",
     "SSH_KEY_REENTER_REQUIRED|pasted",
     "SSH_KEY_REENTER_REQUIRED|missing",
+    "SSH_PASSWORD_LOGIN_OFF",
+    "SSH_ANOTHER_LOGIN_REQUIRED",
+    "SSH_ROOT_REQUIRED",
     "SSH_INVALID_HOST|SSH host contains invalid characters",
     "SSH_INVALID_USER|bad",
     "SSH_INVALID_AUTH_METHOD|telepathy",
     "SSH_DEPLOY_CANCELLED",
+    "SSH_HOST_KEY_NOT_ACCEPTED",
+    "SSH_CONNECTION_CLOSED",
   ];
 
   it.each(refusals)("classifies %s as a refusal (never retried)", (raw) => {
@@ -183,12 +204,19 @@ describe("retryOnSshTransport", () => {
     });
   });
 
-  it.each(["SSH_AUTH_FAILED", "SSH_KEY_REJECTED", "SSH_KEY_REENTER_REQUIRED|file"])(
+  it.each([
+    "SSH_AUTH_FAILED",
+    "SSH_KEY_REJECTED",
+    "SSH_KEY_REENTER_REQUIRED|file",
+    // Not even where unknown failures are retried: the first-use window would open again right
+    // after the user declined it.
+    "SSH_HOST_KEY_NOT_ACCEPTED",
+  ])(
     "does NOT retry %s",
     async (raw) => {
       const op = vi.fn().mockRejectedValue(raw);
       await expect(
-        retryOnSshTransport(op, { attempts: 3, delayMs: 60_000 }),
+        retryOnSshTransport(op, { attempts: 3, delayMs: 60_000, retryUnknown: true }),
       ).rejects.toBe(raw);
       expect(op).toHaveBeenCalledTimes(1);
     },

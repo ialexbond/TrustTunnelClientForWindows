@@ -41,8 +41,7 @@ interface Props {
 /**
  * Phase 16 Plan 05 — SecuritySection 4-cards layout (D-7.x).
  *
- * Replaces the legacy SecuritySection (~50 lines wrapping Fail2banSection +
- * FirewallSection inline) с целевым стейтом по CONTROL-PANEL-SPEC.md §4.5:
+ * Целевой вид по CONTROL-PANEL-SPEC.md §4.5:
  *
  *   ┌──────────────────────────────────┐
  *   │  Firewall   • Активен  [Настроить]│
@@ -51,7 +50,7 @@ interface Props {
  *   ├──────────────────────────────────┤
  *   │  SSH-ключ   • Сгенерирован [Настроить]│
  *   ├──────────────────────────────────┤
- *   │  TLS Сертификат — full inline UI │
+ *   │  TLS-сертификат — full inline UI │
  *   │  (CertSection extended fields +  │
  *   │   auto-renewal toggle)           │
  *   └──────────────────────────────────┘
@@ -73,14 +72,19 @@ interface Props {
  *
  * R-9 invariant: SecurityStatus shape consumed by OverviewSection security
  * summary block (`firewall.{installed,active}`, `fail2ban.{installed,active}`)
- * is preserved — Phase 16 only adds optional ssh_key + cert fields.
+ * is preserved.
  */
 export function SecuritySection({ state }: Props) {
   const { t, i18n } = useTranslation();
   const security = useSecurityState(state.sshParams, state.pushSuccess);
+  // A relay reads nothing of what it passes on, so it has no certificate.
+  const isRelay = !!state.serverInfo?.relay;
 
   const [firewallOpen, setFirewallOpen] = useState(false);
   const [fail2banOpen, setFail2banOpen] = useState(false);
+
+  // The server was asked and did not answer. That is not «not installed»: the cards say so and ask again.
+  const unread = !security.status;
 
   const fwInstalled = security.status?.firewall.installed ?? false;
   const fwActive = security.status?.firewall.active ?? false;
@@ -89,22 +93,27 @@ export function SecuritySection({ state }: Props) {
   const f2bActive = security.status?.fail2ban.active ?? false;
   const sshdJail = security.status?.fail2ban.jails.find((j) => j.name === "sshd");
 
-  const fwStatusText = !fwInstalled
-    ? t("server.security.summary.status_not_installed")
-    : fwActive
-      ? t("server.security.summary.status_active")
-      : t("server.security.summary.status_inactive");
+  const fwStatusText = unread
+    ? t("server.security.summary.unread")
+    : !fwInstalled
+      ? t("server.security.summary.status_not_installed")
+      : fwActive
+        ? t("server.security.summary.status_active")
+        : t("server.security.summary.status_inactive");
 
-  const f2bStatusText = !f2bInstalled
-    ? t("server.security.summary.status_not_installed")
-    : f2bActive
-      ? t("server.security.summary.status_active")
-      : t("server.security.summary.status_inactive");
+  const f2bStatusText = unread
+    ? t("server.security.summary.unread")
+    : !f2bInstalled
+      ? t("server.security.summary.status_not_installed")
+      : f2bActive
+        ? t("server.security.summary.status_active")
+        : t("server.security.summary.status_inactive");
 
   // P0-5 #1 — informative subtitles с реальными данными вместо пустых
   // «Защита от brute-force — Активен» (status дублирует StatusIndicator dot).
   // Каждая card теперь несёт UNIQUE info которая иначе требует open Modal.
   const fwSubtitle = useMemo(() => {
+    if (unread) return t("server.security.summary.unread");
     if (!fwInstalled) return t("server.security.summary.firewall_subtitle_not_installed");
     if (!fwActive) return t("server.security.summary.firewall_subtitle_inactive");
     // P UAT 2026-05-04: pluralization fix — было «3 правил» (wrong),
@@ -114,9 +123,10 @@ export function SecuritySection({ state }: Props) {
       ? pluralRu(fwRulesCount, "правило", "правила", "правил")
       : t("server.security.summary.firewall_subtitle_active_rules", { count: fwRulesCount });
     return rulesText;
-  }, [fwInstalled, fwActive, fwRulesCount, i18n.language, t]);
+  }, [unread, fwInstalled, fwActive, fwRulesCount, i18n.language, t]);
 
   const f2bSubtitle = useMemo(() => {
+    if (unread) return t("server.security.summary.unread");
     if (!f2bInstalled) return t("server.security.summary.fail2ban_subtitle_not_installed");
     if (!f2bActive) return t("server.security.summary.fail2ban_subtitle_inactive");
     if (!sshdJail) return t("server.security.summary.fail2ban_subtitle_no_jail");
@@ -134,7 +144,7 @@ export function SecuritySection({ state }: Props) {
       preset: presetName,
       retries: sshdJail.maxretry,
     });
-  }, [f2bInstalled, f2bActive, sshdJail, t]);
+  }, [unread, f2bInstalled, f2bActive, sshdJail, t]);
 
   // P UAT 2026-04-30 — Show Skeleton placeholders во время initial fetch
   // (security.loading && нет ещё status snapshot). Subsequent refresh не
@@ -145,7 +155,7 @@ export function SecuritySection({ state }: Props) {
       <div aria-live="polite" className="space-y-3" data-testid="security-section-loading">
         <SecurityCardSkeleton testId="firewall-card-skeleton" />
         <SecurityCardSkeleton testId="fail2ban-card-skeleton" />
-        <SecurityCardSkeleton testId="cert-card-skeleton" />
+        {!isRelay && <SecurityCardSkeleton testId="cert-card-skeleton" />}
       </div>
     );
   }
@@ -166,7 +176,7 @@ export function SecuritySection({ state }: Props) {
                 <h3 className="text-subtitle">{t("server.security.summary.firewall_card_title")}</h3>
                 {/* P2-17 #X — not-installed = danger (nudges install) */}
                 <StatusIndicator
-                  status={fwInstalled && fwActive ? "success" : fwInstalled ? "warning" : "danger"}
+                  status={unread ? "neutral" : fwInstalled && fwActive ? "success" : fwInstalled ? "warning" : "danger"}
                   size="sm"
                   label={fwStatusText}
                 />
@@ -179,10 +189,10 @@ export function SecuritySection({ state }: Props) {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => setFirewallOpen(true)}
+            onClick={() => (unread ? void security.load() : setFirewallOpen(true))}
             data-testid="firewall-configure-button"
           >
-            {t("server.security.summary.configure_button")}
+            {t(unread ? "server.security.summary.retry" : "server.security.summary.configure_button")}
           </Button>
         </div>
       </Card>
@@ -201,7 +211,7 @@ export function SecuritySection({ state }: Props) {
                 <h3 className="text-subtitle">{t("server.security.summary.fail2ban_card_title")}</h3>
                 {/* P2-17 #X — not-installed = danger */}
                 <StatusIndicator
-                  status={f2bInstalled && f2bActive ? "success" : f2bInstalled ? "warning" : "danger"}
+                  status={unread ? "neutral" : f2bInstalled && f2bActive ? "success" : f2bInstalled ? "warning" : "danger"}
                   size="sm"
                   label={f2bStatusText}
                 />
@@ -214,10 +224,10 @@ export function SecuritySection({ state }: Props) {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => setFail2banOpen(true)}
+            onClick={() => (unread ? void security.load() : setFail2banOpen(true))}
             data-testid="fail2ban-configure-button"
           >
-            {t("server.security.summary.configure_button")}
+            {t(unread ? "server.security.summary.retry" : "server.security.summary.configure_button")}
           </Button>
         </div>
       </Card>
@@ -228,8 +238,8 @@ export function SecuritySection({ state }: Props) {
           вернуться в будущем после redesign). User управляет SSH auth через
           стандартный flow login form (password или manual .pem file). */}
 
-      {/* Card 3 (was 4) — TLS Сертификат */}
-      <CertSection state={state} security={security} />
+      {/* Card 3 (was 4) — TLS-сертификат */}
+      {!isRelay && <CertSection state={state} security={security} />}
 
       {/* Modals managed at top level (T-03 — isOpen passed as-is, NEVER
           early-return null in parent — Modal primitive owns 200ms exit anim). */}

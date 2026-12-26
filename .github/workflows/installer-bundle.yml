@@ -88,6 +88,8 @@ on:
 
 jobs:
   installer-bundle:
+    # Private repository: manual runs only (saves Actions minutes); public repository runs as before.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.repository.private == false }}
     name: Installer Bundle (gui-pro)
     runs-on: windows-latest
     steps:

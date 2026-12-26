@@ -154,6 +154,23 @@ int http_session_send_settings(HttpSession *session);
 int http_session_reset_stream(HttpSession *session, int32_t stream_id, int error_code);
 
 /**
+ * Close a stream which the peer has finished. The peer may have already forgotten it, so it is reset without an error:
+ * unlike a DATA frame, that is always allowed on a closed stream. Does nothing if the stream is already closed.
+ * Must not be called while the session is processing its input.
+ * @param session HTTP session
+ * @param stream_id Stream ID
+ * @return 0 if success
+ */
+int http_session_finish_stream(HttpSession *session, int32_t stream_id);
+
+/**
+ * Ask the peer to confirm that the connection is alive (HTTP/2 PING)
+ * @param session HTTP session
+ * @return 0 if success
+ */
+int http_session_send_ping(HttpSession *session);
+
+/**
  * Shutdown HTTP session with the following error code
  * @param session HTTP session
  * @param last_stream_id Last processed stream ID or -1 for auto-detect

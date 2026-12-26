@@ -23,18 +23,6 @@ import type { ConfigSummary } from "../../shared/hooks/useConfigList";
 
 // Heavy non-connection children — stubbed to keep the render light (same stubs App.test.tsx uses).
 // ConnectionPanel is deliberately NOT mocked here — it is the component under test.
-vi.mock("recharts", () => ({
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  ResponsiveContainer: ({ children }: any) => <div>{children}</div>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  LineChart: ({ children }: any) => <div>{children}</div>,
-  Line: () => null,
-  XAxis: () => null,
-  YAxis: () => null,
-  Tooltip: () => null,
-  CartesianGrid: () => null,
-  ReferenceLine: () => null,
-}));
 vi.mock("../SetupWizard", () => ({ __esModule: true, default: () => <div>SetupWizard</div> }));
 vi.mock("../ControlPanelPage", () => ({
   ControlPanelPage: () => <div data-testid="control-panel-page">ControlPanelPage</div>,
@@ -42,7 +30,6 @@ vi.mock("../ControlPanelPage", () => ({
 vi.mock("../RoutingPanel", () => ({ __esModule: true, default: () => <div>RoutingPanel</div> }));
 vi.mock("../LogPanel", () => ({ __esModule: true, default: () => <div>LogPanel</div> }));
 vi.mock("../AboutPanel", () => ({ __esModule: true, default: () => <div>AboutPanel</div> }));
-vi.mock("../DashboardPanel", () => ({ __esModule: true, default: () => <div>DashboardPanel</div> }));
 vi.mock("../AppSettingsPanel", () => ({
   __esModule: true,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -131,7 +118,6 @@ describe("Connection flow (real wiring) — TA-2", () => {
           return { spawned: true, reason: null };
         case "vpn_disconnect":
           return null;
-        case "set_pending_connect_ping":
         case "set_pending_connect_origin":
         case "mark_config_last_used":
           return null;

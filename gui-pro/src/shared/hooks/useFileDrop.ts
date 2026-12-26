@@ -41,9 +41,21 @@ interface UseFileDropOptions {
 }
 
 /**
+ * G-39-39b: true while a window or dialog built on the shared Modal is open and has not opted in to
+ * receive files (`acceptsFileDrop`). A file dropped behind such a window would import into a screen
+ * the user cannot see, so the drop must do nothing. Any open window without the opt-in blocks, so a
+ * confirmation dialog opened over the import window blocks too.
+ */
+function isWindowBlockingDrop(): boolean {
+  return document.querySelector("[data-modal-open]:not([data-accepts-file-drop])") !== null;
+}
+
+/**
  * HTML5 drag-and-drop hook.
  * Works with dragDropEnabled: false in tauri.conf.json.
  * Reads file content via FileReader and sends to Rust for import.
+ * Ignores drops while a window is open (see isWindowBlockingDrop); preventDefault is always kept so
+ * the webview never opens a dropped file itself.
  */
 export function useFileDrop({
   status,
@@ -78,6 +90,7 @@ export function useFileDrop({
       e.preventDefault();
       e.stopPropagation();
       dragCounter.current++;
+      if (isWindowBlockingDrop()) return;
       if (e.dataTransfer?.types.includes("Files")) {
         setIsDragging(true);
       }
@@ -103,6 +116,10 @@ export function useFileDrop({
       e.stopPropagation();
       dragCounter.current = 0;
       setIsDragging(false);
+
+      // preventDefault above stays: the webview must never open the dropped file. Nothing else
+      // happens behind a window: no import and no message.
+      if (isWindowBlockingDrop()) return;
 
       const blocked = isBlocked();
       if (blocked) {

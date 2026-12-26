@@ -34,7 +34,7 @@ typedef struct {
 #endif
     VpnUpstreamProtocol main_protocol; // Application-level protocol override for VPN endpoint protocols.
                                        // @see `VpnUpstreamConfig.main_protocol` for full description.
-    bool anti_dpi;                     // Enable anti-DPI measures.
+    bool anti_dpi;                     // @see `VpnUpstreamConfig.anti_dpi`
     bool handoff;                      // For internal use. Applications should set this parameter to `false`.
                                        // If `true`, pass the connection state with the ping result.
     const VpnRelay *relay_parallel;    // Ping through this relay in parallel with normal pings.
@@ -50,6 +50,7 @@ typedef struct {
     bool is_quic;                // Whether the established connection is QUIC
     void *conn_state;            // For internal use. Applications should ignore this field.
                                  // If `handoff` is `true`, this is the connection state object.
+    bool no_network;             // The system has no way to any of the location endpoints, nothing has been sent
 } LocationsPingerResult;
 
 typedef struct {

@@ -1,6 +1,9 @@
+// CONN-DNS-03: AdGuard for Windows next to the VPN; it only looks at the process list.
+mod adguard;
 mod app_settings;
 mod autostart;
 mod commands;
+mod connect_prep;
 mod connectivity;
 mod console_ctrl;
 // Phase 32-04 (D-07) — first-launch adoption of a legacy data root the new install does not read.
@@ -18,44 +21,78 @@ mod data_adoption;
 // at the same moment; what the marker actually buys is a diff that is one line instead of a
 // judgement call about module ordering.
 mod diagnostics;
+mod dns_client;
 mod dns_guard;
+// Phase 37.1 (D-24): the always-on drop journal, written whether or not the full logs are on.
 mod domain_scope;
+mod drop_journal;
 mod geodata;
 mod geodata_scheduler;
 mod geodata_v2ray;
+// Phase 41: sharing the VPN over the Mobile Hotspot; its worker starts in every build and waits until
+// a hotspot is on beside the VPN.
+mod hotspot;
+mod incident_report;
+mod install_helper;
 mod job_object;
+mod kill_switch_hold;
 // Phase 32-FIX-11 (UAT gaps G-32-2 / G-32-2b) — the startup look at what the previous install
 // could not remove. Declared here for the same reason `data_adoption` above records: an undeclared
 // `.rs` file is not compiled at all, so its whole test suite would report «0 tests, ok» and exit 0.
 mod legacy_sweep;
 mod lifecycle;
+mod link_watch;
+mod log_archive;
 mod logging;
+mod name_check;
+mod net_egress;
+mod net_identity;
 pub mod notify;
+mod own_process;
+mod probe_pause;
+mod probe_routes;
 mod processes;
+mod profile_store;
+// Phase 38 (D-10): the one SYSTEM + Administrators only folder tree (updates, runtime, staging,
+// secrets). Declared with its first consumer so the whole test suite is compiled.
+mod protected_dir;
 mod routing_policy;
 mod routing_rules;
-mod net_egress;
+mod secret_store;
+mod session_marker;
+mod session_override;
 mod sidecar;
 pub mod ssh;
 // The logon Scheduled Task behind «Запуск вместе с Windows». Windows-only by its own inner
 // `#![cfg(windows)]`, so no cfg is needed here.
 mod task_scheduler;
 mod tray;
+mod tunnel_dns;
+mod unsaved_exit;
+#[cfg(windows)]
+mod web_autofill;
+mod window_fit;
+mod window_order;
 
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
-use tauri::Emitter;
-use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::image::Image;
+use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+use tauri::Emitter;
+use tauri::Manager;
 use tauri::RunEvent;
 
-use commands::{AppState, begin_shutdown, kill_sidecar_from_state};
+use commands::{begin_shutdown, kill_sidecar_from_state, AppState};
 
 /// Basename of the "start the app minimised to tray" marker file.
 ///
 /// Named once so the writer and the two readers below cannot drift; before D-03 C each of the
 /// three re-derived the path from `current_exe()` independently.
 const START_MINIMIZED_MARKER: &str = ".start_minimized";
+
+/// Called from `main()`, before everything that reads the environment (`own_process.rs`).
+pub fn settle_own_process() {
+    own_process::settle();
+}
 
 /// One-time startup work that MUST happen before Tauri and WebView2 initialize.
 ///
@@ -99,6 +136,15 @@ pub fn init_data_root_early() {
 /// launch with a non-UTF-8 argument can never panic here.
 pub fn ctrl_c_helper_exit_code() -> Option<i32> {
     console_ctrl::helper_exit_code_from_args(
+        std::env::args_os().map(|a| a.to_string_lossy().into_owned()),
+    )
+}
+
+/// D-09: `Some(exit code)` when `main()` was started as one of the installer's one-shot helpers
+/// (`install_helper::STOP_ARG`, `ERASE_ARG` or `RESTORE_SHARING_ARG`); `None` for every normal
+/// launch. Arguments are read lossily so a non-UTF-8 argument can never panic here.
+pub fn install_helper_exit_code() -> Option<i32> {
+    install_helper::helper_exit_code_from_args(
         std::env::args_os().map(|a| a.to_string_lossy().into_owned()),
     )
 }
@@ -187,6 +233,11 @@ fn restore_main_window(app: tauri::AppHandle) {
     app.emit("navigate-to-tab", "connection").ok();
 }
 
+/// The macro puts the whole window code into the program, so it stands in one place.
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Install the global panic hook FIRST — before Tauri builder runs.
@@ -229,13 +280,12 @@ pub fn run() {
             .with_denylist(&["tray-menu", "notification"])
             .build())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .manage(AppState {
             sidecar_child: Arc::new(Mutex::new(None)),
             disconnecting: Arc::new(Mutex::new(false)),
             // Phase 1 — single source of truth for VPN status (D-01). Starts Disconnected.
             vpn_status: Arc::new(Mutex::new(commands::vpn::VpnStatus::Disconnected)),
-            // Phase 1 (Codex MEDIUM) — last error detail persisted alongside vpn_status
+            // Phase 1 — last error detail persisted alongside vpn_status
             // so a late-mounting window can restore the reason, not just the status.
             last_error: Arc::new(Mutex::new(None)),
             tray_notified: Arc::new(Mutex::new(false)),
@@ -251,14 +301,14 @@ pub fn run() {
             lifecycle_flow: Arc::new(tokio::sync::Mutex::new(())),
             // Phase 17 UAT 2026-05-20: MTProto install cancel flag (false = no install running / not cancelled)
             mtproto_install_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            // Phase 18 Plan 05 — sidecar update cancel flag (REQ-18-UPDATE-FLOW-07)
-            update_sidecar_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            // Phase 2 — connection generation (Codex HIGH stale-actor guard). Starts at 0;
+            camouflage_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            relay_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            // Phase 2 — connection generation (stale-actor guard). Starts at 0;
             // each connect/disconnect bumps it so a stale connect-timeout watchdog aborts.
             connection_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             // Phase 2 — single-supervisor guard (CR-02). Starts false; the reconnect
             // supervisor sets it while live so the Terminated arm cannot spawn a second.
-            reconnect_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reconnect_in_progress: Arc::default(),
             // Phase 2 Plan 09 (UAT Gap #2) — per-attempt pre-flight connectivity result.
             // Starts false; vpn_connect sets it on every attempt before spawning so the
             // sidecar Terminated arm can classify a never-connected exit (no-internet vs
@@ -268,6 +318,9 @@ pub fn run() {
             // vpn_disconnect and cleared by the next vpn_connect, so a user disconnect
             // wins over an in-flight auto-reconnect (no flip back to Connected).
             user_disconnect_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            // Phase 40 (D-09, K4) — the Kill Switch block is held after a give-up. Starts false;
+            // `commands::vpn::set_held` is the only writer.
+            held: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // G-03.1-7 — generation-keyed count of core restarts after a WinTUN adapter failure.
             // `(0, 0)`: nothing used; the sidecar reader task's Terminated arm is the only writer.
             adapter_retry_ledger: Arc::new(Mutex::new((0, 0))),
@@ -284,14 +337,6 @@ pub fn run() {
             // an auto action, and notify::maybe_fire resets it back to Manual after the
             // connected so it marks only the one intended auto action.
             pending_connect_origin: Arc::new(Mutex::new(notify::ConnectOrigin::Manual)),
-            // Phase 13 (13-08b) — the pending connect-time ping (ms) the next Connected consumes
-            // for the plate's detail block. Starts None; the FE pushes the config's known
-            // reachability ping (measured while the config was still inactive) via
-            // set_pending_connect_ping right before each connect, and notify::maybe_fire reads +
-            // consumes it on the Connected edge (like the origin). None → the plate shows «—». This
-            // replaces the fresh connect-time ping of the ACTIVE endpoint, which read Unreachable
-            // BY DESIGN (a direct TCP connect to a tunnel-internal IP fails while connected).
-            pending_connect_ping: Arc::new(Mutex::new(None)),
             // Phase 13 (BL-01/WR-01) — a compound switch/reconnect teardown is in flight.
             // Starts false; the FE raises it before switchTo/handleReconnect's teardown-
             // disconnect so notify::maybe_fire suppresses the intermediate «Отключено», and
@@ -306,7 +351,7 @@ pub fn run() {
             // false; the FE raises it via set_pending_cancel(true) when handleUserCancel aborts an
             // in-flight connect, and notify::maybe_fire reads + consumes it on the Disconnected edge.
             pending_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            // FAB-R4 (Fable-5 review of Phase 14) — the connection_generation stamped when a
+            // FAB-R4 (review of Phase 14) — the connection_generation stamped when a
             // config switch is authorized (the isSwitch:true edge of
             // set_switch_or_reconnect_pending). u64::MAX = "no switch authorized"; lets
             // vpn_connect tell the switch's OWN teardown advance from a genuine tray disconnect
@@ -330,8 +375,13 @@ pub fn run() {
             // change AND once at startup; notify::maybe_fire includes it in the payload so the plate
             // picks the right-language copy (its own webview has an empty localStorage — Pitfall 5).
             plate_language: Arc::new(Mutex::new("ru".to_string())),
+            // E-11 / E-12: overrides and facts of the live session; no override until a walk or a
+            // save-and-reconnect asks for one.
+            session_context: Arc::new(Mutex::new(session_override::SessionContext::default())),
+            reconnect_same_server_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .manage(Arc::new(geodata_v2ray::GeoDataState::new()))
+        .manage(unsaved_exit::UnsavedExitState::new())
         .manage(ssh::SshPool::new())
         .setup(|app| {
             // FIRST, before everything else in this closure. Phase 32-04 (D-07): adopt a legacy
@@ -360,14 +410,13 @@ pub fn run() {
             // own content (30.1-REGRESSION.md Repair 7: the previous summary line was unreachable
             // for precisely this reason, so «it logged nothing» proved nothing).
             //
-            // ORDERING NOTE, and it is why the module carries its own lock: `single_instance` is
-            // registered up in `run()`'s plugin chain, which the Tauri builder has NOT finished
-            // when this closure runs — a second process launched concurrently therefore gets all
-            // the way through its own adoption before it is told to exit. That is OPEN-5. The
-            // marker gate alone cannot serialise it (both processes can read the marker absent in
-            // the same instant), so `data_adoption` takes an exclusive create-new lock file around
-            // the whole operation. Do not "simplify" that away on the grounds that single-instance
-            // exists.
+            // ORDERING NOTE, and it is why the module carries its own lock: `single_instance` ends an
+            // ordinary second launch before this closure runs, but not every one. It looks for the
+            // window of the first instance, so a process launched at the same moment finds none and
+            // goes on, and so does one in another Windows session. That is OPEN-5. The marker gate
+            // alone cannot serialise it (both processes can read the marker absent in the same
+            // instant), so `data_adoption` takes an exclusive create-new lock file around the whole
+            // operation. Do not "simplify" that away on the grounds that single-instance exists.
             //
             // ONE EXCEPTION, added by plan 32-08 under the `no-fork` decision: when there
             // is genuinely something to migrate, the user has not been asked yet — and with no
@@ -398,10 +447,26 @@ pub fn run() {
                 data_adoption::run_first_launch_adoption();
             }
 
+            // D-24 / E-11: full logs are on by default, but only on a NEW install. Turned off and
+            // never turned on look the same on disk (no `.enable_logs`), so an update must not
+            // guess: only a data root with no trace of earlier use counts as new, and every launch
+            // that decides records it, so a user who later turns logs off is never switched on
+            // again. It runs after the adoption block (the migration offer may bring the user's
+            // own `.enable_logs`, hence `adoption_withheld`) and before `init_logging`, which reads
+            // the flag, and before the always-on writers below create `logs/`, which would make
+            // every root look used.
+            logging::apply_log_default(&ssh::user_data_dir(), adoption_withheld);
+
             // Initialize file logging (if enabled via flag file)
             logging::init_logging();
+            // D-21: report a session that was live when the last run died. Right after the log is
+            // open and before the sweeps below, so the line describes the previous run and not this one.
+            session_marker::report_previous_session();
             // Initialize activity log (always active, fire-and-forget from UI)
             commands::activity_log::init_activity_log();
+            // D-24: the drop journal is always on, unlike `init_logging` above. A drop on a default
+            // install (full logs off) must still leave a short, redacted record behind.
+            drop_journal::init();
 
             // Phase 32-FIX-11 (UAT gaps G-32-2 / G-32-2b) — say what the last install could not
             // remove, and what of it is still sitting in the data folder.
@@ -467,13 +532,64 @@ pub fn run() {
 
             // FIX-A (RC-2): crash-sweep. If the previous session hard-died without
             // restoring system DNS, the machine is still pointing at the dead tunnel
-            // resolver (Claude Code 403 until restart). Restore the snapshot now.
+            // resolver (long-lived HTTPS clients get 403 until restart). Restore the snapshot now.
             dns_guard::sweep_stale_dns_on_startup();
+
+            // Phase 41: the sharing of the VPN over the Windows hotspot, in every build. Right after
+            // the DNS sweep and before the window exists; its own startup sweep (the restore record)
+            // must not run after a connect. Until a hotspot is on beside the VPN it only waits.
+            hotspot::start(app.handle().clone());
+
+            // A crash in the middle of a credentials rewrite leaves its temp file, which can hold
+            // a pending legacy SSH password in plain text. Swept here, after the adoption and
+            // before the window exists, so no rewrite of this process can be in flight.
+            commands::ssh_commands::sweep_stale_credentials_temps();
+
+            // SEC-07 (E-01, E-05): move the plain-text VPN password of every saved profile into the
+            // protected store before anything can connect, i.e. before the sweeps below and before
+            // the window, the tray and the configs watcher exist. A folder that cannot be made safe
+            // skips the move: the profiles keep their password in the file and keep connecting, and
+            // the D-05 warning tells the user.
+            match protected_dir::ensure(protected_dir::Area::Secrets) {
+                Ok(_) => {
+                    // WR-02: a saved connection kept under another file name gets a profile name
+                    // first, so the absorb below moves its password. Runs before the window, the
+                    // tray and the watcher exist, so no other manifest writer is active. One fixed
+                    // line on failure: no path and no name (D-29).
+                    if commands::manifest::move_tracked_profiles_into_root() != 0 {
+                        eprintln!("[secrets] saved connection move incomplete");
+                    }
+                    // SEC-BIND-01: this also binds the passwords an earlier build stored to the
+                    // endpoint each profile names now, before anything can ask for one.
+                    profile_store::absorb_all_profiles();
+                    // E-03 / E-19: secrets of profiles removed outside the app. Runs after the
+                    // absorb so every live profile already owns its entry; it does nothing while
+                    // the first-launch adoption offer is pending. One fixed line on failure:
+                    // no path and no detail (D-29).
+                    if profile_store::sweep_orphan_vpn_secrets().is_err() {
+                        eprintln!("[secrets] orphan password sweep skipped");
+                    }
+                    // SEC-07 (D-02): the saved SSH passwords and SSH keys leave Credential
+                    // Manager for the same store. Runs after the VPN move and before anything can
+                    // connect; a failed entry stays where it is and sets the same D-05 warning.
+                    commands::ssh_commands::migrate_legacy_ssh_secrets();
+                    // SEC-BIND-01: the pinned keys those SSH passwords rely on.
+                    ssh::take_over_pins();
+                }
+                Err(_) => secret_store::note_migration_failure(
+                    secret_store::MigrationKind::Vpn,
+                    "PROTECTED_DIR_UNSAFE",
+                ),
+            }
 
             // Egress guard: drop leftover throwaway connect-override copies from previous sessions.
             // Their only reader (that session's sidecar) is long gone, and they carry the endpoint
             // password, so nothing should outlive the session that wrote it.
             net_egress::sweep_stale_overrides();
+
+            // D-11: update runs are staged in the protected folder now; this only clears the
+            // `tt_update_*` folders 3.2.0 left in the OS temp folder (detached, see its doc).
+            commands::updater::sweep_legacy_temp_update_dirs();
 
             // T-44: the same argument, one directory over. Builds shipped BEFORE the phase-25
             // cleanup left their «Скачать конфиг» exports — password-bearing — in the OS temp dir,
@@ -509,6 +625,8 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 // Force decorations off (window-state plugin may restore old value)
                 window.set_decorations(false).ok();
+                #[cfg(windows)]
+                web_autofill::turn_off(&window);
 
                 // D-03 C: reads through the SHARED helper rather than re-deriving the path from
                 // `current_exe()`. The third copy of this lookup is how the Settings switch and
@@ -557,27 +675,17 @@ pub fn run() {
                         "disconnect" => {
                             tray::tray_vpn_disconnect(app.clone());
                         }
-                        "quit" => {
-                            if let Some(state) = app.try_state::<AppState>() {
-                                // R4: signal shutdown (intent + generation bump) BEFORE
-                                // the kill so a live reconnect supervisor cooperatively
-                                // bails and can't respawn a sidecar after the user quit.
-                                begin_shutdown(&state);
-                                kill_sidecar_from_state(&state);
-                            }
-                            app.exit(0);
-                        }
+                        // Asks the window first when an edit needs an answer (D-16).
+                        "quit" => unsaved_exit::request_quit(app),
                         _ => {}
                     }
                 })
                 .on_tray_icon_event(|tray, event| {
-                    // Left click Up → toggle the main window (Telegram-style):
-                    // hidden OR minimized → restore to the front; genuinely on
-                    // screen → hide to the tray. The predicate reads visible +
-                    // minimized and deliberately IGNORES focus — clicking the
-                    // tray icon itself takes focus off the main window, so a
-                    // focused check was always false and broke the toggle
-                    // (always show, never hide). See tray::decide_tray_click.
+                    // Left click Up → toggle the main window (Telegram-style): the
+                    // window the user was in last → hide to the tray; hidden,
+                    // minimized or left behind other windows → bring to the front.
+                    // The focus cannot tell, because the click itself takes it off
+                    // the window. See tray::decide_tray_click.
                     //
                     // Right click — native menu показывается OS автоматом
                     // (потому что `.menu(&tray_menu)` задано выше).
@@ -591,15 +699,16 @@ pub fn run() {
                         if let Some(w) = tray.app_handle().get_webview_window("main") {
                             // A MINIMIZED Windows window still reports is_visible() == true, so
                             // visibility alone cannot tell "on screen" from "minimized" — the
-                            // decision needs both flags. tray::decide_tray_click owns it (and
-                            // documents why focus stays out of the predicate).
+                            // decision needs both flags, and the stacking order besides.
+                            // tray::decide_tray_click owns it.
                             //
                             // unwrap_or fallbacks: if a flag cannot be read, treat the window as
                             // hidden and not minimized → restore. Showing a window the user asked
                             // for is the safe failure; hiding one they wanted to see is not.
                             let visible = w.is_visible().unwrap_or(false);
                             let minimized = w.is_minimized().unwrap_or(false);
-                            match tray::decide_tray_click(visible, minimized) {
+                            let used_last = window_order::main_window_was_used_last(&w);
+                            match tray::decide_tray_click(visible, minimized, used_last) {
                                 tray::TrayClick::HideToTray => {
                                     let _ = w.hide();
                                 }
@@ -913,8 +1022,31 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            // Phase 41 (D-36): what the settings show beside the switch of the sharing.
+            hotspot::hotspot_share_state,
+            // Phase 38 (D-05): the one warning per app start when a secret could not be moved.
+            secret_store::take_secret_migration_warning,
+            // Phase 37.1 (D-24, E-01): the drop journal as the window reads it, and the mark of a
+            // restart the app causes on purpose.
+            drop_journal::get_recent_drops,
+            drop_journal::note_planned_restart,
+            drop_journal::withdraw_planned_restart,
+            // Phase 37.1 (D-09, D-21, D-22): «Отчёт о сбое», built and redacted in Rust.
+            incident_report::build_incident_report,
+            incident_report::report_journal_targets,
+            // Phase 37.1 (D-13): how much and how long the client keeps its logs.
+            app_settings::get_log_retention,
+            app_settings::set_log_retention,
             // Custom tray context menu (otdel'noe tray-menu window)
             tray::tray_menu_action,
+            // Phase 37 (D-16, D-17): the window hands over its unsaved drafts and answers the tray
+            // quit question. Drafts and flags carry no logging; server edits are a boolean only.
+            unsaved_exit::stash_unsaved_routing,
+            unsaved_exit::stash_unsaved_connection,
+            unsaved_exit::set_server_edits_pending,
+            unsaved_exit::set_open_editor_edits_pending,
+            unsaved_exit::quit_app,
+            unsaved_exit::cancel_quit_request,
             tray::tray_menu_current_status,
             tray::tray_menu_current_locale,
             tray::tray_menu_has_config,
@@ -928,7 +1060,7 @@ pub fn run() {
             // plate window-closed. Both carry only a bool / a small enum — no config content (D-29).
             commands::vpn::set_notifications_enabled,
             commands::vpn::set_pending_connect_origin,
-            commands::vpn::set_pending_connect_ping,
+            commands::vpn::session_ping,
             commands::vpn::set_switch_or_reconnect_pending,
             commands::vpn::set_seamless_switch_active,
             // Part B (cancel notification) — the FE mirrors its user-cancel intent so maybe_fire fires
@@ -947,8 +1079,21 @@ pub fn run() {
             logging::set_logging_enabled,
             logging::get_logging_enabled,
             logging::open_logs_folder,
+            logging::clear_log_files,
+            log_archive::save_log_archive,
+            commands::config_folder::open_config_folder,
             commands::vpn::vpn_connect,
             commands::vpn::vpn_disconnect,
+            // Phase 36 (D-15): what the last failover walk tried and why each server failed (ids and
+            // fixed codes only, E-16).
+            connectivity::get_failover_walk_report,
+            // Phase 36 (D-15, E-10): «Повторить» — a new walk session from the lost server.
+            connectivity::retry_failover_walk,
+            // Phase 36 (D-17, E-17): the DNS warning of a server and its per-server «Больше не
+            // спрашивать» (ids and codes only).
+            session_override::get_dns_warning,
+            session_override::dismiss_dns_warning,
+            session_override::get_session_overrides,
             commands::vpn::check_vpn_status_full,
             commands::vpn::clear_vpn_error,
             commands::vpn::test_sidecar,
@@ -956,6 +1101,8 @@ pub fn run() {
             commands::ssh_commands::cancel_deploy,
             commands::ssh_commands::diagnose_server,
             commands::ssh_commands::forget_ssh_host_key,
+            commands::ssh_commands::ssh_disconnect_server,
+            commands::ssh_commands::ssh_drop_connection,
             ssh::confirm_host_key,
             commands::ssh_commands::save_ssh_credentials,
             commands::ssh_commands::load_ssh_credentials,
@@ -976,6 +1123,8 @@ pub fn run() {
             commands::config::watch_config_file,
             commands::config::unwatch_config_file,
             commands::config::read_client_config,
+            commands::config::reveal_endpoint_password,
+            commands::config::endpoint_password_problem,
             commands::config::save_client_config,
             // Phase 32 (32-08, `no-fork`) — the migration OFFER. The installer does not ask;
             // this window does, at first launch, before the adoption runs. Two commands and no
@@ -989,14 +1138,11 @@ pub fn run() {
             commands::manifest::list_configs,
             commands::manifest::summarize_config,
             commands::manifest::add_config,
+            commands::manifest::moved_profile_path,
             commands::manifest::delete_config,
             commands::manifest::duplicate_config,
             commands::manifest::rename_config,
             commands::manifest::set_last_used,
-            // Phase 12 (Plan 12-02) — persist the «Авто-режим» priority order (D-02 / D-05)
-            // through the SAME atomic manifest funnel (lock + temp+fsync+rename). The engine
-            // reads this order on the next tick; last-used still leads via list_configs sort.
-            commands::manifest::reorder_configs,
             // Phase 11 (Plan 11-03) — per-config endpoint-reachability ping. Reads
             // host:port Rust-side from the config's own .toml (path-validated, host
             // whitelist-validated); a bounded TCP connect, independent of the VPN core.
@@ -1029,11 +1175,15 @@ pub fn run() {
             commands::ssh_commands::server_update_config_feature,
             // Phase 15 (Configuration tab) — vpn.toml + hosts.toml mutations
             commands::ssh_commands::server_get_config_bundle,
+            commands::ssh_commands::server_get_journal_window,
+            commands::ssh_commands::server_get_journal_status,
+            commands::ssh_commands::server_set_endpoint_loglevel,
+            commands::ssh_commands::server_session_is_live_on,
+            commands::ssh_commands::server_live_chain_entry_of,
             commands::ssh_commands::server_write_vpn_toml_raw,
             commands::ssh_commands::server_save_config_file,
             commands::ssh_commands::server_update_hosts_allowed_sni,
             commands::ssh_commands::server_export_config_deeplink,
-            commands::ssh_commands::server_get_available_versions,
             commands::ssh_commands::server_get_stats,
             commands::ssh_commands::server_get_uptime,
             commands::ssh_commands::security_get_status,
@@ -1048,23 +1198,9 @@ pub fn run() {
             commands::ssh_commands::security_fail2ban_set_jail,
             commands::ssh_commands::security_fail2ban_tail_log,
             commands::ssh_commands::security_install_firewall,
-            commands::ssh_commands::security_uninstall_firewall,
             commands::ssh_commands::security_firewall_add_rule,
             commands::ssh_commands::security_firewall_delete_rule,
-            commands::ssh_commands::security_firewall_set_logging,
             commands::ssh_commands::security_firewall_tail_log,
-            commands::ssh_commands::security_firewall_set_http_port,
-            // Phase 16 — SSH-key feature (D-1.1..D-2.3)
-            commands::ssh_commands::security_generate_ssh_key,
-            commands::ssh_commands::security_get_ssh_key_status,
-            commands::ssh_commands::security_export_ssh_key_backup,
-            commands::ssh_commands::security_import_ssh_key,
-            commands::ssh_commands::load_ssh_key_for_host,
-            commands::ssh_commands::security_get_pubkey_for_recovery,
-            // Phase 16 — Disable PasswordAuth + Certbot Timer (D-2.2 + D-5.3)
-            commands::ssh_commands::security_disable_password_auth,
-            // Phase 16 P0-3 #E — re-enable PasswordAuth (rollback companion)
-            commands::ssh_commands::security_enable_password_auth,
             commands::ssh_commands::server_get_certbot_timer_status,
             commands::ssh_commands::server_enable_certbot_timer,
             commands::ssh_commands::server_verify_certbot_renewal,
@@ -1074,22 +1210,47 @@ pub fn run() {
             commands::ssh_commands::mtproto_uninstall,
             commands::ssh_commands::mtproto_start,
             commands::ssh_commands::mtproto_stop,
+            commands::ssh_commands::mtproto_set_fix,
+            commands::ssh_commands::mtproto_upgrade,
+            commands::ssh_commands::mtproto_reinstall_clean,
+            commands::ssh_commands::mtproto_probe_foreign,
+            commands::ssh_commands::mtproto_replace_foreign,
+            commands::ssh_commands::mtproto_check_domain,
+            // Phase 39 — site camouflage (CAM-02)
+            commands::ssh_commands::camouflage_enable,
+            commands::ssh_commands::camouflage_disable,
+            commands::ssh_commands::camouflage_replace_manual,
+            commands::ssh_commands::camouflage_get_status,
+            commands::ssh_commands::camouflage_inspect_site,
+            commands::ssh_commands::camouflage_publish_custom,
+            commands::ssh_commands::camouflage_restore_builtin,
+            commands::ssh_commands::camouflage_retry_restore,
+            commands::ssh_commands::camouflage_cancel,
+            // Phase 42 — the relay in front of the server (RELAY-02, RELAY-03)
+            commands::relay::relay_get_status,
+            commands::relay::relay_enable,
+            commands::relay::relay_disable,
+            commands::relay::relay_cancel,
+            commands::relay::relay_saved_access,
+            commands::relay::relay_link,
+            commands::relay::relay_config_file,
+            commands::relay::relay_add_connection,
             // Phase 18 — sidecar atomic-swap update flow (Plan 18-05, REQ-18-UPDATE-FLOW-03..07)
             commands::ssh_commands::update_sidecar,
-            commands::ssh_commands::cancel_update_sidecar,
             commands::ssh_commands::detect_bbr_status,
             commands::ssh_commands::enable_bbr,
             commands::ssh_commands::disable_bbr,
+            commands::ssh_commands::server_detect_ipv6,
+            commands::ssh_commands::server_enable_ipv6,
             // Phase 17 — Server Benchmark IP.Check.Place (streaming)
             commands::ssh_commands::server_run_benchmark,
             commands::ssh_commands::server_cancel_benchmark,
-            geodata::load_exclusion_list,
-            geodata::save_exclusion_list,
             geodata::load_exclusion_json,
             geodata::save_exclusion_json,
             geodata::fetch_whitelist_domains,
             geodata::get_iplist_groups,
             geodata::fetch_iplist_group_domains,
+            geodata::get_text_list_issues,
             geodata::load_active_groups,
             geodata::save_active_groups,
             geodata::load_group_cache,
@@ -1103,8 +1264,18 @@ pub fn run() {
             // window open.
             app_settings::get_geodata_auto_update,
             app_settings::set_geodata_auto_update,
+            // 37.1 D-19 — the client verbose log mode, Rust-owned so every core start reads it.
+            app_settings::get_client_verbose,
+            app_settings::set_client_verbose,
+            // One switch against DNS leaks for every connection, read by every core start too.
+            app_settings::get_dns_inside,
+            app_settings::set_dns_inside,
+            // 41 D-36 — whether the hotspot of Windows shares the VPN.
+            app_settings::hotspot_sharing,
+            app_settings::set_hotspot_sharing,
             app_settings::get_failover_settings,
             app_settings::set_failover_settings,
+            app_settings::set_failover_order,
             // Owner bug 2026-08-26 — autostart moved behind plain commands (see autostart.rs):
             // the registry write and the persisted choice now travel together, and the row became
             // mockable through `invoke` like every other settings row (the 28-06 harness trap is
@@ -1115,7 +1286,6 @@ pub fn run() {
             routing_rules::save_routing_rules,
             routing_rules::export_routing_rules,
             routing_rules::import_routing_rules,
-            routing_rules::migrate_legacy_exclusions,
             routing_rules::resolve_and_apply,
             routing_rules::update_vpn_mode,
             processes::list_running_processes,
@@ -1139,15 +1309,18 @@ pub fn run() {
             commands::network::health_check,
             // T-22 B3 (boot guard): network-readiness probe for auto-connect-on-launch
             commands::network::network_ready,
+            // CONN-DNS-03: the automatic connect waits for a starting AdGuard
+            adguard::adguard_settled,
             commands::history::record_session_start,
             commands::history::record_session_end,
             commands::history::get_connection_history,
             commands::history::clear_connection_history,
             commands::network::speedtest_run,
-            commands::geoip::get_server_geoip,
+            commands::ssh_commands::get_server_geoip,
             commands::updater::self_update,
+            // 38-16 — the last in-app update's installer exited with an error (read once)
+            commands::updater::take_update_install_failure,
             // Phase 18 — dual update detection (REQ-18-UPDATE-DETECTION-01..02)
-            commands::updater::check_sidecar_version,
             commands::updater::check_app_update_info,
             // Phase 19 — sidecar version listing for dropdown (REQ-19-LIST-VERSIONS-CMD)
             commands::updater::list_sidecar_versions,
@@ -1165,7 +1338,6 @@ pub fn run() {
             commands::ssh_commands::server_add_user_advanced,
             commands::ssh_commands::server_update_user_config,
             commands::ssh_commands::server_rotate_user_password,
-            commands::ssh_commands::server_regenerate_client_prefix,
             commands::ssh_commands::server_fetch_endpoint_cert,
             commands::ssh_commands::server_export_config_deeplink_advanced,
             commands::ssh_commands::server_get_user_config,
@@ -1176,9 +1348,8 @@ pub fn run() {
             commands::ssh_commands::server_list_user_advanced,
             commands::ssh_commands::server_reconcile_users_advanced,
             commands::ssh_commands::server_set_user_advanced,
-            commands::ssh_commands::server_delete_user_advanced,
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building tauri application")
         .run(|app, event| {
             if let RunEvent::Exit = event {
@@ -1187,10 +1358,32 @@ pub fn run() {
                 // quit menu handler already did it; other exit paths reach here directly).
                 if let Some(state) = app.try_state::<AppState>() {
                     begin_shutdown(&state);
+                    // Phase 41 (D-21): the shared hotspot goes down on its own thread while the
+                    // drafts are handled below. The stop of the core waits until it is off, at most
+                    // 10 s; for the rest of the restore the wait is after the DNS restore. Does
+                    // nothing without a sharing.
+                    hotspot::begin_exit_restore();
+                    // LC-05: an open drop and a connected session are recorded before the core
+                    // goes (Windows shutdown and sign-out reach only this arm). Bounded; a no-op
+                    // when quit_now did it already.
+                    state.end_session_on_exit(Some(app));
                 }
-                // Disconnect pooled SSH connection — BOUNDED. `pool.invalidate()` awaits a
-                // graceful SSH disconnect with no internal timeout; on a half-dead socket
-                // (plausible in an error state) the old unbounded `block_on` froze the main
+                // Phase 37 (D-17): write the pending Routing and connection-editor drafts, silently
+                // and bounded to 3 s. They are the user's only unsaved data on this path, so they
+                // go right after the shutdown signal and before the slower teardown below (the SSH
+                // disconnect can take 2 s): a Windows shutdown ends the process shortly after
+                // WM_ENDSESSION. One call covers every exit the user did not answer: the updater's
+                // app.exit, Windows shutdown and sign-out (tao turns WM_ENDSESSION into the loop
+                // exit), a tray quit with the VPN off and only a Routing edit still inside its
+                // auto-save delay (no question is asked for it), a second tray click while the
+                // question is open, and the Routing stash quit_app keeps with the VPN off. With the
+                // VPN on, quit_app cleared every stash before exiting, so «Выйти без сохранения»
+                // writes nothing. Server edits are never sent on an exit: a send cut off mid-way
+                // could leave the server half-configured. A forced process kill (the uninstaller's
+                // taskkill /F) runs no code at all, so nothing can be written on that one path.
+                unsaved_exit::save_stashed_draft_on_exit(app);
+                // Disconnect pooled SSH connection — BOUNDED. On a half-dead socket
+                // (plausible in an error state) an unbounded `block_on` once froze the main
                 // thread and the app would not close (UAT 65692c test 7). Quit is teardown,
                 // so a missed graceful disconnect is harmless — cap it at 2s.
                 if let Some(pool) = app.try_state::<ssh::SshPool>() {
@@ -1214,8 +1407,17 @@ pub fn run() {
                 // on every exit. Tray «Выйти» (tray.rs "quit") ends in app.exit(0), which
                 // also dispatches RunEvent::Exit, so this single call covers that path too.
                 dns_guard::restore_system_dns();
+                // Phase 41 (D-21): wait for the hotspot to be given back, at most until 12 s after
+                // the exit began (two more than a stop may take) and no longer than the worker
+                // needs. Before the log closes, so its lines are written; whatever is left is
+                // finished by the next start.
+                hotspot::finish_exit_restore();
                 // Flush pending log entries before exit
                 logging::shutdown_logging();
             }
         });
 }
+
+// Last on purpose: the guards that read this source take it up to its first `#[cfg(test)]`.
+#[cfg(test)]
+mod update_from_3_2_0;

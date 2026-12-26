@@ -2,6 +2,8 @@ import { useContext } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, ChevronRight, Trash2, KeyRound } from "lucide-react";
 import { Button } from "../../shared/ui/Button";
+import { ErrorBanner } from "../../shared/ui/ErrorBanner";
+import { presentError } from "../../shared/utils/presentError";
 import { ConfirmDialogContext } from "../../shared/ui/ConfirmDialogProvider";
 import { StepBar } from "./StepBar";
 import type { WizardState } from "./useWizardState";
@@ -22,7 +24,7 @@ import type { WizardState } from "./useWizardState";
 //     (round-3 LOW C); credentials.toml is always preserved (D-02, finding C).
 //
 // When the recovery cause is SSH_HOST_KEY_CHANGED (a reinstalled server whose host
-// key changed — Gemini #11 + round-2 finding B), the screen instead shows the
+// key changed — round-2 finding B), the screen instead shows the
 // "trust the new key" affordance. Trust is EXPLICIT-only — the old silent
 // auto-forget is removed (D-09); only this action forgets the old key and re-TOFUs.
 //
@@ -58,7 +60,6 @@ export function RecoveryStep(w: WizardState) {
       message: t("wizard.recovery.startOverConfirm_message"),
       variant: "danger",
       confirmText: t("buttons.delete"),
-      cancelText: t("buttons.cancel"),
     });
     if (!ok) return;
     w.handleStartOver();
@@ -103,6 +104,10 @@ export function RecoveryStep(w: WizardState) {
       </>
     );
   }
+
+  const presented = w.errorMessage
+    ? presentError(w.errorMessage, t, w.errorAction, { secrets: w.wizardSecrets })
+    : null;
 
   // Standard recovery fork: Continue (safe default) / Start over (destructive),
   // side by side. The «Apply my settings» config-diverge action was removed at the
@@ -153,9 +158,9 @@ export function RecoveryStep(w: WizardState) {
             </Button>
           </div>
 
-          {w.errorMessage && (
-            <p className="text-body-sm text-[var(--color-danger-fg)]">{w.errorMessage}</p>
-          )}
+          {/* The raw errorMessage stays in wizard state; the screen shows a sentence and
+              offers the redacted raw text only through the copy button (FIX-03, D-09). */}
+          {presented && <ErrorBanner message={presented.text} detail={presented.detail} />}
         </div>
       </div>
     </>

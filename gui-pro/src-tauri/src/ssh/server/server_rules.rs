@@ -14,7 +14,7 @@
 
 use toml_edit::{value, DocumentMut, Item, Table};
 
-#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserRule {
     pub client_random_prefix: Option<String>,
     pub cidr: Option<String>,
@@ -36,9 +36,10 @@ pub struct UserRule {
 /// `remove_user_rule` retain'ит их пачкой.
 ///
 /// Edge case: `cidr` без `prefix` — невозможно отделить этого юзера от
-/// остальных по wire параметрам (у юзера нет anti_dpi). Пишем только
-/// одну allow rule; CIDR ЭФФЕКТИВНО игнорируется. Frontend должен
-/// заставлять anti_dpi=ON когда cidr задан (иначе UX обман).
+/// остальных по wire параметрам (у юзера нет anti_dpi). So nothing is written without a prefix.
+/// Such an allow rule would match the connections of everybody, the first match wins, and the limits
+/// of all users below it would no longer hold. Builds up to 3.2.0 wrote it for a user whose mark was
+/// switched off; the ones they left behind go with the next change.
 pub fn add_user_rule(
     content: &str,
     username: &str,
@@ -54,13 +55,18 @@ pub fn add_user_rule(
         .or_insert(Item::ArrayOfTables(Default::default()))
         .as_array_of_tables_mut()
         .ok_or("rule is not array-of-tables")?;
+    rules.retain(|rule| !is_ours_without_a_mark(rule));
+    let Some(prefix) = prefix else {
+        if rules.is_empty() {
+            doc.remove("rule");
+        }
+        return Ok(doc.to_string());
+    };
 
     // 1. Primary allow rule (с cidr если задан)
     let mut allow_rule = Table::new();
     allow_rule.insert("action", value("allow"));
-    if let Some(p) = prefix {
-        allow_rule.insert("client_random_prefix", value(p));
-    }
+    allow_rule.insert("client_random_prefix", value(prefix));
     if let Some(c) = cidr {
         allow_rule.insert("cidr", value(c));
     }
@@ -71,10 +77,10 @@ pub fn add_user_rule(
 
     // 2. Catch-all deny rule (только когда есть и prefix, и cidr — иначе
     //    нечего отличать «этого юзера» от общего потока).
-    if let (Some(p), Some(_)) = (prefix, cidr) {
+    if cidr.is_some() {
         let mut deny_rule = Table::new();
         deny_rule.insert("action", value("deny"));
-        deny_rule.insert("client_random_prefix", value(p));
+        deny_rule.insert("client_random_prefix", value(prefix));
         deny_rule
             .decor_mut()
             .set_prefix(format!("\n# User: {}\n", username));
@@ -82,6 +88,53 @@ pub fn add_user_rule(
     }
 
     Ok(doc.to_string())
+}
+
+/// A rule that this app wrote for some user and that cannot tell this user from the others.
+fn is_ours_without_a_mark(rule: &Table) -> bool {
+    let ours = rule
+        .decor()
+        .prefix()
+        .and_then(|r| r.as_str())
+        .is_some_and(|text| text.lines().any(|line| line.trim().starts_with("# User: ")));
+    let marks = ["client_random_prefix", "client_random_auth_key"];
+    ours && !marks.iter().any(|key| rule.contains_key(key))
+}
+
+/// The rules of `username` as they shall be. The answer is `content` itself when it says the same
+/// already, wherever in the file: a new text means a restart of the endpoint, which cuts off
+/// everybody.
+pub fn set_user_rule(
+    content: &str,
+    username: &str,
+    prefix: Option<&str>,
+    cidr: Option<&str>,
+) -> Result<String, String> {
+    let removed = remove_user_rule(content, username)?;
+    let new = add_user_rule(&removed, username, prefix, cidr)?;
+    if rules_in(content)? == rules_in(&new)? {
+        return Ok(content.to_string());
+    }
+    Ok(new)
+}
+
+/// Every rule with its user and conditions, sorted.
+fn rules_in(content: &str) -> Result<Vec<String>, String> {
+    let doc: DocumentMut = content
+        .parse()
+        .map_err(|e: toml_edit::TomlError| format!("Parse rules.toml: {e}"))?;
+    let Some(Item::ArrayOfTables(rules)) = doc.get("rule") else {
+        return Ok(Vec::new());
+    };
+    let mut all: Vec<String> = rules
+        .iter()
+        .map(|rule| {
+            let user = rule.decor().prefix().and_then(|r| r.as_str()).unwrap_or("");
+            format!("{}\n{}", user.trim(), rule.to_string().trim())
+        })
+        .collect();
+    all.sort();
+    Ok(all)
 }
 
 /// Returns true if `prefix_str` contains a line that exactly matches `# User: {username}`.
@@ -126,9 +179,15 @@ pub fn find_user_rule(content: &str, username: &str) -> Result<Option<UserRule>,
     for rule in rules.iter() {
         let prefix_str = rule.decor().prefix().and_then(|r| r.as_str()).unwrap_or("");
         if prefix_matches_user_marker(prefix_str, username) {
-            let prefix = rule.get("client_random_prefix").and_then(|v| v.as_str()).map(String::from);
+            let prefix = rule
+                .get("client_random_prefix")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             let cidr = rule.get("cidr").and_then(|v| v.as_str()).map(String::from);
-            return Ok(Some(UserRule { client_random_prefix: prefix, cidr }));
+            return Ok(Some(UserRule {
+                client_random_prefix: prefix,
+                cidr,
+            }));
         }
     }
     Ok(None)
@@ -146,20 +205,56 @@ mod tests {
         assert!(!result.contains("cidr ="));
     }
 
+    /// Without a mark the server cannot tell the user from the others, a limit included.
     #[test]
-    fn add_with_cidr_only() {
-        let result = add_user_rule("", "bob", None, Some("10.0.0.0/24")).unwrap();
-        assert!(result.contains("cidr = \"10.0.0.0/24\""));
-        assert!(!result.contains("client_random_prefix"));
+    fn a_user_without_a_mark_gets_no_rule() {
+        let limited = add_user_rule("", "alice", Some("aabb"), Some("10.0.0.0/24")).unwrap();
+        for cidr in [None, Some("192.0.2.0/24")] {
+            assert_eq!(add_user_rule("", "carol", None, cidr).unwrap(), "");
+            assert_eq!(
+                add_user_rule(&limited, "carol", None, cidr).unwrap(),
+                limited
+            );
+        }
+    }
+
+    /// Up to 3.2.0 a user whose mark was switched off got an allow rule without one. It stood above
+    /// the limits of the users that came later and let in everybody, or everybody of its range.
+    #[test]
+    fn a_rule_of_ours_without_a_mark_goes_with_the_next_change() {
+        let left = "\n# User: carol\n[[rule]]\naction = \"allow\"\n\n# User: dan\n[[rule]]\naction = \"allow\"\ncidr = \"198.51.100.0/24\"\n";
+        let by_hand = "[[rule]]\naction = \"allow\"\ncidr = \"192.0.2.0/24\"\n";
+        let old = format!("{by_hand}{left}");
+        let new = add_user_rule(&old, "alice", Some("aabb"), Some("10.0.0.0/24")).unwrap();
+        assert!(!new.contains("carol") && !new.contains("dan"));
+        assert!(new.contains("192.0.2.0/24"));
+        assert_eq!(new.matches("[[rule]]").count(), 3);
+        // A rule that somebody else wrote stays, whatever it says.
+        let foreign = "[[rule]]\naction = \"allow\"\n";
+        assert!(add_user_rule(foreign, "alice", None, None)
+            .unwrap()
+            .contains("allow"));
+        assert_eq!(set_user_rule(&old, "carol", None, None).unwrap(), by_hand);
     }
 
     #[test]
-    fn add_with_neither_only_action() {
-        let result = add_user_rule("", "carol", None, None).unwrap();
-        assert!(result.contains("# User: carol"));
-        assert!(result.contains("action = \"allow\""));
-        assert!(!result.contains("cidr"));
-        assert!(!result.contains("client_random_prefix"));
+    fn the_same_wish_gives_the_same_text() {
+        let mut rules = add_user_rule("", "alice", Some("aabb"), Some("10.0.0.0/24")).unwrap();
+        rules = add_user_rule(&rules, "bob", Some("ccdd"), None).unwrap();
+        let same = set_user_rule(&rules, "alice", Some("aabb"), Some("10.0.0.0/24")).unwrap();
+        assert_eq!(same, rules);
+        assert_eq!(set_user_rule(&rules, "carol", None, None).unwrap(), rules);
+        assert_eq!(set_user_rule("", "carol", None, None).unwrap(), "");
+
+        let free = set_user_rule(&rules, "alice", Some("aabb"), None).unwrap();
+        assert_ne!(free, rules);
+        assert!(!free.contains("10.0.0.0/24") && !free.contains("deny"));
+        let without = set_user_rule(&rules, "bob", None, None).unwrap();
+        assert!(!without.contains("ccdd"));
+        // A limit whose second half is missing is completed.
+        let half = "# User: dave\n[[rule]]\naction = \"allow\"\nclient_random_prefix = \"ee\"\ncidr = \"10.0.0.0/8\"\n";
+        let whole = set_user_rule(half, "dave", Some("ee"), Some("10.0.0.0/8")).unwrap();
+        assert!(whole.contains("deny"));
     }
 
     #[test]
@@ -236,7 +331,11 @@ mod tests {
         // CIDR бесполезным — юзер-баг, который пользователь прислал в
         // rules.toml дампе.
         let out = add_user_rule("", "alice", Some("aabb"), Some("10.0.0.0/24")).unwrap();
-        assert_eq!(out.matches("[[rule]]").count(), 2, "expected allow + deny pair");
+        assert_eq!(
+            out.matches("[[rule]]").count(),
+            2,
+            "expected allow + deny pair"
+        );
         assert!(out.contains("action = \"allow\""));
         assert!(out.contains("action = \"deny\""));
         assert!(out.contains("cidr = \"10.0.0.0/24\""));
@@ -251,17 +350,10 @@ mod tests {
         assert_eq!(allow.get("cidr").unwrap().as_str(), Some("10.0.0.0/24"));
         assert_eq!(deny.get("action").unwrap().as_str(), Some("deny"));
         assert!(deny.get("cidr").is_none());
-        assert_eq!(deny.get("client_random_prefix").unwrap().as_str(), Some("aabb"));
-    }
-
-    #[test]
-    fn cidr_without_prefix_only_allow_rule() {
-        // Edge case: anti_dpi OFF + cidr — catch-all deny невозможен без
-        // selector'а. Пишем только allow rule; CIDR по факту
-        // игнорируется (frontend должен заставить anti_dpi=ON).
-        let out = add_user_rule("", "bob", None, Some("10.0.0.0/24")).unwrap();
-        assert_eq!(out.matches("[[rule]]").count(), 1);
-        assert!(!out.contains("action = \"deny\""));
+        assert_eq!(
+            deny.get("client_random_prefix").unwrap().as_str(),
+            Some("aabb")
+        );
     }
 
     #[test]
@@ -359,7 +451,7 @@ mod tests {
     fn rules_toml_multiple_users_isolated() {
         let mut content = String::new();
         content = add_user_rule(&content, "alice", Some("aa"), None).unwrap();
-        content = add_user_rule(&content, "bob", None, Some("192.168.1.0/24")).unwrap();
+        content = add_user_rule(&content, "bob", Some("bb"), Some("192.168.1.0/24")).unwrap();
         content = add_user_rule(&content, "carol", Some("cc"), Some("10.0.0.0/8")).unwrap();
 
         assert!(find_user_rule(&content, "alice").unwrap().is_some());

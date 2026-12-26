@@ -1,8 +1,10 @@
 import { useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { localizeVpnError } from "./vpnEventHelpers";
+import { formatError } from "../utils/formatError";
 import { samePath } from "../utils/samePath";
 import type { VpnStatus, VpnConfig } from "../types";
+import { RECONNECT_SUPERSEDED, type ReconnectBefore } from "../context/VpnContext";
 import type { ConnectOutcome } from "../ipc/events";
 import type { i18n as I18nType } from "i18next";
 
@@ -20,22 +22,6 @@ interface UseVpnActionsParams {
   // disconnect during a backend auto-reconnect. Optional so call sites / tests that
   // don't wire it keep type-checking (they simply get no suppression).
   manualReconnectActiveRef?: React.MutableRefObject<boolean>;
-  // Fable-A review #3: App.tsx's pushPendingConnectPing (ping + origin=Manual push for the
-  // notification plate). handleReconnect was the ONLY initiator reaching vpn_connect without it,
-  // so the save-and-reconnect's terminal «Подключено» plate deterministically rendered ping «—»
-  // (pending_connect_ping stayed None) and skipped the origin=Manual stamp. It lives in App.tsx
-  // (it resolves the config from the App-owned ping source), so it is threaded in here. Optional
-  // so call sites / tests that don't wire it keep type-checking (they simply get no push —
-  // the plate then honestly shows «—», the pre-fix behaviour).
-  pushPendingConnectPing?: (path: string) => Promise<void>;
-  // BUG-B (17-uat) B1: App.tsx's POST-TEARDOWN variant — pushes the notification ping AND seeds the
-  // destination's freeze cache from the SAME single probe. Called by the teardown paths
-  // (handleReconnect + a real switchTo) at the post-teardown/pre-connect point, where the destination
-  // is genuinely INACTIVE so the probe is honest. It replaces the plain pushPendingConnectPing on the
-  // teardown paths so the ACTIVE card shows the same honest number the notification shows on every path
-  // (previously the switch/save-and-reconnect active card fell to «● —»). Optional (test call sites that
-  // don't wire it simply get no push/seed — the pre-fix behaviour).
-  pushPendingConnectPingSeeded?: (path: string) => Promise<void>;
   // WR-01 (03.1): App's arm for the pending «last used» stamp. `handleConnect` — the connect of the
   // ACTIVE config, shared by the status-panel «Подключить», Ctrl+Shift+C and the last leg of
   // save-and-reconnect — calls it with the path it is about to hand to `vpn_connect`. The App's
@@ -50,13 +36,55 @@ interface UseVpnActionsParams {
   // it only while the stamp still names that path, so a newer connect's stamp is never cleared.
   // Optional, like the arm.
   dropLastUsedStamp?: (path: string) => void;
+  // R2-02: App's live status. `status` above is the value of the render that built the handler;
+  // after an awaited `before` step the session may have moved on (a backend recovery started), and
+  // only the live value says so. R3-02: it may answer with a promise, because the render-time mirror
+  // lags a status event that arrived just ahead of the step's reply, and the backend does not.
+  // Optional: without it the render's value is read.
+  liveStatus?: () => VpnStatus | Promise<VpnStatus>;
 }
 
-// AUDIT-2026-06-11 #8: upper bound on how long the manual-reconnect mark may stay
-// raised if handleReconnect never reaches a clearing point (e.g. vpn_disconnect's
-// IPC await hangs). Matches the 5s disconnect-event safety timeout below — past
-// that window a "disconnected" is no longer plausibly the teardown's transient one.
-const MANUAL_RECONNECT_SAFETY_MS = 5000;
+// The longest teardown: a hotspot that shares the VPN is switched off before its core (10 s at
+// most), then the core gets its time to stop (10 s). Past it a "disconnected" is no longer plausibly
+// the teardown's transient one, so nothing of a teardown that hangs stays armed longer (#8).
+const TEARDOWN_LIMIT_MS = 25_000;
+// The backend emits "disconnected" before its command answers, so after the answer the event is due.
+const TEARDOWN_EVENT_MS = 5000;
+
+/**
+ * The wait for the "disconnected" edge of a teardown. Armed BEFORE the command, because the event
+ * comes first (F-8). `wait` ends with the event, or a moment after the command's answer if none
+ * comes; `release` takes the wait back when the command was refused.
+ */
+function armTeardown(latch: React.MutableRefObject<(() => void) | null>) {
+  let settle: () => void = () => {};
+  const settled = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  const release = () => {
+    if (latch.current !== settle) return;
+    latch.current = null;
+    settle();
+  };
+  latch.current = settle;
+  setTimeout(release, TEARDOWN_LIMIT_MS);
+  return {
+    release,
+    wait: () => {
+      setTimeout(release, TEARDOWN_EVENT_MS);
+      return settled;
+    },
+  };
+}
+
+/**
+ * Every connect of this hook is the user's own, and says so right before it (13-10 / §B). The origin is
+ * one cell that the next `connected` spends: a launch auto-connect whose `connected` nobody spent would
+ * otherwise name this connect «Автоподключение при запуске».
+ */
+function stampManualOrigin() {
+  void invoke("set_pending_connect_origin", { origin: "manual" }).catch(() => {});
+}
 
 export function useVpnActions({
   config,
@@ -66,10 +94,9 @@ export function useVpnActions({
   i18n,
   reconnectResolve,
   manualReconnectActiveRef,
-  pushPendingConnectPing,
-  pushPendingConnectPingSeeded,
   armLastUsedStamp,
   dropLastUsedStamp,
+  liveStatus,
 }: UseVpnActionsParams) {
   const handleConnect = useCallback(async () => {
     if (!config.configPath) {
@@ -85,6 +112,7 @@ export function useVpnActions({
       // `disconnected` edge cannot drop it. A rejected connect drops it in the catch below, because
       // the status effect only sees an edge, and a retry from `error` produces none.
       armLastUsedStamp?.(config.configPath);
+      stampManualOrigin();
       // NIT-1 (Phase 17): vpn_connect resolves a typed ConnectOutcome { spawned, reason }.
       // The direct-connect path intentionally does NOT react to `spawned:false` (unlike
       // switchTo, which must release the switch lock): a supersede here means a genuine
@@ -113,8 +141,43 @@ export function useVpnActions({
     }
   }, [i18n, setError, setStatus]);
 
-  const handleReconnect = useCallback(async () => {
+  // Phase 37.1 (D-18): `between` is one optional server-side step (the server panel restarts the
+  // endpoint with it). It runs after the teardown has settled and before the reconnect, because an
+  // endpoint restart must not race the app's own session (it would be counted as a drop, and the
+  // tunnel would die mid-restart): the session is down first, the endpoint is restarted, and only
+  // then does the app connect to the same server again. A step that fails never skips the
+  // reconnect, so a server-side failure cannot leave the user disconnected; the step's error is
+  // rethrown AFTER the reconnect so the caller can show it. Without a step the flow is unchanged.
+  //
+  // FE-03 / FE-08: `before` runs once the reconnect is certain to start (the status guard passed) and
+  // ahead of the teardown, while the session is still live. A caller puts there what must change only
+  // when a reconnect really follows: the planned-restart announcement (the Rust side reads the live
+  // session) and the deletion of the HTTP/2 record. If it rejects, nothing was touched: no teardown,
+  // no reconnect, and the promise rejects with its error.
+  //
+  // R2-02: the step is awaited, and it can take seconds (forgetting the record reads the gateway,
+  // which waits for an ARP answer on exactly the flaky network the retry is offered on). A backend
+  // recovery that starts meanwhile owns the session, and tearing it down then would run two flows on
+  // one session. So the live status is read again once the step resolves; when it is no longer
+  // `connected` / `connecting`, nothing is torn down, the step's undo (what it changed for this
+  // reconnect alone, such as the planned-restart announcement) runs, and the promise rejects with
+  // RECONNECT_SUPERSEDED for App to say so.
+  const handleReconnect = useCallback(async (between?: () => Promise<void>, before?: ReconnectBefore) => {
     if (status !== "connected" && status !== "connecting") return;
+    if (before) {
+      const undo = await before();
+      const now = liveStatus ? await liveStatus() : status;
+      if (now !== "connected" && now !== "connecting") {
+        if (typeof undo === "function") {
+          try {
+            await undo();
+          } catch {
+            // Taking the step back is best effort; the reconnect is stopped either way.
+          }
+        }
+        throw new Error(RECONNECT_SUPERSEDED);
+      }
+    }
 
     // AUDIT-2026-06-11 #8: raise the shared manual-reconnect mark SYNCHRONOUSLY,
     // before the optimistic setStatus("reconnecting") below, so the no-dwell guard
@@ -131,7 +194,7 @@ export function useVpnActions({
     };
     if (manualReconnectActiveRef) {
       manualReconnectActiveRef.current = true;
-      safetyTimer = setTimeout(clearManualReconnectMark, MANUAL_RECONNECT_SAFETY_MS);
+      safetyTimer = setTimeout(clearManualReconnectMark, TEARDOWN_LIMIT_MS);
     }
 
     // Phase 13 (BL-01): raise the Rust-side switch/reconnect-teardown intent BEFORE the
@@ -143,7 +206,7 @@ export function useVpnActions({
     // before the re-connect) so it marks only THIS teardown; the Rust side also clears it on
     // the destination terminal outcome as a durable backstop. This is a fire-and-forget bare
     // bool (no config content — D-29) and does NOT change vpn_connect/vpn_disconnect.
-    // Fable-A review #6: `isSwitch: false` — this is a SAVE-AND-RECONNECT (same server), so the
+    // review #6: `isSwitch: false` — this is a SAVE-AND-RECONNECT (same server), so the
     // Rust seam fires the `reconnecting` start plate («Переподключение»), NOT the neutral
     // `switching` one a manual SERVER SWITCH gets. The hint is needed because both flows share
     // origin=Manual, so the origin alone cannot tell them apart (owner-accepted in UAT test 12).
@@ -173,28 +236,10 @@ export function useVpnActions({
     // the teardown is exactly what makes the no-dwell behavior work. The "disconnected"
     // still fires and still resolves the reconnect promise below (that listener keys
     // on reconnectResolve.current, not on the visible status).
-    // Item 7 (30.1 review): arm the teardown-settled resolver BEFORE the vpn_disconnect invoke and
-    // await it after — the F-8 (Fable-5) shape `switchTo` has used since Phase 14 (see the identical
-    // block on its teardown leg: same file, same ref, same 5000 ms safety timer).
-    //
-    // WHY IT MATTERS HERE. Rust emits the terminal Disconnected from INSIDE the teardown, BEFORE
-    // vpn_disconnect's IPC promise resolves. This path used to build the promise AFTER that await,
-    // so the real event always arrived with `reconnectResolve.current` still null, nothing was
-    // listening for it, and the wait could only ever end via the 5 s backstop — «Сохранить и
-    // переподключиться» burned five seconds on the HAPPY path, every single time. F-8 fixed exactly
-    // this for the switch leg and was never carried over. The two teardown paths are now one
-    // pattern: change one, change the other.
-    const teardownSettled = new Promise<void>((resolve) => {
-      reconnectResolve.current = resolve;
-      // Safety timeout: a teardown that never emits (a wedged sidecar) still releases the wait after
-      // 5 s. This is a BACKSTOP, not the normal path — deleting it is NOT the fix for the stall above.
-      setTimeout(() => {
-        if (reconnectResolve.current === resolve) {
-          reconnectResolve.current = null;
-          resolve();
-        }
-      }, 5000);
-    });
+    // Item 7 (30.1 review): armed BEFORE the invoke and awaited after it. Rust emits the terminal
+    // Disconnected from INSIDE the teardown, before the command answers; a wait built after that
+    // answer missed the event and burned its whole backstop on every use.
+    const teardown = armTeardown(reconnectResolve);
 
     try {
       await invoke("vpn_disconnect");
@@ -202,14 +247,10 @@ export function useVpnActions({
       // WR-02: if the teardown REJECTS (e.g. a "Lock error: …" or a kill_sidecar
       // Err), no "disconnected" vpn-status event will ever fire — so falling through
       // to the wait below would hang on the «Переподключение…» spinner for the full
-      // 5s safety timeout and only THEN surface an error (via handleConnect hitting
+      // length of that wait and only THEN surface an error (via handleConnect hitting
       // the "VPN is already running" guard on a still-alive sidecar). Abort cleanly
       // instead: show the error now and stop, do NOT proceed to the wait + reconnect.
-      // Item 7 / F-8: the resolver armed above is now orphaned — no Disconnected will fire for a
-      // rejected teardown. It self-cleans exactly as it does on switchTo's reject path: the 5 s
-      // safety timer nulls it (`reconnectResolve.current === resolve`), or the next teardown
-      // overwrites it. A stray Disconnected in that window resolves only the abandoned,
-      // un-awaited promise — harmless.
+      teardown.release();
       // AUDIT-2026-06-11 #8: the reconnect flow is over — drop the mark so the
       // no-dwell guard stops suppressing future "disconnected" events.
       clearManualReconnectMark();
@@ -222,12 +263,11 @@ export function useVpnActions({
       return;
     }
 
-    // Wait for the actual "disconnected" event (sidecar fully torn down) before we
-    // reconnect — the safety timeout armed above resolves after 5s if it never comes.
-    await teardownSettled;
+    // Wait for the actual "disconnected" event (sidecar fully torn down) before we reconnect.
+    await teardown.wait();
 
     // AUDIT-2026-06-11 #8: teardown is done (the "disconnected" event fired or the
-    // 5s wait elapsed) — clear the mark BEFORE reconnecting. From here handleConnect
+    // wait elapsed) — clear the mark BEFORE reconnecting. From here handleConnect
     // owns the optimistic status, and any later "disconnected" is a real one.
     clearManualReconnectMark();
     // Phase 13 (BL-01): the intermediate teardown Disconnected has passed (and was
@@ -236,34 +276,23 @@ export function useVpnActions({
     // also clears it on the Connected/Error terminal outcome as a backstop.)
     clearSwitchPending();
 
-    // Fable-A review #3 + BUG-B (17-uat) B1: push the connect-time PING (+ origin=Manual) for the
-    // reconnect's terminal «Подключено» plate AND seed the active card's freeze cache from the SAME
-    // probe — the SEEDED variant. Timing is deliberate: AFTER the teardown wait above (the endpoint is
-    // inactive again, so the fresh probe reads a real DIRECT number — probing while the tunnel was still
-    // up reads Unreachable BY DESIGN) and BEFORE handleConnect below (so the Rust Connected edge finds
-    // the cell filled instead of None → «—», and the freeze cache is seeded before the connected freeze).
-    // The seeded variant seeds UNCONDITIONALLY on an ok reading (the plain pushPendingConnectPing gates
-    // the seed on a disconnected/error status, which is FALSE here — the save-and-reconnect keeps the
-    // status optimistically on «reconnecting» through the teardown — so the active card fell to «● —»
-    // before this fix). AWAITED for the same reason (13-12): the slow-path push must land before the
-    // Connected edge peeks. The App-provided callback catches every invoke internally, but BUG-B B1
-    // requires the probe to NEVER block/fail the reconnect — so it is also wrapped defensively here: a
-    // rejected push/seed is swallowed and the reconnect proceeds regardless (the seed is a UI nicety, not
-    // a gate on the connect). Fallback to the plain push when the seeded variant is not wired.
-    try {
-      if (pushPendingConnectPingSeeded && config.configPath) {
-        await pushPendingConnectPingSeeded(config.configPath);
-      } else if (pushPendingConnectPing && config.configPath) {
-        await pushPendingConnectPing(config.configPath);
+    // D-18: the server-side step, with the session down.
+    let betweenFailed = false;
+    let betweenError: unknown;
+    if (between) {
+      try {
+        await between();
+      } catch (e) {
+        betweenFailed = true;
+        betweenError = e;
       }
-    } catch {
-      // BUG-B B1: a probe/push/seed failure must not abort the reconnect — proceed to handleConnect.
     }
 
     // Reconnect immediately — sidecar is already terminated when disconnect event
     // fires. handleConnect moves "reconnecting" → "connecting" → "connected" on
     // success, or → "error" via its own catch on a real failure.
     await handleConnect();
+    if (betweenFailed) throw betweenError;
   }, [
     status,
     handleConnect,
@@ -272,9 +301,7 @@ export function useVpnActions({
     setStatus,
     setError,
     manualReconnectActiveRef,
-    pushPendingConnectPing,
-    pushPendingConnectPingSeeded,
-    config.configPath,
+    liveStatus,
   ]);
 
   // Phase 14 (FAB-02): mark a config last-used by PATH (resolves the manifest id from the path).
@@ -309,9 +336,8 @@ export function useVpnActions({
   // killswitch during the teardown→connect window is acceptable this phase — it is the
   // SAME exposure as today's reconnect, not a new one (see 11-RESEARCH §Pitfall 4).
   //
-  // The teardown-wait is the EXACT machinery handleReconnect uses (reconnectResolve
-  // promise + 5s safety timeout + the WR-02 reject-abort), reused verbatim so we do not
-  // hand-roll a second sequencer. On a successful connect the manifest last-used marker
+  // The teardown-wait is the EXACT machinery handleReconnect uses (`armTeardown` + the WR-02
+  // reject-abort), so we do not hand-roll a second sequencer. On a successful connect the manifest last-used marker
   // is moved to the newly-active config via set_last_used (the Wave-1 manifest command).
   // set_last_used takes the manifest ID, not the path, so we resolve the ID from the
   // path via list_configs (the manifest is the source of truth for id↔path).
@@ -321,7 +347,7 @@ export function useVpnActions({
   // connect catch that sets status=error (or a teardown reject / missing path). The explicit
   // return is more testable than observing the terminal vpn-status edge from App. EVERYTHING else
   // about switchTo's contract is UNCHANGED (teardown only when connected/connecting, the
-  // reconnectResolve + 5s safety + WR-02 reject-abort, set_switch_or_reconnect_pending(true,
+  // teardown wait + WR-02 reject-abort, set_switch_or_reconnect_pending(true,
   // isSwitch:true) + clears, set_last_used after success). switchTo STILL never rejects — callers
   // that fire-and-forget keep working; callers that await it now get a result to branch on.
   //
@@ -335,8 +361,8 @@ export function useVpnActions({
   const switchTo = useCallback(
     async (
       path: string,
-      opts?: { skipTeardown?: boolean; stampLastUsed?: boolean; seedAfterTeardown?: boolean },
-    ): Promise<{ ok: boolean; superseded?: boolean }> => {
+      opts?: { skipTeardown?: boolean; stampLastUsed?: boolean },
+    ): Promise<{ ok: boolean; superseded?: boolean; reason?: string }> => {
       if (!path) {
         setError(i18n.t("messages.config_required"));
         setStatus("error");
@@ -359,14 +385,14 @@ export function useVpnActions({
         // completes (before the connect); the Rust side also clears it on the terminal
         // outcome. Only raised when there IS a teardown — a direct connect from a
         // disconnected state has no intermediate Disconnected to suppress. Bare bool (D-29).
-        // Fable-A review #6: `isSwitch: true` — a MANUAL SERVER SWITCH (and the auto-switch, which
+        // review #6: `isSwitch: true` — a MANUAL SERVER SWITCH (and the auto-switch, which
         // also routes through here) fires the NEUTRAL `switching` start plate («Переключаю
         // сервер…»), not `reconnecting`'s «Связь прервалась» — the link did not drop, the user
         // (or the engine) deliberately chose another server. The hint is needed because a manual
         // switch shares origin=Manual with save-and-reconnect, so the Rust seam cannot tell them
         // apart from the origin alone.
         void invoke("set_switch_or_reconnect_pending", { pending: true, isSwitch: true });
-        // F-8 (Fable-5): arm the teardown-settled resolver BEFORE the vpn_disconnect invoke. Rust
+        // F-8: arm the teardown-settled resolver BEFORE the vpn_disconnect invoke. Rust
         // emits the final Disconnected event BEFORE vpn_disconnect's promise resolves; arming the
         // resolver AFTER the await (as before) left a window where the settled edge was processed
         // with reconnectResolve still null → the teardown half of every switch flashed the
@@ -375,29 +401,15 @@ export function useVpnActions({
         // event/continuation ordering: reduceVpnStatus reads this armed `reconnectResolve` as its
         // `reconnectPending` guard (F7 — the restored pre-CA-1 `!reconnectResolve.current` gate) and
         // drops the neutral «VPN отключён» on the connected/disconnecting→disconnected teardown leg.
-        // This is the SAME reconnectResolve pattern as handleReconnect, just armed one step earlier.
-        const teardownSettled = new Promise<void>((resolve) => {
-          reconnectResolve.current = resolve;
-          setTimeout(() => {
-            if (reconnectResolve.current === resolve) {
-              reconnectResolve.current = null;
-              resolve();
-            }
-          }, 5000);
-        });
+        const teardown = armTeardown(reconnectResolve);
         setStatus("disconnecting");
         try {
           await invoke("vpn_disconnect");
         } catch (e) {
-          // WR-02 abort path (same as handleReconnect lines 108-123): a teardown
-          // REJECT means no "disconnected" event will ever fire — do NOT fall through
-          // to the wait (it would hang on the spinner for the full 5s safety window).
-          // Surface the error now and stop; do not proceed to connect.
-          // F-8: the resolver armed above (for the teardown-settled wait) is now orphaned — no
-          // Disconnected will fire for this rejected teardown. It self-cleans: the 5s safety timer
-          // nulls it (`reconnectResolve.current === resolve`), or the next switch overwrites it. A
-          // stray Disconnected in that window resolves only the abandoned (un-awaited) promise —
-          // harmless. (Left as-is to keep the shared ref immutable per react-hooks/immutability.)
+          // WR-02 abort path (same as in handleReconnect): a teardown REJECT means no
+          // "disconnected" event will ever fire — do NOT fall through to the wait (it would hang
+          // on the spinner). Surface the error now and stop; do not proceed to connect.
+          teardown.release();
           // Phase 13 (BL-01): drop the suppression intent — no Disconnected will fire, so a
           // stale true must not swallow a later genuine user «Отключено».
           void invoke("set_switch_or_reconnect_pending", { pending: false });
@@ -406,37 +418,18 @@ export function useVpnActions({
           // Phase 14 (14-04): the teardown rejected — the switch never reached B, so report
           // failure. The App revert re-points to the previous config A (which is still the
           // connected server here), so the user stays put with a calm info notice.
-          return { ok: false };
+          return { ok: false, reason: formatError(e) };
         }
 
         // Wait for the real "disconnected" event (sidecar fully torn down) before we connect the new
-        // config — the safety timeout (armed above) resolves after 5s if it never comes.
-        await teardownSettled;
+        // config.
+        await teardown.wait();
 
         // Phase 13 (BL-01): the intermediate teardown Disconnected has passed (suppressed) —
         // drop the intent so the destination connect's own outcome plate fires and a later
         // genuine user disconnect still shows «Отключено». (Rust also clears on Connected/Error.)
         void invoke("set_switch_or_reconnect_pending", { pending: false });
 
-        // BUG-B (17-uat) B1: NOW — the old tunnel is torn down (teardownSettled resolved) and the
-        // destination is genuinely INACTIVE — is the ONE honest moment to probe the destination and seed
-        // its freeze cache. A manual «Переключиться» used to push the notification ping BEFORE the
-        // teardown (in performSwitch), riding tunnel A → through-tunnel garbage, and never seeded the
-        // active card → the switched-to card fell to «● —». The SEEDED variant pushes the notification
-        // AND seeds lastGoodByPath[dest] from the SAME single probe. `seedAfterTeardown` is passed only by
-        // the MANUAL performSwitch path (the auto-switch stamps its own AutoSwitch origin/plate inside
-        // this seam and must NOT be re-stamped Manual). It never rejects (every invoke inside is caught),
-        // so it cannot abort the switch, and it is AWAITED so the push lands before the Rust Connected
-        // edge peeks the cell (13-12) and the seed lands before the connected freeze. Wrapped
-        // defensively (BUG-B B1): a probe/push/seed failure must NEVER abort the switch — the connect
-        // proceeds regardless (the callback also catches internally, this is belt-and-suspenders).
-        if (opts?.seedAfterTeardown && pushPendingConnectPingSeeded) {
-          try {
-            await pushPendingConnectPingSeeded(path);
-          } catch {
-            // A probe/push/seed failure must not block the switch — fall through to vpn_connect.
-          }
-        }
       }
 
       // Connect the selected config. handleConnect is NOT reused here because it always
@@ -445,6 +438,7 @@ export function useVpnActions({
       // identical to handleConnect otherwise.
       try {
         setStatus("connecting");
+        stampManualOrigin();
         // 3.5 F-VERDICT (F11): vpn_connect now returns a ConnectOutcome { spawned, reason }. A
         // NO-SPAWN supersede (a genuine tray/manual disconnect landed during the connect — Rust's
         // FAB-R4 / cancel bails) RESOLVES (not rejects) with spawned:false. That is NEITHER a live
@@ -466,8 +460,8 @@ export function useVpnActions({
         // Phase 14 (14-04): B failed to connect — report failure so the App reverts to the
         // previous config A (D-05). The status is already `error`; the App's revert re-points
         // config.configPath back to A, reconnects A via this SAME vpn_connect path, and shows a
-        // calm `ErrorBanner variant="info"` (never red for a switch-failed-reverted).
-        return { ok: false };
+        // calm notice (never red for a switch-failed-reverted) that names the reason returned here.
+        return { ok: false, reason: formatError(e) };
       }
 
       // The connect was accepted — mark this config last-used so the lead card sorts to
@@ -492,7 +486,7 @@ export function useVpnActions({
       // this to a failure — the tunnel is up). Report success so the App does NOT trigger a revert.
       return { ok: true };
     },
-    [status, config, i18n, setStatus, setError, reconnectResolve, markLastUsed, pushPendingConnectPingSeeded],
+    [status, config, i18n, setStatus, setError, reconnectResolve, markLastUsed],
   );
 
   return { handleConnect, handleDisconnect, handleReconnect, switchTo, markLastUsed };

@@ -1,7 +1,12 @@
 ; Based on Tauri CLI 2.10.1, tag tauri-cli-v2.10.1.
 ; Source: crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi
 ; Upstream SHA-256: fe22026f68bdb3292fab376756035496ce0a35e3d580e06ebaa6a28295916eb3
-; Local change: only the maintenance page is replaced; install and uninstall stay upstream.
+; Local changes: the maintenance page is replaced, a file that cannot be written is never skipped
+; (AllowSkipFiles off, above Section EarlyChecks), Section Install probes every file it replaces
+; before the first one, Section Uninstall removes a held binary at the next restart, and Section
+; Install and Section Uninstall insert this project's close-the-app macros, an install that
+; stopped ends on one Close button (instfiles leave function); everything else stays
+; upstream.
 Unicode true
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
@@ -187,6 +192,8 @@ Var AppStartMenuFolder
 !insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
 
 ; 7. Installation page
+; A stopped install ends on one Close button, see TtInstFilesLeave in the hooks.
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE TtInstFilesLeave
 !insertmacro MUI_PAGE_INSTFILES
 
 ; 8. Finish page
@@ -311,6 +318,16 @@ Function .onInit
   !endif
 FunctionEnd
 
+; A file the install cannot write is never skipped (owner, 2026-11-10: install, update and
+; reinstall behave like any standard Windows installer). With NSIS's default, AllowSkipFiles on,
+; a locked file gets Abort/Retry/Ignore and a silent run (/S, which the in-app update uses)
+; answers Ignore: the old file stays, the run exits 0, and the folder holds two builds at once,
+; such as an older trusttunnel.exe next to this build's uninstaller. With it off the dialog
+; offers Retry and Cancel only, Cancel stops the install at that file, and a silent run fails
+; there with exit code 2 instead of skipping. It is a compiler flag that covers every `File`
+; below it in the script, so it stands after the last !include and before the first Section;
+; lifecycle.rs pins that no file compiled with this template turns skipping back on.
+AllowSkipFiles off
 
 Section EarlyChecks
   ; Abort silent installer if downgrades is disabled
@@ -430,10 +447,37 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; D-09 (owner, 2026-11-05): the pre-install hook above already stopped the old program by
+  ; image path when the previous install's capability record matched the executable on disk.
+  ; The template check, which kills every process of the same name, runs only when it did not.
+  !insertmacro TT_INSTALL_APP_CHECK_FALLBACK
+
+  ; 38-16 (owner, 2026-11-10): every file this section replaces is probed for writing before
+  ; the first one is replaced, one insert per `File` below plus the uninstaller. A file that stays
+  ; held stops the install here with Retry/Cancel (a silent run cancels), so a lock never leaves
+  ; part of this build next to the rest of the old one; lifecycle.rs pins the list against the
+  ; `File` lines.
+  !insertmacro TT_PREFLIGHT_WRITABLE "$INSTDIR\${MAINBINARYNAME}.exe"
+  {{#each resources}}
+    !insertmacro TT_PREFLIGHT_WRITABLE "$INSTDIR\\{{this.[1]}}"
+  {{/each}}
+  {{#each binaries}}
+    !insertmacro TT_PREFLIGHT_WRITABLE "$INSTDIR\\{{this}}"
+  {{/each}}
+  !insertmacro TT_PREFLIGHT_WRITABLE "$INSTDIR\uninstall.exe"
 
   ; Copy main executable
+  ; D-09: the capability record below (TT_RECORD_PROCESS_HELPER) must describe the executable
+  ; THIS run extracted. With AllowSkipFiles off a locked executable cannot be skipped: `File`
+  ; offers Retry/Cancel, and Cancel (the answer of a silent run) stops the install right here.
+  ; The outcome is still kept, as a second guard: the flag is cleared just before the extraction
+  ; and read right after it, and the record is written only when this extraction succeeded, so
+  ; a later change that let a file be skipped could not record the old executable as this one.
+  ClearErrors
   File "${MAINBINARYSRCPATH}"
+  ${IfNot} ${Errors}
+    StrCpy $TT_MAIN_BINARY_EXTRACTED "1"
+  ${EndIf}
 
   ; Copy resources
   {{#each resources_dirs}}
@@ -484,6 +528,14 @@ Section Install
 
   ; Save current MAINBINARYNAME for future updates
   WriteRegStr SHCTX "${UNINSTKEY}" "MainBinaryName" "${MAINBINARYNAME}.exe"
+
+  ; D-09 (owner, 2026-11-05): records that the executable just extracted understands
+  ; install_helper::STOP_ARG, as that executable's file time. The next install or update reads
+  ; it (before this line runs) and asks the installed executable to stop its own processes by
+  ; image path only when the executable on disk still has that time. An older executable
+  ; started with an unknown argument would launch the app instead, so a missing or different
+  ; record keeps the by-name check.
+  !insertmacro TT_RECORD_PROCESS_HELPER
 
   ; Registry information for add/remove programs
   WriteRegStr SHCTX "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
@@ -567,20 +619,46 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; D-09 (owner, 2026-11-05): ask first when the app is running, then stop only the
+  ; TrustTunnel processes that run from $INSTDIR (by image path, not by name or saved PID).
+  ; The same gate as the install path decides: only an executable the capability record names
+  ; has the helper. Any other executable (no record, or a file the record does not describe)
+  ; gets the template's by-name CheckIfAppIsRunning, the usual close-the-app step of an
+  ; uninstaller, which the owner accepted as the normal behaviour for that case (2026-11-10).
+  !insertmacro TT_STOP_APP_FOR_INSTALL
+  ; D-08 (owner, 2026-11-05): with the erase checkbox ticked, and never on an update, this
+  ; account's saved passwords go too. It runs the installed executable only when the gate
+  ; above did, so it stays above the first Delete of that executable.
+  !insertmacro TT_ERASE_ACCOUNT_SECRETS
+  ; Phase 41 (D-21): a shared mobile hotspot is given back by the executable deleted below.
+  !insertmacro TT_RESTORE_SHARING
+
+  ; 38-16 (owner, 2026-11-10): wait (bounded) until each binary is released, delete it, and a
+  ; binary still held after that is moved aside and removed at the next restart instead of
+  ; being left in the folder for good; lifecycle.rs pins one wait and one follow-up per Delete.
+  !insertmacro TT_UNINSTALL_WAIT_RELEASED "$INSTDIR\${MAINBINARYNAME}.exe"
+  {{#each resources}}
+    !insertmacro TT_UNINSTALL_WAIT_RELEASED "$INSTDIR\\{{this.[1]}}"
+  {{/each}}
+  {{#each binaries}}
+    !insertmacro TT_UNINSTALL_WAIT_RELEASED "$INSTDIR\\{{this}}"
+  {{/each}}
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro TT_REMOVE_AT_RESTART_IF_HELD "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; Delete resources
   {{#each resources}}
     Delete "$INSTDIR\\{{this.[1]}}"
+    !insertmacro TT_REMOVE_AT_RESTART_IF_HELD "$INSTDIR\\{{this.[1]}}"
   {{/each}}
 
   ; Delete external binaries
   {{#each binaries}}
     Delete "$INSTDIR\\{{this}}"
+    !insertmacro TT_REMOVE_AT_RESTART_IF_HELD "$INSTDIR\\{{this}}"
   {{/each}}
 
   ; Delete app associations

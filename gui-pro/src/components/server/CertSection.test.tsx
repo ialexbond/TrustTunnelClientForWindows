@@ -73,7 +73,7 @@ describe("CertSection summary card", () => {
   it("renders summary card title", async () => {
     render(<CertSection state={stateWith(sampleLetsEncryptCert)} security={mockSecurity} />);
     expect(await screen.findByTestId("cert-summary-card")).toBeVisible();
-    expect(screen.getByText(/TLS Сертификат/i)).toBeVisible();
+    expect(screen.getByText(/TLS-сертификат/i)).toBeVisible();
   });
 
   it("subtitle shows the cert type + the real server address", async () => {
@@ -154,6 +154,62 @@ describe("CertSection summary card", () => {
     await waitFor(() => expect(setCertRaw).toHaveBeenCalledWith(fetched));
   });
 
+  it("FIX-03: a failed fetch pushes the action sentence with the raw text only as detail", async () => {
+    const pushSuccess = vi.fn();
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("Boom: ssh dial failed at relay"));
+    render(
+      <CertSection
+        state={stateWith(null, { pushSuccess })}
+        security={mockSecurity}
+      />,
+    );
+    await waitFor(() => {
+      expect(pushSuccess).toHaveBeenCalledWith(
+        i18n.t("errors.action.check_cert"),
+        "error",
+        { detail: expect.stringContaining("ssh dial failed at relay") },
+      );
+    });
+    expect(pushSuccess).not.toHaveBeenCalledWith(
+      expect.stringContaining("ssh dial failed"),
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(screen.queryByText(/ssh dial failed/)).toBeNull();
+  });
+
+  // IN-12 / WR-17 / T-35-55: typed values are removed by value before the shape passes, so an
+  // SSH password shaped like an IPv4 address leaves no fragment, and the typed host and user
+  // never reach the snackbar detail.
+  it("a failed fetch echoing the typed password, host and user leaves none of them in the detail", async () => {
+    const pushSuccess = vi.fn();
+    vi.mocked(invoke).mockRejectedValueOnce(
+      new Error("auth Sx7pw-10.0.0.5 rejected for admin@vpn.example.com, see https://letsencrypt.org/docs/"),
+    );
+    render(
+      <CertSection
+        state={stateWith(null, {
+          pushSuccess,
+          sshParams: {
+            host: "vpn.example.com",
+            port: 22,
+            user: "admin",
+            password: "Sx7pw-10.0.0.5",
+            keyPath: undefined,
+          },
+        })}
+        security={mockSecurity}
+      />,
+    );
+    await waitFor(() => expect(pushSuccess).toHaveBeenCalled());
+    const detail = String(pushSuccess.mock.calls[0][2]?.detail ?? "");
+    expect(detail).toContain("rejected for");
+    expect(detail).toContain("https://letsencrypt.org/docs/");
+    for (const needle of ["Sx7pw", "10.0.0.5", "vpn.example.com", "admin"]) {
+      expect(detail).not.toContain(needle);
+    }
+  });
+
   it("reports a fetch failure via state.pushSuccess(_, 'error')", async () => {
     const pushSuccess = vi.fn();
     vi.mocked(invoke).mockRejectedValueOnce(new Error("ssh dial failed"));
@@ -164,7 +220,7 @@ describe("CertSection summary card", () => {
       />,
     );
     await waitFor(() => {
-      expect(pushSuccess).toHaveBeenCalledWith(expect.any(String), "error");
+      expect(pushSuccess).toHaveBeenCalledWith(expect.any(String), "error", expect.anything());
     });
     // After the fetch settles (error), the real card replaces the skeleton.
     await waitFor(() =>
@@ -236,9 +292,9 @@ describe("CertSection summary card", () => {
     const btn = await screen.findByTestId("cert-configure-button");
     expect(btn).not.toBeDisabled();
     fireEvent.click(btn);
-    // Modal opens — Card title (h3) + Modal title (h2) = 2 instances of «TLS Сертификат».
+    // Modal opens — Card title (h3) + Modal title (h2) = 2 instances of «TLS-сертификат».
     await waitFor(() => {
-      const headings = screen.getAllByText(/TLS Сертификат/i);
+      const headings = screen.getAllByText(/TLS-сертификат/i);
       expect(headings.length).toBeGreaterThanOrEqual(2);
     });
   });

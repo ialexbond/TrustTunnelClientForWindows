@@ -647,7 +647,11 @@ function emittedScriptSubject(o) {
 
   const isTermination = (s) => {
     const [a, b] = s.split(/\s+/);
-    return (a === "!insertmacro" && b === "CheckIfAppIsRunning") || a === "nsis_tauri_utils::FindProcess";
+    // D-09: TT_STOP_APP_FOR_INSTALL is the capability-gated close step the pre-install hook inserts.
+    return (
+      (a === "!insertmacro" && (b === "CheckIfAppIsRunning" || b === "TT_STOP_APP_FOR_INSTALL")) ||
+      a === "nsis_tauri_utils::FindProcess"
+    );
   };
 
   for (const relApp of ORDERING_APPS) {

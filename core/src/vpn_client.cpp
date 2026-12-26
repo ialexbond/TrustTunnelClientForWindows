@@ -108,7 +108,35 @@ static void endpoint_connector_finalizer(void *arg, TaskId task_id) {
 
     // reconnect or `listen` was called before connection procedure completion
     if (self->client_listener != nullptr) {
+        // The user DNS proxy listener is started by whichever of three events comes last: the endpoint session
+        // opens (`endpoint_connector_handler`, needs `listener_config` already set), `listen` runs in the
+        // CONNECTED state, or this finalizer. A session that opens before `listen` sets `listener_config`, with
+        // `listen` then running before this deferred finalizer moves the FSM to CONNECTED, is covered by neither of
+        // the first two. Without this the profile DNS upstreams are silently dropped and DNS falls back to the
+        // system resolver.
+        // It starts before `on_exclusions_updated`, which queues the background exclusion lookups: those must go
+        // to the profile DNS. Queued while it is not up yet, they went to the system resolver and expired.
+        if (self->listener_config.dns_upstreams.size > 0 && self->dns_proxy_listener == nullptr) {
+            VpnError error = start_dns_proxy_listener(self);
+            if (error.code != VPN_EC_NOERROR) {
+                log_client(self, err, "Failed to start DNS proxy listener: {} ({})", safe_to_string_view(error.text),
+                        error.code);
+                // Keep "listener exists" meaning "listener is running"
+                if (self->dns_proxy_listener != nullptr) {
+                    self->dns_proxy_listener->deinit();
+                    self->dns_proxy_listener = nullptr;
+                }
+                // The exclusions still have to be applied without the user DNS
+                self->tunnel->on_exclusions_updated();
+                VpnDnsUpstreamUnavailableEvent event = {};
+                self->parameters.handler.func(
+                        self->parameters.handler.arg, vpn_client::EVENT_DNS_UPSTREAM_UNAVAILABLE, &event);
+                return;
+            }
+        }
+
         self->tunnel->on_exclusions_updated();
+
         if (self->dns_proxy_listener != nullptr && !self->do_dns_upstream_health_check()) {
             log_client(self, dbg, "Failed to start DNS upstream health check");
             VpnDnsUpstreamUnavailableEvent event = {};
@@ -495,6 +523,8 @@ VpnError VpnClient::listen(std::unique_ptr<ClientListener> listener, const VpnLi
     // got here after connect procedure completion
     if (this->fsm.get_state() == vpn_client::S_CONNECTED) {
         this->tunnel->on_exclusions_updated();
+        // EC-74: the connect-time recompute ran before the TUN existed, so its answer cannot reflect a loop.
+        this->tunnel->on_bypass_availability_recomputed();
 
         if (this->listener_config.dns_upstreams.size > 0 && this->dns_proxy_listener == nullptr) {
             error = start_dns_proxy_listener(this);
@@ -676,6 +706,12 @@ void VpnClient::update_bypass_ip_availability() {
     }
     log_client(this, dbg, "IPv4: {}, IPv6: {}", x.test(IPV4), x.test(IPV6));
     this->bypass_upstream->update_ip_availability(x);
+    // The UDP route check above cannot see a loop into the TUN, so a probe through the listener's TUN decides
+    // (EC-74). The recompute before the listener exists does not probe: the listener's start does, or the end of the
+    // connect when the listener was there first.
+    if (this->tunnel && this->client_listener) {
+        this->tunnel->on_bypass_availability_recomputed();
+    }
 }
 
 // Try connecting a protected UDP socket to determine if a route to `address` exists in the local routing table.

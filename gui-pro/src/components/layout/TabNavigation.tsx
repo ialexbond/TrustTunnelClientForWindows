@@ -34,6 +34,13 @@ interface TabNavigationProps {
    * the install finishes (done/error/cancel). Default `false`.
    */
   locked?: boolean;
+  /**
+   * Phase 37 (D-12): tabs that hold unsaved edits. A static 8 px dot in the warning colour (not the
+   * accent, which already means "update available") marks them. Only «Маршрутизация» can ever show
+   * it; any other id is ignored. App passes it only while Routing is dirty and not the active tab.
+   * Default: empty.
+   */
+  unsavedTabs?: ReadonlyArray<"connection" | "routing">;
 }
 
 interface TabDef {
@@ -62,6 +69,7 @@ export function TabNavigation({
   hasAppUpdate = false,
   hasSidecarUpdate = false,
   locked = false,
+  unsavedTabs = [],
 }: TabNavigationProps) {
   const { t } = useTranslation();
   const navRef = useRef<HTMLElement>(null);
@@ -256,6 +264,25 @@ export function TabNavigation({
                   role="status"
                   aria-label={t("app.update.dot_aria")}
                   data-testid="control-sidecar-update-dot"
+                />
+              )}
+              {/* Phase 37 (D-12, UI-14): pending-edits dot, Routing only (E-05). Warning colour, not
+                  the accent that means "update"; static like the update dots. role img keeps it in
+                  the tab's accessible name. */}
+              {tab.id === "routing" && unsavedTabs.includes("routing") && (
+                <span
+                  style={{
+                    position: "absolute",
+                    top: 8,
+                    right: 8,
+                    width: 8,
+                    height: 8,
+                    borderRadius: "50%",
+                    backgroundColor: "var(--color-warning-marker)",
+                  }}
+                  role="img"
+                  aria-label={t("unsaved.dot_aria")}
+                  data-testid="routing-unsaved-dot"
                 />
               )}
             </button>

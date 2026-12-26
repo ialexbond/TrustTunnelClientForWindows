@@ -159,3 +159,27 @@ describe("FormField", () => {
     expect(input).toBe(screen.getByPlaceholderText("gw"));
   });
 });
+
+describe("Input aria-invalid", () => {
+  // Phase 37 (D-14 groundwork): a pinned footer finds the first invalid field by [aria-invalid="true"].
+  it("marks the input invalid and described by the error text when there is an error", () => {
+    render(<Input error="x" placeholder="bad" />);
+    const input = screen.getByPlaceholderText("bad");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).toHaveAccessibleDescription("x");
+  });
+
+  it("leaves the attribute out without an error", () => {
+    render(<Input placeholder="ok" helperText="hint" />);
+    const input = screen.getByPlaceholderText("ok");
+    expect(input).not.toHaveAttribute("aria-invalid");
+    expect(input).not.toHaveAttribute("aria-describedby");
+  });
+
+  it("keeps a caller's aria-describedby next to the error id", () => {
+    render(<Input error="x" placeholder="both" aria-describedby="mine" />);
+    const ids = (screen.getByPlaceholderText("both").getAttribute("aria-describedby") ?? "").split(" ");
+    expect(ids).toContain("mine");
+    expect(ids).toHaveLength(2);
+  });
+});

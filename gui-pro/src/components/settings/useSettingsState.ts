@@ -1,11 +1,25 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { VpnConfig, VpnStatus } from "../../shared/types";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { useAutoSave } from "../../shared/hooks/useAutoSave";
-import { formatError } from "../../shared/utils/formatError";
+import { usePresentError } from "../../shared/utils/presentError";
+import {
+  publishUnsaved,
+  registerPeerDiscard,
+  registerPeerSave,
+  saveAndReconnect,
+  type PeerResult,
+  type SaveOutcome,
+} from "../../shared/utils/saveCoordinator";
+
+import { isLiveStatus } from "../../shared/utils/vpnStatus";
+
+// The definition moved to shared/utils/vpnStatus.ts (Phase 37 D-02); ConfigEditView, ConfigCard and
+// useSessionOverrides keep importing it from here.
+export { isLiveStatus };
 
 // ═══════════════════════════════════════════════════════
 // Types
@@ -25,7 +39,9 @@ export interface ClientConfig {
     custom_sni: string;
     has_ipv6: boolean;
     username: string;
-    password: string;
+    // Absent from the view data: the VPN password is read only by the reveal command (37.2 D-13)
+    // and a save without it keeps the stored one.
+    password?: string;
     // dns_upstreams lives under [endpoint] in the real config (sidecar contract).
     // The C++ core reads it from here, not from a top-level key (UAT-F05/F06/F07).
     dns_upstreams?: string[];
@@ -58,13 +74,20 @@ export interface SettingsProps {
   onVpnModeChange?: (mode: string) => void;
   /**
    * B3 (16-UAT round 2): when `false`, disable BOTH silent auto-write-to-disk paths — the
-   * 1200ms debounce (useAutoSave, fires while VPN is disconnected) AND the `tt-peer-save`
-   * window listener (fires when a sibling panel saves). Persistence then happens ONLY on the
+   * 1200ms debounce (useAutoSave, fires while VPN is disconnected) AND the save-coordinator peer
+   * registration (a sibling panel's «Сохранить и переподключить» flushes registered peers). Persistence then happens ONLY on the
    * explicit `handleSave` button. DEFAULT `true` so the inline Settings/Routing/live-apply
    * panels are unchanged; the per-config editor (ConfigEditView, the surface with a real
    * «Сохранить» button) passes `false` so edits never touch disk before the button.
    */
   autoSave?: boolean;
+}
+
+export interface HandleSaveOptions {
+  /** A caller that reconnects itself after the save: a failure then says the VPN was not reconnected (D-12). */
+  reconnectIntent?: boolean;
+  /** Replaces the default success snackbar text; still exactly one snackbar (D-04: «applies at the next connection»). */
+  successText?: string;
 }
 
 export interface SettingsState {
@@ -81,6 +104,12 @@ export interface SettingsState {
    * the field and never exercise the load-error branch).
    */
   loadError?: boolean;
+  /**
+   * Counts the successful reads of the profile from disk (the first load, a path switch, a revert).
+   * A field edit does not change it. The editor drops a revealed password when it changes. Optional
+   * for the same reason as `loadError`.
+   */
+  loadVersion?: number;
   localPath: string;
   dirty: boolean;
   status: VpnStatus;
@@ -90,7 +119,23 @@ export interface SettingsState {
   updateField: (path: string, value: unknown) => void;
   /** Save the per-config .toml. Resolves to `true` on success, `false` on failure — lets a
    *  caller (ConfigEditView) close the modal only when the save actually succeeded. */
-  handleSave: (reconnect?: boolean) => Promise<boolean>;
+  handleSave: (reconnect?: boolean, opts?: HandleSaveOptions) => Promise<boolean>;
+  /** «Сохранить и переподключить»: awaits every panel's save, then reconnects once (UI-04, D-12). */
+  handleSaveAndReconnect: () => Promise<void>;
+  /**
+   * Back to what is on disk (D-09): reads the profile again and drops the draft. Optional for the
+   * same reason as `loadError`: the section tests and stories that build a SettingsState by hand
+   * predate it; the hook always returns it.
+   */
+  revert?: () => Promise<void>;
+  /** Unsaved AND the change reaches the tunnel (anything but the endpoint display name). Optional like `revert`. */
+  affectsTunnel?: boolean;
+  /**
+   * Exactly the config a save sends to `save_client_config` (null until the profile is loaded). The
+   * open editor hands this copy to Rust for an exit the user did not answer, so the stash and the
+   * Save button can never disagree on the shape. Optional like `revert`.
+   */
+  draftForSave?: ClientConfig | null;
   browseConfig: () => Promise<void>;
   clearConfig: () => void;
   pushSuccess: (msg: string, type?: "success" | "error") => void;
@@ -143,6 +188,21 @@ function deepEqual(a: unknown, b: unknown): boolean {
 }
 
 // ═══════════════════════════════════════════════════════
+// Does a draft change what the tunnel does?
+// ═══════════════════════════════════════════════════════
+
+// Only the display name of the endpoint is cosmetic; every other key reaches the sidecar. The bar
+// uses this to offer «Сохранить и переподключить» only when a reconnect would change something.
+export function configChangeAffectsTunnel(draft: ClientConfig, saved: ClientConfig): boolean {
+  const withoutName = (c: ClientConfig): ClientConfig => {
+    const clone: ClientConfig = JSON.parse(JSON.stringify(c));
+    if (clone.endpoint) delete clone.endpoint.name;
+    return clone;
+  };
+  return !deepEqual(withoutName(draft), withoutName(saved));
+}
+
+// ═══════════════════════════════════════════════════════
 // DNS upstreams normalization (UAT-F05/F06/F07)
 // ═══════════════════════════════════════════════════════
 //
@@ -192,9 +252,12 @@ export function useSettingsState(props: SettingsProps): SettingsState {
   const [loadError, setLoadError] = useState(false);
   const [localPath, setLocalPath] = useState(configPath);
   const [reloadKey, setReloadKey] = useState(0);
+  const [loadVersion, setLoadVersion] = useState(0);
+  const [, setSavedVersion] = useState(0);
 
   // ─── SnackBar (global) ───
   const pushSuccess = useSnackBar();
+  const presentErr = usePresentError();
 
   // ─── Dirty tracking via deep equal ───
   const savedConfig = useRef<ClientConfig | null>(null);
@@ -213,8 +276,9 @@ export function useSettingsState(props: SettingsProps): SettingsState {
   }, [configPath]);
 
   // ─── Load config ───
-  const loadConfig = useCallback(async () => {
-    if (!localPath) return;
+  // Resolves true when the file was read (or there is nothing to read), false when the read failed.
+  const loadConfig = useCallback(async (): Promise<boolean> => {
+    if (!localPath) return true;
     try {
       setError("");
       setLoadError(false);
@@ -228,11 +292,15 @@ export function useSettingsState(props: SettingsProps): SettingsState {
       const normalized = normalizeDnsUpstreams(data);
       setConfig(normalized);
       savedConfig.current = JSON.parse(JSON.stringify(normalized));
+      setLoadVersion((v) => v + 1);
+      return true;
     } catch (e) {
       // 11-06: flag the load failure so ConfigEditView can render the in-modal load-error
       // branch (the SnackBar still fires for the settings-tab surface that has no banner).
       setLoadError(true);
-      pushSuccess(formatError(e), "error");
+      const presented = presentErr(e, "errors.action.load_settings");
+      pushSuccess(presented.text, "error", presented.detail ? { detail: presented.detail } : undefined);
+      return false;
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [localPath, reloadKey]);
@@ -284,61 +352,166 @@ export function useSettingsState(props: SettingsProps): SettingsState {
     return clone;
   }, [config]);
 
+  // The same object every save path writes; memoized so it only changes when an edit does.
+  const draftForSave = useMemo(() => buildConfigToSave(), [buildConfigToSave]);
+
+  // ─── Write the config to disk (every save path goes through here; throws on failure) ───
+  // The baseline and the card summary are updated before it returns, so the caller continues
+  // with `dirty` already false.
+  const writeConfig = useCallback(async () => {
+    if (!config || !localPath) return;
+    const configToSave = buildConfigToSave();
+    await invoke("save_client_config", {
+      configPath: localPath,
+      config: configToSave,
+    });
+    savedConfig.current = JSON.parse(JSON.stringify(config));
+    onConfigChange({ configPath: localPath, logLevel: config.loglevel });
+    // `dirty` is derived from a ref, so a write that sets no other state still needs a render.
+    setSavedVersion((v) => v + 1);
+  }, [config, localPath, buildConfigToSave, onConfigChange]);
+
+  // A failed save shows the action sentence with copyable details (D-09). With a reconnect
+  // requested it says so: the VPN stays as it was (D-12).
+  const pushSaveError = useCallback(
+    (e: unknown, reconnectIntent: boolean) => {
+      const presented = presentErr(e, "errors.action.save_settings");
+      pushSuccess(
+        reconnectIntent ? t("errors.save_failed_not_reconnected") : presented.text,
+        "error",
+        presented.detail ? { detail: presented.detail } : undefined,
+      );
+    },
+    [presentErr, pushSuccess, t],
+  );
+
   // ─── Silent save (for auto-save — subtle snackbar, no saving spinner) ───
   const silentSave = useCallback(async () => {
     if (!config || !localPath) return;
     try {
-      const configToSave = buildConfigToSave();
-      await invoke("save_client_config", {
-        configPath: localPath,
-        config: configToSave,
-      });
-      savedConfig.current = JSON.parse(JSON.stringify(config));
-      onConfigChange({ configPath: localPath, logLevel: config.loglevel });
+      await writeConfig();
       pushSuccess(t("messages.settings_saved", "Настройки сохранены"));
     } catch (e) {
-      pushSuccess(formatError(e), "error");
+      pushSaveError(e, false);
     }
-  }, [config, localPath, buildConfigToSave, onConfigChange, pushSuccess, t]);
+  }, [config, localPath, writeConfig, pushSuccess, pushSaveError, t]);
 
   // ─── Manual save (with UI feedback, snackbar, reconnect) ───
   // Returns true on a successful save (so ConfigEditView can close the modal only then),
   // false on failure. The error is surfaced as a SnackBar (the modal stays open to retry).
-  const handleSave = useCallback(async (reconnect = false): Promise<boolean> => {
-    if (!config || !localPath) return false;
-    setSaving(true);
-    setError("");
-    try {
-      const configToSave = buildConfigToSave();
-      await invoke("save_client_config", {
-        configPath: localPath,
-        config: configToSave,
-      });
-      savedConfig.current = JSON.parse(JSON.stringify(config));
-      onConfigChange({ configPath: localPath, logLevel: config.loglevel });
+  // `reconnectIntent` is for a caller that reconnects itself after the save (ConfigEditView): a
+  // failure then says the VPN was not reconnected (D-12).
+  const handleSave = useCallback(
+    async (reconnect = false, opts?: HandleSaveOptions): Promise<boolean> => {
+      if (!config || !localPath) return false;
+      setSaving(true);
+      setError("");
+      try {
+        await writeConfig();
+      } catch (e) {
+        pushSaveError(e, opts?.reconnectIntent ?? reconnect);
+        setSaving(false);
+        return false;
+      }
       setSaving(false);
-      pushSuccess(t("messages.settings_saved", "Настройки сохранены"));
+      pushSuccess(opts?.successText ?? t("messages.settings_saved", "Настройки сохранены"));
 
-      if (reconnect && (status === "connected" || status === "connecting")) {
-        await onReconnect();
+      if (reconnect && isLiveStatus(status)) {
+        // The write worked: a reconnect failure must not read as a failed save (IN-08).
+        try {
+          await onReconnect();
+        } catch {
+          pushSuccess(t("messages.saved_reconnect_failed"), "error");
+        }
       }
       return true;
-    } catch (e) {
-      pushSuccess(formatError(e), "error");
-      setSaving(false);
-      return false;
-    }
-  }, [config, localPath, buildConfigToSave, onConfigChange, status, onReconnect, pushSuccess, t]);
+    },
+    [config, localPath, writeConfig, status, onReconnect, pushSuccess, pushSaveError, t],
+  );
 
-  // ─── Peer-save: when Routing panel saves, save our config too ───
-  // B3: gated on `autoSave`. When a caller opts out (ConfigEditView), a sibling panel's Save
-  // must NOT silently flush this config to disk — persistence is button-only there.
+  // ─── Save coordinator peer (UI-04) ───
+  // «Сохранить и переподключить» in ANY panel awaits this saver before reconnecting. The saver
+  // runs through a ref so the registration is stable while it always sees the latest edits, and
+  // it writes only when something is unsaved. B3: an `autoSave:false` caller (ConfigEditView) is
+  // NOT registered, so a sibling panel's save never flushes it — persistence is button-only there.
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const onReconnectRef = useRef(onReconnect);
+  onReconnectRef.current = onReconnect;
+  const peerSaverRef = useRef<() => Promise<PeerResult>>(async () => ({ ok: true, saved: false }));
+  peerSaverRef.current = async () => {
+    if (!config || !localPath || savedConfig.current === null) return { ok: true, saved: false };
+    if (deepEqual(config, savedConfig.current)) return { ok: true, saved: false };
+    try {
+      await writeConfig();
+      return { ok: true, saved: true };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  };
   useEffect(() => {
     if (!autoSave) return;
-    const handler = () => { if (dirty) silentSave(); };
-    window.addEventListener("tt-peer-save", handler);
-    return () => window.removeEventListener("tt-peer-save", handler);
-  }, [autoSave, dirty, silentSave]);
+    return registerPeerSave("settings", () => peerSaverRef.current());
+  }, [autoSave]);
+
+  // ─── Discard and the shared unsaved state (Phase 37) ───
+  // Back to what is on disk: the file is read again (loadConfig resets config and the baseline).
+  const revert = useCallback(async (): Promise<void> => {
+    await loadConfig();
+  }, [loadConfig]);
+  const discardRef = useRef<() => Promise<PeerResult>>(async () => ({ ok: true }));
+  discardRef.current = async () =>
+    (await loadConfig())
+      ? { ok: true }
+      : { ok: false, error: new Error("settings reload failed") };
+  // Same opt-out as the saver: an autoSave:false caller (ConfigEditView) neither registers nor
+  // publishes, so its edits never reach the bar or the tab dot (D-12, D-19); the open editor is
+  // reached through the separate open-editor registry instead.
+  useEffect(() => {
+    if (!autoSave) return;
+    return registerPeerDiscard("settings", () => discardRef.current());
+  }, [autoSave]);
+
+  const affectsTunnel =
+    dirty &&
+    config !== null &&
+    savedConfig.current !== null &&
+    configChangeAffectsTunnel(config, savedConfig.current);
+  useEffect(() => {
+    if (!autoSave) return;
+    publishUnsaved("settings", dirty ? { dirty: true, affectsTunnel, invalid: false } : null);
+  }, [autoSave, dirty, affectsTunnel]);
+  useEffect(() => {
+    if (!autoSave) return;
+    return () => publishUnsaved("settings", null);
+  }, [autoSave]);
+
+  const handleSaveAndReconnect = useCallback(async () => {
+    setSaving(true);
+    // A panel that opted out of auto-save is not a registered peer but must still save itself here.
+    const unregister = autoSave ? undefined : registerPeerSave("settings", () => peerSaverRef.current());
+    let reconnectRequested = false;
+    try {
+      const outcome: SaveOutcome = await saveAndReconnect({
+        reconnect: async () => {
+          if (!isLiveStatus(statusRef.current)) return;
+          reconnectRequested = true;
+          await onReconnectRef.current();
+        },
+        reconnectFailed: () => reconnectRequested && statusRef.current === "error",
+      });
+      if (outcome.kind === "ok") {
+        pushSuccess(t("messages.settings_saved", "Настройки сохранены"));
+      } else if (outcome.kind === "save_failed") {
+        pushSaveError(outcome.error, true);
+      } else {
+        pushSuccess(t("messages.saved_reconnect_failed"), "error");
+      }
+    } finally {
+      unregister?.();
+      setSaving(false);
+    }
+  }, [autoSave, pushSuccess, pushSaveError, t]);
 
   // ─── Auto-save when VPN not active (silent, no UI) ───
   // B3: gate the debounce on `autoSave` by passing `dirty: autoSave && dirty`. When a caller
@@ -347,7 +520,9 @@ export function useSettingsState(props: SettingsProps): SettingsState {
   useAutoSave({
     dirty: autoSave && dirty,
     canSave: !!config && !!localPath,
-    isActive: status === "connected" || status === "connecting",
+    // D-02: edits wait for the user's choice in every VPN-on state, reconnecting and recovering
+    // included; with the VPN off (or in error) they save themselves.
+    isActive: isLiveStatus(status),
     onSave: silentSave,
   });
 
@@ -362,7 +537,7 @@ export function useSettingsState(props: SettingsProps): SettingsState {
     const selected = await open({
       multiple: false,
       defaultPath,
-      filters: [{ name: "TOML Config", extensions: ["toml"] }],
+      filters: [{ name: t("common.toml_file"), extensions: ["toml"] }],
     });
     if (selected) {
       try {
@@ -370,13 +545,14 @@ export function useSettingsState(props: SettingsProps): SettingsState {
         setLocalPath(copied);
         setReloadKey(k => k + 1);
         onConfigChange({ configPath: copied, logLevel: config?.loglevel || "info" });
-      } catch {
-        setLocalPath(selected as string);
-        setReloadKey(k => k + 1);
-        onConfigChange({ configPath: selected as string, logLevel: config?.loglevel || "info" });
+      } catch (e) {
+        // WR-06: a file outside the data folder is refused by every path-checked command, so a
+        // failed copy is reported and the current config stays.
+        const presented = presentErr(e, "errors.action.import_config");
+        pushSuccess(presented.text, "error", presented.detail ? { detail: presented.detail } : undefined);
       }
     }
-  }, [localPath, config, onConfigChange]);
+  }, [localPath, config, onConfigChange, presentErr, pushSuccess, t]);
 
   // ─── Clear config ───
   // 06-uat: clearing the config no longer auto-switches to the Control Panel
@@ -391,6 +567,7 @@ export function useSettingsState(props: SettingsProps): SettingsState {
     saving,
     error,
     loadError,
+    loadVersion,
     localPath,
     dirty,
     status,
@@ -399,6 +576,10 @@ export function useSettingsState(props: SettingsProps): SettingsState {
     setError,
     updateField,
     handleSave,
+    handleSaveAndReconnect,
+    revert,
+    affectsTunnel,
+    draftForSave,
     browseConfig,
     clearConfig,
     pushSuccess,

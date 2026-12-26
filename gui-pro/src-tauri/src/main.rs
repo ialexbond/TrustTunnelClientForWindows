@@ -8,6 +8,16 @@ fn main() {
         std::process::exit(code);
     }
 
+    // D-09: the installer's one-shot helpers (stop the app, erase the secrets of 38-15, give the
+    // hotspot back) run before Tauri and WebView2 start, inside the installed executable, so the
+    // installer can do what NSIS cannot, such as check a process image path.
+    if let Some(code) = trusttunnel_lib::install_helper_exit_code() {
+        std::process::exit(code);
+    }
+
+    // The environment comes from the signed-in user, the rights are those of an administrator.
+    trusttunnel_lib::settle_own_process();
+
     // The WebView2 profile is the application's ENTIRE browser-side storage: feature toggles,
     // failover exclusions, language, theme, tab memory. Nothing in the milestone review named it,
     // and that is exactly why it is dangerous — its failure mode is not an error dialog but

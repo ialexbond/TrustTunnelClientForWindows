@@ -7,6 +7,7 @@ import i18n from "../i18n";
 import { useVpnActions } from "./useVpnActions";
 import { useVpnEvents } from "./useVpnEvents";
 import type { VpnStatus, VpnConfig } from "../types";
+import { RECONNECT_SUPERSEDED, type ReconnectBefore } from "../context/VpnContext";
 
 // ─────────────────────────────────────────────────────────────────────────
 // Plan 02-12 — manual reconnect («Сохранить и переподключить») must show the
@@ -56,20 +57,16 @@ const CONFIG: VpnConfig = {
 // no-dwell guard in useVpnEvents actually runs against handleReconnect's
 // "reconnecting" set. We record every status the reducer ever produced so a test
 // can assert "disconnected" never appears mid-reconnect.
-// Fable-A review #3: `opts.pushPendingConnectPing` mirrors the App.tsx wiring — the App-owned
-// ping+origin push threaded into useVpnActions so handleReconnect can push the plate ping.
 function renderReconnectHarness(
   initialStatus: VpnStatus,
   opts?: {
-    pushPendingConnectPing?: (path: string) => Promise<void>;
-    // BUG-B (17-uat) B1: the post-teardown probe+push+SEED variant threaded from App. Wired the same
-    // way as pushPendingConnectPing so a test can assert the teardown paths (handleReconnect + a real
-    // switchTo) run it at the post-teardown/pre-connect point (honest, single probe, non-blocking).
-    pushPendingConnectPingSeeded?: (path: string) => Promise<void>;
     // WR-01 (03.1): App's arm for the pending «last used» stamp.
     armLastUsedStamp?: (path: string) => void;
     // IN-01 (03.1 round 4): App's drop for that stamp, called from handleConnect's catch.
     dropLastUsedStamp?: (path: string) => void;
+    // R2-02: App's live status reader, read again after an awaited `before` step. R3-02: it may
+    // answer with a promise.
+    liveStatus?: () => VpnStatus | Promise<VpnStatus>;
   },
 ) {
   const statusHistory: VpnStatus[] = [];
@@ -106,10 +103,9 @@ function renderReconnectHarness(
       i18n,
       reconnectResolve,
       manualReconnectActiveRef,
-      pushPendingConnectPing: opts?.pushPendingConnectPing,
-      pushPendingConnectPingSeeded: opts?.pushPendingConnectPingSeeded,
       armLastUsedStamp: opts?.armLastUsedStamp,
       dropLastUsedStamp: opts?.dropLastUsedStamp,
+      liveStatus: opts?.liveStatus,
     });
 
     return { status, actions, reconnectResolve, manualReconnectActiveRef };
@@ -382,119 +378,7 @@ describe("useVpnActions.handleReconnect (Plan 02-12 — no dwell on «Отклю
     });
   });
 
-  it("Fable-A #3: awaits the threaded pushPendingConnectPing AFTER the teardown wait and BEFORE the reconnect vpn_connect", async () => {
-    // handleReconnect was the ONLY connect initiator reaching vpn_connect without pushing
-    // pending_connect_ping / stamping origin=Manual — so the save-and-reconnect's terminal
-    // «Подключено» plate deterministically rendered ping «—». It now awaits the App-threaded
-    // pushPendingConnectPing at the only correct moment: AFTER the teardown-disconnect wait
-    // resolved (the endpoint is inactive again, so a fresh probe reads a real number — probing
-    // while the tunnel is still up reads Unreachable by design) and BEFORE handleConnect.
-    let disconnectsAtPush = -1;
-    let connectsAtPush = -1;
-    const pushPendingConnectPing = vi.fn(async () => {
-      // Snapshot the invoke ledger AT PUSH TIME so the test can prove the push landed between
-      // the teardown vpn_disconnect and the reconnect vpn_connect.
-      const names = vi.mocked(invoke).mock.calls.map((c) => c[0]);
-      disconnectsAtPush = names.filter((n) => n === "vpn_disconnect").length;
-      connectsAtPush = names.filter((n) => n === "vpn_connect").length;
-    });
-    const { hook } = renderReconnectHarness("connected", { pushPendingConnectPing });
-
-    let reconnectPromise: Promise<void>;
-    await act(async () => {
-      reconnectPromise = hook.result.current.actions.handleReconnect();
-      await Promise.resolve();
-    });
-
-    // Mid-teardown (the "disconnected" event has not fired yet) the push must NOT have run.
-    expect(pushPendingConnectPing).not.toHaveBeenCalled();
-
-    await act(async () => {
-      emitEvent("vpn-status", { status: "disconnected" });
-      await reconnectPromise;
-    });
-
-    // The push ran exactly once, targeting the active config path…
-    expect(pushPendingConnectPing).toHaveBeenCalledTimes(1);
-    expect(pushPendingConnectPing).toHaveBeenCalledWith(CONFIG.configPath);
-    // …strictly AFTER the teardown vpn_disconnect and BEFORE the reconnect vpn_connect.
-    expect(disconnectsAtPush).toBe(1);
-    expect(connectsAtPush).toBe(0);
-    // The reconnect itself still fired.
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("vpn_connect", {
-      configPath: CONFIG.configPath,
-      logLevel: CONFIG.logLevel,
-    });
-  });
-
-  it("BUG-B B1: handleReconnect runs the SEEDED post-teardown push (single probe) AFTER the teardown wait and BEFORE the reconnect vpn_connect", async () => {
-    // The save-and-reconnect keeps the App status optimistically on «reconnecting» through the teardown,
-    // so the plain pushPendingConnectPing's seed (gated on disconnected/error) was skipped → the active
-    // card fell to «● —». The SEEDED variant seeds unconditionally on an ok reading. It must run at the
-    // same honest moment: AFTER the teardown wait (endpoint inactive → fresh probe reads a real number)
-    // and BEFORE handleConnect. It replaces the plain push on this path (no double-probe).
-    let disconnectsAtPush = -1;
-    let connectsAtPush = -1;
-    const seeded = vi.fn(async () => {
-      const names = vi.mocked(invoke).mock.calls.map((c) => c[0]);
-      disconnectsAtPush = names.filter((n) => n === "vpn_disconnect").length;
-      connectsAtPush = names.filter((n) => n === "vpn_connect").length;
-    });
-    const plain = vi.fn(async () => {});
-    const { hook } = renderReconnectHarness("connected", {
-      pushPendingConnectPing: plain,
-      pushPendingConnectPingSeeded: seeded,
-    });
-
-    let reconnectPromise: Promise<void>;
-    await act(async () => {
-      reconnectPromise = hook.result.current.actions.handleReconnect();
-      await Promise.resolve();
-    });
-    // Mid-teardown neither push has run yet.
-    expect(seeded).not.toHaveBeenCalled();
-
-    await act(async () => {
-      emitEvent("vpn-status", { status: "disconnected" });
-      await reconnectPromise;
-    });
-
-    // The SEEDED variant ran exactly once for the active config, strictly between the teardown
-    // vpn_disconnect and the reconnect vpn_connect. The plain push did NOT run (the seeded variant
-    // supersedes it on the teardown path — single probe).
-    expect(seeded).toHaveBeenCalledTimes(1);
-    expect(seeded).toHaveBeenCalledWith(CONFIG.configPath);
-    expect(plain).not.toHaveBeenCalled();
-    expect(disconnectsAtPush).toBe(1);
-    expect(connectsAtPush).toBe(0);
-  });
-
-  it("BUG-B B1: a THROW inside the seeded push does NOT abort the reconnect (non-blocking)", async () => {
-    // The seeded variant catches every invoke internally, but harden the contract: even if it rejected,
-    // the reconnect must still reach vpn_connect (the seed is a UI nicety, never a gate on the connect).
-    const seeded = vi.fn(async () => {
-      throw new Error("probe blew up");
-    });
-    const { hook } = renderReconnectHarness("connected", { pushPendingConnectPingSeeded: seeded });
-
-    let reconnectPromise: Promise<void>;
-    await act(async () => {
-      reconnectPromise = hook.result.current.actions.handleReconnect();
-      await Promise.resolve();
-    });
-    await act(async () => {
-      emitEvent("vpn-status", { status: "disconnected" });
-      await reconnectPromise.catch(() => {});
-    });
-
-    // Even though the seed threw, the reconnect still fired vpn_connect for the active config.
-    expect(vi.mocked(invoke)).toHaveBeenCalledWith("vpn_connect", {
-      configPath: CONFIG.configPath,
-      logLevel: CONFIG.logLevel,
-    });
-  });
-
-  it("Fable-A #6: raises the pending intent with the RECONNECT hint (isSwitch: false → «Настройки применены» start plate)", async () => {
+  it("#6: raises the pending intent with the RECONNECT hint (isSwitch: false → «Настройки применены» start plate)", async () => {
     // A save-and-reconnect and a manual switch BOTH carry origin=Manual, so the Rust seam needs
     // the explicit hint. The FE call is unchanged (isSwitch:false); the Rust picker now maps that hint
     // to the voluntary `applyingSettings` start plate (Phase 22 UAT — was `reconnecting`, whose
@@ -718,7 +602,7 @@ describe("useVpnActions.switchTo (Phase 11 — manual switch = disconnect→conn
     });
   });
 
-  it("Fable-A #6: raises the pending intent with the SWITCH hint (isSwitch: true → neutral «Переключаю сервер…» start plate)", async () => {
+  it("#6: raises the pending intent with the SWITCH hint (isSwitch: true → neutral «Переключаю сервер…» start plate)", async () => {
     // A MANUAL server switch shares origin=Manual with the save-and-reconnect, so without the
     // hint the Rust seam fired the `reconnecting` start plate whose body «Связь прервалась —
     // восстанавливаю» falsely claimed the link dropped — the user just picked another healthy
@@ -793,7 +677,7 @@ describe("useVpnActions.switchTo (Phase 11 — manual switch = disconnect→conn
     expect(hook.result.current.status).not.toBe("error"); // a supersede is NOT a failure
   });
 
-  it("14-04: resolves { ok: false } when the connect leg rejects (status → error)", async () => {
+  it("14-04: resolves { ok: false } with the reason when the connect leg rejects (status → error)", async () => {
     // vpn_connect rejects → switchTo's connect catch sets status=error; the result carries ok:false
     // so the App can trigger the revert-to-previous. switchTo STILL never rejects (the caller awaits
     // a resolved result, not a thrown error).
@@ -809,11 +693,11 @@ describe("useVpnActions.switchTo (Phase 11 — manual switch = disconnect→conn
       result = await hook.result.current.actions.switchTo(OTHER_PATH);
     });
 
-    expect(result).toEqual({ ok: false });
+    expect(result).toEqual({ ok: false, reason: "B connect failed" });
     expect(hook.result.current.status).toBe("error");
   });
 
-  it("14-04: resolves { ok: false } on a teardown REJECT (from CONNECTED, no connect attempted)", async () => {
+  it("14-04: resolves { ok: false } with the reason on a teardown REJECT (from CONNECTED, no connect attempted)", async () => {
     // A teardown reject aborts before the connect — the switch did NOT reach B, so the result is
     // ok:false (the App's revert re-points to A, which is still the connected server anyway).
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
@@ -827,7 +711,7 @@ describe("useVpnActions.switchTo (Phase 11 — manual switch = disconnect→conn
       result = await hook.result.current.actions.switchTo(OTHER_PATH);
     });
 
-    expect(result).toEqual({ ok: false });
+    expect(result).toEqual({ ok: false, reason: "Lock error" });
     expect(hook.result.current.status).toBe("error");
   });
 
@@ -923,88 +807,57 @@ describe("useVpnActions.switchTo (Phase 11 — manual switch = disconnect→conn
     expect(vi.mocked(invoke)).toHaveBeenCalledWith("set_last_used", { id: "other-id" });
   });
 
-  // ─── BUG-B (17-uat) B1: switchTo seeds the destination's active card POST-teardown ───
-  // A manual «Переключиться» from a LIVE tunnel used to push the destination's connect ping BEFORE the
-  // teardown (riding tunnel A → through-tunnel garbage) and never seeded the active card → the
-  // switched-to card fell to «● —». switchTo now runs the SEEDED probe+push once, AFTER teardownSettled
-  // (destination genuinely inactive → honest DIRECT probe) and BEFORE the destination vpn_connect, when
-  // the caller passes seedAfterTeardown:true (the MANUAL performSwitch path only).
-  it("BUG-B B1: from CONNECTED with seedAfterTeardown, runs the SEEDED push once between the teardown and the destination vpn_connect", async () => {
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "list_configs") return [{ id: "other-id", path: OTHER_PATH }];
-      return null;
-    });
-    let disconnectsAtPush = -1;
-    let connectsAtPush = -1;
-    const seeded = vi.fn(async () => {
-      const names = vi.mocked(invoke).mock.calls.map((c) => c[0]);
-      disconnectsAtPush = names.filter((n) => n === "vpn_disconnect").length;
-      connectsAtPush = names.filter((n) => n === "vpn_connect").length;
-    });
-    const { hook } = renderReconnectHarness("connected", { pushPendingConnectPingSeeded: seeded });
+  // ─── 13-10 / §B: every connect of the hook names itself the user's own ───
+  // The origin is one cell that the next `connected` spends. A launch origin nobody spent would call
+  // the user's own connect «Автоподключение при запуске».
+  describe("the origin of a connect", () => {
+    // Everything on the way to the connect: the origin comes last before it, and nothing else does.
+    const way = () =>
+      vi
+        .mocked(invoke)
+        .mock.calls.map((c) =>
+          c[0] === "set_pending_connect_origin" ? `origin=${(c[1] as { origin: string }).origin}` : c[0],
+        )
+        .filter((name) => /^vpn_|^origin=|ping/.test(name));
 
-    let switchPromise: Promise<{ ok: boolean }>;
-    await act(async () => {
-      switchPromise = hook.result.current.actions.switchTo(OTHER_PATH, { seedAfterTeardown: true });
-      await Promise.resolve();
-    });
-    // Mid-teardown the seed has NOT run yet (it waits for the teardown-settled event).
-    expect(seeded).not.toHaveBeenCalled();
+    type Actions = ReturnType<typeof renderReconnectHarness>["hook"]["result"]["current"]["actions"];
+    it.each<[string, VpnStatus, (actions: Actions) => Promise<unknown>]>([
+      ["«Подключить» on the active profile", "disconnected", (a) => a.handleConnect()],
+      ["«Подключить» on another card", "disconnected", (a) => a.switchTo(OTHER_PATH)],
+      ["the way back after a failed switch", "error", (a) => a.switchTo(OTHER_PATH, { skipTeardown: true })],
+      ["a switch of a live session", "connected", (a) => a.switchTo(OTHER_PATH)],
+      ["save and reconnect", "connected", (a) => a.handleReconnect()],
+    ])("%s is stamped manual right before it, and no probe holds it up", async (_name, status, go) => {
+      const { hook } = renderReconnectHarness(status);
 
-    await act(async () => {
-      emitEvent("vpn-status", { status: "disconnected" });
-      await switchPromise;
-    });
+      let done: Promise<unknown> = Promise.resolve();
+      await act(async () => {
+        done = go(hook.result.current.actions);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        emitEvent("vpn-status", { status: "disconnected" });
+        await done;
+      });
 
-    // The seed ran exactly once for the DESTINATION path, strictly between the teardown vpn_disconnect
-    // and the destination vpn_connect (single honest post-teardown probe).
-    expect(seeded).toHaveBeenCalledTimes(1);
-    expect(seeded).toHaveBeenCalledWith(OTHER_PATH);
-    expect(disconnectsAtPush).toBe(1);
-    expect(connectsAtPush).toBe(0);
-  });
-
-  it("BUG-B B1: WITHOUT seedAfterTeardown the seeded push does NOT run (auto-switch / non-seeding callers)", async () => {
-    // The auto-switch flows through switchTo too but stamps its own AutoSwitch origin inside the seam —
-    // it must NOT re-run the Manual seeded push. So a switchTo WITHOUT seedAfterTeardown never calls it.
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "list_configs") return [{ id: "other-id", path: OTHER_PATH }];
-      return null;
-    });
-    const seeded = vi.fn(async () => {});
-    const { hook } = renderReconnectHarness("connected", { pushPendingConnectPingSeeded: seeded });
-
-    let switchPromise: Promise<{ ok: boolean }>;
-    await act(async () => {
-      switchPromise = hook.result.current.actions.switchTo(OTHER_PATH);
-      await Promise.resolve();
-    });
-    await act(async () => {
-      emitEvent("vpn-status", { status: "disconnected" });
-      await switchPromise;
+      const teardown = status === "connected" ? ["vpn_disconnect"] : [];
+      expect(way()).toEqual([...teardown, "origin=manual", "vpn_connect"]);
     });
 
-    expect(seeded).not.toHaveBeenCalled();
-  });
+    it("a connect goes on when the stamp is refused", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "set_pending_connect_origin") throw new Error("unknown command");
+        return null;
+      });
+      const { hook } = renderReconnectHarness("disconnected");
 
-  it("BUG-B B1: from DISCONNECTED (no teardown) the seeded push does NOT run even with seedAfterTeardown", async () => {
-    // A direct connect from disconnected has NO teardown — the seeded post-teardown push is inside the
-    // teardown block, so it never fires. The direct-connect path seeds via performSwitch's pre-switchTo
-    // pushPendingConnectPing instead (honest, since there is no tunnel). No double-probe.
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "list_configs") return [{ id: "other-id", path: OTHER_PATH }];
-      return null;
+      await act(async () => {
+        await hook.result.current.actions.handleConnect();
+      });
+
+      expect(way()).toEqual(["origin=manual", "vpn_connect"]);
+      expect(hook.result.current.status).not.toBe("error");
     });
-    const seeded = vi.fn(async () => {});
-    const { hook } = renderReconnectHarness("disconnected", { pushPendingConnectPingSeeded: seeded });
-
-    await act(async () => {
-      await hook.result.current.actions.switchTo(OTHER_PATH, { seedAfterTeardown: true });
-    });
-
-    // No teardown ran → the seeded push (inside the teardown block) was skipped.
-    expect(seeded).not.toHaveBeenCalled();
-    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("vpn_disconnect");
   });
 });
 
@@ -1095,6 +948,76 @@ describe("useVpnActions.handleReconnect — item 7 (30.1): the completion latch 
     });
 
     expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toContain("vpn_connect");
+  });
+
+  // A hotspot that shares the VPN goes off before its core, so a teardown can last 20 s. All that
+  // time it stays one teardown: no «Отключено» in between and no live «Отмена».
+  const LEGS = [
+    ["save and reconnect", (a: ReturnType<typeof useVpnActions>) => a.handleReconnect()],
+    ["switch", (a: ReturnType<typeof useVpnActions>) => a.switchTo("/cfg/b.toml")],
+  ] as const;
+
+  it.each(LEGS)("waits for a slow teardown to its end: %s", async (leg, go) => {
+    vi.useFakeTimers();
+    let answer!: () => void;
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "vpn_disconnect"
+        ? new Promise((resolve) => {
+            answer = () => resolve(null);
+          })
+        : Promise.resolve(null),
+    );
+    const { hook, statusHistory } = renderReconnectHarness("connected");
+
+    let done!: Promise<unknown>;
+    await act(async () => {
+      done = go(hook.result.current.actions);
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(hook.result.current.reconnectResolve.current).not.toBeNull();
+    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).not.toContain("vpn_connect");
+
+    await act(async () => {
+      emitEvent("vpn-status", { status: "disconnected" });
+      answer();
+      await done;
+    });
+    expect(hook.result.current.reconnectResolve.current).toBeNull();
+    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).toContain("vpn_connect");
+    if (leg === "save and reconnect") expect(statusHistory).not.toContain("disconnected");
+  });
+
+  it.each(LEGS)("gives the wait back at once when the teardown is refused: %s", async (_leg, go) => {
+    vi.useFakeTimers();
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "vpn_disconnect" ? Promise.reject("Lock error") : Promise.resolve(null),
+    );
+    const { hook } = renderReconnectHarness("connected");
+
+    await act(async () => {
+      await go(hook.result.current.actions);
+    });
+
+    expect(hook.result.current.reconnectResolve.current).toBeNull();
+    expect(hook.result.current.manualReconnectActiveRef.current).toBe(false);
+    expect(hook.result.current.status).toBe("error");
+    expect(vi.mocked(invoke).mock.calls.map((c) => c[0])).not.toContain("vpn_connect");
+  });
+
+  it("does not stay armed for ever when the command never answers", async () => {
+    vi.useFakeTimers();
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "vpn_disconnect" ? new Promise(() => {}) : Promise.resolve(null),
+    );
+    const { hook } = renderReconnectHarness("connected");
+
+    await act(async () => {
+      void hook.result.current.actions.handleReconnect();
+      await vi.advanceTimersByTimeAsync(25_000);
+    });
+
+    expect(hook.result.current.reconnectResolve.current).toBeNull();
+    expect(hook.result.current.manualReconnectActiveRef.current).toBe(false);
   });
 });
 
@@ -1272,5 +1195,291 @@ describe("useVpnActions.handleConnect — arms the pending «last used» stamp (
 
     expect(vi.mocked(invoke)).toHaveBeenCalledWith("vpn_connect", expect.objectContaining({ configPath: "/other.json" }));
     expect(armLastUsedStamp).not.toHaveBeenCalled();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 37.1 (D-18): handleReconnect can run ONE server-side step between the teardown and the
+// reconnect. The server panel uses it to restart the endpoint (verbose journal switch) while the
+// app's own session is safely down. Without a step the flow is exactly the one tested above.
+// ─────────────────────────────────────────────────────────────────────────
+describe("useVpnActions.handleReconnect(between) (Phase 37.1 D-18)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupListenMock();
+    i18n.changeLanguage("ru");
+    vi.mocked(invoke).mockResolvedValue(null);
+  });
+
+  /** Drive a reconnect to the end: deliver the teardown's "disconnected" event, await the flow. */
+  async function runReconnect(
+    hook: ReturnType<typeof renderReconnectHarness>["hook"],
+    between?: () => Promise<void>,
+  ): Promise<unknown> {
+    let outcome: unknown = "resolved";
+    await act(async () => {
+      const p = hook.result.current.actions.handleReconnect(between);
+      await Promise.resolve();
+      emitEvent("vpn-status", { status: "disconnected" });
+      try {
+        await p;
+      } catch (e) {
+        outcome = e;
+      }
+    });
+    return outcome;
+  }
+  const names = () => vi.mocked(invoke).mock.calls.map((c) => c[0]);
+
+  it("runs the step once, after the teardown and before the reconnect", async () => {
+    let ledgerAtStep: unknown[] = [];
+    const between = vi.fn(async () => {
+      ledgerAtStep = names();
+    });
+    const { hook } = renderReconnectHarness("connected");
+
+    const outcome = await runReconnect(hook, between);
+
+    expect(outcome).toBe("resolved");
+    expect(between).toHaveBeenCalledTimes(1);
+    // At the step the tunnel was already torn down and the reconnect had not started.
+    expect(ledgerAtStep).toContain("vpn_disconnect");
+    expect(ledgerAtStep).not.toContain("vpn_connect");
+    expect(names()).toContain("vpn_connect");
+  });
+
+  it("without a step the calls are exactly the plain reconnect", async () => {
+    const { hook } = renderReconnectHarness("connected");
+
+    expect(await runReconnect(hook)).toBe("resolved");
+
+    expect(names().filter((n) => n === "vpn_disconnect")).toHaveLength(1);
+    expect(names().filter((n) => n === "vpn_connect")).toHaveLength(1);
+  });
+
+  it("a rejecting step still reconnects, then the reconnect rejects with the step's error", async () => {
+    const failure = new Error("SSH_CONNECT_FAILED");
+    const between = vi.fn(async () => {
+      throw failure;
+    });
+    const { hook } = renderReconnectHarness("connected");
+
+    const outcome = await runReconnect(hook, between);
+
+    expect(between).toHaveBeenCalledTimes(1);
+    // The user is never left disconnected by a server-side failure.
+    expect(names()).toContain("vpn_connect");
+    expect(outcome).toBe(failure);
+  });
+
+  it("does not run the step when the reconnect does not start (not connected)", async () => {
+    const between = vi.fn(async () => {});
+    const { hook } = renderReconnectHarness("disconnected");
+
+    await act(async () => {
+      await hook.result.current.actions.handleReconnect(between);
+    });
+
+    expect(between).not.toHaveBeenCalled();
+    expect(names()).not.toContain("vpn_disconnect");
+  });
+
+  it("does not run the step when the teardown is refused", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "vpn_disconnect") throw new Error("Lock error");
+      return null;
+    });
+    const between = vi.fn(async () => {});
+    const { hook } = renderReconnectHarness("connected");
+
+    await act(async () => {
+      await hook.result.current.actions.handleReconnect(between);
+    });
+
+    expect(between).not.toHaveBeenCalled();
+    expect(names()).not.toContain("vpn_connect");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 37.1 (FE-03, FE-08): handleReconnect(between, before). `before` runs once the reconnect is
+// certain to start (the status guard passed) and BEFORE the teardown. A caller puts there what must
+// change only when a reconnect really follows: the planned-restart announcement, the deletion of the
+// HTTP/2 record. A `before` that rejects stops the reconnect before anything is touched.
+// ─────────────────────────────────────────────────────────────────────────
+describe("useVpnActions.handleReconnect(between, before) (Phase 37.1 FE-03, FE-08)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupListenMock();
+    i18n.changeLanguage("ru");
+    vi.mocked(invoke).mockResolvedValue(null);
+  });
+
+  async function run(
+    hook: ReturnType<typeof renderReconnectHarness>["hook"],
+    between: (() => Promise<void>) | undefined,
+    before: ReconnectBefore | undefined,
+  ): Promise<unknown> {
+    let outcome: unknown = "resolved";
+    await act(async () => {
+      const p = hook.result.current.actions.handleReconnect(between, before);
+      // Handled at once: a flow that stops early rejects while the macrotask below is awaited.
+      const settled = p.then(
+        () => ({ failed: false as const }),
+        (e: unknown) => ({ failed: true as const, e }),
+      );
+      // A macrotask, not one microtask: an asynchronous live-status read (R3-02) sits ahead of the
+      // teardown, and the `disconnected` edge must arrive once the flow waits for it.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      emitEvent("vpn-status", { status: "disconnected" });
+      const result = await settled;
+      if (result.failed) outcome = result.e;
+    });
+    return outcome;
+  }
+  const names = () => vi.mocked(invoke).mock.calls.map((c) => c[0]);
+
+  it("runs before once, ahead of the teardown", async () => {
+    let ledger: unknown[] = [];
+    const before = vi.fn(async () => {
+      ledger = names();
+    });
+    const { hook } = renderReconnectHarness("connected");
+
+    expect(await run(hook, undefined, before)).toBe("resolved");
+
+    expect(before).toHaveBeenCalledTimes(1);
+    expect(ledger).not.toContain("vpn_disconnect");
+    expect(names()).toContain("vpn_disconnect");
+    expect(names()).toContain("vpn_connect");
+  });
+
+  it("runs before ahead of the between step too", async () => {
+    const order: string[] = [];
+    const before = vi.fn(async () => {
+      order.push("before");
+    });
+    const between = vi.fn(async () => {
+      order.push("between");
+    });
+    const { hook } = renderReconnectHarness("connected");
+
+    await run(hook, between, before);
+
+    expect(order).toEqual(["before", "between"]);
+  });
+
+  it("a before that rejects stops the reconnect before the teardown and rethrows", async () => {
+    const failure = new Error("BEFORE_STEP_FAILED");
+    const before = vi.fn(async () => {
+      throw failure;
+    });
+    const between = vi.fn(async () => {});
+    const { hook } = renderReconnectHarness("connected");
+
+    const outcome = await run(hook, between, before);
+
+    expect(outcome).toBe(failure);
+    expect(names()).not.toContain("vpn_disconnect");
+    expect(names()).not.toContain("vpn_connect");
+    expect(between).not.toHaveBeenCalled();
+  });
+
+  // R2-02: `before` can take seconds (forgetting the record reads the gateway, which waits for an
+  // ARP answer on a flaky network). A backend recovery that starts meanwhile owns the session, so
+  // the flow reads the live status again and stops before the teardown.
+  it.each(["recovering", "reconnecting", "disconnected", "error", "disconnecting"] as const)(
+    "a before that resolves after the status moved to %s tears nothing down and says why",
+    async (moved) => {
+      let live: VpnStatus = "connected";
+      const undo = vi.fn(async () => {});
+      const before = vi.fn(async () => {
+        live = moved;
+        return undo;
+      });
+      const between = vi.fn(async () => {});
+      const { hook } = renderReconnectHarness("connected", { liveStatus: () => live });
+
+      const outcome = await run(hook, between, before);
+
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toBe(RECONNECT_SUPERSEDED);
+      expect(names()).not.toContain("vpn_disconnect");
+      expect(names()).not.toContain("vpn_connect");
+      expect(names()).not.toContain("set_switch_or_reconnect_pending");
+      expect(between).not.toHaveBeenCalled();
+      // What the step changed for this reconnect alone is taken back (the announcement).
+      expect(undo).toHaveBeenCalledTimes(1);
+      expect(hook.result.current.manualReconnectActiveRef.current).toBe(false);
+    },
+  );
+
+  // R3-02: the live status may be asked of the backend, so the reader can answer with a promise.
+  it("an asynchronous live status that says recovering stops the reconnect before the teardown", async () => {
+    const undo = vi.fn(async () => {});
+    const before = vi.fn(async () => undo);
+    const { hook } = renderReconnectHarness("connected", {
+      liveStatus: async () => "recovering" as VpnStatus,
+    });
+
+    const outcome = await run(hook, undefined, before);
+
+    expect((outcome as Error).message).toBe(RECONNECT_SUPERSEDED);
+    expect(names()).not.toContain("vpn_disconnect");
+    expect(undo).toHaveBeenCalledTimes(1);
+  });
+
+  it("an asynchronous live status that says connected lets the reconnect go on", async () => {
+    const before = vi.fn(async () => {});
+    const { hook } = renderReconnectHarness("connected", {
+      liveStatus: async () => "connected" as VpnStatus,
+    });
+
+    expect(await run(hook, undefined, before)).toBe("resolved");
+    expect(names()).toContain("vpn_disconnect");
+    expect(names()).toContain("vpn_connect");
+  });
+
+  it("a before whose session is still live goes on and never runs its undo", async () => {
+    const undo = vi.fn(async () => {});
+    const before = vi.fn(async () => undo);
+    const { hook } = renderReconnectHarness("connected", { liveStatus: () => "connected" });
+
+    expect(await run(hook, undefined, before)).toBe("resolved");
+
+    expect(names()).toContain("vpn_disconnect");
+    expect(names()).toContain("vpn_connect");
+    expect(undo).not.toHaveBeenCalled();
+  });
+
+  it("a failing undo still reports the superseded reconnect", async () => {
+    const before = vi.fn(async () => async () => {
+      throw new Error("journal is not writable");
+    });
+    let live: VpnStatus = "connected";
+    const { hook } = renderReconnectHarness("connected", { liveStatus: () => live });
+    before.mockImplementationOnce(async () => {
+      live = "recovering";
+      return async () => {
+        throw new Error("journal is not writable");
+      };
+    });
+
+    const outcome = await run(hook, undefined, before);
+
+    expect((outcome as Error).message).toBe(RECONNECT_SUPERSEDED);
+    expect(names()).not.toContain("vpn_disconnect");
+  });
+
+  it("does not run before when the reconnect does not start (not connected)", async () => {
+    const before = vi.fn(async () => {});
+    const { hook } = renderReconnectHarness("disconnected");
+
+    await act(async () => {
+      await hook.result.current.actions.handleReconnect(undefined, before);
+    });
+
+    expect(before).not.toHaveBeenCalled();
+    expect(names()).not.toContain("vpn_disconnect");
   });
 });

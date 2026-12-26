@@ -161,7 +161,7 @@ describe("AppSettingsPanel", () => {
     expect(failure).toHaveAttribute("aria-live", "assertive");
     expect(failure.parentElement).toBe(slot);
     // Dismissible: the user can put it away rather than wait it out.
-    expect(within(failure).getByRole("button", { name: /close/i })).toBeInTheDocument();
+    expect(within(failure).getByRole("button", { name: i18n.t("buttons.close") })).toBeInTheDocument();
     // T-28-20: the backend's own words never reach the screen.
     expect(failure).not.toHaveTextContent("read-only");
   });

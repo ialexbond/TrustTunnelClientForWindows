@@ -26,6 +26,28 @@ use super::super::*;
 use russh::client;
 use serde::{Deserialize, Serialize};
 
+/// The first-install guard command: prints `TT_SNAP_EXISTS` when a snapshot exists,
+/// `TT_SNAP_PENDING` when the pending snapshot of an install attempt is there,
+/// `TT_ALREADY_INSTALLED` when the VPN endpoint or one of the app's install markers is already
+/// there (the MTProto marker lives in its own home, so it is tested by path),
+/// `TT_ENDPOINT_ENABLED` when the endpoint's unit was ever enabled (only a finished configure
+/// stage enables it), then `TT_GUARD_DONE`.
+///
+/// fix-review REG-3: the marker glob must expand UNDER sudo: `{sudo}ls .tt-installed-*` lets the
+/// unprivileged outer shell expand the glob first, which fails (unmatched, passed literally) on a
+/// 0700-hardened dir accessed by a non-root sudo login (the very case IN-2 targets).
+/// `{sudo}sh -c '...'` runs the glob as root so it matches.
+pub(crate) fn build_first_install_guard(sudo: &str) -> String {
+    format!(
+        "if {sudo}test -f {SNAPSHOT_PATH}; then echo TT_SNAP_EXISTS; fi; \
+         if {sudo}test -f {SNAPSHOT_PENDING_PATH}; then echo TT_SNAP_PENDING; fi; \
+         if {sudo}test -f {ENDPOINT_BINARY} || {sudo}sh -c 'ls /opt/trusttunnel/.tt-installed-* >/dev/null 2>&1' || {sudo}test -f {mtproto_marker}; then echo TT_ALREADY_INSTALLED; fi; \
+         if {sudo}systemctl is-enabled --quiet trusttunnel 2>/dev/null; then echo TT_ENDPOINT_ENABLED; fi; \
+         echo TT_GUARD_DONE",
+        mtproto_marker = super::server_mtproto::MTPROTO_MARKER_PATH
+    )
+}
+
 /// Server-side path of the pre-install snapshot JSON, inside our install marker dir.
 pub(crate) const SNAPSHOT_PATH: &str = "/opt/trusttunnel/.tt-preinstall-snapshot.json";
 
@@ -128,11 +150,13 @@ pub(crate) fn build_snapshot_capture_script(sudo: &str, delim: &str) -> String {
 ss -tulnH 2>/dev/null | awk '{{print "PORT " $5}}' | sort -u
 # ufw package present? (dpkg -s exits 0 + "Status: install ok installed")
 if dpkg -s ufw 2>/dev/null | grep -q "install ok installed"; then echo "UFW_PRESENT 1"; else echo "UFW_PRESENT 0"; fi
-# ufw active? (first line of `ufw status`: "Status: active")
-if ufw status 2>/dev/null | head -1 | grep -q "active"; then echo "UFW_ACTIVE 1"; else echo "UFW_ACTIVE 0"; fi
+# ufw active? The first line of `ufw status` must be exactly "Status: active": a bare grep for
+# "active" also matches "Status: inactive" and recorded an inactive firewall as active. LANGUAGE=C
+# keeps the line in English on a server with another language: ufw looks there before LC_ALL.
+if LANGUAGE=C ufw status 2>/dev/null | head -1 | grep -qx 'Status: active'; then echo "UFW_ACTIVE 1"; else echo "UFW_ACTIVE 0"; fi
 # existing ufw numbered rules — one "UFW_RULE <line>" each (verbatim, so uninstall
 # can tell non-ours apart). Skipped silently when ufw absent/inactive.
-ufw status numbered 2>/dev/null | grep -E '^\[' | sed 's/^/UFW_RULE /'
+LANGUAGE=C ufw status numbered 2>/dev/null | grep -E '^\[' | sed 's/^/UFW_RULE /'
 # fail2ban package present?
 if dpkg -s fail2ban 2>/dev/null | grep -q "install ok installed"; then echo "F2B_PRESENT 1"; else echo "F2B_PRESENT 0"; fi
 # fail2ban enabled? (systemctl is-enabled prints "enabled")
@@ -227,6 +251,38 @@ pub(crate) fn build_snapshot_persist_script(sudo: &str, delim: &str, json: &str)
     )
 }
 
+/// What the first-install guard found on the server (G-39-38).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingInstall {
+    /// Nothing of the app is there (a stray pending file alone proves no install).
+    Fresh,
+    /// An unfinished install of this app: its first attempt unpacked the endpoint and captured
+    /// the pending snapshot, then failed before the endpoint's unit was ever enabled.
+    Unfinished,
+    /// A finished install (authoritative snapshot, an enabled unit) or one that predates the
+    /// snapshot (install markers and no snapshot of any kind).
+    Installed,
+}
+
+/// Classify the guard output. Unfinished needs all three facts: the install is there, its
+/// pending snapshot is there (the authoritative one is not), and the unit was never enabled.
+/// Anything less is Installed, which keeps every protection of a finished install. An enabled
+/// unit without install markers stays Fresh, as before this classification existed.
+pub(crate) fn classify_existing_install(guard_out: &str) -> ExistingInstall {
+    let has = |token: &str| guard_out.contains(token);
+    if has("TT_SNAP_EXISTS") {
+        return ExistingInstall::Installed;
+    }
+    if !has("TT_ALREADY_INSTALLED") {
+        return ExistingInstall::Fresh;
+    }
+    if has("TT_SNAP_PENDING") && !has("TT_ENDPOINT_ENABLED") {
+        ExistingInstall::Unfinished
+    } else {
+        ExistingInstall::Installed
+    }
+}
+
 /// M-03/D-04: decide whether to SKIP capturing the pre-install snapshot, from the
 /// combined guard-probe output. Returns `Some(reason)` to skip, `None` to capture.
 ///
@@ -239,20 +295,40 @@ pub(crate) fn build_snapshot_persist_script(sudo: &str, delim: &str, json: &str)
 ///   as the admin's pre-existing ones, so the uninstall side would forever spare/blame
 ///   them — permanently defeating the phase goal for the whole existing install base.
 ///   The guard is "snapshot exists?" is NOT enough; it must also be "is this actually a
-///   first install?".
+///   first install?"; OR
+/// - the app's own unfinished install (G-39-38): the pending snapshot of its first attempt IS
+///   the true pre-install state, and a recapture would record that attempt's own packages as
+///   the administrator's.
 ///
 /// Pure fn → unit-testable under `cargo test --lib`.
 pub(crate) fn snapshot_capture_should_skip(guard_out: &str) -> Option<&'static str> {
-    if guard_out.contains("TT_SNAP_EXISTS") {
-        return Some("snapshot already exists (first-install-only)");
-    }
-    if guard_out.contains("TT_ALREADY_INSTALLED") {
-        return Some(
+    match classify_existing_install(guard_out) {
+        ExistingInstall::Fresh => None,
+        ExistingInstall::Unfinished => Some(
+            "unfinished install of this app: the pre-install snapshot of its first attempt is kept",
+        ),
+        ExistingInstall::Installed if guard_out.contains("TT_SNAP_EXISTS") => {
+            Some("snapshot already exists (first-install-only)")
+        }
+        ExistingInstall::Installed => Some(
             "existing TrustTunnel install detected (legacy re-deploy) — capturing now would \
              mislabel our own components as pre-existing",
-        );
+        ),
     }
-    None
+}
+
+/// G-39-33: record a pre-existing Let's Encrypt certificate on a FRESH server and on the app's
+/// own unfinished install (G-39-38: a certificate that is on the server before the retry's
+/// domain was issued is not the app's), judged by the same guard output as the snapshot. On a
+/// finished install (or one with a snapshot) the lineage is the app's own and must stay
+/// deletable, exactly as for servers installed before the record existed; a guard answer that
+/// proves nothing counts as fresh, because a record that is not needed only leaves a
+/// certificate behind, while a missing one deletes it.
+pub(crate) fn should_record_preexisting_cert(guard_out: &str) -> bool {
+    !matches!(
+        classify_existing_install(guard_out),
+        ExistingInstall::Installed
+    )
 }
 
 /// Capture + persist the pre-install snapshot — FIRST-INSTALL-ONLY (D-04).
@@ -272,30 +348,21 @@ pub(crate) async fn write_preinstall_snapshot(
     // First-install-only guard: bail before capturing if the snapshot already exists OR
     // if TrustTunnel is already installed (M-03 legacy re-deploy — the binary or one of
     // our install markers is present). `ls .tt-installed-*` covers the ufw/fail2ban
-    // ownership markers; `/opt/trusttunnel/setup_wizard` is the always-present endpoint
-    // binary that proves a prior install regardless of which extras were chosen.
+    // ownership markers; the endpoint program is always there and proves a prior install
+    // regardless of which extras were chosen.
     // IN-2 (Phase-18 re-review): probe WITH {sudo}, like every other access to the root-owned
     // /opt/trusttunnel in this file (persist `{sudo}tee`, read `{sudo}cat`, uninstall marker
     // probes `{sudo}test -f`). If an admin hardens /opt/trusttunnel to 0700 and the login is a
     // non-root sudo account, an UNPRIVILEGED probe sees neither the snapshot nor the install
     // markers → the guard would let a re-deploy recapture and OVERWRITE the immutable
     // first-install snapshot with post-install state.
-    let (guard_out, _) = exec_command(
-        handle,
-        app,
-        // fix-review REG-3: the marker glob must expand UNDER sudo — `{sudo}ls .tt-installed-*`
-        // lets the unprivileged outer shell expand the glob first, which fails (unmatched, passed
-        // literally) on a 0700-hardened dir accessed by a non-root sudo login (the very case IN-2
-        // targets). `{sudo}sh -c '…'` runs the glob as root so it matches.
-        &format!(
-            "if {sudo}test -f {SNAPSHOT_PATH}; then echo TT_SNAP_EXISTS; fi; \
-             if {sudo}test -f /opt/trusttunnel/setup_wizard || {sudo}sh -c 'ls /opt/trusttunnel/.tt-installed-* >/dev/null 2>&1'; then echo TT_ALREADY_INSTALLED; fi; \
-             echo TT_GUARD_DONE"
-        ),
-    )
-    .await?;
+    let (guard_out, _) = exec_command(handle, app, &build_first_install_guard(sudo)).await?;
     if let Some(reason) = snapshot_capture_should_skip(&guard_out) {
-        emit_log(app, "info", &format!("Pre-install snapshot skipped: {reason}"));
+        emit_log(
+            app,
+            "info",
+            &format!("Pre-install snapshot skipped: {reason}"),
+        );
         return Ok(());
     }
 
@@ -321,8 +388,8 @@ pub(crate) async fn write_preinstall_snapshot(
 
     let snapshot = parse_preinstall_snapshot(&raw);
 
-    let json = serde_json::to_string(&snapshot)
-        .map_err(|e| format!("SNAPSHOT_SERIALIZE_FAILED|{e}"))?;
+    let json =
+        serde_json::to_string(&snapshot).map_err(|e| format!("SNAPSHOT_SERIALIZE_FAILED|{e}"))?;
     let persist_delim = format!("SNAPSHOT_EOF_{}", uuid::Uuid::new_v4().simple());
     let persist_script = build_snapshot_persist_script(sudo, &persist_delim, &json);
     let (_, persist_code) = exec_command(handle, app, &persist_script).await?;
@@ -350,7 +417,12 @@ pub(crate) async fn write_preinstall_snapshot(
             "warn",
             "Pre-install snapshot verify failed — removing partial file (uninstall stays conservative)",
         );
-        let _ = exec_command(handle, app, &format!("{sudo}rm -f {SNAPSHOT_PENDING_PATH} 2>/dev/null || true")).await;
+        let _ = exec_command(
+            handle,
+            app,
+            &format!("{sudo}rm -f {SNAPSHOT_PENDING_PATH} 2>/dev/null || true"),
+        )
+        .await;
         return Ok(());
     }
     Ok(())
@@ -405,8 +477,8 @@ pub(crate) async fn read_preinstall_snapshot(
     if raw.is_empty() {
         return Ok(None); // D-06: legacy server, no snapshot → conservative uninstall.
     }
-    let snapshot: PreInstallSnapshot = serde_json::from_str(raw)
-        .map_err(|e| format!("SNAPSHOT_PARSE_FAILED|{e}"))?;
+    let snapshot: PreInstallSnapshot =
+        serde_json::from_str(raw).map_err(|e| format!("SNAPSHOT_PARSE_FAILED|{e}"))?;
     Ok(Some(snapshot))
 }
 
@@ -469,7 +541,8 @@ pub(crate) async fn read_ownership_markers(
     handle: &client::Handle<SshHandler>,
     sudo: &str,
 ) -> Result<OwnershipMarkers, String> {
-    let (probe_out, _) = exec_command(handle, app, &build_ownership_marker_probe(sudo)).await?;
+    let (probe_out, _) =
+        ended(exec_command(handle, app, &build_ownership_marker_probe(sudo)).await?)?;
     let (ufw_m, f2b_m, bbr_m) = parse_ownership_marker_probe(&probe_out);
     // IN-3 (Phase-18 re-review): the BBR marker's VALUE decides revertability, not bare presence.
     // build_bbr_prior_capture is first-write-wins on the CURRENT algo, so on a server the admin
@@ -479,8 +552,9 @@ pub(crate) async fn read_ownership_markers(
     // ONLY when its content passes the SAME whitelist the uninstall gate uses (mirrors
     // bbr_snapshot_revertable). The marker holds a non-secret algo token, so reading it is D-29-safe.
     let bbr_prior_marker = if bbr_m {
-        let (bbr_content, _) =
-            exec_command(handle, app, &super::server_bbr::build_bbr_prior_read(sudo)).await?;
+        let (bbr_content, _) = ended(
+            exec_command(handle, app, &super::server_bbr::build_bbr_prior_read(sudo)).await?,
+        )?;
         super::server_bbr::parse_bbr_prior_marker(&bbr_content)
             .as_deref()
             .and_then(super::server_bbr::bbr_revert_target)
@@ -490,7 +564,9 @@ pub(crate) async fn read_ownership_markers(
     };
     // Legacy servers have no snapshot → `None` → not snapshot-revertable (the marker is then
     // the only BBR ownership signal). A present snapshot is run through the whitelist.
-    let snapshot = read_preinstall_snapshot(app, handle, sudo).await.unwrap_or(None);
+    let snapshot = read_preinstall_snapshot(app, handle, sudo)
+        .await
+        .unwrap_or(None);
     let bbr_snapshot_revertable = snapshot
         .as_ref()
         .map(|s| super::server_bbr::bbr_revert_target(&s.bbr_value).is_some())
@@ -512,20 +588,38 @@ mod tests {
     #[test]
     fn ownership_marker_probe_is_bare_test_f_on_all_three_markers_18_10() {
         let s = build_ownership_marker_probe("sudo ");
-        assert!(s.contains("test -f /opt/trusttunnel/.tt-installed-ufw"), "ufw marker probe: {s}");
-        assert!(s.contains("test -f /opt/trusttunnel/.tt-installed-fail2ban"), "fail2ban marker probe: {s}");
-        assert!(s.contains("test -f /opt/trusttunnel/.tt-bbr-prior"), "bbr marker probe: {s}");
+        assert!(
+            s.contains("test -f /opt/trusttunnel/.tt-installed-ufw"),
+            "ufw marker probe: {s}"
+        );
+        assert!(
+            s.contains("test -f /opt/trusttunnel/.tt-installed-fail2ban"),
+            "fail2ban marker probe: {s}"
+        );
+        assert!(
+            s.contains("test -f /opt/trusttunnel/.tt-bbr-prior"),
+            "bbr marker probe: {s}"
+        );
         // Bare test -f only — never reads marker content (no leak, D-29).
         assert!(!s.contains("cat "), "must not read marker content: {s}");
     }
 
     #[test]
     fn parse_ownership_marker_probe_maps_tokens_18_10() {
-        assert_eq!(parse_ownership_marker_probe("UFW_MARKER\nF2B_MARKER\nBBR_MARKER"), (true, true, true));
-        assert_eq!(parse_ownership_marker_probe("BBR_MARKER"), (false, false, true));
+        assert_eq!(
+            parse_ownership_marker_probe("UFW_MARKER\nF2B_MARKER\nBBR_MARKER"),
+            (true, true, true)
+        );
+        assert_eq!(
+            parse_ownership_marker_probe("BBR_MARKER"),
+            (false, false, true)
+        );
         assert_eq!(parse_ownership_marker_probe(""), (false, false, false));
         // Distinct tokens — no substring collision between the three.
-        assert_eq!(parse_ownership_marker_probe("UFW_MARKER"), (true, false, false));
+        assert_eq!(
+            parse_ownership_marker_probe("UFW_MARKER"),
+            (true, false, false)
+        );
     }
 
     #[test]
@@ -537,13 +631,28 @@ mod tests {
             bbr_snapshot_revertable: true,
         };
         let json = serde_json::to_string(&m).unwrap();
-        assert!(json.contains("\"ufwInstalledMarker\":true"), "camelCase ufw: {json}");
-        assert!(json.contains("\"fail2banInstalledMarker\":false"), "camelCase fail2ban: {json}");
-        assert!(json.contains("\"bbrPriorMarker\":true"), "camelCase bbr marker: {json}");
-        assert!(json.contains("\"bbrSnapshotRevertable\":true"), "camelCase bbr revertable: {json}");
+        assert!(
+            json.contains("\"ufwInstalledMarker\":true"),
+            "camelCase ufw: {json}"
+        );
+        assert!(
+            json.contains("\"fail2banInstalledMarker\":false"),
+            "camelCase fail2ban: {json}"
+        );
+        assert!(
+            json.contains("\"bbrPriorMarker\":true"),
+            "camelCase bbr marker: {json}"
+        );
+        assert!(
+            json.contains("\"bbrSnapshotRevertable\":true"),
+            "camelCase bbr revertable: {json}"
+        );
         let low = json.to_lowercase();
         for forbidden in ["password", "secret", "credential", "token", "passwd"] {
-            assert!(!low.contains(forbidden), "ownership markers JSON must carry no secret key: {json}");
+            assert!(
+                !low.contains(forbidden),
+                "ownership markers JSON must carry no secret key: {json}"
+            );
         }
     }
 
@@ -553,10 +662,21 @@ mod tests {
     fn capture_script_references_every_category_label() {
         let s = build_snapshot_capture_script("sudo ", "SNAPSHOT_EOF_test");
         for label in [
-            L_PORT, L_UFW_PRESENT, L_UFW_ACTIVE, L_UFW_RULE, L_F2B_PRESENT, L_F2B_ENABLED,
-            L_MTPROTO, L_BBR, L_UFW_MANUAL, L_F2B_MANUAL,
+            L_PORT,
+            L_UFW_PRESENT,
+            L_UFW_ACTIVE,
+            L_UFW_RULE,
+            L_F2B_PRESENT,
+            L_F2B_ENABLED,
+            L_MTPROTO,
+            L_BBR,
+            L_UFW_MANUAL,
+            L_F2B_MANUAL,
         ] {
-            assert!(s.contains(label.trim_end()), "capture script missing label {label:?}: {s}");
+            assert!(
+                s.contains(label.trim_end()),
+                "capture script missing label {label:?}: {s}"
+            );
         }
     }
 
@@ -564,17 +684,20 @@ mod tests {
     fn capture_script_references_every_probe_command_token() {
         let s = build_snapshot_capture_script("sudo ", "SNAPSHOT_EOF_test");
         for token in [
-            "ss -tulnH",                              // occupied ports
-            "dpkg -s ufw",                            // ufw present
-            "ufw status",                             // ufw active
-            "ufw status numbered",                    // existing rules
-            "dpkg -s fail2ban",                       // fail2ban present
-            "systemctl is-enabled fail2ban",          // fail2ban enabled
-            "test -f /bin/telemt",                    // mtproto present
+            "ss -tulnH",                                 // occupied ports
+            "dpkg -s ufw",                               // ufw present
+            "ufw status",                                // ufw active
+            "ufw status numbered",                       // existing rules
+            "dpkg -s fail2ban",                          // fail2ban present
+            "systemctl is-enabled fail2ban",             // fail2ban enabled
+            "test -f /bin/telemt",                       // mtproto present
             "sysctl -n net.ipv4.tcp_congestion_control", // BBR value
-            "apt-mark showmanual",                    // apt ownership
+            "apt-mark showmanual",                       // apt ownership
         ] {
-            assert!(s.contains(token), "capture script missing probe token {token:?}: {s}");
+            assert!(
+                s.contains(token),
+                "capture script missing probe token {token:?}: {s}"
+            );
         }
     }
 
@@ -584,10 +707,22 @@ mod tests {
         // the helper interpolates WHATEVER delim it is given — assert it uses THAT
         // delim to open + close the heredoc, and carries no static delimiter literal.
         let s = build_snapshot_capture_script("sudo ", "SNAPSHOT_EOF_deadbeef");
-        assert!(s.contains("<< 'SNAPSHOT_EOF_deadbeef'"), "delim not used in heredoc open: {s}");
-        assert!(s.trim_end().ends_with("SNAPSHOT_EOF_deadbeef"), "delim not used to close heredoc");
-        assert!(!s.contains("USER_EOF"), "static heredoc delimiter must not appear");
-        assert!(!s.contains("SNAPSHOT_EOF_\n"), "no empty/static SNAPSHOT_EOF token");
+        assert!(
+            s.contains("<< 'SNAPSHOT_EOF_deadbeef'"),
+            "delim not used in heredoc open: {s}"
+        );
+        assert!(
+            s.trim_end().ends_with("SNAPSHOT_EOF_deadbeef"),
+            "delim not used to close heredoc"
+        );
+        assert!(
+            !s.contains("USER_EOF"),
+            "static heredoc delimiter must not appear"
+        );
+        assert!(
+            !s.contains("SNAPSHOT_EOF_\n"),
+            "no empty/static SNAPSHOT_EOF token"
+        );
     }
 
     // ── build_snapshot_persist_script: dynamic delim + target path + JSON once ──
@@ -597,14 +732,33 @@ mod tests {
         let json = r#"{"v":1,"occupiedPorts":[22]}"#;
         let s = build_snapshot_persist_script("sudo ", "SNAPSHOT_EOF_cafef00d", json);
         // Dynamic UUID delimiter (D-INV-3), used to open the heredoc.
-        assert!(s.contains("<< 'SNAPSHOT_EOF_cafef00d'"), "persist delim not used: {s}");
-        assert!(s.trim_end().ends_with("SNAPSHOT_EOF_cafef00d"), "persist delim not used to close");
-        assert!(!s.contains("USER_EOF"), "static persist delimiter must not appear");
+        assert!(
+            s.contains("<< 'SNAPSHOT_EOF_cafef00d'"),
+            "persist delim not used: {s}"
+        );
+        assert!(
+            s.trim_end().ends_with("SNAPSHOT_EOF_cafef00d"),
+            "persist delim not used to close"
+        );
+        assert!(
+            !s.contains("USER_EOF"),
+            "static persist delimiter must not appear"
+        );
         // WR-5: writes to the PENDING path inside our marker dir (promoted only on deploy success).
-        assert!(s.contains(SNAPSHOT_PENDING_PATH), "persist target must be the pending path: {s}");
-        assert!(s.contains("mkdir -p /opt/trusttunnel"), "marker dir not ensured: {s}");
+        assert!(
+            s.contains(SNAPSHOT_PENDING_PATH),
+            "persist target must be the pending path: {s}"
+        );
+        assert!(
+            s.contains("mkdir -p /opt/trusttunnel"),
+            "marker dir not ensured: {s}"
+        );
         // JSON payload interpolated exactly once.
-        assert_eq!(s.matches(json).count(), 1, "JSON payload not interpolated exactly once: {s}");
+        assert_eq!(
+            s.matches(json).count(),
+            1,
+            "JSON payload not interpolated exactly once: {s}"
+        );
     }
 
     #[test]
@@ -613,8 +767,14 @@ mod tests {
         // `{sudo}cat > file`, whose redirect is done by the unprivileged outer shell
         // and fails for a non-root sudo admin writing into root-owned /opt/trusttunnel.
         let s = build_snapshot_persist_script("sudo ", "SNAPSHOT_EOF_x", r#"{"v":1}"#);
-        assert!(s.contains(&format!("sudo tee {SNAPSHOT_PENDING_PATH} > /dev/null")), "must write via sudo tee to the pending path: {s}");
-        assert!(!s.contains(&format!("cat > {SNAPSHOT_PENDING_PATH}")), "must NOT use an unprivileged cat-redirect: {s}");
+        assert!(
+            s.contains(&format!("sudo tee {SNAPSHOT_PENDING_PATH} > /dev/null")),
+            "must write via sudo tee to the pending path: {s}"
+        );
+        assert!(
+            !s.contains(&format!("cat > {SNAPSHOT_PENDING_PATH}")),
+            "must NOT use an unprivileged cat-redirect: {s}"
+        );
     }
 
     #[test]
@@ -622,11 +782,17 @@ mod tests {
         // H-05: the capture heredoc's LAST echoed line is the completion sentinel, so a
         // truncated/failed capture can be detected (and never persisted).
         let s = build_snapshot_capture_script("sudo ", "SNAPSHOT_EOF_test");
-        assert!(s.contains(CAPTURE_OK_SENTINEL), "capture must echo the completion sentinel: {s}");
+        assert!(
+            s.contains(CAPTURE_OK_SENTINEL),
+            "capture must echo the completion sentinel: {s}"
+        );
         // It is the final echo before the closing heredoc delimiter.
         let sentinel_pos = s.rfind(CAPTURE_OK_SENTINEL).unwrap();
         let close_pos = s.rfind("SNAPSHOT_EOF_test").unwrap();
-        assert!(sentinel_pos < close_pos, "sentinel must precede the heredoc close");
+        assert!(
+            sentinel_pos < close_pos,
+            "sentinel must precede the heredoc close"
+        );
         // No capture probe line comes after the sentinel echo.
         assert!(
             !s[sentinel_pos..close_pos].contains("echo \"PORT"),
@@ -690,10 +856,18 @@ UFW_PRESENT 1
 ";
         let snap = parse_preinstall_snapshot(raw);
         // Real external ports, deduped across v4/v6 (8080 bound on both → once); 44321 kept (WR-6).
-        assert_eq!(snap.occupied_ports, vec![22, 443, 8080, 44321], "got {:?}", snap.occupied_ports);
+        assert_eq!(
+            snap.occupied_ports,
+            vec![22, 443, 8080, 44321],
+            "got {:?}",
+            snap.occupied_ports
+        );
         // The junk queue-depth values + loopback-only binds must still be absent.
         for junk in [4096u16, 128, 511, 53, 11211] {
-            assert!(!snap.occupied_ports.contains(&junk), "junk port {junk} leaked into occupied_ports");
+            assert!(
+                !snap.occupied_ports.contains(&junk),
+                "junk port {junk} leaked into occupied_ports"
+            );
         }
     }
 
@@ -701,8 +875,30 @@ UFW_PRESENT 1
     fn capture_emits_local_address_column_not_a_blind_digit_grep_h02() {
         // H-02: the capture command must read the address column, not blind-grep digits.
         let s = build_snapshot_capture_script("sudo ", "SNAPSHOT_EOF_test");
-        assert!(s.contains(r#"awk '{print "PORT " $5}'"#), "must emit the $5 local-addr column: {s}");
-        assert!(!s.contains(r#"grep -oE '[0-9]+ '"#), "must NOT use the broken digit grep: {s}");
+        assert!(
+            s.contains(r#"awk '{print "PORT " $5}'"#),
+            "must emit the $5 local-addr column: {s}"
+        );
+        assert!(
+            !s.contains(r#"grep -oE '[0-9]+ '"#),
+            "must NOT use the broken digit grep: {s}"
+        );
+    }
+
+    #[test]
+    fn first_install_guard_also_sees_the_mtproto_marker_in_its_home() {
+        let cmd = build_first_install_guard("sudo ");
+        assert!(cmd.contains("TT_ALREADY_INSTALLED"), "{cmd}");
+        assert!(
+            cmd.contains("sudo test -f /var/lib/tt-mtproto/.tt-installed-mtproto"),
+            "{cmd}"
+        );
+        // The old glob stays for the ufw and fail2ban markers and the 3.2.0 MTProto marker.
+        assert!(cmd.contains("ls /opt/trusttunnel/.tt-installed-*"), "{cmd}");
+        assert!(
+            cmd.contains("TT_SNAP_EXISTS") && cmd.contains("TT_GUARD_DONE"),
+            "{cmd}"
+        );
     }
 
     #[test]
@@ -715,7 +911,10 @@ UFW_PRESENT 1
         // never record our own components as the admin's pre-existing ones.
         let reason = snapshot_capture_should_skip("TT_ALREADY_INSTALLED\nTT_GUARD_DONE");
         assert!(reason.is_some(), "legacy re-deploy must skip capture");
-        assert!(reason.unwrap().contains("legacy"), "reason should explain the legacy skip");
+        assert!(
+            reason.unwrap().contains("legacy"),
+            "reason should explain the legacy skip"
+        );
         // Both present → still skip (snapshot-exists wins, either way no capture).
         assert!(snapshot_capture_should_skip("TT_SNAP_EXISTS\nTT_ALREADY_INSTALLED").is_some());
     }
@@ -753,7 +952,10 @@ UFW_PRESENT 1
         };
         let json = serde_json::to_string(&snap).unwrap();
         // schema_version is serialized as compact `v`.
-        assert!(json.contains("\"v\":1"), "schema_version not renamed to v: {json}");
+        assert!(
+            json.contains("\"v\":1"),
+            "schema_version not renamed to v: {json}"
+        );
         // camelCase field naming.
         assert!(json.contains("\"occupiedPorts\""), "not camelCase: {json}");
         let back: PreInstallSnapshot = serde_json::from_str(&json).unwrap();
@@ -781,14 +983,216 @@ UFW_PRESENT 1
         };
         let json = serde_json::to_string(&snap).unwrap().to_lowercase();
         for forbidden in ["password", "secret", "credential", "token", "passwd"] {
-            assert!(!json.contains(forbidden), "snapshot JSON must carry no secret key: {json}");
+            assert!(
+                !json.contains(forbidden),
+                "snapshot JSON must carry no secret key: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_certificate_is_recorded_only_on_a_fresh_server() {
+        assert!(should_record_preexisting_cert("TT_GUARD_DONE"));
+        assert!(!should_record_preexisting_cert(
+            "TT_ALREADY_INSTALLED\nTT_GUARD_DONE"
+        ));
+        assert!(!should_record_preexisting_cert(
+            "TT_SNAP_EXISTS\nTT_GUARD_DONE"
+        ));
+        assert!(!should_record_preexisting_cert(
+            "TT_SNAP_EXISTS\nTT_ALREADY_INSTALLED\nTT_GUARD_DONE"
+        ));
+    }
+
+    // ── G-39-38: an unfinished install of the app itself ──
+
+    #[test]
+    fn the_guard_classifies_fresh_unfinished_and_installed_servers() {
+        use ExistingInstall::*;
+        assert_eq!(classify_existing_install("TT_GUARD_DONE"), Fresh);
+        assert_eq!(
+            classify_existing_install(
+                "TT_ALREADY_INSTALLED
+TT_SNAP_PENDING
+TT_GUARD_DONE"
+            ),
+            Unfinished
+        );
+        // The unit was enabled once: the install finished, so it is not ours to rewrite.
+        assert_eq!(
+            classify_existing_install(
+                "TT_ALREADY_INSTALLED
+TT_SNAP_PENDING
+TT_ENDPOINT_ENABLED
+TT_GUARD_DONE"
+            ),
+            Installed
+        );
+        // The authoritative snapshot exists: a finished install, whatever else is there.
+        assert_eq!(
+            classify_existing_install(
+                "TT_SNAP_EXISTS
+TT_GUARD_DONE"
+            ),
+            Installed
+        );
+        assert_eq!(
+            classify_existing_install(
+                "TT_SNAP_EXISTS
+TT_ALREADY_INSTALLED
+TT_SNAP_PENDING
+TT_GUARD_DONE"
+            ),
+            Installed
+        );
+        // A legacy install: files, no snapshot of any kind.
+        assert_eq!(
+            classify_existing_install(
+                "TT_ALREADY_INSTALLED
+TT_GUARD_DONE"
+            ),
+            Installed
+        );
+        // A pending file alone proves no install: it may be a stale leftover, so the next
+        // deploy recaptures as before (WR-5).
+        assert_eq!(
+            classify_existing_install(
+                "TT_SNAP_PENDING
+TT_GUARD_DONE"
+            ),
+            Fresh
+        );
+    }
+
+    #[test]
+    fn an_unfinished_install_keeps_the_snapshot_of_its_first_attempt() {
+        let out = "TT_ALREADY_INSTALLED
+TT_SNAP_PENDING
+TT_GUARD_DONE";
+        let reason = snapshot_capture_should_skip(out).expect("the capture is skipped");
+        assert!(
+            reason.contains("first attempt") && reason.contains("kept"),
+            "{reason}"
+        );
+        assert!(!reason.to_lowercase().contains("legacy"), "{reason}");
+        assert_eq!(snapshot_capture_should_skip("TT_GUARD_DONE"), None);
+        // The reasons of the finished cases are unchanged.
+        let legacy = snapshot_capture_should_skip(
+            "TT_ALREADY_INSTALLED
+TT_GUARD_DONE",
+        );
+        assert!(legacy.expect("skipped").contains("legacy"));
+    }
+
+    #[test]
+    fn a_certificate_is_also_recorded_for_an_unfinished_install() {
+        assert!(should_record_preexisting_cert(
+            "TT_ALREADY_INSTALLED
+TT_SNAP_PENDING
+TT_GUARD_DONE"
+        ));
+        assert!(!should_record_preexisting_cert(
+            "TT_ALREADY_INSTALLED
+TT_SNAP_PENDING
+TT_ENDPOINT_ENABLED
+TT_GUARD_DONE"
+        ));
+    }
+
+    #[test]
+    fn the_guard_probes_the_pending_snapshot_and_the_enabled_unit_as_root() {
+        let cmd = build_first_install_guard("sudo ");
+        assert!(
+            cmd.contains(&format!("sudo test -f {SNAPSHOT_PENDING_PATH}")),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("sudo systemctl is-enabled --quiet trusttunnel"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("TT_SNAP_PENDING") && cmd.contains("TT_ENDPOINT_ENABLED"),
+            "{cmd}"
+        );
+    }
+
+    /// The kind the real guard script reports on a harness server prepared by `setup`.
+    fn guard_kind_on(
+        setup: impl FnOnce(&crate::ssh::server::script_harness::ScriptHarness),
+    ) -> Option<ExistingInstall> {
+        let h = crate::ssh::server::script_harness::ScriptHarness::new()?;
+        setup(&h);
+        let run = h.run(&build_first_install_guard(""));
+        assert!(run.printed("TT_GUARD_DONE"), "{run:?}");
+        Some(classify_existing_install(&run.stdout))
+    }
+
+    #[test]
+    fn harness_guard_recognises_an_unfinished_install() {
+        use ExistingInstall::*;
+        // Empty server.
+        if let Some(kind) = guard_kind_on(|_| {}) {
+            assert_eq!(kind, Fresh, "empty server");
+        }
+        // The first attempt unpacked the endpoint and captured the snapshot, then failed
+        // before the unit was enabled.
+        let unfinished = |h: &crate::ssh::server::script_harness::ScriptHarness| {
+            h.write(ENDPOINT_BINARY, "binary");
+            h.write(SNAPSHOT_PENDING_PATH, "{\"v\":1}");
+            h.set_unit("trusttunnel", false, false);
+        };
+        if let Some(kind) = guard_kind_on(unfinished) {
+            assert_eq!(kind, Unfinished, "unfinished install");
+        }
+        // The same files, but the unit was enabled: the install finished once.
+        if let Some(kind) = guard_kind_on(|h| {
+            unfinished(h);
+            h.set_unit("trusttunnel", true, true);
+        }) {
+            assert_eq!(kind, Installed, "finished install with an enabled unit");
+        }
+        // The authoritative snapshot is there.
+        if let Some(kind) = guard_kind_on(|h| {
+            h.write(ENDPOINT_BINARY, "binary");
+            h.write(SNAPSHOT_PATH, "{\"v\":1}");
+        }) {
+            assert_eq!(
+                kind, Installed,
+                "finished install with the authoritative snapshot"
+            );
+        }
+    }
+
+    /// What the capture reports for the firewall state, run against the harness.
+    fn captured_ufw_active(status_text: &str) -> Option<bool> {
+        let h = crate::ssh::server::script_harness::ScriptHarness::new()?;
+        h.set_ufw_status(status_text);
+        let run = h.run(&build_snapshot_capture_script("", "SNAPSHOT_EOF_test"));
+        assert!(run.printed(CAPTURE_OK_SENTINEL), "{run:?}");
+        Some(parse_preinstall_snapshot(&run.stdout).ufw_active)
+    }
+
+    #[test]
+    fn harness_capture_records_an_inactive_firewall_as_inactive() {
+        if let Some(active) = captured_ufw_active("Status: inactive") {
+            assert!(!active, "\"Status: inactive\" is not active");
+        }
+    }
+
+    #[test]
+    fn harness_capture_records_an_active_firewall_as_active() {
+        if let Some(active) = captured_ufw_active("Status: active\n\nTo   Action   From") {
+            assert!(active);
         }
     }
 
     impl PreInstallSnapshot {
         /// Default value with the canonical schema version (parse() always sets v=1).
         fn default_with_version() -> Self {
-            PreInstallSnapshot { schema_version: 1, ..Default::default() }
+            PreInstallSnapshot {
+                schema_version: 1,
+                ..Default::default()
+            }
         }
     }
 }

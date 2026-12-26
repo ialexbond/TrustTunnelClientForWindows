@@ -41,6 +41,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
       // layout shift) but disables it, so a locked field can never be wiped. Re-forwarded
       // to the <input> below since it's no longer in `...rest`.
       disabled,
+      "aria-describedby": ariaDescribedBy,
       ...rest
     },
     ref
@@ -51,6 +52,10 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
     // explicit `id` prop wins; otherwise a stable useId fallback is generated.
     const generatedId = useId();
     const inputId = id ?? generatedId;
+    // Phase 37: the error text names the field for assistive tech, and a pinned footer finds the first
+    // wrong field by aria-invalid. A describedby the caller passed stays next to the error id.
+    const errorId = `${inputId}-error`;
+    const describedBy = [ariaDescribedBy, error ? errorId : undefined].filter(Boolean).join(" ") || undefined;
     const showCounter = counterMax != null;
     const counterCount = [...String(value ?? "")].length;
     const hasAdornment = !!icon || !!clearable || showCounter;
@@ -91,6 +96,8 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
             value={value}
             onChange={onChange}
             disabled={disabled}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={describedBy}
             className={cn(
               "h-8 w-full rounded-[var(--radius-md)]",
               "border border-[var(--color-input-border)]",
@@ -148,7 +155,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(
             </span>
           )}
         </div>
-        <FieldError>{error}</FieldError>
+        <FieldError id={errorId}>{error}</FieldError>
         {!error && helperText && (
           <p className="text-xs mt-1 text-[var(--color-text-muted)]">
             {helperText}

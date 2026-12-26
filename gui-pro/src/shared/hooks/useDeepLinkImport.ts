@@ -21,12 +21,14 @@ interface DeepLinkPayload {
  *
  * The hook mirrors `useHostKeyVerification` exactly (listen → unlisten cleanup,
  * useCallback consumer). It does NOT decode or validate the URL — it carries the
- * RAW, untrusted URL to `ImportConfigModal`, which routes it through the backend
+ * RAW, untrusted URL to `ImportModal`, which routes it through the backend
  * `decode_deeplink` (the trusted validation boundary) only when the user clicks
  * «Импортировать». A malformed URL therefore cannot silently write a config.
  */
 export function useDeepLinkImport() {
   const [pendingUrl, setPendingUrl] = useState<string | null>(null);
+  // Whether the start by a link is ruled out or known. The welcome tour waits for it.
+  const [checked, setChecked] = useState(false);
 
   useEffect(() => {
     // Channel 1: the live event (single-instance arg + backend startup emit).
@@ -49,7 +51,8 @@ export function useDeepLinkImport() {
       })
       .catch(() => {
         /* no pending URL / command unavailable — nothing to import */
-      });
+      })
+      .finally(() => setChecked(true));
 
     return () => {
       unlisten.then((f) => f());
@@ -63,5 +66,5 @@ export function useDeepLinkImport() {
     setPendingUrl(null);
   }, []);
 
-  return { pendingUrl, consume };
+  return { pendingUrl, consume, checked };
 }

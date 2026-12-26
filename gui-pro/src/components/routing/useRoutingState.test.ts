@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import React from "react";
 import { SnackBarProvider } from "../../shared/ui/SnackBarContext";
+import i18n from "../../shared/i18n";
+import { saveAll, saveAndReconnect, discardAll, getUnsavedSnapshot } from "../../shared/utils/saveCoordinator";
 import {
   useRoutingState,
   type UseRoutingStateOptions,
@@ -147,12 +149,12 @@ describe("useRoutingState", () => {
 
     let err: string | null = null;
     act(() => {
-      err = result.current.addEntry("proxy", "test.com");
+      err = result.current.addEntry("proxy", "test.example.com");
     });
 
     expect(err).toBeNull();
     expect(result.current.rules.proxy).toHaveLength(1);
-    expect(result.current.rules.proxy[0].value).toBe("test.com");
+    expect(result.current.rules.proxy[0].value).toBe("test.example.com");
     expect(result.current.rules.proxy[0].type).toBe("domain");
   });
 
@@ -409,7 +411,7 @@ describe("useRoutingState", () => {
     expect(result.current.dirty).toBe(false);
 
     act(() => {
-      result.current.addEntry("proxy", "new-rule.com");
+      result.current.addEntry("proxy", "new-rule.example.com");
     });
 
     expect(result.current.dirty).toBe(true);
@@ -518,27 +520,29 @@ describe("useRoutingState", () => {
 
   // ── exportRules / importRules round-trip ───────────
 
-  it("exportRules saves then exports and pushes success", async () => {
+  it("exportRules hands over what the window holds and saves nothing", async () => {
     setupInvokeForLoad();
 
-    const { result } = renderHook(() => useRoutingState(defaultOpts), { wrapper });
+    // VPN on: edits wait for the user's choice, and an export is not that choice.
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
 
     await vi.waitFor(() => {
       expect(result.current.loading).toBe(false);
     });
 
+    act(() => {
+      result.current.addEntry("proxy", "typed.example.com");
+    });
     await act(async () => {
       await result.current.exportRules();
     });
 
-    // save_routing_rules must be called before export_routing_rules
-    const callOrder = mockInvoke.mock.calls.map((c: unknown[]) => c[0]);
-    const saveIdx = callOrder.lastIndexOf("save_routing_rules");
-    const exportIdx = callOrder.lastIndexOf("export_routing_rules");
-    expect(saveIdx).toBeLessThan(exportIdx);
-
-    // Success message is now pushed via useSnackBar
-    expect(mockInvoke).toHaveBeenCalledWith("export_routing_rules");
+    const exported = mockInvoke.mock.calls.find((c: unknown[]) => c[0] === "export_routing_rules");
+    const { rules } = exported?.[1] as { rules: RoutingRules };
+    expect(rules.proxy.map((e) => e.value)).toEqual(["example.com", "typed.example.com"]);
+    expect(mockInvoke.mock.calls.some((c: unknown[]) => c[0] === "save_routing_rules")).toBe(false);
+    expect(result.current.dirty).toBe(true);
+    expect(pushSpy).toHaveBeenCalledWith(i18n.t("routing.rulesExported"));
   });
 
   it("importRules loads imported data and marks dirty", async () => {
@@ -918,7 +922,7 @@ describe("useRoutingState", () => {
     });
 
     act(() => {
-      result.current.addEntry("proxy", "new-rule.com");
+      result.current.addEntry("proxy", "new-rule.example.com");
     });
 
     await act(async () => {
@@ -1434,5 +1438,962 @@ describe("useRoutingState", () => {
 
     expect(result.current.rules.proxy[0].type).toBe("geoip");
     expect(result.current.rules.proxy[0].value).toBe("ru");
+  });
+});
+
+// ── UI-04 / D-12: «Сохранить и переподключить» awaits the save, then reconnects ──────────────
+// The button lives in the floating bar (UnsavedChangesHost); its cases are in that suite. What stays
+// here is how this hook behaves as the routing peer of the coordinator.
+
+describe("useRoutingState — routing peer in save-and-reconnect cycles (UI-04, D-12)", () => {
+  const D12 = "Не удалось сохранить настройки. VPN не переподключён.";
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    pushSpy.mockClear();
+    localStorage.clear();
+    await i18n.changeLanguage("ru");
+  });
+
+  async function mountDirty(onReconnect: () => Promise<void>) {
+    setupInvokeForLoad(makeRules({ proxy: [], direct: [] }));
+    const opts: UseRoutingStateOptions = {
+      ...defaultOpts,
+      status: "connected",
+      onReconnect,
+    };
+    const hook = renderHook(() => useRoutingState(opts), { wrapper });
+    await vi.waitFor(() => expect(hook.result.current.loading).toBe(false));
+    act(() => {
+      hook.result.current.addEntry("proxy", "test.example.com");
+    });
+    expect(hook.result.current.dirty).toBe(true);
+    return hook;
+  }
+
+  it("saves and applies the rules, then reconnects exactly once", async () => {
+    const onReconnect = vi.fn().mockResolvedValue(undefined);
+    const { result } = await mountDirty(onReconnect);
+    mockInvoke.mockClear();
+
+    await act(async () => {
+      await saveAndReconnect({ reconnect: onReconnect });
+    });
+
+    const cmds = mockInvoke.mock.calls
+      .map((c) => c[0])
+      .filter((c) => c === "save_routing_rules" || c === "resolve_and_apply");
+    expect(cmds).toEqual(["save_routing_rules", "resolve_and_apply"]);
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it("does not reconnect when save_routing_rules rejects, keeps the edits and says so (D-12)", async () => {
+    const onReconnect = vi.fn().mockResolvedValue(undefined);
+    const { result } = await mountDirty(onReconnect);
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "save_routing_rules") throw "os error 5: disk is write protected";
+      return null;
+    });
+
+    let outcome: Awaited<ReturnType<typeof saveAndReconnect>> | undefined;
+    await act(async () => {
+      outcome = await saveAndReconnect({ reconnect: onReconnect });
+    });
+
+    // The cycle stops at the failed write and hands the error to the bar to present.
+    expect(outcome?.kind).toBe("save_failed");
+    expect(onReconnect).not.toHaveBeenCalled();
+    expect(result.current.dirty).toBe(true);
+  });
+
+  it("no longer offers its own save-and-reconnect handler (the bar is the one way, STATE 35-20)", async () => {
+    setupInvokeForLoad(makeRules());
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    expect("handleSaveAndReconnect" in result.current).toBe(false);
+  });
+
+  it("a registered routing peer with nothing dirty does not call the save commands", async () => {
+    setupInvokeForLoad(makeRules());
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    mockInvoke.mockClear();
+
+    await act(async () => {
+      await saveAndReconnect({ reconnect: async () => {} });
+    });
+
+    const cmds = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(cmds).not.toContain("save_routing_rules");
+    expect(cmds).not.toContain("resolve_and_apply");
+  });
+
+  // IN-08: handleSave(true) with a working write and a rejected reconnect.
+  it("handleSave(true) reports saved-but-not-reconnected, never the failed-save sentence", async () => {
+    const onReconnect = vi.fn().mockRejectedValue(new Error("spawn refused"));
+    setupInvokeForLoad(makeRules({ proxy: [], direct: [] }));
+    const { result } = renderHook(
+      () => useRoutingState({ ...defaultOpts, status: "connected", onReconnect }),
+      { wrapper },
+    );
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => {
+      result.current.addEntry("proxy", "test.example.com");
+    });
+    pushSpy.mockClear();
+
+    await act(async () => {
+      await result.current.handleSave(true);
+    });
+
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+    expect(pushSpy).toHaveBeenCalledWith("Настройки сохранены");
+    const errors = pushSpy.mock.calls.filter((c) => c[1] === "error");
+    expect(errors).toHaveLength(1);
+    expect(errors[0][0]).toBe("Настройки сохранены, но переподключиться не удалось.");
+    const shown = pushSpy.mock.calls.map((c) => String(c[0])).join(" | ");
+    expect(shown).not.toContain("VPN не переподключён");
+  });
+
+  it("handleSave(true) with a rejected write still says the VPN was not reconnected (D-12)", async () => {
+    const onReconnect = vi.fn().mockResolvedValue(undefined);
+    setupInvokeForLoad(makeRules({ proxy: [], direct: [] }));
+    const { result } = renderHook(
+      () => useRoutingState({ ...defaultOpts, status: "connected", onReconnect }),
+      { wrapper },
+    );
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => {
+      result.current.addEntry("proxy", "test.example.com");
+    });
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "save_routing_rules") throw "os error 5: disk is write protected";
+      return null;
+    });
+    pushSpy.mockClear();
+
+    await act(async () => {
+      await result.current.handleSave(true);
+    });
+
+    expect(onReconnect).not.toHaveBeenCalled();
+    expect(pushSpy).toHaveBeenCalledWith(
+      D12,
+      "error",
+      expect.objectContaining({ detail: expect.stringContaining("write protected") }),
+    );
+  });
+
+  // WR-12: an edit made while the write is in flight must stay unsaved.
+  describe("an edit made during the write (WR-12)", () => {
+    // Holds the FIRST save_routing_rules on a promise the test releases; later calls resolve at once.
+    function holdFirstWrite() {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let writes = 0;
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "save_routing_rules") {
+          writes += 1;
+          if (writes === 1) await gate;
+        }
+        return null;
+      });
+      return release;
+    }
+
+    const writtenValues = () =>
+      mockInvoke.mock.calls
+        .filter((c) => c[0] === "save_routing_rules")
+        .map((c) => JSON.stringify(c[1]));
+
+    it("the coalesced cycle writes the new rule and reconnects once more", async () => {
+      const onReconnect = vi.fn().mockResolvedValue(undefined);
+      const { result } = await mountDirty(onReconnect);
+      const release = holdFirstWrite();
+      mockInvoke.mockClear();
+
+      let first!: Promise<unknown>;
+      let second!: Promise<unknown>;
+      act(() => {
+        first = saveAndReconnect({ reconnect: onReconnect });
+      });
+      act(() => {
+        result.current.addEntry("proxy", "second.example.com");
+      });
+      act(() => {
+        second = saveAndReconnect({ reconnect: onReconnect });
+      });
+      await act(async () => {
+        release();
+        await Promise.all([first, second]);
+      });
+
+      const writes = writtenValues();
+      expect(writes).toHaveLength(2);
+      expect(writes[0]).not.toContain("second.example.com");
+      expect(writes[1]).toContain("second.example.com");
+      expect(onReconnect).toHaveBeenCalledTimes(2);
+      expect(result.current.dirty).toBe(false);
+    });
+
+    it("stays dirty after the write and the next peer save writes it", async () => {
+      const { result } = await mountDirty(vi.fn().mockResolvedValue(undefined));
+      const release = holdFirstWrite();
+      mockInvoke.mockClear();
+
+      let pending!: Promise<unknown>;
+      act(() => {
+        pending = saveAndReconnect({ reconnect: async () => {} });
+      });
+      act(() => {
+        result.current.addEntry("proxy", "second.example.com");
+      });
+      await act(async () => {
+        release();
+        await pending;
+      });
+      expect(result.current.dirty).toBe(true);
+
+      mockInvoke.mockClear();
+        await act(async () => {
+        await saveAndReconnect({ reconnect: async () => {} });
+      });
+      expect(writtenValues()).toHaveLength(1);
+      expect(writtenValues()[0]).toContain("second.example.com");
+      expect(result.current.dirty).toBe(false);
+    });
+
+    it("the plain save() keeps the edit dirty", async () => {
+      const { result } = await mountDirty(vi.fn().mockResolvedValue(undefined));
+      const release = holdFirstWrite();
+
+      let pending!: Promise<void>;
+      act(() => {
+        pending = result.current.save();
+      });
+      act(() => {
+        result.current.addEntry("proxy", "second.example.com");
+      });
+      await act(async () => {
+        release();
+        await pending;
+      });
+
+      expect(result.current.dirty).toBe(true);
+    });
+
+    it("an edit reverted to the written value during the write leaves it clean", async () => {
+      const { result } = await mountDirty(vi.fn().mockResolvedValue(undefined));
+      const release = holdFirstWrite();
+
+      let pending!: Promise<void>;
+      act(() => {
+        pending = result.current.save();
+      });
+      act(() => {
+        result.current.addEntry("proxy", "second.example.com");
+      });
+      const added = result.current.rules.proxy.find((e) => e.value === "second.example.com");
+      expect(added).toBeDefined();
+      act(() => {
+        result.current.removeEntry("proxy", added!.id);
+      });
+      await act(async () => {
+        release();
+        await pending;
+      });
+
+      expect(result.current.dirty).toBe(false);
+    });
+  });
+});
+
+// ── FIX-03: the remaining catch sites show an action sentence, never the raw backend text ────
+
+describe("useRoutingState — readable errors (FIX-03)", () => {
+  const RAW = "Connection refused (os error 10061)";
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    pushSpy.mockClear();
+    localStorage.clear();
+    await i18n.changeLanguage("ru");
+  });
+
+  async function mountWith(failing: string, reason: unknown = RAW) {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === failing) throw reason;
+      if (cmd === "load_routing_rules") return makeRules();
+      if (cmd === "get_geodata_status")
+        return {
+          downloaded: false,
+          geoip_exists: false,
+          geosite_exists: false,
+          geoip_categories_count: 0,
+          geosite_categories_count: 0,
+        };
+      return null;
+    });
+    const hook = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await vi.waitFor(() => expect(hook.result.current.loading).toBe(false));
+    pushSpy.mockClear();
+    return hook;
+  }
+
+  function expectActionSentence(sentence: string) {
+    expect(pushSpy).toHaveBeenCalledWith(
+      sentence,
+      "error",
+      expect.objectContaining({ detail: expect.stringContaining("Connection refused") }),
+    );
+    const shown = pushSpy.mock.calls.map((c) => String(c[0])).join(" | ");
+    expect(shown).not.toContain("Connection refused");
+    expect(shown).not.toContain("os error");
+  }
+
+  it("group cache fetch failure", async () => {
+    const { result } = await mountWith("fetch_whitelist_domains");
+    await act(async () => {
+      await result.current.ensureGroupCache("ru_whitelist");
+    });
+    expectActionSentence("Не удалось загрузить список для маршрутизации");
+  });
+
+  it("plain rules save failure", async () => {
+    const { result } = await mountWith("save_routing_rules");
+    await act(async () => {
+      await result.current.save();
+    });
+    expectActionSentence("Не удалось сохранить настройки");
+  });
+
+  it("export failure", async () => {
+    const { result } = await mountWith("export_routing_rules");
+    await act(async () => {
+      await result.current.exportRules();
+    });
+    expectActionSentence("Не удалось экспортировать правила");
+  });
+
+  it("import failure with an unrecognised error", async () => {
+    const { result } = await mountWith("import_routing_rules");
+    await act(async () => {
+      await result.current.importRules();
+    });
+    expectActionSentence("Не удалось импортировать правила");
+  });
+
+  it("import keeps its mapped text for the backend's i18n key codes", async () => {
+    const { result } = await mountWith("import_routing_rules", "routing.import_too_large");
+    await act(async () => {
+      await result.current.importRules();
+    });
+    expect(pushSpy).toHaveBeenCalledWith("Файл правил слишком большой (максимум 64 КБ)", "error");
+    const shown = pushSpy.mock.calls.map((c) => String(c[0])).join(" | ");
+    expect(shown).not.toContain("routing.import_too_large");
+  });
+
+  it("geodata download failure with an unrecognised error", async () => {
+    const { result } = await mountWith("download_geodata");
+    await act(async () => {
+      await result.current.downloadGeoData();
+    });
+    expectActionSentence("Не удалось обновить геоданные");
+  });
+
+  it("geodata download keeps its mapped text for the in-flight guard code", async () => {
+    const { result } = await mountWith("download_geodata", "GEODATA_ALREADY_UPDATING");
+    await act(async () => {
+      await result.current.downloadGeoData();
+    });
+    expect(pushSpy).toHaveBeenCalledWith("Базы уже обновляются в фоне — попробуйте чуть позже", "error");
+    const shown = pushSpy.mock.calls.map((c) => String(c[0])).join(" | ");
+    expect(shown).not.toContain("GEODATA_ALREADY_UPDATING");
+  });
+});
+
+// ── Phase 37 (D-11): the unsaved snapshot and the save-only action ───────────────────────────
+
+describe("useRoutingState — unsaved snapshot and saveAll (Phase 37 D-11)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    pushSpy.mockClear();
+    localStorage.clear();
+  });
+
+  it("publishes a routing edit made while connected, and saveAll writes it without a reconnect", async () => {
+    const onReconnect = vi.fn().mockResolvedValue(undefined);
+    setupInvokeForLoad(makeRules({ proxy: [], direct: [] }));
+    const { result } = renderHook(
+      () => useRoutingState({ ...defaultOpts, status: "connected", onReconnect }),
+      { wrapper },
+    );
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+
+    expect(getUnsavedSnapshot()).toEqual({
+      dirty: true,
+      affectsTunnel: true,
+      invalid: false,
+      sources: ["routing"],
+    });
+
+    mockInvoke.mockClear();
+    let outcome: unknown;
+    await act(async () => {
+      outcome = await saveAll();
+    });
+
+    expect(outcome).toEqual({ kind: "ok" });
+    const cmds = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(cmds.filter((c) => c === "save_routing_rules")).toHaveLength(1);
+    expect(cmds.filter((c) => c === "resolve_and_apply")).toHaveLength(1);
+    expect(onReconnect).not.toHaveBeenCalled();
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+    expect(result.current.dirty).toBe(false);
+  });
+
+  it("clears the snapshot when the hook unmounts", async () => {
+    setupInvokeForLoad(makeRules({ proxy: [], direct: [] }));
+    const { result, unmount } = renderHook(
+      () => useRoutingState({ ...defaultOpts, status: "connected" }),
+      { wrapper },
+    );
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+    expect(getUnsavedSnapshot().dirty).toBe(true);
+
+    unmount();
+
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+  });
+});
+
+// ── Phase 37 (D-01..D-03, D-09, E-01, E-03): VPN-on rule, discard from disk ─────────────────
+
+describe("useRoutingState — VPN-on rule and discard (Phase 37)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    pushSpy.mockClear();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function mountWith(opts: Partial<UseRoutingStateOptions> = {}, rules?: RoutingRules) {
+    setupInvokeForLoad(rules ?? makeRules({ proxy: [], direct: [] }));
+    const hook = renderHook(
+      (props: Partial<UseRoutingStateOptions>) =>
+        useRoutingState({ ...defaultOpts, status: "connected", ...props }),
+      { wrapper, initialProps: opts },
+    );
+    await vi.waitFor(() => expect(hook.result.current.loading).toBe(false));
+    return hook;
+  }
+
+  const savedCalls = () => mockInvoke.mock.calls.filter((c) => c[0] === "save_routing_rules");
+
+  it.each(["connected", "connecting", "reconnecting", "recovering"] as const)(
+    "does not auto-save an edit while the VPN is %s (D-01, D-02)",
+    async (status) => {
+      const { result } = await mountWith({ status });
+      vi.useFakeTimers();
+      act(() => {
+        result.current.addEntry("proxy", "new-rule.example.com");
+      });
+      mockInvoke.mockClear();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1300);
+      });
+
+      expect(savedCalls()).toHaveLength(0);
+      expect(result.current.dirty).toBe(true);
+    },
+  );
+
+  it.each(["disconnected", "error"] as const)(
+    "auto-saves an edit once after 1200 ms while the VPN is %s (D-03)",
+    async (status) => {
+      const { result } = await mountWith({ status });
+      vi.useFakeTimers();
+      act(() => {
+        result.current.addEntry("proxy", "new-rule.example.com");
+      });
+      mockInvoke.mockClear();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1300);
+      });
+
+      expect(savedCalls()).toHaveLength(1);
+      expect(result.current.dirty).toBe(false);
+    },
+  );
+
+  it.each(["reconnecting", "recovering"] as const)(
+    "asks for a reconnect when saving while the VPN is %s",
+    async (status) => {
+      const onReconnect = vi.fn().mockResolvedValue(undefined);
+      const { result } = await mountWith({ status, onReconnect });
+      act(() => {
+        result.current.addEntry("proxy", "new-rule.example.com");
+      });
+
+      await act(async () => {
+        await result.current.handleSave(true);
+      });
+
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("discard re-reads the rules from disk, not from a snapshot (D-09)", async () => {
+    const { result } = await mountWith({}, makeRules());
+    act(() => {
+      result.current.addEntry("proxy", "typed-by-hand.example.com");
+    });
+    expect(result.current.dirty).toBe(true);
+
+    const onDisk = makeRules({
+      proxy: [{ id: "d1", type: "domain", value: "from-disk.example.org", label: undefined }],
+    });
+    setupInvokeForLoad(onDisk);
+    mockInvoke.mockClear();
+
+    let outcome: unknown;
+    await act(async () => {
+      outcome = await discardAll();
+    });
+
+    expect(outcome).toEqual({ kind: "ok" });
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === "load_routing_rules")).toHaveLength(1);
+    expect(result.current.rules.proxy.map((e) => e.value)).toEqual(["from-disk.example.org"]);
+    expect(result.current.dirty).toBe(false);
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+  });
+
+  it("discard writes the baseline VPN mode back and tells the caller (D-09)", async () => {
+    const onVpnModeChange = vi.fn();
+    const hook = await mountWith({ vpnMode: "general", onVpnModeChange });
+    hook.rerender({ vpnMode: "selective", onVpnModeChange });
+    await vi.waitFor(() => expect(hook.result.current.dirty).toBe(true));
+    mockInvoke.mockClear();
+
+    await act(async () => {
+      await discardAll();
+    });
+
+    const modeCalls = mockInvoke.mock.calls.filter((c) => c[0] === "update_vpn_mode");
+    expect(modeCalls).toHaveLength(1);
+    expect(modeCalls[0][1]).toEqual({ configPath: "/path/to/config.json", mode: "general" });
+    expect(onVpnModeChange).toHaveBeenCalledTimes(1);
+    expect(onVpnModeChange).toHaveBeenCalledWith("general");
+
+    hook.rerender({ vpnMode: "general", onVpnModeChange });
+    expect(hook.result.current.dirty).toBe(false);
+  });
+
+  // ── The mode belongs to the profile: after a change of the server it is read from the new one ──
+
+  /** `read_client_config` answers with the mode of the asked profile. */
+  function profilesWithModes(modes: Record<string, string>) {
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: { configPath?: string }) => {
+      if (cmd !== "read_client_config") return base(cmd, args);
+      const mode = modes[args?.configPath ?? ""];
+      if (!mode) throw new Error("unreadable");
+      return { vpn_mode: mode };
+    });
+  }
+
+  it("a change of the server takes the mode of the new profile, and a discard leaves it there", async () => {
+    const onVpnModeChange = vi.fn();
+    const hook = await mountWith({ vpnMode: "general", onVpnModeChange });
+    profilesWithModes({ "/b.toml": "selective" });
+
+    hook.rerender({ configPath: "/b.toml", vpnMode: "general", onVpnModeChange });
+    await vi.waitFor(() => expect(onVpnModeChange).toHaveBeenCalledWith("selective"));
+    hook.rerender({ configPath: "/b.toml", vpnMode: "selective", onVpnModeChange });
+    await vi.waitFor(() => expect(hook.result.current.loading).toBe(false));
+    expect(hook.result.current.dirty).toBe(false);
+
+    act(() => {
+      hook.result.current.addEntry("proxy", "new-rule.example.com");
+    });
+    await act(async () => {
+      await discardAll();
+    });
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === "update_vpn_mode")).toHaveLength(0);
+    expect(onVpnModeChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("the late answer of the server before is dropped", async () => {
+    const onVpnModeChange = vi.fn();
+    const hook = await mountWith({ vpnMode: "general", onVpnModeChange });
+    const base = mockInvoke.getMockImplementation()!;
+    let answerSlow: (cfg: { vpn_mode: string }) => void = () => {};
+    mockInvoke.mockImplementation(async (cmd: string, args?: { configPath?: string }) => {
+      if (cmd !== "read_client_config") return base(cmd, args);
+      if (args?.configPath === "/slow.toml") return new Promise((resolve) => (answerSlow = resolve));
+      return { vpn_mode: "general" };
+    });
+
+    hook.rerender({ configPath: "/slow.toml", vpnMode: "general", onVpnModeChange });
+    hook.rerender({ configPath: "/fast.toml", vpnMode: "general", onVpnModeChange });
+    await vi.waitFor(() => expect(hook.result.current.loading).toBe(false));
+    await act(async () => {
+      answerSlow({ vpn_mode: "selective" });
+    });
+
+    expect(onVpnModeChange).not.toHaveBeenCalled();
+    expect(hook.result.current.dirty).toBe(false);
+  });
+
+  it("a profile that does not read leaves the mode as it is", async () => {
+    const onVpnModeChange = vi.fn();
+    const hook = await mountWith({ vpnMode: "selective", onVpnModeChange });
+    profilesWithModes({});
+    hook.rerender({ configPath: "/broken.toml", vpnMode: "selective", onVpnModeChange });
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("read_client_config", { configPath: "/broken.toml" }),
+    );
+    await vi.waitFor(() => expect(hook.result.current.loading).toBe(false));
+    expect(onVpnModeChange).not.toHaveBeenCalled();
+    expect(hook.result.current.dirty).toBe(false);
+  });
+
+  it("discard leaves the VPN mode alone when it did not change", async () => {
+    const onVpnModeChange = vi.fn();
+    const { result } = await mountWith({ onVpnModeChange });
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+    mockInvoke.mockClear();
+
+    await act(async () => {
+      await discardAll();
+    });
+
+    expect(mockInvoke.mock.calls.filter((c) => c[0] === "update_vpn_mode")).toHaveLength(0);
+    expect(onVpnModeChange).not.toHaveBeenCalled();
+  });
+
+  it("a discard whose disk read fails reports discard_failed and keeps the edits", async () => {
+    const { result } = await mountWith();
+    act(() => {
+      result.current.addEntry("proxy", "typed-by-hand.example.com");
+    });
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "load_routing_rules") throw new Error("unreadable");
+      return base(cmd, args);
+    });
+
+    let outcome: { kind: string } | undefined;
+    await act(async () => {
+      outcome = (await discardAll()) as { kind: string };
+    });
+
+    expect(outcome?.kind).toBe("discard_failed");
+    expect(result.current.rules.proxy.map((e) => e.value)).toEqual(["typed-by-hand.example.com"]);
+    expect(result.current.dirty).toBe(true);
+  });
+
+  it("undoing every edit by hand clears the snapshot without a save (E-03)", async () => {
+    const { result } = await mountWith();
+    act(() => {
+      result.current.addEntry("proxy", "temp.example.com");
+    });
+    expect(getUnsavedSnapshot().dirty).toBe(true);
+    const id = result.current.rules.proxy[0].id;
+    mockInvoke.mockClear();
+
+    act(() => {
+      result.current.removeEntry("proxy", id);
+    });
+
+    expect(result.current.dirty).toBe(false);
+    expect(getUnsavedSnapshot()).toEqual({
+      dirty: false,
+      affectsTunnel: false,
+      invalid: false,
+      sources: [],
+    });
+    expect(savedCalls()).toHaveLength(0);
+  });
+
+  it("a failing write leaves the edits and the published flag in place (E-01)", async () => {
+    const { result } = await mountWith();
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "save_routing_rules") throw new Error("disk full");
+      return base(cmd, args);
+    });
+
+    let outcome: { kind: string } | undefined;
+    await act(async () => {
+      outcome = (await saveAll()) as { kind: string };
+    });
+
+    expect(outcome?.kind).toBe("save_failed");
+    expect(result.current.dirty).toBe(true);
+    expect(getUnsavedSnapshot().dirty).toBe(true);
+  });
+});
+
+// ── Phase 37 (D-17): Rust's copy of pending Routing edits ───────────────────────────────────
+
+describe("useRoutingState — stash of pending edits for silent exits (Phase 37 D-17)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    pushSpy.mockClear();
+    localStorage.clear();
+  });
+
+  async function mountWith(rules?: RoutingRules) {
+    setupInvokeForLoad(rules ?? makeRules({ proxy: [], direct: [] }));
+    const hook = renderHook(
+      () => useRoutingState({ ...defaultOpts, status: "connected" }),
+      { wrapper },
+    );
+    await vi.waitFor(() => expect(hook.result.current.loading).toBe(false));
+    // The clear every instance sends on mount (CR-01) is covered by its own test below.
+    mockInvoke.mockClear();
+    return hook;
+  }
+
+  const stashCalls = () => mockInvoke.mock.calls.filter((c) => c[0] === "stash_unsaved_routing");
+  const last = <T>(items: T[]): T => items[items.length - 1];
+  const writtenPayload = () => last(mockInvoke.mock.calls.filter((c) => c[0] === "save_routing_rules"))?.[1].rules;
+
+  it("hands Rust the edit with the config path and the same payload a save would write", async () => {
+    const { result } = await mountWith();
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+
+    expect(stashCalls()).toHaveLength(1);
+    const [, args] = stashCalls()[0];
+    expect(args.draft.configPath).toBe(defaultOpts.configPath);
+    expect(args.draft.rules.proxy.map((e: { value: string }) => e.value)).toEqual(["new-rule.example.com"]);
+
+    await act(async () => {
+      await saveAll();
+    });
+    expect(writtenPayload()).toEqual(args.draft.rules);
+  });
+
+  it("hands over the newer payload after a later edit", async () => {
+    const { result } = await mountWith();
+    act(() => {
+      result.current.addEntry("proxy", "first.com");
+    });
+    act(() => {
+      result.current.addEntry("proxy", "second.example.com");
+    });
+
+    const newest = last(stashCalls())[1];
+    expect(newest.draft.rules.proxy.map((e: { value: string }) => e.value)).toEqual(["first.com", "second.example.com"]);
+  });
+
+  it("clears Rust's copy when the save succeeds", async () => {
+    const { result } = await mountWith();
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+    expect(result.current.dirty).toBe(true);
+
+    await act(async () => {
+      await saveAll();
+    });
+
+    expect(result.current.dirty).toBe(false);
+    expect(last(stashCalls())[1]).toEqual({ draft: null });
+  });
+
+  it("a rejected stash shows nothing, throws nothing, leaves the edit pending and logs no rule text", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { result } = await mountWith();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "stash_unsaved_routing") throw new Error("secret-rule.example.com refused");
+      return null;
+    });
+
+    act(() => {
+      result.current.addEntry("proxy", "secret-rule.example.com");
+    });
+
+    await vi.waitFor(() => expect(stashCalls()).toHaveLength(1));
+    await vi.waitFor(() => expect(errorSpy).toHaveBeenCalled());
+    expect(pushSpy).not.toHaveBeenCalled();
+    expect(result.current.dirty).toBe(true);
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain("secret-rule.example.com");
+    errorSpy.mockRestore();
+  });
+
+  it("never hands over the empty placeholder before the first load finishes", async () => {
+    mockInvoke.mockImplementation(() => new Promise(() => {}));
+    renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await act(async () => {});
+
+    expect(stashCalls().filter((c) => c[1].draft !== null)).toHaveLength(0);
+  });
+
+  it("never hands over the empty placeholder after a failed load", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "load_routing_rules") throw new Error("unreadable");
+      return null;
+    });
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await vi.waitFor(() => expect(result.current.loadFailed).toBe(true));
+
+    expect(stashCalls().filter((c) => c[1].draft !== null)).toHaveLength(0);
+    vi.mocked(console.error).mockRestore();
+  });
+
+  it("clears Rust's copy when the hook unmounts while dirty (CR-01)", async () => {
+    const { result, unmount } = await mountWith();
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+    expect(stashCalls()).toHaveLength(1);
+    mockInvoke.mockClear();
+
+    unmount();
+
+    expect(stashCalls()).toHaveLength(1);
+    expect(stashCalls()[0][1]).toEqual({ draft: null });
+  });
+
+  it("clears a copy left by an earlier instance when it mounts, before any new stash (CR-01)", async () => {
+    setupInvokeForLoad(makeRules({ proxy: [], direct: [] }));
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    expect(stashCalls()[0]?.[1]).toEqual({ draft: null });
+
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+
+    const drafts = stashCalls().map((c) => c[1].draft);
+    expect(drafts[0]).toBeNull();
+    expect(drafts[drafts.length - 1]).not.toBeNull();
+  });
+
+  it("a rejected clear on mount logs a fixed line and is retried when the edit settles", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let rejectClear = true;
+    setupInvokeForLoad(makeRules({ proxy: [], direct: [] }));
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "stash_unsaved_routing" && rejectClear) throw new Error("secret-rule.example.com refused");
+      return base(cmd, args);
+    });
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+    await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith("routing stash failed"));
+    expect(JSON.stringify(errorSpy.mock.calls)).not.toContain("secret-rule.example.com");
+
+    rejectClear = false;
+    mockInvoke.mockClear();
+    act(() => {
+      result.current.addEntry("proxy", "new-rule.example.com");
+    });
+    await act(async () => {
+      await saveAll();
+    });
+
+    expect(last(stashCalls())[1]).toEqual({ draft: null });
+    errorSpy.mockRestore();
+  });
+});
+
+// ── Phase 37 (CR-02): the empty placeholder is not an edit ───────────────────────────────────
+
+describe("useRoutingState — no edits before the first load and after a failed load (CR-02)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    pushSpy.mockClear();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const writes = () =>
+    mockInvoke.mock.calls.filter((c) => c[0] === "save_routing_rules" || c[0] === "resolve_and_apply");
+
+  function failLoad() {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "load_routing_rules") throw new Error("unreadable");
+      return null;
+    });
+  }
+
+  it("does not publish the bar while the first load runs", () => {
+    mockInvoke.mockImplementation(() => new Promise(() => {}));
+    renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+  });
+
+  it("after a failed load the bar is not published and saveAll never writes the empty list", async () => {
+    failLoad();
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await vi.waitFor(() => expect(result.current.loadFailed).toBe(true));
+
+    expect(getUnsavedSnapshot().dirty).toBe(false);
+    mockInvoke.mockClear();
+    await act(async () => {
+      await saveAll();
+    });
+
+    expect(writes()).toHaveLength(0);
+    vi.mocked(console.error).mockRestore();
+  });
+
+  it("after a failed load saveAndReconnect never writes the empty list through the peer saver", async () => {
+    failLoad();
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "connected" }), { wrapper });
+    await vi.waitFor(() => expect(result.current.loadFailed).toBe(true));
+    mockInvoke.mockClear();
+
+    await act(async () => {
+      await saveAndReconnect({ reconnect: vi.fn().mockResolvedValue(undefined) });
+    });
+
+    expect(writes()).toHaveLength(0);
+    vi.mocked(console.error).mockRestore();
+  });
+
+  it("after a failed load the auto-save with the VPN off never writes", async () => {
+    vi.useFakeTimers();
+    failLoad();
+    const { result } = renderHook(() => useRoutingState({ ...defaultOpts, status: "disconnected" }), { wrapper });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+
+    expect(result.current.loadFailed).toBe(true);
+    expect(writes()).toHaveLength(0);
+    vi.mocked(console.error).mockRestore();
   });
 });

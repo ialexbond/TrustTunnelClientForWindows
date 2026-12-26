@@ -38,12 +38,18 @@ pub struct ClientConfig {
     pub extra: HashMap<String, toml::Value>,
 }
 
+/// What a profile WITHOUT the key means. This struct only reads profiles, so its defaults are what
+/// the window shows for an absent key; a profile the app creates states every key itself
+/// (`ssh::build_client_config`, Kill Switch on).
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             loglevel: "info".to_string(),
             vpn_mode: "general".to_string(),
-            killswitch_enabled: true,
+            // OFF, as the core reads it (`trusttunnel/src/config.cpp`): an imported profile without
+            // the key runs without Kill Switch, and the window must not show a protection that is
+            // not there.
+            killswitch_enabled: false,
             killswitch_allow_ports: vec![67, 68],
             post_quantum_group_enabled: true,
             extra: HashMap::new(),
@@ -54,8 +60,7 @@ impl Default for ClientConfig {
 impl ClientConfig {
     /// Validate and apply defaults to a parsed config.
     pub fn validate(content: &str) -> Result<Self, String> {
-        toml::from_str::<ClientConfig>(content)
-            .map_err(|e| format!("Invalid config: {e}"))
+        toml::from_str::<ClientConfig>(content).map_err(|e| format!("Invalid config: {e}"))
     }
 
     /// Ensure DHCP ports are present in killswitch_allow_ports.
@@ -85,7 +90,7 @@ impl ClientConfig {
 /// so a symlinked decoy under an allowed root cannot redirect the write into a system dir.
 /// This intentionally does NOT replace the picker; it shrinks the blast radius of the
 /// registered command (defense-in-depth, mirroring the read side).
-fn validate_save_destination(destination: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn validate_save_destination(destination: &str) -> Result<std::path::PathBuf, String> {
     let dest = std::path::Path::new(destination);
 
     // Resolve the destination to an absolute, symlink-free canonical path. The file does not
@@ -96,8 +101,8 @@ fn validate_save_destination(destination: &str) -> Result<std::path::PathBuf, St
     let parent = dest
         .parent()
         .ok_or_else(|| "Invalid destination path".to_string())?;
-    let canonical_parent = std::fs::canonicalize(parent)
-        .map_err(|e| format!("Invalid destination path: {e}"))?;
+    let canonical_parent =
+        std::fs::canonicalize(parent).map_err(|e| format!("Invalid destination path: {e}"))?;
     let file_name = dest
         .file_name()
         .ok_or_else(|| "Invalid destination path".to_string())?;
@@ -148,7 +153,7 @@ fn validate_save_destination(destination: &str) -> Result<std::path::PathBuf, St
 
 /// Open the final destination without following a file link or truncating its target.
 /// Parent-directory replacement races require a separate handle-relative design.
-fn open_export_destination(path: &std::path::Path) -> Result<std::fs::File, String> {
+pub(crate) fn open_export_destination(path: &std::path::Path) -> Result<std::fs::File, String> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(windows)]
@@ -168,7 +173,9 @@ fn open_export_destination(path: &std::path::Path) -> Result<std::fs::File, Stri
         }
         _ => {}
     }
-    let file = options.open(path).map_err(|e| format!("WRITE_FAILED|{e}"))?;
+    let file = options
+        .open(path)
+        .map_err(|e| format!("WRITE_FAILED|{e}"))?;
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -183,7 +190,11 @@ fn open_export_destination(path: &std::path::Path) -> Result<std::fs::File, Stri
             return Err("Access denied: destination is a file link".into());
         }
     }
-    if !file.metadata().map_err(|e| format!("WRITE_FAILED|{e}"))?.is_file() {
+    if !file
+        .metadata()
+        .map_err(|e| format!("WRITE_FAILED|{e}"))?
+        .is_file()
+    {
         return Err("Invalid destination path: expected a regular file".into());
     }
     Ok(file)
@@ -198,26 +209,29 @@ fn open_export_destination(path: &std::path::Path) -> Result<std::fs::File, Stri
 /// D-29: this command receives raw log content — caller must NOT include passwords
 /// in the `content` string. Verified by LogsViewerModal.test.tsx spy assertions.
 #[tauri::command]
-pub async fn write_string_to_path(
-    content: String,
-    destination: String,
-) -> Result<(), String> {
+pub async fn write_string_to_path(content: String, destination: String) -> Result<(), String> {
     // CR-01: constrain the destination to allow-listed roots + reject reparse points.
     use tokio::io::AsyncWriteExt;
     let canonical = validate_save_destination(&destination)?;
     let mut file = tokio::fs::File::from_std(open_export_destination(&canonical)?);
-    file.set_len(0).await.map_err(|e| format!("WRITE_FAILED|{e}"))?;
-    file.write_all(content.as_bytes()).await.map_err(|e| format!("WRITE_FAILED|{e}"))?;
+    file.set_len(0)
+        .await
+        .map_err(|e| format!("WRITE_FAILED|{e}"))?;
+    file.write_all(content.as_bytes())
+        .await
+        .map_err(|e| format!("WRITE_FAILED|{e}"))?;
     file.flush().await.map_err(|e| format!("WRITE_FAILED|{e}"))
 }
 
 /// Copy a file to a user-chosen destination (for "Save As" functionality).
 ///
-/// The source MUST resolve inside one of exactly TWO roots — the app data directory
-/// and the OS temp dir (`paths::validate_copy_source`, FLOW-01/D-02). The temp root is
-/// not a loosening for convenience: `ssh/server/server_config.rs:524` deliberately
-/// stages the Users-tab download there (Phase-19 UAT fix) so the folder-as-truth
-/// adoption scan never turns a downloaded config into a phantom «Подключения» card.
+/// The source MUST resolve inside one of exactly THREE roots — the app data directory, the
+/// protected staging folder (E-08) and the OS temp dir (`paths::validate_copy_source`,
+/// FLOW-01/D-02). A staging root is not a loosening for convenience: `ssh/server/server_config.rs`
+/// deliberately stages the Users-tab download outside the data dir (Phase-19 UAT fix; in the
+/// protected staging folder since 38-11) so the folder-as-truth adoption scan never turns a
+/// downloaded config into a phantom «Подключения» card. The temp root is accepted only for
+/// exports staged by earlier builds.
 /// Before Phase 25 the source check was `validate_app_path` (data dir only), so the app
 /// rejected the very file it had just written and «Скачать конфиг» saved nothing.
 ///
@@ -253,23 +267,108 @@ pub fn copy_file(source: String, destination: String) -> Result<(), String> {
     // different targets (the F16/TOCTOU fix already applied to `validate_app_path_canonical`).
     let canonical_source = validate_copy_source(&source)?;
     let target = std::path::Path::new(&destination);
-    let canonical_parent = std::fs::canonicalize(target.parent().ok_or("Invalid destination path")?)
-        .map_err(|e| format!("COPY_FAILED|{e}"))?;
-    let canonical_target = canonical_parent.join(target.file_name().ok_or("Invalid destination path")?);
-    if std::fs::canonicalize(&canonical_target).ok().as_ref() == Some(&canonical_source) {
+    let canonical_parent =
+        std::fs::canonicalize(target.parent().ok_or("Invalid destination path")?)
+            .map_err(|e| format!("COPY_FAILED|{e}"))?;
+    let canonical_target =
+        canonical_parent.join(target.file_name().ok_or("Invalid destination path")?);
+    if super::paths::canonical_file(&canonical_target)
+        .ok()
+        .as_ref()
+        == Some(&canonical_source)
+    {
         return Err("COPY_FAILED|Source and destination are the same file".into());
     }
-    let mut source = std::fs::File::open(&canonical_source).map_err(|e| format!("COPY_FAILED|{e}"))?;
+    // E-14: a profile that sits directly in the data root is the live connection, whose password
+    // may live only in the protected store; the copy gets it written in, so a Save-As of a live
+    // profile connects. E-08: any other allowed source (a staged export in a staging root) already
+    // carries its password and is copied byte for byte. Resolved before the destination is
+    // opened, so a failure leaves the destination alone.
+    let materialised = if is_profile_in_data_root(&canonical_source) {
+        match crate::profile_store::read_text_with_password(&canonical_source) {
+            Ok(text) => Some(without_own_rule_files(&text).into_bytes()),
+            // A hand-damaged profile has no password to add: keep the old byte copy.
+            Err(e) if e == crate::profile_store::PARSE_FAILED => None,
+            Err(e) => return Err(format!("COPY_FAILED|{e}")),
+        }
+    } else {
+        None
+    };
+    // The byte copy opens its source before the destination, as it always did.
+    let mut plain_source = match &materialised {
+        Some(_) => None,
+        None => {
+            Some(std::fs::File::open(&canonical_source).map_err(|e| format!("COPY_FAILED|{e}"))?)
+        }
+    };
     let mut destination = open_export_destination(&canonical_target)?;
-    destination.set_len(0).map_err(|e| format!("COPY_FAILED|{e}"))?;
-    std::io::copy(&mut source, &mut destination).map_err(|e| format!("COPY_FAILED|{e}"))?;
+    destination
+        .set_len(0)
+        .map_err(|e| format!("COPY_FAILED|{e}"))?;
+    if let Some(bytes) = &materialised {
+        use std::io::Write;
+        destination
+            .write_all(bytes)
+            .map_err(|e| format!("COPY_FAILED|{e}"))?;
+    }
+    if let Some(file) = plain_source.as_mut() {
+        std::io::copy(file, &mut destination).map_err(|e| format!("COPY_FAILED|{e}"))?;
+    }
     Ok(())
 }
 
-/// CR-01: remove the config the Users-tab download staged in the OS temp dir.
+/// A profile that also works away from this app. The routing rules lie in files of the app, which
+/// the profile names by their full path: the path holds the account name, and a core that cannot
+/// read a file it was told to read does not start. Without its list the «only these sites» mode
+/// would send nothing through the VPN, so such a copy gets the ordinary mode. A text that does not
+/// parse comes back as it is.
+fn without_own_rule_files(text: &str) -> String {
+    let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return text.to_string();
+    };
+    for key in [
+        "exclusions_file",
+        "blocked_file",
+        "process_direct_file",
+        "process_proxy_file",
+        "process_block_file",
+        "routing_policy_version",
+    ] {
+        doc.remove(key);
+    }
+    let selective = doc.get("vpn_mode").and_then(|v| v.as_str()) == Some("selective");
+    let own_list = doc
+        .get("exclusions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|list| !list.is_empty());
+    if selective && !own_list {
+        doc["vpn_mode"] = toml_edit::value("general");
+    }
+    doc.to_string()
+}
+
+/// True for a `.toml` file that sits directly in the app data root (a live connection profile).
+/// `canonical` is the canonical path `validate_copy_source` returned.
+fn is_profile_in_data_root(canonical: &std::path::Path) -> bool {
+    let is_toml = canonical
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    let in_root = match (
+        canonical.parent(),
+        std::fs::canonicalize(crate::ssh::user_data_dir()),
+    ) {
+        (Some(parent), Ok(root)) => parent == root,
+        _ => false,
+    };
+    is_toml && in_root
+}
+
+/// CR-01: remove the config the Users-tab download staged (E-08: in the protected staging folder;
+/// builds before 38-11 staged it in the OS temp dir, which this command still accepts).
 ///
 /// **What this closes.** `fetch_server_config(stageToTemp: true)` writes the re-exported client
-/// config into `std::env::temp_dir()` (a deliberate Phase-19 fix — see `copy_file` above), and
+/// config into a staging folder (a deliberate Phase-19 fix — see `copy_file` above; the OS temp
+/// dir until 38-11, the admin-only protected staging folder since, E-08), and
 /// that file carries the endpoint PASSWORD, as `ssh/server/server_config.rs` states at the write
 /// itself. Nothing deleted it. Windows does not clear `%TEMP%` on reboot, so every «Скачать
 /// конфиг» permanently deposited a plaintext VPN credential under a predictable name
@@ -303,6 +402,7 @@ pub fn delete_staged_temp_file(path: String) -> Result<(), String> {
 // `delete_staged_temp_file` above only helps from the moment it shipped. Every «Скачать конфиг»
 // performed by an EARLIER build left its staged export in `std::env::temp_dir()` — and that file
 // carries the endpoint password in plaintext (`ssh/server/server_config.rs`, PP-1). Those files
+// (E-08: new exports stage in the protected staging folder, which this sweep also covers)
 // self-heal only if the user downloads a config for the SAME login again (the new write overwrites
 // them, and the new code then deletes it); anything under a different login or country prefix sits
 // there until the profile is wiped. This sweep is the one-shot that clears the accumulated
@@ -311,7 +411,8 @@ pub fn delete_staged_temp_file(path: String) -> Result<(), String> {
 // It is a DELETION primitive running unattended at startup, with no user watching and nothing to
 // confirm it, so it is built to refuse rather than to succeed. Three independent narrowings, each
 // of which alone would already stop it from touching a stranger's file:
-//   * it enumerates `std::env::temp_dir()` and nothing else — it never walks, never recurses;
+//   * it enumerates `std::env::temp_dir()` and the protected staging folder and nothing else —
+//     it never walks, never recurses;
 //   * it only considers names the app's OWN producer emits (`StagedNameShape`, learned from
 //     `client_config_filename` rather than guessed);
 //   * every candidate still goes through `validate_temp_staged_path` — the same guard the
@@ -413,7 +514,13 @@ impl StagedNameShape {
         let fits = head
             .chars()
             .zip(self.country_template.chars())
-            .all(|(c, t)| if t.is_ascii_alphabetic() { c.is_ascii_alphabetic() } else { c == t });
+            .all(|(c, t)| {
+                if t.is_ascii_alphabetic() {
+                    c.is_ascii_alphabetic()
+                } else {
+                    c == t
+                }
+            });
         fits.then_some(rest)
     }
 }
@@ -435,8 +542,7 @@ impl StagedNameShape {
 /// code first runs. The single case a day's grace does not clean on the first start — a download
 /// made minutes ago with the previous build, then upgraded immediately — is picked up by the next
 /// start after that. Slow and certain is the right trade for an unattended delete.
-const STAGED_CONFIG_STALE_AFTER: std::time::Duration =
-    std::time::Duration::from_secs(24 * 60 * 60);
+const STAGED_CONFIG_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// What happened to one candidate. Named outcomes rather than a bool so the log can say WHY a file
 /// was left behind, and so the tests can assert the specific refusal instead of "it still exists"
@@ -482,7 +588,20 @@ fn sweep_one_staged_config(
     }
 }
 
-/// Sweep `std::env::temp_dir()` once for staged configs left by pre-CR-01 builds (T-44).
+/// The folders that can hold a staged export: the OS temp folder (builds before 38-11 and CR-01
+/// staged there) and the protected staging folder (E-08, where «Скачать конфиг» stages now).
+/// A staging folder that cannot be made safe is simply not swept: it holds nothing this build wrote.
+fn staged_config_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![std::env::temp_dir()];
+    if let Ok(staging) = crate::protected_dir::staging_dir() {
+        dirs.push(staging);
+    }
+    dirs
+}
+
+/// Sweep the staging folders once for staged configs: the leftovers of pre-CR-01 builds in
+/// `std::env::temp_dir()` (T-44) and of an interrupted download in the protected staging folder
+/// (E-08).
 ///
 /// Best-effort by construction: every failure path is a `continue` or an early return, nothing is
 /// propagated, and nothing reaches the user. The log is the only report.
@@ -491,6 +610,12 @@ fn sweep_one_staged_config(
 /// counts and `TEMP_CLEANUP_*` codes go out, which is the same discipline the interactive cleanup
 /// follows.
 pub fn sweep_stale_staged_configs() {
+    sweep_staged_dirs(&staged_config_dirs(), STAGED_CONFIG_STALE_AFTER);
+}
+
+/// [`sweep_stale_staged_configs`] over explicit folders and age; the tests hand it private
+/// folders inside the staging roots so they never delete another test's fixture.
+fn sweep_staged_dirs(dirs: &[std::path::PathBuf], min_age: std::time::Duration) {
     let Some(shape) = StagedNameShape::learn() else {
         crate::logging::log_app(
             "WARN",
@@ -499,41 +624,43 @@ pub fn sweep_stale_staged_configs() {
         return;
     };
 
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        // No temp dir, or no permission to list it. Nothing to do and nothing worth reporting.
-        return;
-    };
-
     let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        // A name that is not valid UTF-8 cannot be one of ours: the producer builds its output from
-        // a whitelist-validated login and its own ASCII literals.
-        let Some(file_name) = file_name.to_str() else {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            // No such folder, or no permission to list it. Nothing to do and nothing worth reporting.
             continue;
         };
-        if !shape.matches(file_name) {
-            continue;
-        }
-        match sweep_one_staged_config(&entry.path(), STAGED_CONFIG_STALE_AFTER) {
-            StagedSweepOutcome::Removed => removed += 1,
-            // Expected and uninteresting: another instance may be mid-download.
-            StagedSweepOutcome::TooYoung => {}
-            StagedSweepOutcome::Refused(code) => crate::logging::log_app(
-                "WARN",
-                &format!("[temp-sweep] candidate refused by the path guard: {code}"),
-            ),
-            StagedSweepOutcome::Failed(e) => crate::logging::log_app(
-                "WARN",
-                &format!("[temp-sweep] delete failed: {e}"),
-            ),
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            // A name that is not valid UTF-8 cannot be one of ours: the producer builds its output
+            // from a whitelist-validated login and its own ASCII literals.
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if !shape.matches(file_name) {
+                continue;
+            }
+            match sweep_one_staged_config(&entry.path(), min_age) {
+                StagedSweepOutcome::Removed => removed += 1,
+                // Expected and uninteresting: another instance may be mid-download.
+                StagedSweepOutcome::TooYoung => {}
+                StagedSweepOutcome::Refused(code) => crate::logging::log_app(
+                    "WARN",
+                    &format!("[temp-sweep] candidate refused by the path guard: {code}"),
+                ),
+                StagedSweepOutcome::Failed(e) => {
+                    crate::logging::log_app("WARN", &format!("[temp-sweep] delete failed: {e}"))
+                }
+            }
         }
     }
 
     if removed > 0 {
         crate::logging::log_app(
             "INFO",
-            &format!("[temp-sweep] removed {removed} stale staged config(s) from the temp dir"),
+            &format!(
+                "[temp-sweep] removed {removed} stale staged config(s) from the staging folders"
+            ),
         );
     }
 }
@@ -552,7 +679,12 @@ pub fn spawn_stale_staged_config_sweep() {
 }
 
 /// Copy a config file into the per-user data root.
-/// Returns the new path. If the file is already in the data root, returns it as-is.
+/// Returns the new path. If the file is already in the data root under a profile name, returns it
+/// as-is. A file in the data root under another name (`client.conf`) is renamed to a `*.toml`
+/// profile instead of copied, so no plain-text twin stays in the data root (D-07, WR-02); a card
+/// that tracked it follows to the new name. A source in a sub-folder of the data root is copied
+/// like one from anywhere else. `is_profile_in_data_root` and the watcher filter stay as they are
+/// (IN-02 is deferred): every WR-02 profile ends as `*.toml`, which both accept.
 ///
 /// D-03 C: the destination was the executable's own directory. Client `.toml` configs carry the
 /// endpoint PASSWORD, so under a Program Files install every imported config would have landed
@@ -561,45 +693,89 @@ pub fn spawn_stale_staged_config_sweep() {
 /// the path-confinement guard (`validate_app_path`) looks, so an imported config stays
 /// connectable.
 #[tauri::command]
-pub fn copy_config_to_app_dir(source_path: String) -> Result<String, String> {
-    let src = std::path::Path::new(&source_path);
-    if !src.exists() {
-        return Err(format!("Source file does not exist: {source_path}"));
+pub fn copy_config_to_app_dir(
+    app: tauri::AppHandle,
+    source_path: String,
+) -> Result<String, String> {
+    let path = copy_config_to_app_dir_in(user_data_dir().as_path(), &source_path)?;
+    // A profile that already lies in the data folder is not taken over, so it keeps its mode.
+    let source = (path != source_path)
+        .then(|| std::fs::read_to_string(&source_path).ok())
+        .flatten();
+    if source.is_some_and(|text| take_over(&text).sites_left_out) {
+        tell_sites_left_out(&app);
     }
-    let app_dir_owned = user_data_dir();
-    let app_dir = app_dir_owned.as_path();
+    Ok(path)
+}
+
+/// [`copy_config_to_app_dir`] against an explicit data folder. Errors are fixed codes: the source
+/// path is user-chosen text and never goes into an error (D-29).
+pub(crate) fn copy_config_to_app_dir_in(
+    app_dir: &std::path::Path,
+    source_path: &str,
+) -> Result<String, String> {
+    let src = std::path::Path::new(source_path);
+    if !src.exists() {
+        return Err("SOURCE_NOT_FOUND".to_string());
+    }
     let src_dir = src.parent().unwrap_or(std::path::Path::new(""));
 
-    // Already in the data root — no copy needed
-    if src_dir == app_dir {
-        return Ok(source_path);
+    // Already in the data root. The comparison is canonical, so a differently spelled path to the
+    // data folder is recognised too.
+    let in_data_root = match (
+        std::fs::canonicalize(src_dir),
+        std::fs::canonicalize(app_dir),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src_dir == app_dir,
+    };
+    if in_data_root {
+        // A profile name needs no copy. Anything else (a 3.2.0 import kept as `client.conf`) is
+        // renamed to one, so its password can move into the store (WR-02, D-01).
+        if src
+            .file_name()
+            .is_some_and(crate::profile_store::is_profile_name)
+        {
+            return Ok(source_path.to_string());
+        }
+        return crate::commands::manifest::move_into_profile_name_in(app_dir, src)
+            .map(|moved| moved.to_string_lossy().to_string());
     }
 
-    let file_name = src
-        .file_name()
-        .ok_or("Cannot determine file name")?;
-    // Phase 19 UAT: allocate a NON-COLLIDING destination instead of the old plain `fs::copy` that
-    // SILENTLY OVERWROTE a same-named file in the app dir — that clobbered a tracked config's content
-    // (data loss), and under folder-as-truth adoption the copy now appears as its own card, so a
-    // clobber would also visibly swallow the other config. If `<name>.toml` is free, use it; otherwise
-    // `<stem>-2.toml`, `<stem>-3.toml`, … (bounded). The display name comes from the `.toml` itself, so
-    // the on-disk suffix does not affect the card title.
-    let base = app_dir.join(file_name);
-    let dest = if !base.exists() {
-        base
-    } else {
-        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("config");
-        let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("toml");
-        (2..=999)
-            .map(|n| app_dir.join(format!("{stem}-{n}.{ext}")))
-            .find(|cand| !cand.exists())
-            .ok_or("Cannot allocate a unique config filename in the app folder")?
-    };
+    if src.file_name().is_none() {
+        return Err("INVALID_SOURCE_PATH".to_string());
+    }
+    let mut bytes = std::fs::read(src)
+        .map_err(|e| format!("{}|{:?}", crate::profile_store::READ_FAILED, e.kind()))?;
+    // As in every import: the profile is made one for the app first.
+    let taken_over = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| take_over(text).text);
+    if let Some(text) = taken_over {
+        bytes = text.into_bytes();
+    }
 
-    std::fs::copy(src, &dest)
-        .map_err(|e| format!("Failed to copy config: {e}"))?;
-
-    Ok(dest.to_string_lossy().to_string())
+    // Phase 19 UAT: never overwrite a same-named file in the app dir — that clobbered a tracked
+    // config's content (data loss), and under folder-as-truth adoption the copy appears as its own
+    // card. Each candidate name is CLAIMED by the store's exclusive create, so a name taken in the
+    // meantime moves on to the next one instead of being replaced: `<stem>.toml`, then
+    // `<stem>-2.toml`, `<stem>-3.toml`, … (bounded). The display name comes from the `.toml`
+    // itself, so the on-disk suffix does not affect the card title.
+    //
+    // SEC-07 / E-01: the copy is always named `*.toml`, whatever the source's extension. Only a
+    // profile name moves the endpoint password into the protected store; an import kept as
+    // `client.conf` would hold its password in plain text in the data root for good.
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("config");
+    let candidates = std::iter::once(app_dir.join(format!("{stem}.toml")))
+        .chain((2..=999).map(|n| app_dir.join(format!("{stem}-{n}.toml"))));
+    for candidate in candidates {
+        match crate::profile_store::create_new_in(app_dir, &candidate, &bytes) {
+            Ok(()) => return Ok(candidate.to_string_lossy().to_string()),
+            Err(e) if e == crate::profile_store::EXISTS => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err("CONFIG_NAME_UNAVAILABLE".to_string())
 }
 
 /// Find .toml config files in the per-user data root.
@@ -617,7 +793,7 @@ pub fn auto_detect_config() -> Option<String> {
         {
             // Verify it looks like a trusttunnel config (has [endpoint] or [listener])
             if let Ok(content) = std::fs::read_to_string(&path) {
-                if content.contains("[endpoint]") || content.contains("[listener") {
+                if crate::commands::manifest::looks_like_config(&content) {
                     return Some(path.to_string_lossy().to_string());
                 }
             }
@@ -654,11 +830,41 @@ pub fn unwatch_config_file() {
     crate::commands::manifest::clear_active_config_path();
 }
 
+/// Remove `[endpoint].password` from the view data (D-15 / F1): the webview gets the password only
+/// through `reveal_endpoint_password`, never with the settings it renders on open.
+fn strip_endpoint_password(value: &mut serde_json::Value) {
+    if let Some(endpoint) = value.get_mut("endpoint").and_then(|e| e.as_object_mut()) {
+        endpoint.remove("password");
+    }
+}
+
+/// Return one profile's VPN password on an explicit request (the eye in the connection settings).
+///
+/// D-15: `read_client_config` no longer carries the password, so this is the only way the webview
+/// gets it. `Ok(None)` means the profile has no password. Errors are stable codes without paths.
+/// This function logs nothing on purpose (D-29): the value must never reach a log line.
+#[tauri::command]
+pub fn reveal_endpoint_password(config_path: String) -> Result<Option<String>, String> {
+    validate_app_path(&config_path)?;
+    crate::profile_store::read_endpoint_password(std::path::Path::new(&config_path))
+}
+
+/// Tell the webview why a profile has no VPN password to connect with, in the code a refused
+/// connect reports: none on this computer (D-06), or one that was saved for another server
+/// (SEC-BIND-01). `None` when it has one; the password never crosses IPC here. A damaged or
+/// unavailable store entry counts as missing. Logs nothing (D-29).
+#[tauri::command]
+pub fn endpoint_password_problem(config_path: String) -> Result<Option<&'static str>, String> {
+    validate_app_path(&config_path)?;
+    let resolved = crate::profile_store::resolve(std::path::Path::new(&config_path))?;
+    Ok(crate::session_override::password_problem(&resolved))
+}
+
 #[tauri::command]
 pub fn read_client_config(config_path: String) -> Result<serde_json::Value, String> {
     validate_app_path(&config_path)?;
-    let content = std::fs::read_to_string(&config_path)
-        .map_err(|e| format!("Failed to read config: {e}"))?;
+    let content =
+        std::fs::read_to_string(&config_path).map_err(|e| format!("Failed to read config: {e}"))?;
 
     // Parse and validate via typed struct (applies defaults for missing fields)
     let mut cfg = match ClientConfig::validate(&content) {
@@ -675,8 +881,13 @@ pub fn read_client_config(config_path: String) -> Result<serde_json::Value, Stri
                     continue;
                 }
                 if skip {
-                    if t == "]" { skip = false; continue; }
-                    if t.starts_with('"') || t.is_empty() || t.starts_with('#') { continue; }
+                    if t == "]" {
+                        skip = false;
+                        continue;
+                    }
+                    if t.starts_with('"') || t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
                     skip = false;
                 }
                 lines.push(line);
@@ -694,7 +905,7 @@ pub fn read_client_config(config_path: String) -> Result<serde_json::Value, Stri
                     // PP-1: the recovered copy is a password-bearing config — write it atomically
                     // so a crash can't leave a truncated `.recovered` file. Best-effort (a failure
                     // just means no side copy; the in-memory recovered `c` still drives this read).
-                    let _ = crate::commands::manifest::write_bytes_atomic(
+                    let _ = crate::profile_store::write_new(
                         std::path::Path::new(&recovered_path),
                         fixed.as_bytes(),
                     );
@@ -712,30 +923,41 @@ pub fn read_client_config(config_path: String) -> Result<serde_json::Value, Stri
     let had_dhcp = cfg.killswitch_allow_ports.contains(&67);
     cfg.ensure_dhcp_ports();
 
-    // Auto-patch file if DHCP ports were missing
+    // Auto-patch file if DHCP ports were missing. Only this case writes: opening a well-formed
+    // profile is read-only. The patch is a locked read-modify-write that adds 67/68 to the list
+    // found ON DISK under the lock (not the list parsed above), so a save that landed in between
+    // keeps its own edits. PP-1: the write is atomic. Best-effort (a failure just skips the
+    // auto-patch; the in-memory cfg is used).
     if !had_dhcp {
-        if let Ok(mut doc) = std::fs::read_to_string(&config_path)
-            .unwrap_or_default()
-            .parse::<toml_edit::DocumentMut>()
-        {
-            let mut ports = toml_edit::Array::new();
-            for p in &cfg.killswitch_allow_ports {
-                ports.push(*p as i64);
-            }
-            doc["killswitch_allow_ports"] = toml_edit::value(ports);
-            // PP-1: atomic rewrite — a crash mid-patch must not truncate this password-bearing
-            // config. Best-effort (a failure just skips the auto-patch; the in-memory cfg is used).
-            let _ = crate::commands::manifest::write_bytes_atomic(
-                std::path::Path::new(&config_path),
-                doc.to_string().as_bytes(),
-            );
+        let patched =
+            crate::profile_store::update_toml(std::path::Path::new(&config_path), |doc| {
+                let mut ports: Vec<i64> = doc
+                    .get("killswitch_allow_ports")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|e| e.as_integer()).collect())
+                    .unwrap_or_default();
+                for p in [67_i64, 68_i64] {
+                    if !ports.contains(&p) {
+                        ports.push(p);
+                    }
+                }
+                let mut array = toml_edit::Array::new();
+                for p in ports {
+                    array.push(p);
+                }
+                doc["killswitch_allow_ports"] = toml_edit::value(array);
+                Ok(())
+            });
+        if patched.is_ok() {
             eprintln!("[config] Auto-patched: killswitch_allow_ports with DHCP ports");
         }
     }
 
-    // Convert to JSON via serde (typed → json preserves all fields including `extra`)
-    serde_json::to_value(&cfg)
-        .map_err(|e| format!("Failed to convert: {e}"))
+    // Convert to JSON via serde (typed → json preserves all fields including `extra`), then drop
+    // the password: it is returned only on request (D-15 / F1).
+    let mut value = serde_json::to_value(&cfg).map_err(|e| format!("Failed to convert: {e}"))?;
+    strip_endpoint_password(&mut value);
+    Ok(value)
 }
 
 /// Convert a JSON scalar (or scalar array) into a `toml_edit::Value`.
@@ -800,7 +1022,7 @@ fn merge_json_into_table(
         match v {
             serde_json::Value::Object(child) => {
                 // Ensure a sub-table exists, then merge into it (never deleting its other keys).
-                if !table.get(k).map(|i| i.is_table()).unwrap_or(false) {
+                if spelled_out(table, k).is_none() {
                     table.insert(k, toml_edit::Item::Table(toml_edit::Table::new()));
                 }
                 if let Some(sub) = table.get_mut(k).and_then(|i| i.as_table_mut()) {
@@ -853,24 +1075,56 @@ fn default_tun_table() -> toml_edit::Table {
     tun
 }
 
+/// The ordinary table `key` of `parent`. The core also reads a table that is written inline
+/// (`listener = { … }`), while every edit of a profile looks for an ordinary one and would pass it
+/// by, so an inline one is spelled out here.
+pub(crate) fn spelled_out<'a>(
+    parent: &'a mut toml_edit::Table,
+    key: &str,
+) -> Option<&'a mut toml_edit::Table> {
+    if let Some(inline) = parent.get(key).and_then(|item| item.as_inline_table()) {
+        let mut table = inline.clone().into_table();
+        if let Some(behind) = inline.decor().suffix() {
+            table.decor_mut().set_suffix(behind.clone());
+        }
+        // The lines above belong to the key, and a header holds its key between the brackets: a
+        // comment that stayed with it would end up in there, and nothing could read the file again.
+        if let Some(mut name) = parent.key_mut(key) {
+            if let Some(above) = name.leaf_decor().prefix() {
+                table.decor_mut().set_prefix(above.clone());
+            }
+            name.leaf_decor_mut().clear();
+        }
+        parent.insert(key, toml_edit::Item::Table(table));
+    }
+    parent.get_mut(key)?.as_table_mut()
+}
+
 /// TUN-only enforcement (the client SOCKS5 listener mode was removed — the app is TUN-only).
 /// Strips any `[listener.socks]` and guarantees a `[listener.tun]` exists. A legacy/imported
 /// config that declared only SOCKS is converted to a full-tunnel TUN listener so the C++
 /// sidecar always brings up the WinTUN adapter — never a local proxy. Fields inside an
 /// existing `[listener.tun]` are left untouched. Operates on a toml_edit document so all
 /// other sections (endpoint, credentials, routing, comments) are preserved verbatim.
-fn ensure_tun_listener(doc: &mut toml_edit::DocumentMut) {
-    if doc.get("listener").and_then(|l| l.as_table_like()).is_none() {
-        doc["listener"] = toml_edit::Item::Table(toml_edit::Table::new());
+///
+/// `true` when the document asked for a proxy. The core reports such a listener ready like any
+/// other, so the window would say «Подключено» while every program goes past the VPN: whoever
+/// starts the core asks here first (`session_override::prepare_spawn_config`).
+pub(crate) fn ensure_tun_listener(doc: &mut toml_edit::DocumentMut) -> bool {
+    let root = doc.as_table_mut();
+    if spelled_out(root, "listener").is_none() {
+        root.insert("listener", toml_edit::table());
     }
-    if let Some(listener) = doc.get_mut("listener").and_then(|l| l.as_table_mut()) {
-        // Implicit so the sub-tables render as `[listener.tun]` with no bare `[listener]` header.
-        listener.set_implicit(true);
-        listener.remove("socks");
-        if !listener.contains_key("tun") {
-            listener.insert("tun", toml_edit::Item::Table(default_tun_table()));
-        }
+    let Some(listener) = spelled_out(root, "listener") else {
+        return false;
+    };
+    // Implicit so the sub-tables render as `[listener.tun]` with no bare `[listener]` header.
+    listener.set_implicit(true);
+    let proxy = listener.remove("socks").is_some();
+    if spelled_out(listener, "tun").is_none() {
+        listener.insert("tun", toml_edit::Item::Table(default_tun_table()));
     }
+    proxy
 }
 
 /// One-shot normalization for a raw config TOML: if it declares the removed
@@ -879,16 +1133,51 @@ fn ensure_tun_listener(doc: &mut toml_edit::DocumentMut) {
 /// rewritten). Unparseable input returns `None` — never rewrite a file we cannot read.
 pub fn normalize_config_socks_to_tun(toml_text: &str) -> Option<String> {
     let mut doc: toml_edit::DocumentMut = toml_text.parse().ok()?;
-    let has_socks = doc
-        .get("listener")
-        .and_then(|l| l.as_table_like())
-        .map(|t| t.contains_key("socks"))
-        .unwrap_or(false);
-    if !has_socks {
-        return None;
+    ensure_tun_listener(&mut doc).then(|| doc.to_string())
+}
+
+/// What becomes of a profile that comes from outside the app.
+pub(crate) struct TakenOver {
+    /// The text to store, `None` when it stays as it is.
+    pub text: Option<String>,
+    /// The profile came with a list of sites of its own, which the app does not read.
+    pub sites_left_out: bool,
+}
+
+/// Make a profile from outside (a file, a link) one the app can keep its promise with. A text that
+/// does not parse stays as it is.
+///
+/// - A local proxy becomes the adapter: a proxy would leave every program outside the VPN.
+/// - «Only these sites» becomes the ordinary mode. The app has one list of rules for all its
+///   profiles and empties the list of the file at the first start, and in that mode an empty list
+///   means that nothing goes through the VPN, under «Подключено». The ordinary mode sends too much
+///   through the VPN, never too little, and the mode is one click away.
+pub(crate) fn take_over(text: &str) -> TakenOver {
+    let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return TakenOver {
+            text: None,
+            sites_left_out: false,
+        };
+    };
+    let proxy = ensure_tun_listener(&mut doc);
+    let selective = doc.get("vpn_mode").and_then(|v| v.as_str()) == Some("selective");
+    if selective {
+        doc["vpn_mode"] = toml_edit::value("general");
     }
-    ensure_tun_listener(&mut doc);
-    Some(doc.to_string())
+    let own_list = doc
+        .get("exclusions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|list| !list.is_empty());
+    TakenOver {
+        text: (proxy || selective).then(|| doc.to_string()),
+        sites_left_out: selective || own_list,
+    }
+}
+
+/// Tell the window that a list of sites stayed behind ([`TakenOver::sites_left_out`]).
+pub(crate) fn tell_sites_left_out(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    app.emit("import-sites-left-out", ()).ok();
 }
 
 /// One-shot sweep at startup: convert any on-disk client config that still declares the
@@ -912,18 +1201,25 @@ pub fn normalize_all_configs_to_tun() {
         if path.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
             continue;
         }
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if let Some(normalized) = normalize_config_socks_to_tun(&content) {
-            // PP-1: atomic normalize — a crash while rewriting a legacy config must not truncate
-            // this password-bearing `.toml`. Best-effort (an unwritable file is simply skipped).
-            if crate::commands::manifest::write_bytes_atomic(&path, normalized.as_bytes()).is_ok() {
-                crate::logging::log_app(
-                    "INFO",
-                    "[config] normalized a legacy SOCKS listener to TUN (SOCKS client mode removed)",
-                );
-            }
+        // PP-1: atomic normalize — a crash while rewriting a legacy config must not truncate
+        // this password-bearing `.toml`. The read and the rewrite are one locked step, and a TOML
+        // that needs no change is left untouched (the store skips an identical write).
+        // Best-effort (an unreadable or unwritable file is simply skipped).
+        let mut converted = false;
+        let outcome = crate::profile_store::update_text(&path, |content| {
+            Ok(match normalize_config_socks_to_tun(content) {
+                Some(normalized) => {
+                    converted = true;
+                    normalized
+                }
+                None => content.to_string(),
+            })
+        });
+        if outcome.is_ok() && converted {
+            crate::logging::log_app(
+                "INFO",
+                "[config] normalized a legacy SOCKS listener to TUN (SOCKS client mode removed)",
+            );
         }
     }
 }
@@ -938,9 +1234,11 @@ pub fn normalize_all_configs_to_tun() {
 /// passes no traffic). We instead start from the existing document (toml_edit keeps comments, key
 /// order and every field) and merge only the keys present in the payload.
 fn apply_config_edit(existing: &str, config: &serde_json::Value) -> Result<String, String> {
+    // D-29: a TOML parse error quotes the offending source line, which can be a password line,
+    // so only the stable code leaves this function (the frontend maps it to user text).
     let mut doc: toml_edit::DocumentMut = existing
         .parse()
-        .map_err(|e: toml_edit::TomlError| format!("Failed to parse existing config: {e}"))?;
+        .map_err(|_: toml_edit::TomlError| crate::profile_store::PARSE_FAILED.to_string())?;
 
     // Routing-managed keys belong to RoutingPanel (resolve_and_apply); a Settings/EditView save
     // must never clobber them, so they are skipped here and keep their on-disk value.
@@ -953,7 +1251,19 @@ fn apply_config_edit(existing: &str, config: &serde_json::Value) -> Result<Strin
         "process_block_file",
         "vpn_mode",
     ];
-    if let Some(obj) = config.as_object() {
+    // The settings view is stripped of the password (D-15), so an editor, the unsaved-draft stash
+    // and the wizard send it absent or empty: that means "unchanged", never "clear it".
+    let mut payload = config.clone();
+    if let Some(endpoint) = payload.get_mut("endpoint").and_then(|e| e.as_object_mut()) {
+        if endpoint
+            .get("password")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.is_empty())
+        {
+            endpoint.remove("password");
+        }
+    }
+    if let Some(obj) = payload.as_object() {
         merge_json_into_table(doc.as_table_mut(), obj, &routing_managed);
     }
 
@@ -1018,7 +1328,11 @@ fn apply_config_edit(existing: &str, config: &serde_json::Value) -> Result<Strin
 pub fn save_client_config(config_path: String, config: serde_json::Value) -> Result<(), String> {
     validate_app_path(&config_path)?;
     // Safety: refuse to save config that's missing [endpoint] — would break the sidecar
-    if config.get("endpoint").and_then(|e| e.as_object()).is_none_or(|e| e.is_empty()) {
+    if config
+        .get("endpoint")
+        .and_then(|e| e.as_object())
+        .is_none_or(|e| e.is_empty())
+    {
         return Err("Refusing to save: endpoint section is missing or empty".into());
     }
 
@@ -1045,16 +1359,14 @@ pub fn save_client_config(config_path: String, config: serde_json::Value) -> Res
     // Non-destructive save: merge the editor's payload onto the existing on-disk document so
     // nothing the payload omits is lost (comments, key order, and crucially the [listener.tun]
     // routing block — included_routes / mtu_size / excluded_routes). See apply_config_edit.
-    let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let content = apply_config_edit(&existing, &config)?;
-    // PP-1: atomic save — a crash / power-loss / ENOSPC mid-write must never leave this
-    // password-bearing config truncated (losing the endpoint host/login/password). temp → fsync →
-    // rename → parent-dir fsync guarantees the file is swapped in whole or not at all.
-    crate::commands::manifest::write_bytes_atomic(
-        std::path::Path::new(&config_path),
-        content.as_bytes(),
-    )
-    .map_err(|e| format!("Failed to write config: {e}"))?;
+    //
+    // E-01 / SEC-04: the read, the merge and the write happen under the profile's lock. An
+    // unreadable file aborts with PROFILE_READ_FAILED instead of being merged onto an empty
+    // document (which would wipe the routing block and credentials). The write is atomic
+    // (PP-1: temp → fsync → rename → parent-dir fsync), so a crash never leaves a truncated file.
+    crate::profile_store::update_text(std::path::Path::new(&config_path), |existing| {
+        apply_config_edit(existing, &config)
+    })?;
 
     // IN-26 follow-up: keep the manifest display name in sync with the freshly-saved
     // endpoint.name. ConfigEditView's «Имя конфига» edit goes through THIS save (it rewrites the
@@ -1070,18 +1382,34 @@ pub fn save_client_config(config_path: String, config: serde_json::Value) -> Res
 //   Tests
 // ═══════════════════════════════════════════════════════════════
 
+/// The saved profile's Kill Switch setting as the CORE reads it: an absent `killswitch_enabled` is
+/// OFF. `None` when the file cannot be read or parsed, which never counts as a change (E-07). A
+/// read needs no lock: profile writes are atomic.
+pub(crate) fn saved_profile_killswitch(config_path: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(config_path).ok()?;
+    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    Some(
+        doc.get("killswitch_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     struct ExportTestDir(std::path::PathBuf);
 
     impl ExportTestDir {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("tt-export-security-{}", uuid::Uuid::new_v4()));
+            let path =
+                std::env::temp_dir().join(format!("tt-export-security-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
 
-        fn path(&self) -> &std::path::Path { &self.0 }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
     }
 
     impl Drop for ExportTestDir {
@@ -1107,8 +1435,8 @@ mod tests {
     /// the endpoint password — stayed in `%TEMP%` forever after every «Скачать конфиг».
     #[test]
     fn delete_staged_temp_file_removes_the_staged_config() {
-        let staged = std::env::temp_dir()
-            .join(format!("tt_test_cmd_cleanup_{}.toml", std::process::id()));
+        let staged =
+            std::env::temp_dir().join(format!("tt_test_cmd_cleanup_{}.toml", std::process::id()));
         std::fs::write(&staged, "password = \"secret\"\n").expect("temp write must succeed");
         assert!(staged.exists(), "the fixture must exist before the call");
 
@@ -1117,7 +1445,10 @@ mod tests {
         let _ = std::fs::remove_file(&staged);
 
         result.expect("removing a file staged in the temp dir must succeed");
-        assert!(!still_there, "the staged credential must be gone from %TEMP%");
+        assert!(
+            !still_there,
+            "the staged credential must be gone from %TEMP%"
+        );
     }
 
     /// The command must be impossible to aim at the app data dir — that is where the wizard's
@@ -1125,8 +1456,7 @@ mod tests {
     /// data-dir path must get a refusal AND leave the file untouched.
     #[test]
     fn delete_staged_temp_file_refuses_the_app_data_dir_and_leaves_the_file() {
-        let live = user_data_dir()
-            .join(format!("tt_test_cmd_live_{}.toml", std::process::id()));
+        let live = user_data_dir().join(format!("tt_test_cmd_live_{}.toml", std::process::id()));
         std::fs::write(&live, "loglevel = \"info\"\n").expect("app-dir write must succeed");
 
         let err = delete_staged_temp_file(live.to_string_lossy().to_string())
@@ -1167,9 +1497,15 @@ mod tests {
         let still_there = staged.exists();
         let _ = std::fs::remove_file(&staged);
 
-        assert!(shape.matches(&name), "the sweep must recognise its own producer's name: {name}");
+        assert!(
+            shape.matches(&name),
+            "the sweep must recognise its own producer's name: {name}"
+        );
         assert_eq!(outcome, StagedSweepOutcome::Removed, "got: {outcome:?}");
-        assert!(!still_there, "the staged credential must be gone from %TEMP%");
+        assert!(
+            !still_there,
+            "the staged credential must be gone from %TEMP%"
+        );
     }
 
     /// The three name forms the producer can emit — branded, country-prefixed, and the degenerate
@@ -1180,7 +1516,10 @@ mod tests {
 
         assert!(shape.matches(&client_config_filename("alice", None)));
         assert!(shape.matches(&client_config_filename("alice", Some("de"))));
-        assert!(shape.matches(&client_config_filename("", None)), "the degenerate fallback name");
+        assert!(
+            shape.matches(&client_config_filename("", None)),
+            "the degenerate fallback name"
+        );
 
         // Near-misses. The last two matter most: a sweep that accepted a bare `.toml` or a
         // login-less stem would be deleting other software's files out of a shared directory.
@@ -1229,7 +1568,10 @@ mod tests {
         let survived = other.exists();
         let _ = std::fs::remove_file(&other);
 
-        assert!(!shape.matches(&name), "a foreign name must not match the producer's shape");
+        assert!(
+            !shape.matches(&name),
+            "a foreign name must not match the producer's shape"
+        );
         assert!(survived, "a file that is not ours must not be touched");
     }
 
@@ -1247,7 +1589,10 @@ mod tests {
         let survived = staged.exists();
         let _ = std::fs::remove_file(&staged);
 
-        assert!(shape.matches(&name), "the fixture must be a name the sweep DOES recognise");
+        assert!(
+            shape.matches(&name),
+            "the fixture must be a name the sweep DOES recognise"
+        );
         assert!(
             survived,
             "a file young enough to belong to a live download must survive the sweep"
@@ -1272,7 +1617,8 @@ mod tests {
         let target_dir = user_data_dir().join(format!("tt_test_t44_target_{}", std::process::id()));
         let victim = target_dir.join("victim.toml");
         std::fs::create_dir_all(&target_dir).expect("target mkdir must succeed");
-        std::fs::write(&victim, "password = \"must survive\"\n").expect("target write must succeed");
+        std::fs::write(&victim, "password = \"must survive\"\n")
+            .expect("target write must succeed");
         let _ = std::fs::remove_dir(&link);
 
         // `mklink` is a cmd builtin, hence `/C`.
@@ -1308,8 +1654,14 @@ mod tests {
         let _ = std::fs::remove_file(&victim);
         let _ = std::fs::remove_dir(&target_dir);
 
-        assert!(is_reparse_point, "the fixture is not a reparse point — this test would pass vacuously");
-        assert!(shape.matches(&name), "the fixture must carry a name the sweep DOES consider");
+        assert!(
+            is_reparse_point,
+            "the fixture is not a reparse point — this test would pass vacuously"
+        );
+        assert!(
+            shape.matches(&name),
+            "the fixture must carry a name the sweep DOES consider"
+        );
         assert_eq!(
             outcome,
             StagedSweepOutcome::Refused(
@@ -1317,8 +1669,356 @@ mod tests {
             ),
             "the refusal must name the reparse point, got: {outcome:?}"
         );
-        assert!(link_survived, "the sweep must not delete a link it did not create");
+        assert!(
+            link_survived,
+            "the sweep must not delete a link it did not create"
+        );
         assert!(victim_survived, "nothing may be deleted THROUGH the link");
+    }
+
+    // ── reveal_endpoint_password (D-13, D-15, F2, F9) ─────────────────────────────────
+
+    /// A profile file inside the app data dir, removed on drop.
+    struct RevealFixture(std::path::PathBuf);
+
+    impl RevealFixture {
+        fn new(tag: &str, text: &str) -> Self {
+            let dir = user_data_dir().join(format!("reveal-tests-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{tag}.toml"));
+            std::fs::write(&path, text).unwrap();
+            Self(path)
+        }
+
+        fn arg(&self) -> String {
+            self.0.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for RevealFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn reveal_endpoint_password_returns_value_none_or_a_stable_code() {
+        let with = RevealFixture::new(
+            "rv-with",
+            "[endpoint]
+password = \"p@ss\"
+",
+        );
+        assert_eq!(
+            reveal_endpoint_password(with.arg()),
+            Ok(Some("p@ss".to_string()))
+        );
+
+        let empty = RevealFixture::new(
+            "rv-empty",
+            "[endpoint]
+password = \"\"
+",
+        );
+        assert_eq!(reveal_endpoint_password(empty.arg()), Ok(None));
+
+        let broken = RevealFixture::new(
+            "rv-broken",
+            "[endpoint
+password = = \"leak\"
+",
+        );
+        assert_eq!(
+            reveal_endpoint_password(broken.arg()),
+            Err("PROFILE_PARSE_FAILED".to_string())
+        );
+
+        let missing = user_data_dir().join("reveal-tests-missing-profile.toml");
+        let err = reveal_endpoint_password(missing.to_string_lossy().to_string()).unwrap_err();
+        assert!(err.starts_with("PROFILE_READ_FAILED|"), "got: {err}");
+        assert!(!err.contains("reveal-tests-missing"), "path leaked: {err}");
+    }
+
+    #[test]
+    fn reveal_endpoint_password_refuses_a_path_outside_the_data_root() {
+        let outside =
+            std::env::temp_dir().join(format!("tt_reveal_outside_{}.toml", std::process::id()));
+        std::fs::write(
+            &outside,
+            "[endpoint]
+password = \"nope\"
+",
+        )
+        .unwrap();
+        let result = reveal_endpoint_password(outside.to_string_lossy().to_string());
+        let _ = std::fs::remove_file(&outside);
+        let err = result.expect_err("a path outside the data root must be refused");
+        assert!(!err.contains("nope"), "got: {err}");
+    }
+
+    /// Store entry of a test profile, removed when the test ends (also on a panic). While it lives,
+    /// the profile's folder is the data root of this thread: only a profile directly in the data
+    /// root has a stored password (E-08).
+    struct StoredVpnPassword(std::path::PathBuf);
+
+    impl StoredVpnPassword {
+        fn new(profile: &std::path::Path) -> Self {
+            crate::profile_store::set_profile_root_for_test(
+                profile.parent().map(std::path::Path::to_path_buf),
+            );
+            let guard = Self(profile.to_path_buf());
+            guard.clear();
+            guard
+        }
+
+        fn put(&self, value: &str) {
+            crate::secret_store::put_verified(
+                crate::secret_store::SecretKind::VpnPassword,
+                &crate::profile_store::vpn_secret_key(&self.0),
+                value,
+            )
+            .expect("the test store must accept the value");
+        }
+
+        fn clear(&self) {
+            crate::profile_store::drop_stored_for_test(&self.0);
+        }
+    }
+
+    impl Drop for StoredVpnPassword {
+        fn drop(&mut self) {
+            self.clear();
+            crate::profile_store::set_profile_root_for_test(None);
+        }
+    }
+
+    const NO_PASSWORD_TEXT: &str = "[endpoint]
+hostname = \"h.example\"
+username = \"u\"
+";
+
+    #[test]
+    fn reveal_returns_a_password_that_lives_only_in_the_store() {
+        let fixture = RevealFixture::new("rv-store-only", NO_PASSWORD_TEXT);
+        let stored = StoredVpnPassword::new(&fixture.0);
+        assert_eq!(reveal_endpoint_password(fixture.arg()), Ok(None));
+        stored.put("only-in-store");
+        assert_eq!(
+            reveal_endpoint_password(fixture.arg()),
+            Ok(Some("only-in-store".to_string()))
+        );
+    }
+
+    #[test]
+    fn endpoint_password_problem_names_the_reason_without_returning_the_password() {
+        let fixture = RevealFixture::new("pm-store", NO_PASSWORD_TEXT);
+        let stored = StoredVpnPassword::new(&fixture.0);
+        assert_eq!(
+            endpoint_password_problem(fixture.arg()),
+            Ok(Some("profile-password-missing"))
+        );
+        stored.put("present");
+        assert_eq!(endpoint_password_problem(fixture.arg()), Ok(None));
+        // SEC-BIND-01: the read above bound the password to the server of the file.
+        let mut doc: toml_edit::DocumentMut = NO_PASSWORD_TEXT.parse().unwrap();
+        doc["endpoint"]["hostname"] = toml_edit::value("other.example.test");
+        std::fs::write(&fixture.0, doc.to_string()).unwrap();
+        assert_eq!(
+            endpoint_password_problem(fixture.arg()),
+            Ok(Some("profile-endpoint-changed"))
+        );
+
+        let in_file = RevealFixture::new(
+            "pm-file",
+            "[endpoint]
+hostname = \"h.example\"
+password = \"in-file\"
+",
+        );
+        let _no_entry = StoredVpnPassword::new(&in_file.0);
+        assert_eq!(endpoint_password_problem(in_file.arg()), Ok(None));
+    }
+
+    #[test]
+    fn endpoint_password_problem_refuses_a_path_outside_the_data_root() {
+        let outside =
+            std::env::temp_dir().join(format!("tt_pm_outside_{}.toml", std::process::id()));
+        std::fs::write(
+            &outside,
+            "[endpoint]
+password = \"nope\"
+",
+        )
+        .unwrap();
+        let result = endpoint_password_problem(outside.to_string_lossy().to_string());
+        let _ = std::fs::remove_file(&outside);
+        let err = result.expect_err("a path outside the data root must be refused");
+        assert!(!err.contains("nope"), "got: {err}");
+        assert!(
+            err.contains("outside the application data directory"),
+            "the refusal must come from validate_app_path, got: {err}"
+        );
+    }
+
+    #[test]
+    fn endpoint_password_problem_errors_are_stable_codes() {
+        let broken = RevealFixture::new(
+            "pm-broken",
+            "[endpoint
+password = = \"leak\"
+",
+        );
+        assert_eq!(
+            endpoint_password_problem(broken.arg()),
+            Err("PROFILE_PARSE_FAILED".to_string())
+        );
+        let missing = user_data_dir().join("pm-tests-missing-profile.toml");
+        let err = endpoint_password_problem(missing.to_string_lossy().to_string()).unwrap_err();
+        assert!(err.starts_with("PROFILE_READ_FAILED|"), "got: {err}");
+        assert!(!err.contains("pm-tests-missing"), "path leaked: {err}");
+    }
+
+    /// The text of `fn <name>` from its signature to its closing brace at column zero. Line
+    /// endings are normalised first: a checkout with `core.autocrlf=true` ends every line in
+    /// `\r\n`, where a `"\n}\n"` search never finds the function end.
+    fn fn_body(src: &str, signature: &str) -> String {
+        let src = src.replace("\r\n", "\n");
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} not found"));
+        let rest = &src[start..];
+        let end = rest.find("\n}\n").expect("function end");
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn fn_body_finds_the_function_end_in_a_crlf_source() {
+        let src =
+            "pub fn target() {\r\n    body();\r\n}\r\n\r\nfn after() {\r\n    log_app();\r\n}\r\n";
+        let body = fn_body(src, "pub fn target");
+        assert!(body.contains("body();"), "got: {body:?}");
+        assert!(
+            !body.contains("log_app("),
+            "the body ran past its end: {body:?}"
+        );
+    }
+
+    // ── The view payload carries no password; a save never wipes it (F1, Pitfall 5) ────
+
+    const PASSWORD_PROFILE: &str = r#"loglevel = "info"
+vpn_mode = "general"
+killswitch_allow_ports = [67, 68]
+
+[endpoint]
+hostname = "h.example.com"
+addresses = ["h.example.com:443"]
+username = "u"
+password = "p@ss"
+upstream_protocol = "http2"
+
+[listener.tun]
+mtu_size = 1280
+included_routes = ["0.0.0.0/0"]
+excluded_routes = []
+"#;
+
+    #[test]
+    fn strip_endpoint_password_removes_only_that_key() {
+        let mut v = serde_json::json!({
+            "endpoint": {"hostname": "h.example.com", "password": "x", "username": "u"},
+            "vpn_mode": "general"
+        });
+        strip_endpoint_password(&mut v);
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "endpoint": {"hostname": "h.example.com", "username": "u"},
+                "vpn_mode": "general"
+            })
+        );
+
+        let mut no_password = serde_json::json!({"endpoint": {"hostname": "h"}});
+        let before = no_password.clone();
+        strip_endpoint_password(&mut no_password);
+        assert_eq!(no_password, before);
+
+        let mut no_endpoint = serde_json::json!({"vpn_mode": "general"});
+        let before = no_endpoint.clone();
+        strip_endpoint_password(&mut no_endpoint);
+        assert_eq!(no_endpoint, before);
+    }
+
+    #[test]
+    fn read_client_config_no_longer_returns_the_password() {
+        let fixture = RevealFixture::new("rcc-strip", PASSWORD_PROFILE);
+        let v = read_client_config(fixture.arg()).expect("the profile must read");
+        let endpoint = v.get("endpoint").and_then(|e| e.as_object()).unwrap();
+        assert!(
+            !endpoint.contains_key("password"),
+            "D-15: the view data must not carry the password"
+        );
+        assert_eq!(endpoint["hostname"], "h.example.com");
+        assert_eq!(endpoint["username"], "u");
+        assert_eq!(endpoint["upstream_protocol"], "http2");
+        assert!(endpoint.contains_key("addresses"));
+        let text = v.to_string();
+        assert!(!text.contains("p@ss"), "the value must not appear anywhere");
+        let tun = &v["listener"]["tun"];
+        assert_eq!(tun["mtu_size"], 1280);
+        assert!(tun["included_routes"].is_array());
+    }
+
+    #[test]
+    fn save_without_a_password_key_keeps_the_stored_password() {
+        let config =
+            serde_json::json!({"endpoint": {"hostname": "h.example.com", "username": "u2"}});
+        let out = apply_config_edit(PASSWORD_PROFILE, &config).unwrap();
+        assert!(out.contains("password = \"p@ss\""), "password lost:\n{out}");
+        assert!(out.contains("username = \"u2\""));
+    }
+
+    #[test]
+    fn save_with_an_empty_password_keeps_the_stored_password() {
+        let config = serde_json::json!({"endpoint": {"hostname": "h.example.com", "password": ""}});
+        let out = apply_config_edit(PASSWORD_PROFILE, &config).unwrap();
+        assert!(
+            out.contains("password = \"p@ss\""),
+            "password wiped:\n{out}"
+        );
+    }
+
+    #[test]
+    fn save_with_a_non_empty_password_still_writes_it() {
+        let config =
+            serde_json::json!({"endpoint": {"hostname": "h.example.com", "password": "new-pw"}});
+        let out = apply_config_edit(PASSWORD_PROFILE, &config).unwrap();
+        assert!(out.contains("password = \"new-pw\""), "not written:\n{out}");
+        assert!(!out.contains("p@ss"));
+    }
+
+    /// D-29 / F9: the helper and the command never log, so the password cannot reach a log line.
+    #[test]
+    fn password_reveal_has_no_log_call_d29() {
+        let sources = [
+            (
+                include_str!("../profile_store.rs"),
+                "pub fn read_endpoint_password",
+            ),
+            (include_str!("config.rs"), "pub fn reveal_endpoint_password"),
+            (
+                include_str!("config.rs"),
+                "pub fn endpoint_password_problem",
+            ),
+        ];
+        for (src, signature) in sources {
+            let body = fn_body(src, signature);
+            for call in ["log_app(", "eprintln!(", "println!(", "emit_log("] {
+                assert!(
+                    !body.contains(call),
+                    "D-29: {signature} must not call {call}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1346,8 +2046,36 @@ killswitch_enabled = false
         let config = ClientConfig::validate("").unwrap();
         assert_eq!(config.loglevel, "info");
         assert_eq!(config.vpn_mode, "general");
-        assert!(config.killswitch_enabled);
+        assert!(!config.killswitch_enabled);
         assert!(config.post_quantum_group_enabled);
+    }
+
+    /// The window and the core agree on every way a profile can state Kill Switch, the missing key
+    /// included: an imported profile without it runs without Kill Switch, so it must not read as on.
+    #[test]
+    fn the_window_reads_kill_switch_as_the_core_does() {
+        for (line, on) in [
+            ("", false),
+            ("killswitch_enabled = false\n", false),
+            ("killswitch_enabled = true\n", true),
+        ] {
+            let text = format!(
+                "vpn_mode = \"general\"\n{line}killswitch_allow_ports = [67, 68]\n\n\
+                 [endpoint]\nhostname = \"h\"\n"
+            );
+            let profile = RevealFixture::new("rcc-kill-switch", &text);
+            let shown = read_client_config(profile.arg()).expect("the profile must read");
+            assert_eq!(
+                shown["killswitch_enabled"],
+                serde_json::json!(on),
+                "{line:?}"
+            );
+            assert_eq!(
+                saved_profile_killswitch(&profile.arg()),
+                Some(on),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]
@@ -1411,9 +2139,12 @@ some_future_key = "value"
         let dir = std::env::temp_dir();
         let path = dir.join(format!("tt_test_overwrite_{}.txt", std::process::id()));
         std::fs::write(&path, "old content").unwrap();
-        write_string_to_path("new content".to_string(), path.to_string_lossy().to_string())
-            .await
-            .expect("overwrite should succeed");
+        write_string_to_path(
+            "new content".to_string(),
+            path.to_string_lossy().to_string(),
+        )
+        .await
+        .expect("overwrite should succeed");
         let read_back = std::fs::read_to_string(&path).unwrap();
         assert_eq!(read_back, "new content");
         let _ = std::fs::remove_file(&path);
@@ -1427,10 +2158,15 @@ some_future_key = "value"
         let destination = dir.path().join("linked.txt");
         std::fs::write(&original, "preserve original").unwrap();
         std::fs::hard_link(&original, &destination).unwrap();
-        let error = write_string_to_path("replacement".into(), destination.to_string_lossy().into())
-            .await.unwrap_err();
+        let error =
+            write_string_to_path("replacement".into(), destination.to_string_lossy().into())
+                .await
+                .unwrap_err();
         assert!(error.contains("destination is a file link"), "{error}");
-        assert_eq!(std::fs::read_to_string(&original).unwrap(), "preserve original");
+        assert_eq!(
+            std::fs::read_to_string(&original).unwrap(),
+            "preserve original"
+        );
     }
 
     #[cfg(windows)]
@@ -1443,10 +2179,16 @@ some_future_key = "value"
         std::fs::write(&source, "new export").unwrap();
         std::fs::write(&original, "preserve original").unwrap();
         std::fs::hard_link(&original, &destination).unwrap();
-        let error = copy_file(source.to_string_lossy().into(), destination.to_string_lossy().into())
-            .unwrap_err();
+        let error = copy_file(
+            source.to_string_lossy().into(),
+            destination.to_string_lossy().into(),
+        )
+        .unwrap_err();
         assert!(error.contains("destination is a file link"), "{error}");
-        assert_eq!(std::fs::read_to_string(&original).unwrap(), "preserve original");
+        assert_eq!(
+            std::fs::read_to_string(&original).unwrap(),
+            "preserve original"
+        );
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "new export");
     }
 
@@ -1455,7 +2197,8 @@ some_future_key = "value"
         let dir = ExportTestDir::new();
         let path = dir.path().join("profile.toml");
         std::fs::write(&path, "preserve profile").unwrap();
-        let error = copy_file(path.to_string_lossy().into(), path.to_string_lossy().into()).unwrap_err();
+        let error =
+            copy_file(path.to_string_lossy().into(), path.to_string_lossy().into()).unwrap_err();
         assert!(error.contains("same file"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "preserve profile");
     }
@@ -1471,23 +2214,34 @@ some_future_key = "value"
         std::fs::write(&source, "exported profile").unwrap();
         std::fs::write(&target, "preserve target").unwrap();
         std::os::windows::fs::symlink_file(&target, &link).unwrap();
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let error = write_string_to_path("replacement".into(), link.to_string_lossy().into())
-            .await.unwrap_err();
+            .await
+            .unwrap_err();
         assert!(error.contains("destination is a file link"), "{error}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "preserve target");
-        let error = copy_file(source.to_string_lossy().into(), link.to_string_lossy().into()).unwrap_err();
+        let error = copy_file(
+            source.to_string_lossy().into(),
+            link.to_string_lossy().into(),
+        )
+        .unwrap_err();
         assert!(error.contains("destination is a file link"), "{error}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "preserve target");
-        assert_eq!(std::fs::read_to_string(&source).unwrap(), "exported profile");
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "exported profile"
+        );
     }
 
     // ── FLOW-01 / D-04: `copy_file` end to end, on the shape the UI really uses ──────
     //
     // These call the REAL command function, not the validator in isolation. The Phase-19
     // download bug survived precisely because nothing exercised `copy_file` end to end:
-    // `fetch_server_config(stageToTemp: true)` stages into `std::env::temp_dir()`
-    // (ssh/server/server_config.rs:524, a deliberate Phase-19 UAT fix) while the source
+    // `fetch_server_config(stageToTemp: true)` staged into `std::env::temp_dir()` (a deliberate
+    // Phase-19 UAT fix; the protected staging folder since 38-11, E-08) while the source
     // check confined to `user_data_dir()` only — so the app rejected the very file it
     // had just written, and «Скачать конфиг» saved nothing.
 
@@ -1549,6 +2303,69 @@ some_future_key = "value"
         assert_eq!(copied.as_deref(), Some(content));
     }
 
+    /// E-14: the wizard's Save-As copies the LIVE profile, whose password may live only in the
+    /// protected store; the copy must still connect, so the store value is written into it.
+    #[test]
+    fn copy_file_of_a_data_root_profile_carries_the_stored_password() {
+        let src = user_data_dir().join(format!("tt_test_copy_store_{}.toml", std::process::id()));
+        let dst = std::env::temp_dir().join(format!(
+            "tt_test_copy_store_dst_{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &src,
+            "# mine\n[endpoint]\nhostname = \"h.example\"\nusername = \"u\"\n",
+        )
+        .expect("staging in the app dir must succeed");
+        let stored = StoredVpnPassword::new(&src);
+        stored.put("store-only-pass");
+
+        let result = copy_file(
+            src.to_string_lossy().to_string(),
+            dst.to_string_lossy().to_string(),
+        );
+        let copied = std::fs::read_to_string(&dst).ok();
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+
+        result.expect("a data-root profile must copy");
+        let copied = copied.expect("the destination must exist");
+        let doc: toml_edit::DocumentMut = copied.parse().expect("the copy must be valid TOML");
+        assert_eq!(
+            doc["endpoint"]["password"].as_str(),
+            Some("store-only-pass"),
+            "the copy must carry the password:\n{copied}"
+        );
+        assert!(copied.contains("# mine"), "comment lost:\n{copied}");
+    }
+
+    /// E-08: a staged export (temp root) already carries its password and is copied byte for byte,
+    /// even when a store entry exists under the same file name.
+    #[test]
+    fn copy_file_of_a_staged_export_stays_a_byte_copy() {
+        let src =
+            std::env::temp_dir().join(format!("tt_test_copy_staged_{}.toml", std::process::id()));
+        let dst = std::env::temp_dir().join(format!(
+            "tt_test_copy_staged_dst_{}.toml",
+            std::process::id()
+        ));
+        let content = "[endpoint]\nhostname = \"h.example\"\n";
+        std::fs::write(&src, content).expect("staging must succeed");
+        let stored = StoredVpnPassword::new(&src);
+        stored.put("must-not-appear");
+
+        let result = copy_file(
+            src.to_string_lossy().to_string(),
+            dst.to_string_lossy().to_string(),
+        );
+        let copied = std::fs::read_to_string(&dst).ok();
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+
+        result.expect("a staged source must copy");
+        assert_eq!(copied.as_deref(), Some(content));
+    }
+
     /// The negative half of D-04: a real, existing file outside BOTH allowed roots is refused
     /// with the stable outside-roots code, and nothing lands at the destination. Asserting the
     /// specific code (not merely `is_err()`) is what keeps this honest — any future rejection
@@ -1567,10 +2384,8 @@ some_future_key = "value"
                     .join("hosts")
             })
             .unwrap_or_else(|_| std::path::PathBuf::from("/etc/hosts"));
-        let dst = std::env::temp_dir().join(format!(
-            "tt_test_copy_denied_{}.toml",
-            std::process::id()
-        ));
+        let dst =
+            std::env::temp_dir().join(format!("tt_test_copy_denied_{}.toml", std::process::id()));
 
         let err = copy_file(
             outside.to_string_lossy().to_string(),
@@ -1591,6 +2406,72 @@ some_future_key = "value"
         );
     }
 
+    /// The app reads no list of sites out of a profile. Kept as it is, «only these sites» would
+    /// send nothing through the VPN from the first start on, under «Подключено».
+    #[test]
+    fn a_profile_for_chosen_sites_is_taken_over_in_the_ordinary_mode() {
+        let tail = "\n[endpoint]\nhostname = \"vpn.example.com\"\nusername = \"u\"\n\n\
+                    [listener.tun]\nincluded_routes = [\"0.0.0.0/0\"]\n";
+        for (head, changed, told) in [
+            (
+                "vpn_mode = \"selective\"\nexclusions = [\"example.org\"]\n",
+                true,
+                true,
+            ),
+            ("vpn_mode = \"selective\"\n", true, true),
+            (
+                "vpn_mode = \"general\"\nexclusions = [\"example.org\"]\n",
+                false,
+                true,
+            ),
+            ("vpn_mode = \"general\"\nexclusions = []\n", false, false),
+            ("# mine\n", false, false),
+        ] {
+            let taken = take_over(&format!("{head}{tail}"));
+            assert_eq!(taken.sites_left_out, told, "{head}");
+            assert_eq!(taken.text.is_some(), changed, "{head}");
+            if let Some(text) = taken.text {
+                assert!(text.contains("vpn_mode = \"general\""), "{text}");
+                assert!(text.ends_with(tail), "the rest stays: {text}");
+            }
+        }
+        let broken = take_over("not = = toml");
+        assert!(broken.text.is_none() && !broken.sites_left_out);
+
+        // Both ways a file comes in end there.
+        let fx = ImportFixture::new();
+        let source = format!("vpn_mode = \"selective\"\nexclusions = [\"example.org\"]\n{tail}");
+        let picked = fx.source("sites.toml", &source);
+        let copied = copy_config_to_app_dir_in(&fx.app_dir, &picked).unwrap();
+        let (imported, _) =
+            crate::commands::manifest::import_config_under_lock(&fx.app_dir, &source, None)
+                .unwrap();
+        for path in [copied, imported] {
+            let stored = std::fs::read_to_string(&path).unwrap();
+            assert!(stored.contains("vpn_mode = \"general\""), "{stored}");
+        }
+    }
+
+    #[test]
+    fn a_saved_copy_names_no_file_of_this_app() {
+        let text = "# mine\nvpn_mode = \"selective\"\nexclusions = []\n\
+                    exclusions_file = \"C:/Users/someone/app/resolved/exclusions.txt\"\n\
+                    process_proxy_file = \"C:/Users/someone/app/resolved/proxy.txt\"\n\
+                    routing_policy_version = 1\nkillswitch_enabled = true\n\n\
+                    [endpoint]\nhostname = \"vpn.example.com\"\npassword = \"pw\"\n";
+        let copy = without_own_rule_files(text);
+        assert!(!copy.contains("someone"), "{copy}");
+        assert!(!copy.contains("routing_policy_version"), "{copy}");
+        assert!(copy.contains("vpn_mode = \"general\""), "{copy}");
+        for kept in ["# mine", "killswitch_enabled = true", "password = \"pw\""] {
+            assert!(copy.contains(kept), "{kept}: {copy}");
+        }
+        // A list inside the file itself still means what it says.
+        let own = text.replace("exclusions = []", "exclusions = [\"example.org\"]");
+        assert!(without_own_rule_files(&own).contains("vpn_mode = \"selective\""));
+        assert_eq!(without_own_rule_files("not = = toml"), "not = = toml");
+    }
+
     #[test]
     fn test_round_trip() {
         let toml_input = r#"
@@ -1608,8 +2489,14 @@ custom_field = 42
         assert_eq!(config1.loglevel, config2.loglevel);
         assert_eq!(config1.vpn_mode, config2.vpn_mode);
         assert_eq!(config1.killswitch_enabled, config2.killswitch_enabled);
-        assert_eq!(config1.killswitch_allow_ports, config2.killswitch_allow_ports);
-        assert_eq!(config1.post_quantum_group_enabled, config2.post_quantum_group_enabled);
+        assert_eq!(
+            config1.killswitch_allow_ports,
+            config2.killswitch_allow_ports
+        );
+        assert_eq!(
+            config1.post_quantum_group_enabled,
+            config2.post_quantum_group_enabled
+        );
         assert!(config2.extra.contains_key("custom_field"));
     }
 
@@ -1644,7 +2531,10 @@ name = "OldName"
         let out = apply_config_edit(existing, &config).unwrap();
         let parsed: toml::Value = toml::from_str(&out).unwrap();
         let ep = parsed.get("endpoint").and_then(|e| e.as_table()).unwrap();
-        assert!(ep.get("name").is_none(), "endpoint.name must be cleared:\n{out}");
+        assert!(
+            ep.get("name").is_none(),
+            "endpoint.name must be cleared:\n{out}"
+        );
         assert_eq!(
             ep.get("username").and_then(|v| v.as_str()),
             Some("gold-fish"),
@@ -1693,14 +2583,26 @@ excluded_routes = []
         });
         let out = apply_config_edit(existing, &config).unwrap();
         // Routes / mtu survive even though the payload omitted them.
-        assert!(out.contains("included_routes"), "included_routes lost:\n{out}");
+        assert!(
+            out.contains("included_routes"),
+            "included_routes lost:\n{out}"
+        );
         assert!(out.contains("mtu_size = 1280"), "mtu_size lost:\n{out}");
-        assert!(out.contains("excluded_routes"), "excluded_routes lost:\n{out}");
+        assert!(
+            out.contains("excluded_routes"),
+            "excluded_routes lost:\n{out}"
+        );
         // The edit is applied and the comment is preserved.
-        assert!(out.contains("name = \"NewName\""), "name not applied:\n{out}");
+        assert!(
+            out.contains("name = \"NewName\""),
+            "name not applied:\n{out}"
+        );
         assert!(out.contains("# top comment kept"), "comment lost:\n{out}");
         // The password round-trips.
-        assert!(out.contains("password = \"secret\""), "password lost:\n{out}");
+        assert!(
+            out.contains("password = \"secret\""),
+            "password lost:\n{out}"
+        );
     }
 
     #[test]
@@ -1711,8 +2613,14 @@ excluded_routes = []
         let out = apply_config_edit(existing, &config).unwrap();
         let parsed: toml::Value = toml::from_str(&out).unwrap();
 
-        assert_eq!(parsed["listener"]["tun"]["mtu_size"].as_integer(), Some(1350));
-        assert_eq!(parsed["endpoint"]["hostname"].as_str(), Some("vpn.example.com"));
+        assert_eq!(
+            parsed["listener"]["tun"]["mtu_size"].as_integer(),
+            Some(1350)
+        );
+        assert_eq!(
+            parsed["endpoint"]["hostname"].as_str(),
+            Some("vpn.example.com")
+        );
     }
 
     #[test]
@@ -1734,6 +2642,44 @@ excluded_routes = []
         assert_eq!(excluded, ["::1/128", "fe80::/10", "ff00::/8", "fc00::/7"]);
     }
 
+    /// CONN-03 with Kill Switch on: the core adds no IPv6 entry of its own for a profile that
+    /// already has them, so the wizard template and the synthesized listener must both carry the
+    /// halves and the four local exclusions the session override mirrors for legacy profiles.
+    #[test]
+    fn app_profile_templates_carry_the_ipv6_routes_and_local_exclusions() {
+        use crate::session_override::{IPV6_LOCAL_EXCLUDED, IPV6_TUNNEL_INCLUDED};
+        let wizard = crate::ssh::build_client_config("hostname = \"vpn.example.com\"", "test");
+        let parsed: toml_edit::DocumentMut = wizard.parse().unwrap();
+        let strings = |item: &toml_edit::Item| -> Vec<String> {
+            item.as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        let wizard_included = strings(&parsed["listener"]["tun"]["included_routes"]);
+        let wizard_excluded = strings(&parsed["listener"]["tun"]["excluded_routes"]);
+        let tun = default_tun_table();
+        let synthesized_included = strings(&tun["included_routes"]);
+        let synthesized_excluded = strings(&tun["excluded_routes"]);
+        for included in [&wizard_included, &synthesized_included] {
+            for route in IPV6_TUNNEL_INCLUDED {
+                assert!(
+                    included.iter().any(|r| r == route),
+                    "{route} missing from included_routes"
+                );
+            }
+        }
+        for excluded in [&wizard_excluded, &synthesized_excluded] {
+            for route in IPV6_LOCAL_EXCLUDED {
+                assert!(
+                    excluded.iter().any(|r| r == route),
+                    "{route} missing from excluded_routes"
+                );
+            }
+        }
+    }
+
     #[test]
     fn config_edit_preserves_existing_route_scopes_without_ipv6_migration() {
         for included in [
@@ -1748,7 +2694,11 @@ excluded_routes = []
                  excluded_routes = [\"2001:db8:1::/48\", \"192.0.2.1/32\"]\n"
             );
             let before: toml::Value = toml::from_str(&existing).unwrap();
-            let out = apply_config_edit(&existing, &serde_json::json!({ "endpoint": { "name": "Renamed" } })).unwrap();
+            let out = apply_config_edit(
+                &existing,
+                &serde_json::json!({ "endpoint": { "name": "Renamed" } }),
+            )
+            .unwrap();
             let after: toml::Value = toml::from_str(&out).unwrap();
             assert_eq!(after["listener"]["tun"], before["listener"]["tun"]);
             assert!(normalize_config_socks_to_tun(&existing).is_none());
@@ -1758,7 +2708,9 @@ excluded_routes = []
     #[test]
     fn apply_edit_preserves_explicit_and_omitted_tun_mtu() {
         for mtu in [Some(1280), Some(1350), Some(1400), None] {
-            let mtu_line = mtu.map(|value| format!("mtu_size = {value}\n")).unwrap_or_default();
+            let mtu_line = mtu
+                .map(|value| format!("mtu_size = {value}\n"))
+                .unwrap_or_default();
             let existing = format!(
                 "[endpoint]\nhostname = \"vpn.example.com\"\nname = \"Old\"\n\
                  [listener.tun]\n{mtu_line}change_system_dns = true\n\
@@ -1773,28 +2725,40 @@ excluded_routes = []
             let parsed: toml::Value = toml::from_str(&out).unwrap();
             let tun = parsed["listener"]["tun"].as_table().unwrap();
 
-            assert_eq!(tun.get("mtu_size").and_then(|value| value.as_integer()), mtu);
+            assert_eq!(
+                tun.get("mtu_size").and_then(|value| value.as_integer()),
+                mtu
+            );
             assert_eq!(tun["change_system_dns"].as_bool(), Some(false));
             assert_eq!(parsed["endpoint"]["name"].as_str(), Some("Renamed"));
-            assert!(normalize_config_socks_to_tun(&existing).is_none(), "existing TUN config must not be rewritten");
+            assert!(
+                normalize_config_socks_to_tun(&existing).is_none(),
+                "existing TUN config must not be rewritten"
+            );
         }
     }
 
     #[test]
     fn normalize_preserves_explicit_and_omitted_tun_mtu() {
         for mtu in [Some(1280), Some(1350), Some(1400), None] {
-            let mtu_line = mtu.map(|value| format!("mtu_size = {value}\n")).unwrap_or_default();
+            let mtu_line = mtu
+                .map(|value| format!("mtu_size = {value}\n"))
+                .unwrap_or_default();
             let existing = format!(
                 "[listener.tun]\n{mtu_line}change_system_dns = true\n\
                  [listener.socks]\naddress = \"127.0.0.1:1080\"\n"
             );
 
-            let out = normalize_config_socks_to_tun(&existing).expect("legacy SOCKS block must be removed");
+            let out = normalize_config_socks_to_tun(&existing)
+                .expect("legacy SOCKS block must be removed");
             let parsed: toml::Value = toml::from_str(&out).unwrap();
             let listener = parsed["listener"].as_table().unwrap();
             let tun = listener["tun"].as_table().unwrap();
 
-            assert_eq!(tun.get("mtu_size").and_then(|value| value.as_integer()), mtu);
+            assert_eq!(
+                tun.get("mtu_size").and_then(|value| value.as_integer()),
+                mtu
+            );
             assert!(!listener.contains_key("socks"));
         }
     }
@@ -1817,9 +2781,18 @@ included_routes = ["0.0.0.0/0"]
             "listener": { "socks": { "address": "127.0.0.1:1080", "username": "u", "password": "p" } }
         });
         let out = apply_config_edit(existing, &config).unwrap();
-        assert!(!out.contains("[listener.socks]"), "socks block written:\n{out}");
-        assert!(!out.contains("127.0.0.1:1080"), "socks address leaked:\n{out}");
-        assert!(out.contains("[listener.tun]"), "tun listener missing:\n{out}");
+        assert!(
+            !out.contains("[listener.socks]"),
+            "socks block written:\n{out}"
+        );
+        assert!(
+            !out.contains("127.0.0.1:1080"),
+            "socks address leaked:\n{out}"
+        );
+        assert!(
+            out.contains("[listener.tun]"),
+            "tun listener missing:\n{out}"
+        );
     }
 
     /// A legacy SOCKS-only config normalizes to a full-tunnel TUN listener, preserving every other
@@ -1837,13 +2810,80 @@ address = "127.0.0.1:1080"
 "#;
         let out = normalize_config_socks_to_tun(socks).expect("socks config should be rewritten");
         let parsed: toml::Value = toml::from_str(&out).unwrap();
-        assert_eq!(parsed["listener"]["tun"]["mtu_size"].as_integer(), Some(1350));
-        assert!(!out.contains("[listener.socks]"), "socks block survived:\n{out}");
-        assert!(out.contains("[listener.tun]"), "tun listener missing:\n{out}");
-        assert!(out.contains("0.0.0.0/0"), "full-tunnel route missing:\n{out}");
-        assert!(out.contains("hostname = \"h.win\""), "endpoint lost:\n{out}");
-        assert!(out.contains("username = \"alice\""), "credentials lost:\n{out}");
-        assert!(out.contains("password = \"secret\""), "credentials lost:\n{out}");
+        assert_eq!(
+            parsed["listener"]["tun"]["mtu_size"].as_integer(),
+            Some(1350)
+        );
+        assert!(
+            !out.contains("[listener.socks]"),
+            "socks block survived:\n{out}"
+        );
+        assert!(
+            out.contains("[listener.tun]"),
+            "tun listener missing:\n{out}"
+        );
+        assert!(
+            out.contains("0.0.0.0/0"),
+            "full-tunnel route missing:\n{out}"
+        );
+        assert!(
+            out.contains("hostname = \"h.win\""),
+            "endpoint lost:\n{out}"
+        );
+        assert!(
+            out.contains("username = \"alice\""),
+            "credentials lost:\n{out}"
+        );
+        assert!(
+            out.contains("password = \"secret\""),
+            "credentials lost:\n{out}"
+        );
+    }
+
+    /// The core reads tables that are written inline as well.
+    #[test]
+    fn a_proxy_that_is_written_inline_is_seen_too() {
+        let endpoint = "endpoint = { hostname = \"one.example\", username = \"alice\" }\n";
+        for (listener, mtu) in [
+            ("{ socks = { address = \"127.0.0.1:1080\" } }", 1350),
+            (
+                "{ tun = { mtu_size = 1400 }, socks = { address = \"127.0.0.1:1080\" } }",
+                1400,
+            ),
+        ] {
+            let text = format!("{endpoint}listener = {listener}\nvpn_mode = \"general\"\n");
+            let out = normalize_config_socks_to_tun(&text).expect("a proxy");
+            let parsed: toml::Value = toml::from_str(&out).unwrap();
+            assert!(parsed["listener"].get("socks").is_none(), "{out}");
+            assert_eq!(
+                parsed["listener"]["tun"]["mtu_size"].as_integer(),
+                Some(mtu)
+            );
+            assert_eq!(parsed["endpoint"]["username"].as_str(), Some("alice"));
+            assert_eq!(parsed["vpn_mode"].as_str(), Some("general"), "{out}");
+            assert!(normalize_config_socks_to_tun(&out).is_none(), "once");
+        }
+    }
+
+    /// A save used to put an empty table in the place of one that is written inline.
+    #[test]
+    fn a_save_keeps_the_rest_of_a_table_that_is_written_inline() {
+        let existing = "endpoint = { hostname = \"one.example\", custom_sni = \"front.example\" }\n\
+                        listener = { tun = { mtu_size = 1400, included_routes = [\"0.0.0.0/0\"] } }\n";
+        let payload = serde_json::json!({
+            "endpoint": { "hostname": "two.example" },
+            "listener": { "tun": { "mtu_size": 1300 } }
+        });
+        let out = apply_config_edit(existing, &payload).unwrap();
+        let parsed: toml::Value = toml::from_str(&out).unwrap();
+        assert_eq!(parsed["endpoint"]["hostname"].as_str(), Some("two.example"));
+        assert_eq!(
+            parsed["endpoint"]["custom_sni"].as_str(),
+            Some("front.example")
+        );
+        let tun = &parsed["listener"]["tun"];
+        assert_eq!(tun["mtu_size"].as_integer(), Some(1300));
+        assert_eq!(tun["included_routes"].as_array().map(Vec::len), Some(1));
     }
 
     /// A TUN-only config is already normalized — normalize returns None (no rewrite / no churn).
@@ -1876,8 +2916,14 @@ address = "127.0.0.1:1080"
 "#;
         let out = normalize_config_socks_to_tun(both).expect("has socks → rewritten");
         assert!(!out.contains("[listener.socks]"), "socks survived:\n{out}");
-        assert!(out.contains("[listener.tun]"), "tun listener missing:\n{out}");
-        assert!(out.contains("mtu_size = 1400"), "existing tun fields must be kept:\n{out}");
+        assert!(
+            out.contains("[listener.tun]"),
+            "tun listener missing:\n{out}"
+        );
+        assert!(
+            out.contains("mtu_size = 1400"),
+            "existing tun fields must be kept:\n{out}"
+        );
     }
 
     /// DHCP ports are ensured, not reset — a user's extra allow-ports survive a save.
@@ -1914,9 +2960,403 @@ hostname = "h.win"
             "endpoint": { "hostname": "h.win" }
         });
         let out = apply_config_edit(existing, &config).unwrap();
-        assert!(out.contains("vpn_mode = \"general\""), "vpn_mode clobbered:\n{out}");
+        assert!(
+            out.contains("vpn_mode = \"general\""),
+            "vpn_mode clobbered:\n{out}"
+        );
         assert!(out.contains("example.com"), "exclusions clobbered:\n{out}");
-        assert!(out.contains("exclusions.txt"), "exclusions_file clobbered:\n{out}");
+        assert!(
+            out.contains("exclusions.txt"),
+            "exclusions_file clobbered:\n{out}"
+        );
+    }
+
+    // ── copy_config_to_app_dir_in (35-21, WR-01) ──────────────────────────────────────────────
+
+    /// A private data folder inside the sandbox data root plus a separate source folder; both are
+    /// removed on drop. Never the shared top level, so other tests that sweep it cannot see these.
+    struct ImportFixture {
+        app_dir: std::path::PathBuf,
+        src_dir: std::path::PathBuf,
+    }
+
+    impl ImportFixture {
+        fn new() -> Self {
+            let id = uuid::Uuid::new_v4();
+            let app_dir = user_data_dir().join(format!("import-tests-{id}"));
+            let src_dir = std::env::temp_dir().join(format!("tt-import-src-{id}"));
+            std::fs::create_dir_all(&app_dir).unwrap();
+            std::fs::create_dir_all(&src_dir).unwrap();
+            Self { app_dir, src_dir }
+        }
+
+        fn source(&self, name: &str, body: &str) -> String {
+            let p = self.src_dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            p.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for ImportFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.app_dir);
+            let _ = std::fs::remove_dir_all(&self.src_dir);
+        }
+    }
+
+    #[test]
+    fn copy_into_the_data_folder_keeps_the_name_and_the_bytes() {
+        let fx = ImportFixture::new();
+        let src = fx.source(
+            "work.toml",
+            "a = 1
+",
+        );
+        let dest = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        assert_eq!(std::path::Path::new(&dest), fx.app_dir.join("work.toml"));
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "a = 1
+"
+        );
+    }
+
+    #[test]
+    fn a_picked_profile_for_a_local_proxy_is_kept_as_one_for_the_adapter() {
+        let fx = ImportFixture::new();
+        let src = fx.source(
+            "proxy.toml",
+            "[endpoint]\nhostname = \"h.example\"\n\n[listener.socks]\naddress = \"127.0.0.1:1080\"\n",
+        );
+        let dest = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(!text.contains("socks"), "{text}");
+        assert!(text.contains("[listener.tun]"), "{text}");
+    }
+
+    #[test]
+    fn a_second_copy_with_the_same_name_lands_at_the_next_free_suffix() {
+        let fx = ImportFixture::new();
+        let src = fx.source(
+            "work.toml",
+            "a = 1
+",
+        );
+        copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        let second = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        assert_eq!(
+            std::path::Path::new(&second),
+            fx.app_dir.join("work-2.toml")
+        );
+        let third = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        assert_eq!(std::path::Path::new(&third), fx.app_dir.join("work-3.toml"));
+    }
+
+    #[test]
+    fn a_pre_existing_destination_stays_byte_identical() {
+        let fx = ImportFixture::new();
+        std::fs::write(
+            fx.app_dir.join("work.toml"),
+            "mine = true
+",
+        )
+        .unwrap();
+        let src = fx.source(
+            "work.toml",
+            "theirs = true
+",
+        );
+        let dest = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        assert_eq!(std::path::Path::new(&dest), fx.app_dir.join("work-2.toml"));
+        assert_eq!(
+            std::fs::read_to_string(fx.app_dir.join("work.toml")).unwrap(),
+            "mine = true
+"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dest).unwrap(),
+            "theirs = true
+"
+        );
+    }
+
+    #[test]
+    fn a_missing_source_fails_with_a_fixed_code_that_hides_the_path() {
+        let fx = ImportFixture::new();
+        let missing = fx.src_dir.join("secret-folder-name.toml");
+        let err = copy_config_to_app_dir_in(&fx.app_dir, &missing.to_string_lossy()).unwrap_err();
+        assert_eq!(err, "SOURCE_NOT_FOUND");
+        assert!(
+            !err.contains("secret-folder-name"),
+            "the error leaked the path: {err}"
+        );
+    }
+
+    #[test]
+    fn a_source_already_in_the_data_folder_is_returned_unchanged() {
+        let fx = ImportFixture::new();
+        let inside = fx.app_dir.join("here.toml");
+        std::fs::write(
+            &inside, "a = 1
+",
+        )
+        .unwrap();
+        let src = inside.to_string_lossy().to_string();
+        let dest = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        assert_eq!(dest, src);
+        let names: Vec<_> = std::fs::read_dir(&fx.app_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "nothing may be written: {names:?}");
+    }
+
+    /// E-01: an imported or auto-detected profile copied into the data folder ends with no password
+    /// in the file and the password in the store.
+    #[test]
+    fn a_profile_copied_into_the_data_folder_leaves_its_password_only_in_the_store_e01() {
+        let fx = ImportFixture::new();
+        let _root = crate::profile_store::TestProfileRoot::new(&fx.app_dir);
+        let name = format!("e01-{}.toml", uuid::Uuid::new_v4().simple());
+        let src = fx.source(
+            &name,
+            "[endpoint]\nhostname = \"h.example\"\npassword = \"pw\"\n",
+        );
+        let dest = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        crate::profile_store::assert_stripped_and_stored(std::path::Path::new(&dest), "pw");
+    }
+
+    /// SEC-07 / E-01: an import whose name is not `*.toml` is stored under a profile name, so its
+    /// password leaves the file like any other profile's.
+    #[test]
+    fn an_import_named_client_conf_is_stored_as_a_toml_profile_without_its_password() {
+        let fx = ImportFixture::new();
+        let _root = crate::profile_store::TestProfileRoot::new(&fx.app_dir);
+        let stem = format!("conf-{}", uuid::Uuid::new_v4().simple());
+        let src = fx.source(
+            &format!("{stem}.conf"),
+            "[endpoint]\nhostname = \"h.example\"\npassword = \"pw\"\n",
+        );
+        let dest = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        assert_eq!(
+            std::path::Path::new(&dest),
+            fx.app_dir.join(format!("{stem}.toml"))
+        );
+        crate::profile_store::assert_stripped_and_stored(std::path::Path::new(&dest), "pw");
+
+        let second = copy_config_to_app_dir_in(&fx.app_dir, &src).unwrap();
+        assert_eq!(
+            std::path::Path::new(&second),
+            fx.app_dir.join(format!("{stem}-2.toml"))
+        );
+        crate::profile_store::assert_stripped_and_stored(std::path::Path::new(&second), "pw");
+    }
+
+    // ── WR-02 (38-20): a non-profile file picked from the data folder is renamed, not copied ──
+
+    const PICKED_PROFILE: &str = "[endpoint]\nhostname = \"h.example\"\npassword = \"pw-2\"\n";
+
+    fn file_names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_conf_file_picked_from_the_data_folder_is_renamed_to_a_toml_profile() {
+        let fx = ImportFixture::new();
+        let _root = crate::profile_store::TestProfileRoot::new(&fx.app_dir);
+        let stem = format!("pick-{}", uuid::Uuid::new_v4().simple());
+        let conf = fx.app_dir.join(format!("{stem}.conf"));
+        std::fs::write(&conf, PICKED_PROFILE).unwrap();
+
+        let dest = copy_config_to_app_dir_in(&fx.app_dir, &conf.to_string_lossy()).unwrap();
+
+        assert_eq!(
+            std::path::Path::new(&dest),
+            fx.app_dir.join(format!("{stem}.toml"))
+        );
+        assert!(!conf.exists(), "the old file is gone");
+        assert_eq!(
+            file_names_in(&fx.app_dir),
+            vec![format!("{stem}.toml")],
+            "no copy and no manifest are left behind"
+        );
+        crate::profile_store::assert_stripped_and_stored(std::path::Path::new(&dest), "pw-2");
+    }
+
+    #[test]
+    fn a_picked_file_that_a_card_tracks_keeps_its_card_on_the_new_name() {
+        use crate::commands::manifest::{
+            read_manifest, write_manifest_atomic, ConfigEntry, Manifest,
+        };
+        let fx = ImportFixture::new();
+        let _root = crate::profile_store::TestProfileRoot::new(&fx.app_dir);
+        let stem = format!("tracked-{}", uuid::Uuid::new_v4().simple());
+        let conf = fx.app_dir.join(format!("{stem}.conf"));
+        std::fs::write(&conf, PICKED_PROFILE).unwrap();
+        let entry = ConfigEntry {
+            id: "id-pick".into(),
+            name: "Picked".into(),
+            path: conf.to_string_lossy().to_string(),
+            order: 1,
+            last_used: false,
+            copy: false,
+        };
+        write_manifest_atomic(
+            &fx.app_dir,
+            &Manifest {
+                schema_version: crate::commands::manifest::MANIFEST_SCHEMA_VERSION,
+                configs: vec![entry.clone()],
+            },
+        )
+        .unwrap();
+
+        let dest = copy_config_to_app_dir_in(&fx.app_dir, &conf.to_string_lossy()).unwrap();
+
+        assert_eq!(
+            read_manifest(&fx.app_dir).unwrap().configs,
+            vec![ConfigEntry {
+                path: dest.clone(),
+                ..entry
+            }]
+        );
+        crate::profile_store::assert_stripped_and_stored(std::path::Path::new(&dest), "pw-2");
+    }
+
+    #[test]
+    fn a_data_folder_file_that_is_not_a_profile_is_refused_and_untouched() {
+        let fx = ImportFixture::new();
+        let _root = crate::profile_store::TestProfileRoot::new(&fx.app_dir);
+        let stem = format!("junk-{}", uuid::Uuid::new_v4().simple());
+        let log = fx.app_dir.join(format!("{stem}.log"));
+        std::fs::write(&log, "hello").unwrap();
+
+        let err = copy_config_to_app_dir_in(&fx.app_dir, &log.to_string_lossy()).unwrap_err();
+
+        assert_eq!(err, "INVALID_SOURCE_PATH");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "hello");
+        assert_eq!(file_names_in(&fx.app_dir), vec![format!("{stem}.log")]);
+    }
+
+    // ── E-08 (38-11): the protected staging folder as a staging root ──────────────────────────
+
+    fn staged_in_protected_folder(login: &str) -> std::path::PathBuf {
+        let dir = crate::protected_dir::staging_dir().expect("the staging folder");
+        let path = dir.join(client_config_filename(login, None));
+        std::fs::write(&path, "password = \"secret\"\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn a_config_staged_in_the_protected_folder_is_copied_and_then_deleted() {
+        let staged = staged_in_protected_folder(&format!("e08cp{}", uuid::Uuid::new_v4().simple()));
+        let target_dir = ExportTestDir::new();
+        let target = target_dir.path().join("saved.toml");
+
+        let copied = copy_file(
+            staged.to_string_lossy().to_string(),
+            target.to_string_lossy().to_string(),
+        );
+        let bytes = std::fs::read(&target).ok();
+        let deleted = delete_staged_temp_file(staged.to_string_lossy().to_string());
+        let still_there = staged.exists();
+        let _ = std::fs::remove_file(&staged);
+
+        copied.expect("a source in the protected staging folder is accepted");
+        assert_eq!(bytes.as_deref(), Some(&b"password = \"secret\"\n"[..]));
+        deleted.expect("a staged export in the protected staging folder is deletable");
+        assert!(!still_there, "the staged credential must be gone");
+    }
+
+    #[test]
+    fn the_sweep_covers_the_temp_folder_and_the_protected_staging_folder() {
+        let dirs = staged_config_dirs();
+        assert!(dirs.contains(&std::env::temp_dir()));
+        assert!(dirs.contains(&crate::protected_dir::staging_dir().unwrap()));
+    }
+
+    /// A private folder inside one staging root, removed on drop: a sweep over it never sees, and
+    /// so never deletes, another test's fixture.
+    struct PrivateStagingDir(std::path::PathBuf);
+
+    impl PrivateStagingDir {
+        fn new(root: std::path::PathBuf) -> Self {
+            let path = root.join(format!("tt-sweep-test-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        /// A staged config under the producer's name, last modified `age` ago.
+        fn staged(&self, login: &str, age: std::time::Duration) -> std::path::PathBuf {
+            let path = self.0.join(client_config_filename(login, None));
+            std::fs::write(&path, "password = \"secret\"\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+            path
+        }
+    }
+
+    impl Drop for PrivateStagingDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A leftover under the producer's name is removed from a folder in BOTH staging roots once it
+    /// is old enough; a fresh one in the protected folder (a download in flight) stays.
+    #[test]
+    fn the_sweep_removes_an_old_leftover_from_the_protected_folder_and_from_temp() {
+        let protected = PrivateStagingDir::new(
+            crate::protected_dir::staging_dir().expect("the staging folder"),
+        );
+        let temp = PrivateStagingDir::new(std::env::temp_dir());
+        let two_days = std::time::Duration::from_secs(48 * 3600);
+        let old_staged = protected.staged("e08old", two_days);
+        let fresh_staged = protected.staged("e08new", std::time::Duration::ZERO);
+        let old_temp = temp.staged("e08tmp", two_days);
+
+        sweep_staged_dirs(
+            &[protected.0.clone(), temp.0.clone()],
+            STAGED_CONFIG_STALE_AFTER,
+        );
+
+        assert!(
+            !old_staged.exists(),
+            "an old leftover in the protected folder stays"
+        );
+        assert!(
+            !old_temp.exists(),
+            "an old pre-CR-01 leftover in temp stays"
+        );
+        assert!(
+            fresh_staged.exists(),
+            "a download in flight must not be swept"
+        );
+    }
+
+    #[test]
+    fn the_staged_path_guards_name_the_protected_staging_folder() {
+        let source = include_str!("paths.rs").replace("\r\n", "\n");
+        let production = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let code_uses = production
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains("protected_dir::staging_dir()"))
+            .count();
+        assert_eq!(
+            code_uses, 2,
+            "both the copy-source and the delete guard accept the staging folder"
+        );
     }
 }
 
@@ -1933,27 +3373,33 @@ pub struct ImportDropResult {
 /// Import a file dropped via HTML5 drag-drop (receives content, not path).
 /// Used when dragDropEnabled is false and we get file content from FileReader.
 #[tauri::command]
-pub async fn import_dropped_content(content: String, file_name: String) -> Result<ImportDropResult, String> {
+pub async fn import_dropped_content(
+    app: tauri::AppHandle,
+    content: String,
+    file_name: String,
+) -> Result<ImportDropResult, String> {
     // IN-05: classify the extension via the shared helper so the drag-drop door and the
     // file-picker door (read_config_file_for_import) parse extensions identically.
     let ext = crate::commands::paths::lowercase_extension(&file_name);
 
     match ext.as_str() {
         "toml" => {
-            if !content.contains("[endpoint]") && !content.contains("[listener") {
-                return Err("TOML file does not appear to be a VPN config (missing [endpoint] section)".into());
+            if !crate::commands::manifest::looks_like_config(&content) {
+                return Err(
+                    "TOML file does not appear to be a VPN config (missing [endpoint] section)"
+                        .into(),
+                );
             }
             // Drag-drop import goes through the same ADD-not-overwrite path: import_config_from_string
             // auto-adds a host+user duplicate as a copy «(копия N)» (IN-36) and never overwrites.
             // The unique filename + manifest append happen Rust-side; useFileDrop refreshes the list.
             let config_path = super::deeplink::import_config_from_string(
+                app,
                 content,
                 "drag-drop".into(),
                 // Preserve the dropped file's original branded filename (the frontend sends
                 // file.name) instead of re-deriving from content — keeps the «[<CC>_]…» prefix.
                 Some(file_name.clone()),
-                // country_code: None — the verbatim filename already carries the prefix; no GeoIP.
-                None,
             )
             .await?;
             Ok(ImportDropResult {
@@ -1969,7 +3415,7 @@ pub async fn import_dropped_content(content: String, file_name: String) -> Resul
             // through the SHARED `parse_routing_rules_capped` so the 64 KiB cap + i18n error codes
             // are identical — WR-06 had hardened only this door, leaving the button uncapped.
             let rules = crate::routing_rules::parse_routing_rules_capped(&content)?;
-            crate::routing_rules::save_routing_rules(rules.clone())?;
+            crate::routing_rules::save_routing_rules_tracked(&rules, Some(&app))?;
             Ok(ImportDropResult {
                 file_type: "routing".into(),
                 config_path: None,
@@ -1977,5 +3423,53 @@ pub async fn import_dropped_content(content: String, file_name: String) -> Resul
             })
         }
         _ => Err(format!("Unsupported file format: .{ext}")),
+    }
+}
+
+#[cfg(test)]
+mod saved_killswitch_tests {
+    use super::saved_profile_killswitch;
+
+    /// A temp profile file that removes itself.
+    struct TempProfile(std::path::PathBuf);
+
+    impl TempProfile {
+        fn with(content: Option<&str>) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("tt-saved-ks-{}.toml", uuid::Uuid::new_v4()));
+            if let Some(text) = content {
+                std::fs::write(&path, text).unwrap();
+            }
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_saved_reading_follows_the_core_semantics() {
+        let off = TempProfile::with(Some("hostname = \"h\"\nkillswitch_enabled = false\n"));
+        assert_eq!(saved_profile_killswitch(off.path()), Some(false));
+        let on = TempProfile::with(Some("hostname = \"h\"\nkillswitch_enabled = true\n"));
+        assert_eq!(saved_profile_killswitch(on.path()), Some(true));
+        // An absent key is OFF for the core.
+        let absent = TempProfile::with(Some("hostname = \"h\"\n"));
+        assert_eq!(saved_profile_killswitch(absent.path()), Some(false));
+    }
+
+    #[test]
+    fn the_saved_reading_is_unknown_for_a_missing_or_broken_file() {
+        let missing = TempProfile::with(None);
+        assert_eq!(saved_profile_killswitch(missing.path()), None);
+        let broken = TempProfile::with(Some("this is = = not toml ["));
+        assert_eq!(saved_profile_killswitch(broken.path()), None);
     }
 }

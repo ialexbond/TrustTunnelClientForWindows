@@ -22,6 +22,11 @@
 #define log_stream(ups_, sid_, lvl_, fmt_, ...)                                                                        \
     lvl_##log((ups_)->m_log, "[{}] [SID:{}] " fmt_, (ups_)->id, (uint64_t) (sid_), ##__VA_ARGS__)
 
+// `VpnError.text` must stay valid after the raising function returns, so it can only point to a static string.
+// The details (QUIC error code, `input()` error) are logged where they are known.
+static constexpr char QUIC_CONNECTION_CLOSED_MSG[] = "QUIC connection closed with error";
+static constexpr char H3_INPUT_ERROR_MSG[] = "Failed to process incoming QUIC data";
+
 using namespace std::chrono;
 using namespace ag;
 
@@ -181,10 +186,13 @@ bool Http3Upstream::open_session(std::optional<Millis>) {
             upstream_config.endpoint->tls_client_random.data, upstream_config.endpoint->tls_client_random.size};
     U8View client_random_mask{upstream_config.endpoint->tls_client_random_mask.data,
             upstream_config.endpoint->tls_client_random_mask.size};
+    U8View client_random_auth_key{upstream_config.endpoint->tls_client_random_auth_key.data,
+            upstream_config.endpoint->tls_client_random_auth_key.size};
     SslPtr ssl;
     if (auto r = make_ssl(verify_callback, this, {QUIC_H3_ALPN_PROTOS, std::size(QUIC_H3_ALPN_PROTOS)},
                 upstream_config.endpoint->name, /*quic*/ MSPT_NGTCP2, endpoint_data, client_random_data,
-                client_random_mask);
+                client_random_mask, client_random_auth_key,
+                to_tls_client_profile(upstream_config.endpoint->tls_profile));
             std::holds_alternative<SslPtr>(r)) {
         ssl = std::move(std::get<SslPtr>(r));
     } else {
@@ -211,6 +219,8 @@ bool Http3Upstream::open_session(std::optional<Millis>) {
     SocketAddress peer(upstream_config.endpoint->address);
     http::QuicNetworkPath path = make_network_path(local, peer);
 
+    log_upstream(this, dbg, "[id={}/{}] Starting QUIC handshake (profile={})...", udp_socket_get_id(m_socket.get()),
+            peer.str(), ssl_get_tls_client_profile_name(ssl_raw));
     auto result = http::Http3Client::connect(m_h3_settings, make_upstream_callbacks(this), path, std::move(ssl));
     if (!result.has_value()) {
         log_upstream(this, err, "Failed to create Http3Client: {}", result.error()->str());
@@ -581,7 +591,7 @@ void Http3Upstream::socket_handler(void *arg, UdpSocketEvent what, void *data) {
             data_received = true;
             if (auto err = upstream->m_h3_client->input(path, {buf, (size_t) r}); err != nullptr) {
                 input_error = err->str();
-                log_upstream(upstream, dbg, "input() error: {}", input_error);
+                log_upstream(upstream, info, "input() error: {}", input_error);
                 break;
             }
         }
@@ -596,7 +606,7 @@ void Http3Upstream::socket_handler(void *arg, UdpSocketEvent what, void *data) {
             upstream->close_session_inner(std::exchange(upstream->m_pending_session_error, std::nullopt));
         } else if (!input_error.empty()) {
             // `input()` only reports the error, so nothing else tears down the dead QUIC connection.
-            upstream->close_session_inner(VpnError{VPN_EC_ERROR, input_error.c_str()});
+            upstream->close_session_inner(VpnError{VPN_EC_ERROR, H3_INPUT_ERROR_MSG});
         } else if (upstream->m_h3_client) {
             upstream->m_h3_client->flush();
             // Schedule post-receive work (retry_connect_requests, poll_connections)
@@ -796,16 +806,14 @@ void Http3Upstream::on_stream_closed(void *arg, uint64_t stream_id, int error_co
 // Called when the QUIC connection is closed
 void Http3Upstream::on_close(void *arg, uint64_t error_code) {
     auto *self = (Http3Upstream *) arg;
-    log_upstream(self, dbg, "Connection closed, error_code={}", error_code);
+    log_upstream(self, info, "Connection closed, error_code={}", error_code);
 
     std::optional<VpnError> error;
-    std::string err_str;
     if (error_code != 0) {
         if (error_code == HTTP_ERROR_AUTH_REQUIRED) {
             error = VpnError{VPN_EC_AUTH_REQUIRED, HTTP_AUTH_REQUIRED_MSG};
         } else {
-            err_str = AG_FMT("QUIC connection closed with error {}", error_code);
-            error = VpnError{VPN_EC_ERROR, err_str.c_str()};
+            error = VpnError{VPN_EC_ERROR, QUIC_CONNECTION_CLOSED_MSG};
         }
     }
     self->close_session_inner(error);
@@ -998,14 +1006,14 @@ Http3Upstream::SendConnectRequestResult Http3Upstream::send_connect_request(
     }
 
     HttpHeaders headers = make_http_connect_request(HTTP_VER_3_0, dst_addr, app_name, m_credentials);
+    log_upstream(this, dbg, "{}", headers_to_log_str(headers));
+
     http::Request request(http::HTTP_3_0);
     request.method(std::string(headers.method));       // "CONNECT"
     request.authority(std::string(headers.authority)); // "host:port"
     for (const auto &field : headers.fields) {
         request.headers().put(field.name, field.value); // proxy-authorization, user-agent
     }
-
-    log_upstream(this, dbg, "{}", request.str());
 
     auto stream_id_result = m_h3_client->submit_request(request, /*eof=*/false);
     if (!stream_id_result.has_value()) {

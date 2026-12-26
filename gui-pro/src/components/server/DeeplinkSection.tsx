@@ -12,7 +12,7 @@ import type { DeeplinkFields } from "./useUserFormState";
 import { cn } from "../../shared/lib/cn";
 
 /**
- * DeeplinkSection — the «Параметры deeplink» section of UserModal, extracted
+ * DeeplinkSection — the «Параметры ссылки» section of UserModal, extracted
  * Phase 04 Plan 11 (PANEL-03, D-04, one sub-component per commit).
  *
  * Props-only presentational component (mirrors UserFormFields /
@@ -23,9 +23,10 @@ import { cn } from "../../shared/lib/cn";
  * `useTranslation` internally like the other extracted server sub-components;
  * no extra wrapping element was introduced.
  *
- * Covers the 7 TLV fields surfaced in the UI (anti-DPI, display name, custom
+ * Covers the TLV fields surfaced in the UI (display name, custom
  * SNI + allowlist hints + suggestions, upstream protocol, skip-verify, pin-cert
- * + CertificateFingerprintCard, DNS upstreams) plus the CIDR restriction.
+ * + CertificateFingerprintCard, DNS upstreams) plus the personal mark and the CIDR
+ * restriction that needs it.
  */
 
 // UX-upstream-segmented: 2-way HTTP/2 / HTTP/3 picker. The "auto" union member
@@ -37,7 +38,7 @@ const UPSTREAM_SEGMENTS: { value: "h2" | "h3"; label: string }[] = [
 ];
 
 // FieldHelp — owner UAT: a «?» icon that reveals an explanation on hover/focus,
-// for fields whose purpose isn't obvious (anti-DPI, display name, upstream
+// for fields whose purpose isn't obvious (personal mark, display name, upstream
 // protocol, cert verification, cert pinning). Reuses the shared Tooltip primitive;
 // `text` is the already-resolved RU description (caller owns i18n).
 function FieldHelp({ text }: { text: string }) {
@@ -123,15 +124,6 @@ export function DeeplinkSection({
       </p>
 
       <div className="flex flex-col gap-[var(--space-4)]">
-        {/* Anti-DPI toggle (D-5: ON by default) */}
-        <Toggle
-          checked={deeplink.antiDpi}
-          onChange={(v) => updateDeeplink("antiDpi", v)}
-          label={t("server.users.toggle_anti_dpi")}
-          labelExtra={<FieldHelp text={t("server.users.toggle_anti_dpi_help")} />}
-          disabled={isDisabled || configLoading}
-        />
-
         {/* Display name — owner UAT: the character counter now lives INSIDE the
             field (ActionInput right slot, reusing the existing primitive), the label
             carries a «?» tooltip with the former bottom hint, and the standalone
@@ -393,12 +385,21 @@ export function DeeplinkSection({
           disabled={isDisabled}
         />
 
+        {/* Personal mark (client_random_prefix), off by default: only the limit below needs it */}
+        <Toggle
+          checked={deeplink.antiDpi}
+          onChange={(v) => updateDeeplink("antiDpi", v)}
+          label={t("server.users.toggle_anti_dpi")}
+          labelExtra={<FieldHelp text={t("server.users.toggle_anti_dpi_help")} />}
+          disabled={isDisabled || configLoading}
+        />
+
         {/* CIDR restriction (D-8). WR-14.1-UAT-08: propagate error → canSubmit.
             CIDR-requires-antiDpi: upstream rules.toml работает по
             «first-match wins, fall-through = allow». Чтобы CIDR
             реально блокировал — нужен prefix (client_random_prefix)
             как selector, иначе catch-all deny невозможно написать.
-            Disable CIDR UI когда Anti-DPI OFF + показать hint. */}
+            Disable CIDR UI когда метка выключена + показать hint. */}
         <CIDRPicker
           label={t("server.users.cidr_label")}
           value={deeplink.cidr}

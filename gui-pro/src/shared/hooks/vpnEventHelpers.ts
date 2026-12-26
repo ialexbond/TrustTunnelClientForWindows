@@ -63,6 +63,12 @@ export const REASON_CODE_I18N: Record<string, string> = {
   // every other code falls back to `sidecar-exit` above. None of these failures render
   // «отключён» — a never-connected failure is always an Error, never a Disconnected.
   "core-server-unreachable": "errors.core_server_unreachable",
+  // The same failure of a profile with HTTP/2: the sentence proposes HTTP/3, because a filter on
+  // the way can stop TCP and let UDP pass. HTTP/3 needs none, the core falls back to HTTP/2 itself.
+  "core-server-unreachable-http2": "errors.core_server_unreachable_http2",
+  // HTTP/2 again, but the connection was accepted and only what came after it got no answer. The
+  // address and the service are then right, so the sentence does not send the user to check them.
+  "core-server-silent-http2": "errors.core_server_silent_http2",
   // Reuses the existing auth text (`errors.auth_required`) — the same failure the user
   // already knows this message for, whether caught by the `fatal_marker_error` string
   // match or by this later, exit-line-based parse.
@@ -73,6 +79,21 @@ export const REASON_CODE_I18N: Record<string, string> = {
   "core-invalid-settings": "errors.core_invalid_settings",
   "core-address-in-use": "errors.core_address_in_use",
   "core-fatal-connectivity": "errors.core_fatal_connectivity",
+  // Phase 36: the Kill Switch override a failover walk raises for the session could not be held
+  // (`session_override::SESSION_OVERRIDE_FAILED`). The user sees the sentence, never the token.
+  "session-override-failed": "errors.session_override_failed",
+  // D-06 (38-07): the core was not started because no password for this profile exists on this
+  // computer (a profile copied from another PC, or a store entry that was lost). The sentence
+  // says so; the «Ввести пароль» button next to it opens the editor's password field.
+  "profile-password-missing": "errors.profile_password_missing",
+  // SEC-BIND-01: the stored password was saved for another server than the profile names now, so it
+  // was not sent. The same button leads to the editor, which says what to do about it.
+  "profile-endpoint-changed": "errors.profile_endpoint_changed",
+  // 38-09: the spawn door could not read the profile (`session_override::PROFILE_INVALID`, also
+  // a file that does not parse) or the file is gone (`PROFILE_MISSING`), and no protection edit
+  // was asked for. The existing file sentences, so the user is never told the Kill Switch failed.
+  "profile-invalid": "errors.config_parse_error",
+  "profile-missing": "errors.config_not_found",
 };
 
 // F16 (14-UAT round 2): the C++ sidecar emits a handful of FIXED English phrases on the
@@ -91,6 +112,19 @@ export const CORE_MESSAGE_I18N: Record<string, string> = {
   "Configuration parse error. Check your config file.": "errors.config_parse_error",
 };
 
+/** The i18n key of a reason code or of a fixed core phrase; null for any other text. */
+export function reasonKey(error: string): string | null {
+  return REASON_CODE_I18N[error] ?? CORE_MESSAGE_I18N[error] ?? null;
+}
+
+/** The failures of HTTP/2 alone: the same server can still answer over HTTP/3. */
+const HTTP2_ALONE_REASONS = ["core-server-unreachable-http2", "core-server-silent-http2"];
+
+/** Whether a failed connect with this reason code leaves HTTP/3 as a way to the same server. */
+export function http3MayHelp(reason: string | null): boolean {
+  return reason !== null && HTTP2_ALONE_REASONS.includes(reason);
+}
+
 /**
  * Build the `localizeError` helper: map a stable backend reason CODE (or a fixed core phrase)
  * to a localized display string; anything unmapped passes through unchanged (SAFETY-03 seam).
@@ -99,7 +133,7 @@ export const CORE_MESSAGE_I18N: Record<string, string> = {
 export function makeLocalizeError(i18n: I18nType) {
   return (error: string | null | undefined): string | null => {
     if (!error) return error ?? null;
-    const key = REASON_CODE_I18N[error] ?? CORE_MESSAGE_I18N[error];
+    const key = reasonKey(error);
     return key ? i18n.t(key) : error;
   };
 }
@@ -122,8 +156,31 @@ export function makeLocalizeError(i18n: I18nType) {
  */
 export function localizeVpnError(error: unknown, i18n: I18nType): string {
   const raw = formatError(error);
-  const key = REASON_CODE_I18N[raw] ?? CORE_MESSAGE_I18N[raw];
+  const key = reasonKey(raw);
   return key ? i18n.t(key) : raw;
+}
+
+/**
+ * D-06: whether a just-localized error says that the profile has no password to connect with, for
+ * either reason (`profile-password-missing`, `profile-endpoint-changed`). Ask it when
+ * the error is SET, with the `i18n` that localized it: both helpers above produced the text in the
+ * current language a moment earlier, so the answer is the reason code's. Asked later, after a
+ * language switch, the stored text no longer matches `t` and the answer would wrongly be false.
+ */
+export function isProfilePasswordMissingError(error: string | null, i18n: I18nType): boolean {
+  return isTextOf(["profile-password-missing", "profile-endpoint-changed"], error, i18n);
+}
+
+/**
+ * Whether a just-localized error is a failure of HTTP/2 alone, so the app can offer HTTP/3 next to
+ * it. Ask it when the error is SET, for the reason given above.
+ */
+export function isHttp2AloneError(error: string | null, i18n: I18nType): boolean {
+  return isTextOf(HTTP2_ALONE_REASONS, error, i18n);
+}
+
+function isTextOf(codes: string[], error: string | null, i18n: I18nType): boolean {
+  return error !== null && codes.some((code) => error === i18n.t(REASON_CODE_I18N[code]));
 }
 
 /**

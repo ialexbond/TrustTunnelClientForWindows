@@ -8,7 +8,7 @@
 // in machine.ts) and the `resolveResume` resolver.
 //
 // The `ServerProbe` keys mirror the `check_server_installation` payload EXACTLY
-// (Codex #9 — one consistent contract; NO phantom `configValid`, round-3 LOW D),
+// (one consistent contract; NO phantom `configValid`, round-3 LOW D),
 // PLUS a frontend-supplied `localExportComplete` (proven by the wiring via a REAL
 // read_client_config file check, round-3 MEDIUM B) and `configDiverges` (carried
 // from the deploy-side detection so the 05-03 recovery fork can offer "apply my
@@ -34,7 +34,7 @@ export interface ServerProbe {
   serviceActive: boolean;
   // Derived server-side (derive_partial): binary present but the full chain is not.
   partial: boolean;
-  // Carried from the deploy-side config_diverges detection (Codex #3, finding C);
+  // Carried from the deploy-side config_diverges detection (finding C);
   // consumed by the 05-03 recovery fork. Defaults false on a plain probe.
   configDiverges: boolean;
   // Frontend-computed via a REAL read_client_config file check (round-3 MEDIUM B):
@@ -45,7 +45,7 @@ export interface ServerProbe {
 
 // Resume position as a pure function of server reality + the local-export check.
 //
-// Codex #5 + finding G: "done" requires the FULL official chain — the unit must be
+// Finding G: "done" requires the FULL official chain — the unit must be
 // present AND `enable`d AND active (the `systemctl enable --now trusttunnel`
 // chain) AND the separate local client-export must exist on THIS machine. A
 // present-but-not-enabled unit, an enabled-but-not-running unit, or a server
@@ -71,7 +71,7 @@ export function resolveResume(p: ServerProbe): Step {
   if (p.unitEnabled && !p.serviceActive) return "recovery";
 
   // Server is installed + enabled + active. "done" requires real local-export
-  // proof (Codex #5) — pure server truth never proves done.
+  // proof — pure server truth never proves done.
   if (p.unitExists && p.unitEnabled && p.serviceActive) {
     if (p.localExportComplete) return "done";
     // FINDING D: export pending — return the "fetching" marker. The wiring turns

@@ -45,6 +45,27 @@ struct DirectUpstream::IcmpRequestInfo {
 
 static constexpr uint16_t ICMP_PING_EMULATION_PORT = 443;
 
+// Records the socket's own tuple so a TUN flow that carries it is recognised as this socket looping back (EC-71).
+// Nothing is recorded when the system reports no usable local port yet: the match then has nothing to go on.
+static void record_own_socket(VpnClient *vpn, evutil_socket_t fd, int protocol, const SocketAddress &peer, uint64_t id) {
+    sockaddr_storage storage = {};
+    ev_socklen_t length = sizeof(storage);
+    if (fd == EVUTIL_INVALID_SOCKET || 0 != getsockname(fd, (sockaddr *) &storage, &length)) {
+        return;
+    }
+    SocketAddress local((const sockaddr *) &storage);
+    if (!local.valid() || local.port() == 0) {
+        return;
+    }
+    vpn->own_sockets.add(protocol, local, peer, id);
+}
+
+// See `DIRECT_IPV6_PROBE_TARGET`: the SYN of the loop probe must not get past the first router
+static bool keep_before_first_router(evutil_socket_t fd) {
+    static constexpr int HOP_LIMIT = 1;
+    return 0 == setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, (const char *) &HOP_LIMIT, sizeof(HOP_LIMIT));
+}
+
 DirectUpstream::DirectUpstream(int id)
         : ServerUpstream(id)
         , m_udp_recv_buffer(UDP_MAX_DATAGRAM_SIZE) {
@@ -93,6 +114,7 @@ void DirectUpstream::tcp_socket_handler(void *arg, TcpSocketEvent what, void *da
     switch (what) {
     case TCP_SOCKET_EVENT_CONNECTED: {
         log_conn(upstream, ctx->conn_id, dbg, "Connected to remote host successfully");
+        upstream->vpn->own_sockets.remove(ctx->conn_id);
         upstream->handler.func(upstream->handler.arg, SERVER_EVENT_CONNECTION_OPENED, &ctx->conn_id);
         break;
     }
@@ -107,7 +129,7 @@ void DirectUpstream::tcp_socket_handler(void *arg, TcpSocketEvent what, void *da
         TcpSocket *socket = conn_iter->second.socket.get();
 
         constexpr size_t READ_BUDGET = 64;
-        for (size_t i = 0; i < READ_BUDGET && tcp_socket_is_read_enabled(socket); ++i) {
+        for (size_t i = 0; i < READ_BUDGET; ++i) {
             tcp_socket::PeekResult result = tcp_socket_peek(socket);
             if (std::holds_alternative<tcp_socket::NoData>(result)) {
                 break;
@@ -117,6 +139,12 @@ void DirectUpstream::tcp_socket_handler(void *arg, TcpSocketEvent what, void *da
                 log_conn(upstream, conn_id, dbg, "Got EOF from remote host");
                 upstream->handler.func(upstream->handler.arg, SERVER_EVENT_CONNECTION_CLOSED, &conn_id);
                 upstream->m_tcp_connections.erase(conn_iter);
+                break;
+            }
+
+            // A pending EOF is handled above: reads may be disabled with nothing guaranteed
+            // to re-enable them, so the EOF must not be gated on that.
+            if (!tcp_socket_is_read_enabled(socket)) {
                 break;
             }
 
@@ -156,6 +184,7 @@ void DirectUpstream::tcp_socket_handler(void *arg, TcpSocketEvent what, void *da
 
         log_conn(upstream, ctx->conn_id, dbg, "Error event on socket: {} ({})", sock_event->text, sock_event->code);
 
+        upstream->vpn->own_sockets.remove(ctx->conn_id);
         ServerError serv_event = {ctx->conn_id, *sock_event};
         upstream->handler.func(upstream->handler.arg, SERVER_EVENT_ERROR, &serv_event);
 
@@ -168,6 +197,13 @@ void DirectUpstream::tcp_socket_handler(void *arg, TcpSocketEvent what, void *da
         break;
     }
     case TCP_SOCKET_EVENT_PROTECT: {
+        auto *event = (SocketProtectEvent *) data;
+        if (SocketAddress(event->peer) == SocketAddress(DIRECT_IPV6_PROBE_TARGET)
+                && !keep_before_first_router(event->fd)) {
+            // No probe is better than one that everybody on the way can see
+            event->result = -1;
+            break;
+        }
         vpn_client::Handler *vpn_handler = &upstream->vpn->parameters.handler;
         vpn_handler->func(vpn_handler->arg, vpn_client::EVENT_PROTECT_SOCKET, data);
         break;
@@ -186,6 +222,7 @@ void DirectUpstream::udp_socket_handler(void *arg, UdpSocketEvent what, void *da
         break;
     }
     case UDP_SOCKET_EVENT_TIMEOUT: {
+        upstream->vpn->own_sockets.remove(ctx->conn_id);
         ServerError event = {
                 ctx->conn_id, {ag::utils::AG_ETIMEDOUT, evutil_socket_error_to_string(ag::utils::AG_ETIMEDOUT)}};
         upstream->handler.func(upstream->handler.arg, SERVER_EVENT_ERROR, &event);
@@ -256,6 +293,8 @@ uint64_t DirectUpstream::open_tcp_connection(const SocketAddress &peer) {
         return NON_ID;
     }
 
+    record_own_socket(this->vpn, tcp_socket_get_fd(sock.get()), IPPROTO_TCP, peer, id);
+
     TcpConnection *conn = &m_tcp_connections[id];
     conn->sock_ctx = std::move(ctx);
     conn->socket = std::move(sock);
@@ -279,6 +318,8 @@ uint64_t DirectUpstream::open_udp_connection(const SocketAddress &peer) {
         log_upstream(this, err, "Failed to create socket");
         return NON_ID;
     }
+
+    record_own_socket(this->vpn, udp_socket_get_fd(socket.get()), IPPROTO_UDP, peer, id);
 
     UdpConnection *conn = &m_udp_connections[id];
     conn->sock_ctx = std::move(ctx);
@@ -315,6 +356,7 @@ uint64_t DirectUpstream::open_connection(const TunnelAddressPair *addr, int prot
 }
 
 void DirectUpstream::close_connection(uint64_t id, bool graceful, bool async) {
+    this->vpn->own_sockets.remove(id);
     m_opening_connections.erase(id);
 
     if (async) {

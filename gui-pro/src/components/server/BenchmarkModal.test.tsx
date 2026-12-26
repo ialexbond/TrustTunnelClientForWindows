@@ -143,6 +143,27 @@ describe("BenchmarkModal", () => {
     expect(screen.queryByText(/Длительность/i)).toBeNull();
   });
 
+  // WR-12 (whole-phase review): when the window closes before `listen()` resolves, the
+  // progress listener is removed as soon as it arrives instead of staying for the session.
+  it("removes a progress listener that arrives after the window closed", async () => {
+    const { listen } = await import("@tauri-apps/api/event");
+    let deliver: (fn: () => void) => void = () => {};
+    vi.mocked(listen).mockImplementationOnce(
+      () => new Promise((resolve) => { deliver = resolve as (fn: () => void) => void; }),
+    );
+    vi.mocked(invoke).mockReturnValue(new Promise(() => {}));
+    const { unmount } = renderModal({ _forceState: { kind: "idle" } });
+    await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+    await waitFor(() => expect(listen).toHaveBeenCalled());
+    unmount();
+    const unlisten = vi.fn();
+    await act(async () => {
+      deliver(unlisten);
+      await Promise.resolve();
+    });
+    expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+
   // ─── 3: running_shows_progress_bar_and_hint ──────────────────────────────
   it("running_shows_progress_bar_and_hint", async () => {
     vi.mocked(invoke).mockReturnValue(new Promise(() => {}));
@@ -945,7 +966,8 @@ describe("BenchmarkModal", () => {
   // Old (worst-copy) bug: the cancel-confirm passed confirmText=buttons.confirm
   // + cancelText=buttons.cancel on a "cancel the benchmark?" question → BOTH
   // read as "cancel" («Подтвердить»/«Отмена» double-negative). Fix: confirm =
-  // «Отменить проверку», cancel = «Продолжить проверку».
+  // «Отменить проверку», and the decline is the dialog's own «Отмена» (owner rule 8): the
+  // caller passes no cancelText, so "Продолжить проверку" is gone.
   it("CTA04_cancel_confirm_uses_distinct_action_labels", async () => {
     vi.mocked(invoke).mockReturnValue(new Promise(() => {}));
 
@@ -963,24 +985,36 @@ describe("BenchmarkModal", () => {
 
     // The two labels must be distinct, non-empty, and non-generic.
     expect(callArgs.confirmText).toBe("Отменить проверку");
-    expect(callArgs.cancelText).toBe("Продолжить проверку");
-    expect(callArgs.confirmText).not.toBe(callArgs.cancelText);
-    // Not the generic «Подтвердить»/«Отмена» double-negative.
+    expect(callArgs).not.toHaveProperty("cancelText");
+    // Not the generic «Подтвердить» word.
     expect(callArgs.confirmText).not.toBe("Подтвердить");
-    expect(callArgs.cancelText).not.toBe("Отмена");
 
-    // ru↔en 0-gap parity for the new keys.
+    // ru↔en 0-gap parity for the confirm key.
     i18n.changeLanguage("en");
     expect(i18n.t("server.service.benchmark.cancel_confirm_yes")).toBe("Cancel check");
-    expect(i18n.t("server.service.benchmark.cancel_confirm_no")).toBe("Continue check");
     i18n.changeLanguage("ru");
     expect(i18n.t("server.service.benchmark.cancel_confirm_yes")).toBe("Отменить проверку");
-    expect(i18n.t("server.service.benchmark.cancel_confirm_no")).toBe("Продолжить проверку");
   });
 
   // ════════════════════════════════════════════════════════════════════════
   //  Phase 09 plan 09-32 — F16 display half: distinct timeout message
   // ════════════════════════════════════════════════════════════════════════
+
+  // T-39-175: «Отмена» on the stop question is a plain decline: the benchmark keeps running.
+  it("declining the stop question keeps the benchmark running", async () => {
+    vi.mocked(invoke).mockReturnValue(new Promise(() => {}));
+    confirmMock.mockResolvedValueOnce(false);
+
+    renderModal({ _forceState: { kind: "idle" } });
+    await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+    await waitFor(() => screen.getByRole("button", { name: /Отменить/i }));
+    await userEvent.click(screen.getByRole("button", { name: /Отменить/i }));
+
+    await waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("server_cancel_benchmark", expect.anything());
+    expect(screen.queryByText(/Отменяем/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Отменить/i })).toBeVisible();
+  });
 
   // ─── F16: BENCHMARK_TIMEOUT shows the distinct timeout message, NOT cancel ─
   it("F16_timeout_shows_distinct_timeout_message_not_cancel", async () => {
@@ -1117,6 +1151,50 @@ describe("BenchmarkModal", () => {
     expect(shellOpen).toHaveBeenCalledWith("https://Report.Check.Place/ip/V4LINK.svg");
     await userEvent.click(v6);
     expect(shellOpen).toHaveBeenCalledWith("https://Report.Check.Place/ip/V6LINK.svg");
+  });
+
+  // ─── SEC-01: only https report links open; others show the notice ─────────
+  it("SEC01_http_report_link_shows_notice_and_is_not_opened", async () => {
+    const { open: shellOpen } = await import("@tauri-apps/plugin-shell");
+    vi.mocked(shellOpen).mockClear();
+    vi.mocked(invoke).mockResolvedValueOnce({
+      raw_stdout: RAW_WITH_LINK.replace("https://", "http://"),
+      duration_seconds: 7,
+    });
+
+    renderModal({ _forceState: { kind: "idle" } });
+    await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+    await waitFor(
+      () => screen.getByRole("button", { name: /Проверить ещё раз/i }),
+      { timeout: 3000 }
+    );
+
+    await userEvent.click(screen.getByTestId("report-link-button-v4"));
+    expect(shellOpen).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(i18n.t("errors.link_blocked"));
+    // D-29: the report URL never reaches the activity log.
+    expect(JSON.stringify(activityLogSpy.mock.calls)).not.toContain("Report.Check.Place");
+  });
+
+  // ─── FIX-03: a raw failure shows the sentence, details only via copy ──────
+  it("FIX03_benchmark_failure_shows_sentence_without_raw_text_and_offers_copy", async () => {
+    const RAW = "remote shell exploded: boom-english-detail";
+    vi.mocked(invoke).mockRejectedValueOnce(RAW);
+
+    renderModal({ _forceState: { kind: "idle" } });
+    await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+
+    const sentence = i18n.t("server.service.benchmark.snack.failed");
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          (_c, el) => el?.tagName === "P" && (el.textContent?.includes(sentence) ?? false)
+        )
+      ).toBeVisible();
+    });
+    expect(sentence).not.toContain("{{");
+    expect(document.body.textContent).not.toContain("boom-english-detail");
+    expect(screen.getAllByRole("button", { name: i18n.t("errors.copy_details") }).length).toBeGreaterThan(0);
   });
 
   // ─── F01-e: single-stack → exactly one link ───────────────────────────────
@@ -1553,5 +1631,108 @@ describe("BenchmarkModal", () => {
       clearSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+  // ─── D-29 / WR-19 / WR-20 / WR-17: no SSH host, no error text, clean copied detail ──
+  describe("log lines and copied detail carry no typed SSH values", () => {
+    const typed = {
+      ...sshParams,
+      host: "vpn.example.com",
+      user: "admin",
+      password: "Hunter2pw!",
+    };
+    // Earlier cases leave unconsumed once-values on the shared invoke mock.
+    beforeEach(() => {
+      vi.mocked(invoke).mockReset();
+    });
+    const logged = () => activityLogSpy.mock.calls.map((c) => String(c[1])).join("\n");
+
+    it("start and complete lines carry no host", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(BENCHMARK_RESULT_WITH_LINK);
+      renderModal({ _forceState: { kind: "idle" }, sshParams: typed });
+      await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+      await waitFor(
+        () => screen.getByRole("button", { name: /Проверить ещё раз/i }),
+        { timeout: 3000 }
+      );
+
+      expect(logged()).toContain("benchmark.start");
+      expect(logged()).toMatch(/benchmark\.complete dur=73s/);
+      expect(logged()).not.toContain("vpn.example.com");
+      expect(logged()).not.toContain("host=");
+    });
+
+    it("cancelled and timeout lines carry no host, forced keeps its flag", async () => {
+      vi.mocked(invoke).mockRejectedValueOnce("BENCHMARK_CANCELLED|dur=10|forced");
+      const first = renderModal({ _forceState: { kind: "idle" }, sshParams: typed });
+      await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+      await waitFor(() => expect(logged()).toContain("benchmark.cancelled"));
+      expect(logged()).toContain("forced=true");
+      first.unmount();
+
+      vi.mocked(invoke).mockRejectedValueOnce("BENCHMARK_TIMEOUT");
+      renderModal({ _forceState: { kind: "idle" }, sshParams: typed });
+      await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+      await waitFor(() => expect(logged()).toContain("benchmark.timeout"));
+
+      expect(logged()).not.toContain("vpn.example.com");
+      expect(logged()).not.toContain("host=");
+    });
+
+    it("a failure logs a code and no error text, and copies no host, user or password", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.assign(navigator, { clipboard: { writeText } });
+      const sentence = i18n.t("server.service.benchmark.snack.failed");
+      vi.mocked(invoke).mockRejectedValueOnce(
+        "BENCHMARK_FAILED|ssh admin@vpn.example.com Hunter2pw!"
+      );
+
+      renderModal({ _forceState: { kind: "idle" }, sshParams: typed });
+      await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+      await waitFor(() => expect(logged()).toContain("benchmark.failed"));
+
+      const failedLine = activityLogSpy.mock.calls
+        .map((c) => String(c[1]))
+        .find((m) => m.startsWith("benchmark.failed"))!;
+      expect(failedLine).toBe("benchmark.failed code=BENCHMARK_FAILED");
+      expect(logged()).not.toContain("vpn.example.com");
+      expect(logged()).not.toContain("Hunter2pw!");
+      expect(logged()).not.toContain("admin");
+
+      // The visible sentence is unchanged.
+      expect(
+        screen.getAllByText((_c, el) => el?.tagName === "P" && (el.textContent?.includes(sentence) ?? false)).length
+      ).toBeGreaterThan(0);
+
+      // Every copy control (screen detail and snackbar) puts a clean detail on the clipboard.
+      const buttons = screen.getAllByRole("button", { name: i18n.t("errors.copy_details") });
+      for (const b of buttons) await userEvent.click(b);
+      expect(writeText).toHaveBeenCalled();
+      for (const call of writeText.mock.calls) {
+        const copied = String(call[0]);
+        expect(copied).not.toContain("vpn.example.com");
+        expect(copied).not.toContain("Hunter2pw!");
+        expect(copied).not.toContain("admin");
+      }
+    });
+
+    it("a failed cancel call logs a code and no error text", async () => {
+      let rejectMain!: (reason: string) => void;
+      vi.mocked(invoke)
+        .mockImplementationOnce(() => new Promise<unknown>((_, rej) => { rejectMain = rej; }))
+        .mockRejectedValueOnce("SSH_CONNECT_FAILED|ssh admin@vpn.example.com Hunter2pw!");
+
+      renderModal({ _forceState: { kind: "idle" }, sshParams: typed });
+      await userEvent.click(screen.getByRole("button", { name: /запустить проверку/i }));
+      await waitFor(() => screen.getByRole("button", { name: /Отменить/i }));
+      await userEvent.click(screen.getByRole("button", { name: /Отменить/i }));
+      await waitFor(() => expect(logged()).toContain("benchmark.cancel_call_failed"));
+
+      expect(logged()).toContain("benchmark.cancel_call_failed code=SSH_CONNECT_FAILED");
+      expect(logged()).not.toContain("vpn.example.com");
+      expect(logged()).not.toContain("Hunter2pw!");
+      expect(logged()).not.toContain("admin");
+      expect(logged()).not.toContain("err=");
+      rejectMain("BENCHMARK_CANCELLED|dur=1");
+    });
   });
 });

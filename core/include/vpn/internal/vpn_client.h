@@ -32,7 +32,9 @@
 #include "vpn/internal/domain_filter.h"
 #include "vpn/internal/endpoint_connector.h"
 #include "vpn/internal/id_generator.h"
+#include "vpn/internal/own_socket_registry.h"
 #include "vpn/internal/server_upstream.h"
+#include "vpn/internal/session_openings.h"
 #include "vpn/internal/tunnel.h"
 #include "vpn/internal/utils.h"
 #include "vpn/internal/vpn_dns_resolver.h"
@@ -58,6 +60,10 @@ enum Event {
                                 and  only for connections routed through a VPN endpoint) */
     EVENT_CONNECTION_CLOSED, /** Raised when a connection is closed (raised with `VpnTunnelConnectionClosedEvent`) */
     EVENT_CONNECTION_INFO,   /** Notifies that connection info is ready (raised with `VpnConnectionInfoEvent`) */
+#ifdef __APPLE__
+    EVENT_CHECK_LOCAL_NETWORK_PERMISSION, /** Raised when a DNS query fails in a way that may indicate that the
+                                             application is missing the Local Network permission (raised with null) */
+#endif                                    // __APPLE__
 };
 
 struct Handler {
@@ -165,11 +171,13 @@ public:
     VpnListenerConfig listener_config = {};                    // common listener configuration
     vpn_client::EndpointConnectionConfig upstream_config = {}; // upstream configuration
     bool kill_switch_on = false;
+    OwnSocketRegistry own_sockets; // the core's own connecting direct sockets, to recognise them looping into the TUN
     bool exclusions_tcp_early_ack_enabled = false;
     bool exclusions_preresolve_enabled = false;
     uint32_t exclusions_preresolve_max_queries = 1;
     PortRangeSet exclusions_scannable_ports;
     std::shared_ptr<ServerUpstream> endpoint_upstream;  // upstream for connections routed through vpn
+    SessionOpenings session_openings;                   // remembers how the sessions with the endpoint went
     std::shared_ptr<ServerUpstream> bypass_upstream;    // upstream for bypassed connections
     std::shared_ptr<ClientListener> client_listener;    // client listener
     std::shared_ptr<ClientListener> dns_proxy_listener; // client listener

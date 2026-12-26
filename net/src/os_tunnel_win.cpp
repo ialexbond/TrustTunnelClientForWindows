@@ -21,6 +21,8 @@
 #include "net/network_manager.h"
 #include "net/os_tunnel.h"
 #include "vpn/utils.h"
+#include "win_tun_interface_row.h"
+#include "wintun_lines.h"
 
 // Need to link with Iphlpapi.lib and Ws2_32.lib
 #pragma comment(lib, "iphlpapi.lib")
@@ -43,6 +45,8 @@ static WINTUN_SEND_PACKET_FUNC *WintunSendPacket;
 
 static const ag::Logger logger("OS_TUNNEL_WIN");
 static const ag::Logger wintun_logger("WINTUN");
+// Never destroyed: WinTUN cleans up on a thread of its own and can still have something to say while the process ends.
+static ag::WintunLines &wintun_lines = *new ag::WintunLines;
 
 static constexpr std::string_view WINREG_INTERFACES_PATH_V4 =
         R"(SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces)";
@@ -60,7 +64,9 @@ struct WintunThreadParams {
 };
 
 static void CALLBACK log_wintun(WINTUN_LOGGER_LEVEL level, DWORD64 /*timestamp*/, LPCWSTR log_line) {
-    dbglog(wintun_logger, "{} {}", magic_enum::enum_name(level), ag::utils::from_wstring(log_line));
+    std::string line = ag::utils::from_wstring(log_line);
+    dbglog(wintun_logger, "{} {}", magic_enum::enum_name(level), line);
+    wintun_lines.add(std::move(line));
 }
 
 static bool initialize_wintun(HMODULE wintun) {
@@ -103,9 +109,13 @@ static WINTUN_ADAPTER_HANDLE create_wintun_adapter(std::string_view adapter_name
     if (!adapter) {
         dbglog(logger, "WintunOpenAdapter: {}", ag::sys::strerror(ag::sys::last_error()));
         GUID guid = uuid_v5("VpnLibsTunnels", adapter_name);
+        wintun_lines.take(); // those of the attempt to open it
         adapter = WintunCreateAdapter(adapter_name_wide.c_str(), tunnel_type_wide.c_str(), &guid);
         if (!adapter) {
             errlog(logger, "WintunCreateAdapter: {}", ag::sys::strerror(ag::sys::last_error()));
+            for (const std::string &line : wintun_lines.take()) {
+                warnlog(logger, "WinTUN: {}", line);
+            }
             return nullptr;
         }
     }
@@ -198,6 +208,44 @@ ag::VpnError ag::VpnWinTunnel::init(
         const ag::VpnOsTunnelSettings *settings, const ag::VpnWinTunnelSettings *win_settings) {
     init_settings(settings);
     init_win_settings(win_settings);
+
+    // The untunneled-traffic block goes first, before the adapter, DNS and routes exist, so no new connection
+    // can leave directly while the tunnel is being set up. It needs only constants and the settings: the index
+    // passed below is unused (the TUN addresses are fixed defaults) and the routed set is a pure function of
+    // the route arrays. The core's own sockets stay permitted by the self permit that the firewall object
+    // installs when it is constructed. A failed install fails the connect with nothing created.
+    CidrRange ipv4_address = tunnel_utils::get_address_for_index(settings->ipv4_address, 0);
+    CidrRange ipv6_address = tunnel_utils::get_address_for_index(settings->ipv6_address, 0);
+    std::vector<ag::CidrRange> ipv4_routes;
+    std::vector<ag::CidrRange> ipv6_routes;
+    ag::tunnel_utils::get_setup_routes(
+            ipv4_routes, ipv6_routes, m_settings->included_routes, m_settings->excluded_routes);
+    if (win_settings->block_untunneled) {
+        std::vector<uint16_t> excl_ports;
+        if (win_settings->block_untunneled_exclude_ports) {
+            for (std::string_view port_str : utils::split_by(win_settings->block_untunneled_exclude_ports, '|')) {
+                if (auto port = utils::to_integer<uint16_t>(port_str)) {
+                    excl_ports.emplace_back(*port);
+                }
+            }
+        }
+        if (auto err = m_firewall.block_untunneled(ipv4_address, ipv6_address, ipv4_routes, ipv6_routes, excl_ports)) {
+            errlog(logger, "Failed to block incoming: {}", err->str());
+            return {-1, "Failed to block incoming"};
+        }
+        // The app waits for this exact line before it declares the hold; it carries no address, port or route.
+        infolog(logger, "Kill switch block installed");
+        // Before the adapter exists, for the same reason as the block: devices of the hotspot must not get past the
+        // tunnel while it is being set up. It writes its own lines and never fails the connect.
+        m_share_guard.start();
+    }
+    if (m_win_settings->block_ipv6) {
+        if (auto error = m_firewall.block_ipv6()) {
+            errlog(logger, "Failed to block IPv6: {}", error->str());
+            return {-1, "Failed to block IPv6"};
+        }
+    }
+
     bool wintun_init_success = initialize_wintun(win_settings->wintun_lib);
     if (!wintun_init_success) {
         return {-1, "Unable to init wintun library"};
@@ -212,9 +260,11 @@ ag::VpnError ag::VpnWinTunnel::init(
         return {-1, "Unable to create wintun quit event"};
     }
     m_if_index = get_wintun_adapter_index(m_wintun_adapter);
-    CidrRange ipv4_address = tunnel_utils::get_address_for_index(settings->ipv4_address, m_if_index);
-    CidrRange ipv6_address = tunnel_utils::get_address_for_index(settings->ipv6_address, m_if_index);
-    m_wintun_session = create_wintun_session(ipv4_address, ipv6_address, m_wintun_adapter,
+    m_share_guard.set_tun_index(m_if_index);
+    // The session gets the addresses for the real adapter index, as before the block moved to the top.
+    CidrRange tun_ipv4_address = tunnel_utils::get_address_for_index(settings->ipv4_address, m_if_index);
+    CidrRange tun_ipv6_address = tunnel_utils::get_address_for_index(settings->ipv6_address, m_if_index);
+    m_wintun_session = create_wintun_session(tun_ipv4_address, tun_ipv6_address, m_wintun_adapter,
             win_settings->zerocopy ? WINTUN_RING_CAPACITY_ZEROCOPY : WINTUN_RING_CAPACITY);
     if (m_wintun_session == nullptr) {
         return {-1, "Unable to create wintun session"};
@@ -223,39 +273,24 @@ ag::VpnError ag::VpnWinTunnel::init(
         errlog(logger, "setup_interface: {}", ag::sys::strerror(ag::sys::last_error()));
         return {-1, "Failed to configure the WinTun interface"};
     }
+    // Windows can switch weak host send back on for the TUN mid-session (adapter link-state changes); watch the TUN's
+    // own rows and switch it off again. A failure to register only loses the watcher, it is not fatal.
+    stop_interface_watcher(); // a second init() must not leave a registration behind
+    if (DWORD error = NotifyIpInterfaceChange(
+                AF_UNSPEC, &VpnWinTunnel::on_interface_change, this, FALSE, &m_if_change_handle);
+            error != NO_ERROR) {
+        warnlog(logger, "Interface change watcher is not registered: error={}", (uint32_t) error);
+        m_if_change_handle = nullptr;
+    }
     mark_tunnel_active();
     m_system_dns_setup_success = setup_dns();
     if (!m_system_dns_setup_success) {
         errlog(logger, "setup_dns: {}", ag::sys::strerror(ag::sys::last_error()));
         return {-1, "Unable to set dns for wintun session"};
     }
-    if (m_win_settings->block_ipv6) {
-        if (auto error = m_firewall.block_ipv6()) {
-            errlog(logger, "Failed to block IPv6: {}", error->str());
-            return {-1, "Failed to block IPv6"};
-        }
-    }
-    std::vector<ag::CidrRange> ipv4_routes;
-    std::vector<ag::CidrRange> ipv6_routes;
-    ag::tunnel_utils::get_setup_routes(
-            ipv4_routes, ipv6_routes, m_settings->included_routes, m_settings->excluded_routes);
     if (!setup_routes(ipv4_routes, ipv6_routes)) {
         errlog(logger, "{}", ag::sys::strerror(ag::sys::last_error()));
         return {-1, "Unable to setup routes for wintun session"};
-    }
-    if (win_settings->block_untunneled) {
-        std::vector<uint16_t> excl_ports;
-        if (win_settings->block_untunneled_exclude_ports) {
-            for (std::string_view port_str : utils::split_by(win_settings->block_untunneled_exclude_ports, '|')) {
-                if (auto port = utils::to_integer<uint16_t>(port_str)) {
-                    excl_ports.emplace_back(*port);
-                }
-            }
-        }
-        if (auto err = m_firewall.block_untunneled(ipv4_address, ipv6_address, ipv4_routes, ipv6_routes, excl_ports)) {
-            errlog(logger, "Failed to block incoming: {}", err->str());
-            return {-1, "Failed to block incoming"};
-        }
     }
     return {};
 }
@@ -269,21 +304,15 @@ bool ag::VpnWinTunnel::setup_interface() {
         SetLastError(error);
         return false;
     }
-    row.UseAutomaticMetric = FALSE;
-    row.Metric = 0;
-    // needed on ipv4 for correct work
-    row.SitePrefixLength = 0;
-    row.NlMtu = m_settings->mtu;
+    apply_tun_interface_row_settings(row, m_settings->mtu);
     if (DWORD error = SetIpInterfaceEntry(&row); error != ERROR_SUCCESS) {
         SetLastError(error);
         return false;
     }
     row.Family = AF_INET6;
     if (DWORD error = GetIpInterfaceEntry(&row); error == ERROR_SUCCESS) {
-        row.NlMtu = m_settings->mtu;
         // Has to be set separately for IPv6 -- not redundant.
-        row.UseAutomaticMetric = FALSE;
-        row.Metric = 0;
+        apply_tun_interface_row_settings(row, m_settings->mtu);
         error = SetIpInterfaceEntry(&row);
         if (error != ERROR_SUCCESS) {
             SetLastError(error);
@@ -291,6 +320,69 @@ bool ag::VpnWinTunnel::setup_interface() {
         }
     }
     return true;
+}
+
+bool ag::VpnWinTunnel::takes_foreign_ipv6() const {
+    MIB_IPINTERFACE_ROW row{};
+    row.Family = AF_INET6;
+    row.InterfaceIndex = m_if_index;
+    return GetIpInterfaceEntry(&row) == NO_ERROR && tun_row_needs_weak_host_reset(row);
+}
+
+void NETIOAPI_API_ ag::VpnWinTunnel::on_interface_change(
+        PVOID ctx, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE type) {
+    auto *self = (VpnWinTunnel *) ctx;
+    if (self == nullptr || row == nullptr || type == MibInitialNotification || type == MibDeleteInstance) {
+        return;
+    }
+    // Only the TUN's own interface is ever read for writing.
+    if (row->InterfaceIndex != self->m_if_index) {
+        return;
+    }
+    self->reassert_weak_host_send(row->Family);
+}
+
+void ag::VpnWinTunnel::stop_interface_watcher() {
+    // Waits for a running callback, so it must not be called from one. It runs before anything the callback reads
+    // (the index, the MTU in the settings, the budget) is released.
+    if (m_if_change_handle != nullptr) {
+        CancelMibChangeNotify2(m_if_change_handle);
+        m_if_change_handle = nullptr;
+    }
+}
+
+void ag::VpnWinTunnel::reassert_weak_host_send(ADDRESS_FAMILY family) {
+    if (family != AF_INET && family != AF_INET6) {
+        return;
+    }
+    // The notification row carries only the index and family: read the current state before deciding. Our own write
+    // raises another notification; it then sees weak host send already off and stops, so there is no feedback loop.
+    MIB_IPINTERFACE_ROW current{};
+    current.Family = family;
+    current.InterfaceIndex = m_if_index;
+    if (GetIpInterfaceEntry(&current) != NO_ERROR || !tun_row_needs_weak_host_reset(current)) {
+        return;
+    }
+    ReassertBudget::TakeResult taken;
+    {
+        std::scoped_lock lock(m_reassert_mutex);
+        taken = m_reassert_budget.try_take(std::chrono::steady_clock::now());
+    }
+    if (taken == ReassertBudget::TakeResult::REFUSED_FIRST) {
+        // Another program keeps turning it on; stop fighting for the rest of the window instead of spinning.
+        warnlog(logger, "TUN weak host send keeps coming back; re-asserts paused for this minute");
+    }
+    if (taken != ReassertBudget::TakeResult::ALLOWED) {
+        return;
+    }
+    apply_tun_interface_row_settings(current, m_settings->mtu);
+    if (DWORD error = SetIpInterfaceEntry(&current); error != NO_ERROR) {
+        // The budget bounds this line to ten per minute.
+        warnlog(logger, "TUN weak host send could not be switched off again: error={}", (uint32_t) error);
+        return;
+    }
+    uint64_t count = ++m_weak_host_resets;
+    infolog(logger, "TUN weak host send was switched back on; switched it off again (count={})", count);
 }
 
 static DWORD set_dns_via_registry(std::string_view dns_list, std::string_view if_guid, bool ipv6 = false) {
@@ -383,6 +475,9 @@ bool ag::VpnWinTunnel::setup_dns() {
         errlog(logger, "Failed to restrict DNS traffic: {}", error->str());
         return false;
     }
+    if (m_win_settings->block_outside_dns && !dns_servers.empty()) {
+        m_dns_guard.start(interface_luid.Value);
+    }
 
     for (const ag::SocketAddress &dns_server : dns_servers) {
         ag::CidrRange route{dns_server.addr(), dns_server.addr().length() * CHAR_BIT};
@@ -422,6 +517,7 @@ bool ag::VpnWinTunnel::setup_routes(std::span<const CidrRange> ipv4_routes, std:
 
 void ag::VpnWinTunnel::deinit() {
     stop_recv_packets(); // for case when it wasn't called manually
+    stop_interface_watcher(); // before the adapter is closed
     close_wintun(m_wintun_session, m_wintun_adapter);
     m_wintun_session = nullptr;
     m_wintun_adapter = nullptr;
@@ -497,9 +593,11 @@ void ag::VpnWinTunnel::stop_recv_packets() {
     }
 }
 ag::VpnWinTunnel::~VpnWinTunnel() {
+    stop_interface_watcher(); // also when init() failed after the registration
     close_wintun(m_wintun_session, m_wintun_adapter);
     clear_tunnel_active();
     CloseHandle(m_wintun_quit_event);
+    m_share_guard.stop(); // last: until here a device's packets have no way past the tunnel
 }
 
 void *ag::vpn_win_tunnel_create(ag::VpnOsTunnelSettings *settings, ag::VpnWinTunnelSettings *win_settings) {

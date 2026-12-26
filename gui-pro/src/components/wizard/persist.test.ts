@@ -8,6 +8,26 @@ import {
   migrateLegacySshPassword,
 } from "./persist";
 
+// Every TypeScript source under gui-pro/src as raw text, tests and stories left out (the same
+// `import.meta.glob` approach as appSettingsContract.test.ts: no Node types in this package).
+const NON_TEST_SOURCES = Object.fromEntries(
+  Object.entries({
+    ...import.meta.glob("/src/**/*.ts", { query: "?raw", import: "default", eager: true }),
+    ...import.meta.glob("/src/**/*.tsx", { query: "?raw", import: "default", eager: true }),
+  } as Record<string, string>).filter(
+    ([path]) =>
+      !/\.test\.tsx?$/.test(path) &&
+      !/\.stories\.tsx?$/.test(path) &&
+      !/(^|\/)_story\//.test(path),
+  ),
+);
+
+/** String literals shaped like a command name that mention keyring or credential manager. */
+function keyringCommandNames(text: string): string[] {
+  const names = text.match(/["'`][a-z0-9_]*(?:keyring|credential_manager)[a-z0-9_]*["'`]/gi) ?? [];
+  return names.map((literal) => literal.slice(1, -1));
+}
+
 // Harness shape from useWizardState.test.ts:1-26 — clear localStorage + reset
 // the global invoke mock between cases.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -166,6 +186,39 @@ describe("wizard persist", () => {
     expect(raw).not.toBe("");
   });
 
+  // ─── 5b. E-07: the frontend never names Credential Manager ─────────
+  // The saved SSH password goes to the protected store inside save_ssh_credentials (D-02). The
+  // webview only ever calls that one command; there is no keyring or Credential Manager command
+  // for it to call, and the migration must not grow one.
+  it("invokes only save_ssh_credentials for a legacy password", async () => {
+    localStorage.setItem(
+      SNAPSHOT_KEY,
+      JSON.stringify({ host: "10.0.0.1", port: "22", sshUser: "root", sshPassword: "hunter2" }),
+    );
+
+    await migrateLegacySshPassword();
+
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(mockInvoke.mock.calls[0][0]).toBe("save_ssh_credentials");
+  });
+
+  it("no frontend source invokes a keyring or credential manager command", () => {
+    const offenders = Object.entries(NON_TEST_SOURCES).flatMap(([path, text]) =>
+      keyringCommandNames(text).map((name) => `${path}: ${name}`),
+    );
+    expect(Object.keys(NON_TEST_SOURCES).length).toBeGreaterThan(100);
+    expect(offenders).toEqual([]);
+  });
+
+  it("the command-name scan flags a keyring command and ignores other text", () => {
+    expect(keyringCommandNames('await invoke("keyring_load", { a: 1 });')).toEqual(["keyring_load"]);
+    expect(keyringCommandNames("invoke<string>('open_credential_manager')")).toEqual([
+      "open_credential_manager",
+    ]);
+    expect(keyringCommandNames('invoke("save_ssh_credentials")')).toEqual([]);
+    expect(keyringCommandNames("// the old Credential Manager entry")).toEqual([]);
+  });
+
   // ─── 6. Corrupt blob tolerance (WR-06) ─────────────────────────────
   it("loadSnapshot returns {} on a corrupt blob without throwing", () => {
     localStorage.setItem(SNAPSHOT_KEY, "{not valid json");
@@ -192,6 +245,7 @@ describe("wizard persist", () => {
       // the wizard, and the reverse-proxy / camouflage keys were dropped when that feature
       // was removed entirely — so only the kept advanced setting (407/405 chooser) is cleared.
       authFailureStatusCode: 405,
+      nonConnectAuthFailureStatusCode: 403,
     };
 
     clearEndpointForm(blob);
@@ -199,7 +253,7 @@ describe("wizard persist", () => {
     // Every kept endpoint + advanced key is gone.
     for (const k of [
       "domain", "email", "vpnUsername", "certChainPath", "certKeyPath",
-      "authFailureStatusCode",
+      "authFailureStatusCode", "nonConnectAuthFailureStatusCode",
     ]) {
       expect(blob[k]).toBeUndefined();
     }

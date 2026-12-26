@@ -12,7 +12,7 @@ import { describe, it, expect } from "vitest";
 //   InternetStatusEvent  { online: boolean; action?: InternetStatusAction; reason?: InternetStatusReason }
 //   AdapterConflictEvent { adapters: string[]; message: string }
 //
-// F10/F15 (Fable-5 review): `action`/`reason` are closed literal unions of the ACTUAL Rust codes
+// F10/F15 (review): `action`/`reason` are closed literal unions of the ACTUAL Rust codes
 // ("disconnect"/"give_up"; "tunnel-lost"/"internet-lost"), so a typo'd code here is a tsc error.
 // `"reconnect"` is gone — PA-4 removed every Rust producer of it, so it never arrives on the wire.
 import type { InternetStatusEvent, AdapterConflictEvent, VpnFlowEvent } from "./events";

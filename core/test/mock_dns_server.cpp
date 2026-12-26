@@ -3,6 +3,7 @@
 #include "../../common/include/vpn/utils.h"
 
 #include <cassert>
+#include <random>
 
 #include <ldns/ldns.h>
 #include <magic_enum/magic_enum.hpp>
@@ -37,46 +38,59 @@ std::optional<ag::SocketAddress> ag::MockDnsServer::start(ag::SocketAddress bind
     m_complete_handler = std::move(complete_handler);
     m_unexpected_handler = std::move(unexpected_handler);
 
-    static constexpr int MAX_ATTEMPTS = 10;
+    // TCP and UDP share one port. Windows reserves 100-port blocks (Hyper-V, Docker) separately for TCP and
+    // UDP, and the system hands out its ports in order, so a port the system picked for one protocol and the
+    // ports after it can all sit inside a block reserved for the other one. A random port from the dynamic range
+    // makes every attempt independent of where the system's sequence is.
+    const SocketAddress requested_addr = bind_addr;
+    const bool pick_port = requested_addr.port() == 0;
+    static constexpr int MAX_ATTEMPTS = 64;
+    static constexpr uint32_t DYNAMIC_PORT_FIRST = 49152;
+    static constexpr uint32_t DYNAMIC_PORT_LAST = 65535;
+    std::mt19937 rng{std::random_device{}()};
+    std::uniform_int_distribution<uint32_t> dynamic_port(DYNAMIC_PORT_FIRST, DYNAMIC_PORT_LAST);
     for (int attempt = 1;; ++attempt) {
+        bind_addr = requested_addr;
+        if (pick_port) {
+            bind_addr.set_port((uint16_t) dynamic_port(rng));
+        }
+        const bool may_retry = pick_port && attempt < MAX_ATTEMPTS;
+        m_listener.reset(evconnlistener_new_bind(vpn_event_loop_get_base(event_loop), listener_handler, this,
+                LEV_OPT_CLOSE_ON_FREE, -1, bind_addr.c_sockaddr(), (int) bind_addr.c_socklen()));
+        if (!m_listener) {
+            int error = EVUTIL_SOCKET_ERROR();
+            if (may_retry) {
+                dbglog(g_logger, "evconnlistener_new_bind(): ({}) {}, retrying", error,
+                        evutil_socket_error_to_string(error));
+                continue;
+            }
+            infolog(g_logger, "evconnlistener_new_bind(): ({}) {}", error, evutil_socket_error_to_string(error));
+            return std::nullopt;
+        }
+        const ev_socklen_t bind_addrlen = bind_addr.c_socklen();
+
         evutil_socket_t fd = socket(bind_addr.c_sockaddr()->sa_family, SOCK_DGRAM, IPPROTO_UDP);
         if (fd == EVUTIL_INVALID_SOCKET) {
             int error = evutil_socket_geterror(fd);
             infolog(g_logger, "socket(): ({}) {}", error, evutil_socket_error_to_string(error));
+            m_listener.reset();
             return std::nullopt;
         }
         if (0 != evutil_make_socket_nonblocking(fd)) {
             evutil_closesocket(fd);
+            m_listener.reset();
             infolog(g_logger, "Failed to make socket non-blocking");
             return std::nullopt;
         }
-        ev_socklen_t bind_addrlen = bind_addr.c_socklen();
         if (0 != bind(fd, bind_addr.c_sockaddr(), bind_addrlen)) {
             int error = evutil_socket_geterror(fd);
-            infolog(g_logger, "bind(): ({}) {}", error, evutil_socket_error_to_string(error));
             evutil_closesocket(fd);
-            return std::nullopt;
-        }
-        SocketAddressStorage storage = *bind_addr.c_storage();
-        if (0 != getsockname(fd, (sockaddr *) &storage, &bind_addrlen)) {
-            int error = evutil_socket_geterror(fd);
-            infolog(g_logger, "getsockname(): ({}) {}", error, evutil_socket_error_to_string(error));
-            evutil_closesocket(fd);
-            return std::nullopt;
-        }
-        bind_addr = SocketAddress(storage);
-        assert(bind_addrlen == bind_addr.c_socklen());
-        m_listener.reset(evconnlistener_new_bind(vpn_event_loop_get_base(event_loop), listener_handler, this,
-                LEV_OPT_CLOSE_ON_FREE, -1, bind_addr.c_sockaddr(), (int) bind_addrlen));
-        if (!m_listener) {
-            evutil_closesocket(fd);
-            // There's a small chance that the bound port will already be in use by TCP.
-            if (attempt < MAX_ATTEMPTS) {
-                infolog(g_logger, "evconnlistener_new_bind() failed, retrying");
-                bind_addr.set_port(1 + bind_addr.port());
+            m_listener.reset();
+            if (may_retry) {
+                dbglog(g_logger, "bind(): ({}) {}, retrying", error, evutil_socket_error_to_string(error));
                 continue;
             }
-            infolog(g_logger, "evconnlistener_new_bind() failed");
+            infolog(g_logger, "bind(): ({}) {}", error, evutil_socket_error_to_string(error));
             return std::nullopt;
         }
         m_udp_event.reset(event_new(vpn_event_loop_get_base(event_loop), fd, EV_READ | EV_PERSIST, udp_handler, this));

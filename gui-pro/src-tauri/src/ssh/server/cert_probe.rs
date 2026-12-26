@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use tokio_rustls::rustls;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
+use tokio_rustls::rustls;
 use tokio_rustls::TlsConnector;
 
 /// Maximum accepted certificate DER size (T-14.1-06 mitigation).
@@ -204,11 +204,17 @@ pub async fn fetch_endpoint_cert(
     // Defense-in-depth: validate both hostname inputs before passing to rustls
     // or to the OS resolver. Both fields ride the same validator since both
     // end up inside TLS state.
-    for (label, value) in [("destination_host", destination_host), ("sni_host", sni_host)] {
+    for (label, value) in [
+        ("destination_host", destination_host),
+        ("sni_host", sni_host),
+    ] {
         if value.is_empty() || value.len() > 253 {
             return Err(format!("{label} empty or too long"));
         }
-        if !value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
+        if !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        {
             return Err(format!("{label} contains invalid characters"));
         }
     }
@@ -218,8 +224,7 @@ pub async fn fetch_endpoint_cert(
     // they leave Custom SNI blank and the SSH host itself is an IP.
     // `destination_host` can be an IP (TCP connect doesn't need SNI) but
     // the SNI MUST be a domain.
-    if sni_host.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && sni_host.split('.').count() == 4
+    if sni_host.chars().all(|c| c.is_ascii_digit() || c == '.') && sni_host.split('.').count() == 4
     {
         return Err(
             "SNI is an IP address; TrustTunnel endpoints typically require a domain \
@@ -368,9 +373,121 @@ pub async fn fetch_endpoint_cert(
         })
     };
 
-    tokio::time::timeout(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS), handshake_future)
-        .await
-        .map_err(|_| format!("handshake timeout after {HANDSHAKE_TIMEOUT_SECS}s"))?
+    tokio::time::timeout(
+        Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+        handshake_future,
+    )
+    .await
+    .map_err(|_| format!("handshake timeout after {HANDSHAKE_TIMEOUT_SECS}s"))?
+}
+
+// ═══════════════════════════════════════════════════════════════
+//   X25519MLKEM768 capability probe (Phase 39, D-05)
+// ═══════════════════════════════════════════════════════════════
+
+/// Popular domains offered when the proxy's Fake-TLS domain cannot do X25519MLKEM768, in the
+/// order they are preferred. Observed to negotiate the hybrid group on 2026-11-11 (39-RESEARCH).
+/// Whether they are reachable from Russian networks is an assumption; the live check at
+/// install time covers CDN changes.
+pub(crate) const SUGGESTED_FAKE_TLS_DOMAINS: [&str; 3] = ["ozon.ru", "wildberries.ru", "rutube.ru"];
+
+/// Outcome of the capability probe. `Unknown` is deliberately separate from `Unsupported`:
+/// only an explicit refusal from a reachable server counts as «does not support it».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MlkemProbe {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+/// What happened to one probe handshake, reduced to the facts the classifier needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandshakeOutcome {
+    Completed,
+    AlertReceived(rustls::AlertDescription),
+    TcpFailed,
+    Timeout,
+    OtherTls,
+}
+
+/// Pure classification (Pitfall 6): a finished handshake is supported; only the alerts a
+/// server sends for «no common group / version» after the TCP connect are unsupported;
+/// everything else, a network hiccup included, stays unknown.
+pub(crate) fn classify_mlkem_handshake(outcome: HandshakeOutcome) -> MlkemProbe {
+    use rustls::AlertDescription as Alert;
+    match outcome {
+        HandshakeOutcome::Completed => MlkemProbe::Supported,
+        HandshakeOutcome::AlertReceived(
+            Alert::HandshakeFailure
+            | Alert::ProtocolVersion
+            | Alert::IllegalParameter
+            | Alert::InsufficientSecurity,
+        ) => MlkemProbe::Unsupported,
+        _ => MlkemProbe::Unknown,
+    }
+}
+
+/// Client config for the probe: the hybrid group only, TLS 1.3 only, no ALPN.
+fn mlkem_client_config() -> Result<ClientConfig, String> {
+    // The app's default provider already offers the hybrid group first (prefer-post-quantum),
+    // so an unrestricted probe would succeed against any modern server. Narrowing the offer to
+    // this one group is what makes the handshake a test of the group.
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    // The hybrid group exists in TLS 1.3 only. No ALPN, as in `fetch_endpoint_cert` (FIX-FF).
+    // The certificate is not checked: this is a capability probe, no trust decision is made
+    // from it (T-39-45).
+    Ok(ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| "mlkem probe config".to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoopVerifier))
+        .with_no_client_auth())
+}
+
+/// Map the error of a failed handshake to an outcome. A TLS alert travels inside an
+/// `io::Error` from tokio-rustls.
+fn handshake_outcome_from_io_error(err: &std::io::Error) -> HandshakeOutcome {
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::AlertReceived(description)) => {
+            HandshakeOutcome::AlertReceived(*description)
+        }
+        _ => HandshakeOutcome::OtherTls,
+    }
+}
+
+/// One probe handshake against `connect_host:port`, sending `sni` as the server name.
+async fn probe_endpoint(connect_host: &str, port: u16, sni: &str, timeout: Duration) -> MlkemProbe {
+    let Ok(config) = mlkem_client_config() else {
+        return MlkemProbe::Unknown;
+    };
+    // An IP server name sends no SNI and the endpoint stalls (FIX-M): not probed at all.
+    let Ok(server_name @ ServerName::DnsName(_)) = ServerName::try_from(sni.to_string()) else {
+        return MlkemProbe::Unknown;
+    };
+    let connector = TlsConnector::from(Arc::new(config));
+    // TCP connect and handshake share one cap; the caller's total budget depends on it.
+    let outcome = tokio::time::timeout(timeout, async {
+        let tcp = match TcpStream::connect((connect_host, port)).await {
+            Ok(tcp) => tcp,
+            Err(_) => return HandshakeOutcome::TcpFailed,
+        };
+        match connector.connect(server_name, tcp).await {
+            Ok(_) => HandshakeOutcome::Completed,
+            Err(err) => handshake_outcome_from_io_error(&err),
+        }
+    })
+    .await
+    .unwrap_or(HandshakeOutcome::Timeout);
+    classify_mlkem_handshake(outcome)
+}
+
+/// Does `host:443` complete a TLS 1.3 handshake when the client offers only X25519MLKEM768?
+pub(crate) async fn probe_x25519mlkem768(host: &str, timeout: Duration) -> MlkemProbe {
+    probe_endpoint(host, 443, host, timeout).await
 }
 
 /// Format raw bytes as lowercase hex string (no separators).
@@ -411,7 +528,7 @@ mod tests {
             fingerprint_hex: "aabbcc".to_string(),
             chain_len: 2,
             is_system_verifiable: true,
-                    pin_verifiable: false,
+            pin_verifiable: false,
         };
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"leaf_der_b64\":\"AQID\""));
@@ -455,7 +572,243 @@ mod tests {
         let hostname = "evil;rm-rf";
         let valid = !hostname.is_empty()
             && hostname.len() <= 253
-            && hostname.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
+            && hostname
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'));
         assert!(!valid);
+    }
+
+    // ─── X25519MLKEM768 probe (Phase 39, D-05) ──────────────────
+
+    use rustls::AlertDescription;
+
+    #[test]
+    fn mlkem_a_completed_handshake_is_supported() {
+        assert_eq!(
+            classify_mlkem_handshake(HandshakeOutcome::Completed),
+            MlkemProbe::Supported
+        );
+    }
+
+    #[test]
+    fn mlkem_explicit_refusal_alerts_are_unsupported() {
+        for alert in [
+            AlertDescription::HandshakeFailure,
+            AlertDescription::ProtocolVersion,
+            AlertDescription::IllegalParameter,
+            AlertDescription::InsufficientSecurity,
+        ] {
+            assert_eq!(
+                classify_mlkem_handshake(HandshakeOutcome::AlertReceived(alert)),
+                MlkemProbe::Unsupported,
+                "{alert:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mlkem_network_trouble_and_other_alerts_are_unknown_never_unsupported() {
+        for outcome in [
+            HandshakeOutcome::TcpFailed,
+            HandshakeOutcome::Timeout,
+            HandshakeOutcome::OtherTls,
+            HandshakeOutcome::AlertReceived(AlertDescription::InternalError),
+            HandshakeOutcome::AlertReceived(AlertDescription::UserCanceled),
+        ] {
+            assert_eq!(
+                classify_mlkem_handshake(outcome),
+                MlkemProbe::Unknown,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mlkem_a_tls_alert_inside_an_io_error_is_recovered() {
+        let alert = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(AlertDescription::HandshakeFailure),
+        );
+        assert_eq!(
+            handshake_outcome_from_io_error(&alert),
+            HandshakeOutcome::AlertReceived(AlertDescription::HandshakeFailure)
+        );
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            handshake_outcome_from_io_error(&reset),
+            HandshakeOutcome::OtherTls
+        );
+    }
+
+    #[test]
+    fn mlkem_config_has_exactly_one_key_exchange_group() {
+        let config = mlkem_client_config().expect("config");
+        let groups = &config.crypto_provider().kx_groups;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn mlkem_suggested_domains_are_the_three_in_the_agreed_order() {
+        assert_eq!(
+            SUGGESTED_FAKE_TLS_DOMAINS,
+            ["ozon.ru", "wildberries.ru", "rutube.ru"]
+        );
+    }
+
+    /// What the fake server does after it has read the ClientHello.
+    enum Reply {
+        Alert(u8),
+        Close,
+        Silent,
+    }
+
+    /// One TLS record's payload (the handshake message), read from a client socket.
+    async fn read_tls_record(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut header = [0u8; 5];
+        sock.read_exact(&mut header).await.expect("record header");
+        let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await.expect("record body");
+        body
+    }
+
+    /// Extensions of a ClientHello handshake message as (type, body) pairs.
+    fn hello_extensions(hs: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut i = 4 + 2 + 32;
+        i += 1 + hs[i] as usize;
+        i += 2 + u16::from_be_bytes([hs[i], hs[i + 1]]) as usize;
+        i += 1 + hs[i] as usize;
+        let end = i + 2 + u16::from_be_bytes([hs[i], hs[i + 1]]) as usize;
+        i += 2;
+        let mut out = Vec::new();
+        while i < end {
+            let ty = u16::from_be_bytes([hs[i], hs[i + 1]]);
+            let len = u16::from_be_bytes([hs[i + 2], hs[i + 3]]) as usize;
+            out.push((ty, hs[i + 4..i + 4 + len].to_vec()));
+            i += 4 + len;
+        }
+        out
+    }
+
+    /// A loopback server that reads the ClientHello once, answers with `reply` and hands the
+    /// hello back. No byte leaves the machine.
+    async fn loopback(reply: Reply) -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let hello = read_tls_record(&mut sock).await;
+            match reply {
+                Reply::Alert(description) => {
+                    let record = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, description];
+                    sock.write_all(&record).await.expect("alert");
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Reply::Close => drop(sock),
+                Reply::Silent => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
+            hello
+        });
+        (port, task)
+    }
+
+    const PROBE_CAP: Duration = Duration::from_secs(3);
+
+    #[tokio::test]
+    async fn mlkem_hello_offers_only_the_hybrid_group_and_tls13_without_alpn() {
+        let (port, server) = loopback(Reply::Close).await;
+        let _ = probe_endpoint("127.0.0.1", port, "probe.example", PROBE_CAP).await;
+        let hello = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("the probe must connect and send a ClientHello")
+            .expect("server task");
+        let ext = hello_extensions(&hello);
+        let find = |ty: u16| ext.iter().find(|(t, _)| *t == ty).map(|(_, b)| b.clone());
+        assert_eq!(
+            find(0x000a),
+            Some(vec![0x00, 0x02, 0x11, 0xec]),
+            "supported_groups must list X25519MLKEM768 only"
+        );
+        assert_eq!(
+            find(0x002b),
+            Some(vec![0x02, 0x03, 0x04]),
+            "supported_versions must list TLS 1.3 only"
+        );
+        let key_share = find(0x0033).expect("key_share");
+        assert_eq!(&key_share[2..4], &[0x11, 0xec]);
+        let list_len = u16::from_be_bytes([key_share[0], key_share[1]]) as usize;
+        let key_len = u16::from_be_bytes([key_share[4], key_share[5]]) as usize;
+        assert_eq!(list_len, 4 + key_len, "one key share only");
+        assert!(find(0x0010).is_none(), "no ALPN");
+        assert!(find(0x0000).is_some(), "SNI is sent");
+    }
+
+    #[tokio::test]
+    async fn mlkem_probe_handshake_failure_alert_is_unsupported() {
+        let (port, _server) = loopback(Reply::Alert(40)).await;
+        let result = probe_endpoint("127.0.0.1", port, "probe.example", PROBE_CAP).await;
+        assert_eq!(result, MlkemProbe::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn mlkem_probe_protocol_version_alert_is_unsupported() {
+        let (port, _server) = loopback(Reply::Alert(70)).await;
+        let result = probe_endpoint("127.0.0.1", port, "probe.example", PROBE_CAP).await;
+        assert_eq!(result, MlkemProbe::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn mlkem_probe_internal_error_alert_is_unknown() {
+        let (port, _server) = loopback(Reply::Alert(80)).await;
+        let result = probe_endpoint("127.0.0.1", port, "probe.example", PROBE_CAP).await;
+        assert_eq!(result, MlkemProbe::Unknown);
+    }
+
+    #[tokio::test]
+    async fn mlkem_probe_connection_closed_mid_handshake_is_unknown() {
+        let (port, _server) = loopback(Reply::Close).await;
+        let result = probe_endpoint("127.0.0.1", port, "probe.example", PROBE_CAP).await;
+        assert_eq!(result, MlkemProbe::Unknown);
+    }
+
+    #[tokio::test]
+    async fn mlkem_probe_refused_connection_is_unknown() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let result = probe_endpoint("127.0.0.1", port, "probe.example", PROBE_CAP).await;
+        assert_eq!(result, MlkemProbe::Unknown);
+    }
+
+    #[tokio::test]
+    async fn mlkem_probe_silent_server_ends_at_the_cap_as_unknown() {
+        let (port, _server) = loopback(Reply::Silent).await;
+        let started = std::time::Instant::now();
+        let result = probe_endpoint(
+            "127.0.0.1",
+            port,
+            "probe.example",
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(result, MlkemProbe::Unknown);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn mlkem_probe_does_not_connect_when_the_server_name_is_an_ip() {
+        // An IP server name sends no SNI and the endpoint stalls (FIX-M); the probe must not
+        // even try, so the alert the fake server would send is never read.
+        let (port, _server) = loopback(Reply::Alert(40)).await;
+        let result = probe_endpoint("127.0.0.1", port, "127.0.0.1", PROBE_CAP).await;
+        assert_eq!(result, MlkemProbe::Unknown);
     }
 }

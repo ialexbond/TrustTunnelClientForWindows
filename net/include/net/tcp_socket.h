@@ -33,6 +33,9 @@ typedef enum {
     TCP_SOCKET_EVENT_WRITE_FLUSH,
     /**< Raised when socket needs to be protected (raised with `SocketProtectEvent`) */
     TCP_SOCKET_EVENT_PROTECT,
+    /**< Raised with `anti_dpi` if the peer does not answer the ClientHello (raised with null). The answer may still
+     * come, but a new connection may do better with another ClientHello. The socket must not be destroyed in the handler. */
+    TCP_SOCKET_EVENT_NO_ANSWER,
 } TcpSocketEvent;
 
 typedef struct {
@@ -59,7 +62,8 @@ typedef struct {
 typedef struct {
     const SocketAddress *peer; // should be null if `tcp_socket_acquire_fd` was called before
     SSL *ssl;                  // SSL context in case of the traffic needs to be encrypted
-    bool anti_dpi;             // Enable anti-DPI protection
+    bool anti_dpi;             // If the peer does not answer the ClientHello, hide the server name in the next one
+                               // from the filters on the way
     bool pause_tls;            // Pause the TLS handshake and raise `TCP_SOCKET_EVENT_CONNECTED` after receiving the
                     // first bytes from server. Continue the handshake by calling `tcp_socket_connect_continue`.
                     // `TCP_SOCKET_EVENT_CONNECTED` will be raised one more time when the handshake is complete.
@@ -228,5 +232,12 @@ std::string_view tcp_socket_get_selected_alpn(TcpSocket *socket);
  * Get socket id
  */
 int tcp_socket_get_id(const TcpSocket *socket);
+
+/**
+ * Check if the peer has refused the ClientHello of this connection because it was in two TLS records
+ * (see `TcpSocketConnectParameters.anti_dpi`). It may have misunderstood it, and answered for another name.
+ * A new connection sends the usual one.
+ */
+bool tcp_socket_is_client_hello_refused(const TcpSocket *socket);
 
 } // namespace ag

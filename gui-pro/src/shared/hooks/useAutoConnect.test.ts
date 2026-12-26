@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { StrictMode } from "react";
 import { renderHook, act } from "@testing-library/react";
+import { __resetAdguardWaitForTests, useAdguardWait } from "./useAdguardWait";
 import { useAutoConnect } from "./useAutoConnect";
 import ru from "../i18n/locales/ru.json";
 import en from "../i18n/locales/en.json";
@@ -34,10 +35,8 @@ const setError = vi.fn();
 const testI18n = { t: (key: string) => key } as unknown as Parameters<
   typeof useAutoConnect
 >[0]["i18n"];
-// F29: the freeze-cache seed callback the hook calls with the honest launch ping (path, ms).
-const seedConfigPing = vi.fn();
-// G-32-8: the in-window announcement channel (App wires it to the SnackBar push). Injected the
-// same way `seedConfigPing` is, so the hook keeps no coupling to a UI context.
+// G-32-8: the in-window announcement channel (App wires it to the SnackBar push). Injected, so the
+// hook keeps no coupling to a UI context.
 const notify = vi.fn();
 // WR-01 (03.1): App hands the hook a callback that arms the pending «last used» stamp, so the launch
 // connect settles the manifest marker on its own `connected` edge like every other window connect.
@@ -61,7 +60,6 @@ const renderAutoConnect = (
         status,
         setStatus,
         setError,
-        seedConfigPing,
         notify,
         armLastUsedStamp,
         dropLastUsedStamp,
@@ -85,6 +83,7 @@ const flush = async () => {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
+  __resetAdguardWaitForTests();
   vi.useFakeTimers();
 });
 
@@ -174,132 +173,183 @@ describe("useAutoConnect — T-22 B3 boot guard", () => {
     expect(originMarkedBeforeConnect).toBe(true);
   });
 
-  it("measures the launch reachability ping and pushes the ms when ok (Phase 13, 13-09 Fix 1)", async () => {
+  it("starts the connect without a probe of its own", async () => {
+    // The core measures the round trip at the connect; a probe here only delayed it by up to 1.5 s.
     localStorage.setItem("tt_auto_connect", "true");
-    // 13-09 Fix 1: at LAUNCH the last-used config is still DISCONNECTED, so ping_config_endpoint
-    // measures a REAL reachability number. An `ok` result must push its ms (the plate shows a
-    // number instead of «—»). Also record, at the moment vpn_connect fires, whether the ping push
-    // already happened, proving it PRECEDES the connect (mirrors the origin push).
-    let pingPushedBeforeConnect = false;
-    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "network_ready") return true;
       if (cmd === "list_configs") return LAST_USED_LIST;
-      if (cmd === "ping_config_endpoint") {
-        // Probe the resolved last-used config path with a short timeout.
-        expect(args).toEqual({ configPath: "/config.json", timeoutMs: 1500 });
-        return { status: "ok", ms: 42 };
+      return null;
+    });
+
+    renderAutoConnect();
+    await flush();
+
+    const names = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(names).toContain("vpn_connect");
+    expect(names.filter((name) => String(name).includes("ping"))).toEqual([]);
+  });
+
+  // CONN-DNS-03: AdGuard resets every connection while it starts.
+  async function runWithAdguard(answer: () => boolean) {
+    const calls: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === "network_ready") return true;
+      if (cmd === "adguard_settled") return answer();
+      if (cmd === "list_configs") return LAST_USED_LIST;
+      return null;
+    });
+    localStorage.setItem("tt_auto_connect", "true");
+    renderAutoConnect();
+    return calls;
+  }
+  const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+
+  it("waits while AdGuard is starting and connects once it is up", async () => {
+    let asked = 0;
+    const calls = await runWithAdguard(() => ++asked > 3);
+
+    await pass(1500 + 2000);
+    expect(calls).not.toContain("vpn_connect");
+    await pass(3000);
+    expect(calls).toContain("vpn_connect");
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "write_activity_log",
+      expect.objectContaining({
+        message: "autoconnect.adguard_wait",
+        details: expect.stringContaining("settled=true"),
+      }),
+    );
+  });
+
+  it("says on the screen that it waits for AdGuard, and stops saying it when it connects", async () => {
+    let up = false;
+    const calls = await runWithAdguard(() => up);
+    const { result } = renderHook(() => useAdguardWait("connecting"));
+    expect(result.current).toBe(false);
+
+    await pass(1500 + 2000);
+    expect(result.current).toBe(true);
+    up = true;
+    await pass(2000);
+    expect(calls).toContain("vpn_connect");
+    expect(result.current).toBe(false);
+  });
+
+  it("connects anyway when AdGuard never settles within its bound", async () => {
+    const calls = await runWithAdguard(() => false);
+    const { result } = renderHook(() => useAdguardWait("connecting"));
+
+    await pass(1500 + 25_000);
+    expect(calls).not.toContain("vpn_connect");
+    await pass(10_000);
+    expect(calls).toContain("vpn_connect");
+    expect(result.current).toBe(false);
+  });
+
+  it("stops waiting and returns to idle when the user cancels during the wait", async () => {
+    const calls: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === "network_ready") return true;
+      if (cmd === "adguard_settled") return false;
+      if (cmd === "check_vpn_status_full") return { status: "disconnected" };
+      if (cmd === "list_configs") return LAST_USED_LIST;
+      return null;
+    });
+    localStorage.setItem("tt_auto_connect", "true");
+    const { rerender } = renderAutoConnect();
+    const { result } = renderHook(() => useAdguardWait("connecting"));
+    await pass(1500 + 1500);
+    expect(result.current).toBe(true);
+    rerender({ status: "disconnecting", config: baseConfig });
+    await pass(2000);
+
+    expect(result.current).toBe(false);
+    expect(calls).not.toContain("vpn_connect");
+    const last = setStatus.mock.calls[setStatus.mock.calls.length - 1]?.[0] as (s: VpnStatus) => VpnStatus;
+    expect(last("disconnecting")).toBe("disconnected");
+    expect(last("connected")).toBe("connected");
+  });
+
+  it("does not connect when the user cancels during the last call before the connect", async () => {
+    const calls: string[] = [];
+    let endStamp: (value: unknown) => void = () => {};
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === "network_ready" || cmd === "adguard_settled") return true;
+      if (cmd === "check_vpn_status_full") return { status: "disconnected" };
+      if (cmd === "list_configs") return LAST_USED_LIST;
+      if (cmd === "set_pending_connect_origin" && !calls.includes("stamped")) {
+        calls.push("stamped");
+        return new Promise((resolve) => (endStamp = resolve));
       }
-      if (cmd === "vpn_connect") {
-        pingPushedBeforeConnect = mockInvoke.mock.calls.some(
-          (c) =>
-            c[0] === "set_pending_connect_ping" &&
-            (c[1] as { ms?: number | null })?.ms === 42,
-        );
-        return null;
-      }
       return null;
     });
+    localStorage.setItem("tt_auto_connect", "true");
+    const { rerender } = renderAutoConnect();
+    await pass(1500 + 500);
+    expect(calls).toContain("stamped");
 
-    renderAutoConnect();
-    await flush();
+    rerender({ status: "disconnecting", config: baseConfig });
+    await act(async () => endStamp(null));
+    await pass(500);
 
-    expect(mockInvoke).toHaveBeenCalledWith("ping_config_endpoint", {
-      configPath: "/config.json",
-      timeoutMs: 1500,
-    });
-    expect(mockInvoke).toHaveBeenCalledWith("set_pending_connect_ping", { ms: 42 });
-    expect(pingPushedBeforeConnect).toBe(true);
+    expect(calls).not.toContain("vpn_connect");
+    expect(armLastUsedStamp).not.toHaveBeenCalled();
+    const last = setStatus.mock.calls[setStatus.mock.calls.length - 1]?.[0] as (s: VpnStatus) => VpnStatus;
+    expect(last("disconnecting")).toBe("disconnected");
   });
 
-  it("F29: seeds the freeze cache with the launch ping (path, ms) when the probe is ok", async () => {
-    localStorage.setItem("tt_auto_connect", "true");
+  it("returns to idle when the profile changes just before the connect", async () => {
+    const calls: string[] = [];
+    let endList: (value: unknown) => void = () => {};
     mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "network_ready") return true;
-      if (cmd === "list_configs") return LAST_USED_LIST;
-      if (cmd === "ping_config_endpoint") return { status: "ok", ms: 58 };
-      if (cmd === "vpn_connect") return null;
+      calls.push(cmd);
+      if (cmd === "network_ready" || cmd === "adguard_settled") return true;
+      if (cmd === "check_vpn_status_full") return { status: "disconnected" };
+      if (cmd === "list_configs") return new Promise((resolve) => (endList = resolve));
       return null;
     });
+    localStorage.setItem("tt_auto_connect", "true");
+    const { rerender } = renderAutoConnect();
+    await pass(1500 + 500);
+    rerender({ status: "connecting", config: { ...baseConfig, configPath: "/other.json" } });
+    await act(async () => endList(LAST_USED_LIST));
+    await pass(500);
 
-    renderAutoConnect();
-    await flush();
-
-    // The honest launch ping is delivered to the card freeze cache (not just the notification plate).
-    expect(seedConfigPing).toHaveBeenCalledWith("/config.json", 58);
+    expect(calls).not.toContain("vpn_connect");
+    const last = setStatus.mock.calls[setStatus.mock.calls.length - 1]?.[0] as (s: VpnStatus) => VpnStatus;
+    expect(last("connecting")).toBe("disconnected");
   });
 
-  it("F29: does NOT seed the freeze cache when the launch probe is not ok (never a fabricated number)", async () => {
-    localStorage.setItem("tt_auto_connect", "true");
+  it("stands down when the tray started a connect during the wait", async () => {
+    const calls: string[] = [];
     mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "network_ready") return true;
+      calls.push(cmd);
+      if (cmd === "network_ready" || cmd === "adguard_settled") return true;
+      if (cmd === "check_vpn_status_full") return { status: "connecting" };
       if (cmd === "list_configs") return LAST_USED_LIST;
-      if (cmd === "ping_config_endpoint") return { status: "unreachable" };
-      if (cmd === "vpn_connect") return null;
       return null;
     });
-
+    localStorage.setItem("tt_auto_connect", "true");
     renderAutoConnect();
-    await flush();
+    await pass(1500 + 500);
 
-    expect(seedConfigPing).not.toHaveBeenCalled();
+    expect(calls).not.toContain("vpn_connect");
+    expect(calls).not.toContain("set_pending_connect_origin");
   });
 
-  it("pushes null when the launch reachability probe is unreachable (Phase 13, 13-09 Fix 1)", async () => {
-    localStorage.setItem("tt_auto_connect", "true");
-    // A filtered/closed endpoint reads Unreachable → push null so the plate honestly shows «—».
-    mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "network_ready") return true;
-      if (cmd === "list_configs") return LAST_USED_LIST;
-      if (cmd === "ping_config_endpoint") return { status: "unreachable" };
-      if (cmd === "vpn_connect") return null;
-      return null;
-    });
+  it("does not mention AdGuard when there was nothing to wait for", async () => {
+    const calls = await runWithAdguard(() => true);
 
-    renderAutoConnect();
-    await flush();
-
-    expect(mockInvoke).toHaveBeenCalledWith("set_pending_connect_ping", { ms: null });
-    expect(mockInvoke).toHaveBeenCalledWith("vpn_connect", {
-      configPath: "/config.json",
-      logLevel: "info",
-    });
-  });
-
-  it("pushes null when the launch reachability probe returns no-data (Phase 13, 13-09 Fix 1)", async () => {
-    localStorage.setItem("tt_auto_connect", "true");
-    mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "network_ready") return true;
-      if (cmd === "list_configs") return LAST_USED_LIST;
-      if (cmd === "ping_config_endpoint") return { status: "no-data" };
-      if (cmd === "vpn_connect") return null;
-      return null;
-    });
-
-    renderAutoConnect();
-    await flush();
-
-    expect(mockInvoke).toHaveBeenCalledWith("set_pending_connect_ping", { ms: null });
-  });
-
-  it("pushes null and still connects when the launch reachability probe throws (Phase 13, 13-09 Fix 1)", async () => {
-    localStorage.setItem("tt_auto_connect", "true");
-    // Older backend / unavailable probe → the try/catch pushes null and the connect proceeds.
-    mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "network_ready") return true;
-      if (cmd === "list_configs") return LAST_USED_LIST;
-      if (cmd === "ping_config_endpoint") throw new Error("unknown command");
-      if (cmd === "vpn_connect") return null;
-      return null;
-    });
-
-    renderAutoConnect();
-    await flush();
-
-    expect(mockInvoke).toHaveBeenCalledWith("set_pending_connect_ping", { ms: null });
-    expect(mockInvoke).toHaveBeenCalledWith("vpn_connect", {
-      configPath: "/config.json",
-      logLevel: "info",
-    });
+    await pass(1500 + 500);
+    expect(calls).toContain("vpn_connect");
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "write_activity_log",
+      expect.objectContaining({ message: "autoconnect.adguard_wait" }),
+    );
   });
 
   it("WAITS while network_ready is false, then connects once it returns true (boot guard)", async () => {
@@ -842,9 +892,51 @@ describe("useAutoConnect — Phase 11 (P11-03 / D-05): targets the manifest last
 
     expect(dropLastUsedStamp).toHaveBeenCalledTimes(1);
     expect(dropLastUsedStamp).toHaveBeenCalledWith("/config.json");
-    // The cancelled path still writes no status of its own.
+    // The cancelled path still writes no error of its own.
     expect(setStatus).not.toHaveBeenCalledWith("error");
   });
+
+  // The backend answers a refused connect with no event, or with an error it already told: without
+  // this the window stayed on «Подключение» for ever.
+  it.each(["disconnected", "error"])(
+    "a vpn_connect that rejects after the effect was cleaned up takes the window's own mark back (backend: %s)",
+    async (backend) => {
+      localStorage.setItem("tt_auto_connect", "true");
+      let rejectConnect: (e: Error) => void = () => {};
+      let refused = false;
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "network_ready") return true;
+        if (cmd === "list_configs") return LAST_USED_LIST;
+        if (cmd === "check_vpn_status_full") return { status: refused ? backend : "disconnected" };
+        if (cmd === "vpn_connect") {
+          return new Promise((_resolve, reject) => {
+            rejectConnect = reject;
+          });
+        }
+        return null;
+      });
+
+      const { rerender } = renderAutoConnect();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1600);
+      });
+      expect(mockInvoke).toHaveBeenCalledWith("vpn_connect", expect.anything());
+      setStatus.mockClear();
+      rerender({
+        status: "connecting",
+        config: { configPath: "/other.json", logLevel: "info" } as VpnConfig,
+      });
+      await act(async () => {
+        refused = true;
+        rejectConnect(new Error("connect failed"));
+      });
+
+      expect(setStatus).toHaveBeenCalledTimes(1);
+      const back = setStatus.mock.calls[0][0] as (s: VpnStatus) => VpnStatus;
+      expect(back("connecting")).toBe("disconnected");
+      expect(back("error")).toBe("error");
+    },
+  );
 
   it("IN-01: an accepted vpn_connect does not drop the stamp", async () => {
     localStorage.setItem("tt_auto_connect", "true");
@@ -909,10 +1001,106 @@ describe("useAutoConnect — the raw-path-comparison class (30.1, site 2 of 3)",
       configPath: "C:/cfg/b.toml",
       logLevel: "info",
     });
+    // The line says which of the two was taken and never the path: it holds the VPN login (D-29).
+    expect(activityMessages()).toContain("autoconnect.connect_invoked target=active");
+    expect(activityMessages().join("\n")).not.toContain("cfg");
     expect(mockInvoke).not.toHaveBeenCalledWith("vpn_connect", {
       configPath: "C:\\cfg\\a.toml",
       logLevel: "info",
     });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// WR-02 (38-20): the startup move renames the active profile before the window loads.
+//
+// A 3.2.0 import kept as `client.conf` becomes `client.toml`, and the manifest entry is repointed.
+// The app-level pointer still names `client.conf` until useConfigLifecycle repoints it, and the
+// launch auto-connect can resolve its target first. Without asking where the file went, the old
+// path was absent from the list and auto-connect launched the manifest's last-used server instead
+// of the one the user had selected.
+// ─────────────────────────────────────────────────────────────────────────
+describe("useAutoConnect — WR-02 (38-20): the active profile was moved at startup", () => {
+  const MOVED_LIST = [
+    { id: "id-other", path: "C:/data/other.toml", last_used: true },
+    { id: "id-active", path: "C:/data/client.toml", last_used: false },
+  ];
+  const STALE_ACTIVE = {
+    status: "disconnected" as VpnStatus,
+    config: { configPath: "C:/data/client.conf", logLevel: "info" } as VpnConfig,
+  };
+  const connectTargets = () =>
+    mockInvoke.mock.calls
+      .filter((c) => c[0] === "vpn_connect")
+      .map((c) => (c[1] as { configPath: string }).configPath);
+
+  it("connects the moved active profile, not the manifest's last-used one", async () => {
+    mockInvoke.mockImplementation(async (cmd: string, args?: { configPath?: string }) => {
+      if (cmd === "network_ready") return true;
+      if (cmd === "list_configs") return MOVED_LIST;
+      if (cmd === "moved_profile_path") {
+        return args?.configPath === "C:/data/client.conf" ? "C:/data/client.toml" : null;
+      }
+      return null;
+    });
+
+    renderAutoConnect(STALE_ACTIVE);
+    await flush();
+
+    expect(mockInvoke).toHaveBeenCalledWith("moved_profile_path", {
+      configPath: "C:/data/client.conf",
+    });
+    expect(connectTargets()).toEqual(["C:/data/client.toml"]);
+    expect(armLastUsedStamp).toHaveBeenCalledWith("C:/data/client.toml");
+  });
+
+  it("does not ask when the active profile is listed, and connects it as before", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "network_ready") return true;
+      if (cmd === "list_configs") return MOVED_LIST;
+      if (cmd === "moved_profile_path") return "C:/data/elsewhere.toml";
+      return null;
+    });
+
+    renderAutoConnect({
+      status: "disconnected",
+      config: { configPath: "C:/data/client.toml", logLevel: "info" } as VpnConfig,
+    });
+    await flush();
+
+    expect(mockInvoke).not.toHaveBeenCalledWith("moved_profile_path", expect.anything());
+    expect(connectTargets()).toEqual(["C:/data/client.toml"]);
+  });
+
+  it("falls back to the manifest's last-used entry when no move is recorded", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "network_ready") return true;
+      if (cmd === "list_configs") return MOVED_LIST;
+      if (cmd === "moved_profile_path") return null;
+      return null;
+    });
+
+    renderAutoConnect(STALE_ACTIVE);
+    await flush();
+
+    expect(connectTargets()).toEqual(["C:/data/other.toml"]);
+  });
+
+  it("falls back to the manifest's last-used entry when the lookup fails", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "network_ready") return true;
+      if (cmd === "list_configs") return MOVED_LIST;
+      if (cmd === "moved_profile_path") throw new Error("lookup failed");
+      return null;
+    });
+
+    renderAutoConnect(STALE_ACTIVE);
+    await flush();
+
+    // The failure neither drops the target nor surfaces as a connect error.
+    expect(connectTargets()).toEqual(["C:/data/other.toml"]);
+    expect(setError).not.toHaveBeenCalled();
+    expect(setStatus).not.toHaveBeenCalledWith("error");
   });
 });
 
@@ -996,7 +1184,7 @@ describe("useAutoConnect — G-32-8: each outcome is written to activity.log", (
     await flush();
 
     expect(activityMessages()).not.toContain("autoconnect.skipped reason=toggle_off");
-    expect(activityMessages()).toContain("autoconnect.connect_invoked path=/config.json");
+    expect(activityMessages()).toContain("autoconnect.connect_invoked target=last_used");
   });
 
   it("says stored=false when the user has actually turned the switch off", async () => {
@@ -1138,7 +1326,7 @@ describe("useAutoConnect — G-32-8: each outcome is written to activity.log", (
     renderAutoConnect();
     await flush();
 
-    expect(activityMessages()).toContain("autoconnect.connect_invoked path=/config.json");
+    expect(activityMessages()).toContain("autoconnect.connect_invoked target=last_used");
   });
 
   it("records a REFUSED vpn_connect as an ERROR line (the core said no)", async () => {
@@ -1294,7 +1482,7 @@ describe("useAutoConnect — G-32-8: the no-target stand-down is announced", () 
   });
 
   it("stays a clean no-op when no announcement channel is wired (Storybook / standalone tests)", async () => {
-    // `notify` is optional exactly like `seedConfigPing`; a call site without it must not throw.
+    // `notify` is optional; a call site without it must not throw.
     localStorage.setItem("tt_auto_connect", "true");
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "network_ready") return true;
@@ -1439,7 +1627,6 @@ describe("useAutoConnect — G-32-10: the latch guards the work, not the intent"
           status: "disconnected",
           setStatus,
           setError,
-          seedConfigPing,
           notify,
           i18n: testI18n,
         }),

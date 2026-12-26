@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru"{{mark_html}}>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+{{mark_head}}<title>{{title}}</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/{{css_path}}?v={{version}}">
+</head>
+<body{{mark_body}}>
+<div class="{{c_sky}}" aria-hidden="true"></div>
+
+<div id="{{i_boot}}" class="{{c_boot}}" role="status" aria-live="polite">
+  <div class="{{c_spinner}}" aria-hidden="true"></div>
+  <p>{{loader_text}}</p>
+</div>
+
+<main class="{{c_card}}" id="{{i_app}}" hidden>
+  <div class="{{c_brand}}">
+    <svg class="{{c_logo}}" viewBox="0 0 64 64" aria-hidden="true">
+      {{logo_glyph}}
+    </svg>
+    <div>
+      <h1>{{product_name}}</h1>
+      <p class="{{c_sub}}">{{tagline}}</p>
+    </div>
+  </div>
+
+  <form id="{{i_form}}" novalidate>
+    <label for="{{i_user}}">{{t_user}}</label>
+    <input id="{{i_user}}" name="{{i_user}}" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" required>
+    <label for="{{i_pass}}">Пароль</label>
+    <input id="{{i_pass}}" name="{{i_pass}}" type="password" autocomplete="current-password" required>
+    <div class="{{c_row}}">
+      <label class="{{c_check}}"><input type="checkbox" id="{{i_remember}}"> {{t_remember}}</label>
+      <a href="#" id="{{i_forgot}}">{{t_forgot}}</a>
+    </div>
+    <p id="{{i_msg}}" class="{{c_msg}}" role="alert" hidden></p>
+    <button type="submit" id="{{i_submit}}"><span>{{t_enter}}</span><span class="{{c_dot}}" aria-hidden="true"></span></button>
+  </form>
+
+  <footer>© {{years}} · {{product_name}} {{version}}</footer>
+</main>
+
+<script src="/{{js_path}}?v={{version}}" defer></script>
+</body>
+</html>

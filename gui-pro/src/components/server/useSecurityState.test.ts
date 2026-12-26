@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
+import i18n from "../../shared/i18n";
+import { lookupSshError } from "../../shared/utils/translateSshError";
 import {
   useSecurityState,
   validatePort,
@@ -60,8 +62,8 @@ function makeSecurityStatus(overrides?: Partial<SecurityStatus>): SecurityStatus
       default_routed: "disabled",
       logging: "on",
       rules: [
-        { number: 1, to: "22/tcp", from: "Anywhere", action: "ALLOW IN", proto: "tcp", comment: "SSH" },
-        { number: 2, to: "443/tcp", from: "Anywhere", action: "ALLOW IN", proto: "tcp", comment: "VPN" },
+        { number: 1, to: "22/tcp", from: "Anywhere", action: "ALLOW IN", proto: "tcp", comment: "SSH", keeps_ssh: true },
+        { number: 2, to: "443/tcp", from: "Anywhere", action: "ALLOW IN", proto: "tcp", comment: "VPN", keeps_ssh: false },
       ],
       current_ssh_port: 22,
       vpn_port: 443,
@@ -257,6 +259,27 @@ describe("useSecurityState", () => {
     });
   });
 
+  it.each([
+    [false, "server.security.snack.fail2ban_installed"],
+    [true, "server.security.snack.fail2ban_installed_settings_kept"],
+  ])("an install says whether the settings of the server stayed (%s)", async (settingsKept, message) => {
+    setupInvokeForLoad();
+    const loadAnswers = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation((command: string, args?: unknown) =>
+      command === "security_install_fail2ban"
+        ? Promise.resolve({ settingsKept })
+        : loadAnswers?.(command, args),
+    );
+    const { result } = renderHook(() => useSecurityState(mockSshParams, mockPushSuccess));
+    await vi.waitFor(() => expect(result.current.loading).toBe(false));
+
+    await act(async () => {
+      await result.current.installFail2ban();
+    });
+
+    expect(mockPushSuccess).toHaveBeenCalledWith(i18n.t(message));
+  });
+
   it("install firewall passes sshParams + keepHttpOpen=false (no hook confirm)", async () => {
     // P UAT 2026-05-03: hook-internal confirms removed (Brandmauer overhaul).
     // installFirewall теперь pure invoke — UI layer (FirewallModal) owns confirm UX.
@@ -439,7 +462,9 @@ describe("useSecurityState", () => {
     });
     expect(failResult).toBe(false);
     // Internal toast-on-error preserved: error was surfaced, not thrown.
-    expect(mockPushSuccess).toHaveBeenCalledWith(expect.any(String), "error");
+    expect(mockPushSuccess).toHaveBeenCalledWith(expect.any(String), "error", {
+      detail: expect.stringContaining("BACKEND_REJECT"),
+    });
   });
 
   it("E-6: addRule keeps the form open + retains values when the server REJECTS the rule", async () => {
@@ -522,4 +547,170 @@ describe("useSecurityState", () => {
     expect(okSuccess).toBe(true);
   });
 
+});
+
+describe("useSecurityState - error presentation (FIX-03)", () => {
+  const TYPED_PASSWORD = "Sup3r-Secret-Pw";
+  const params: SshParams = { ...mockSshParams, password: TYPED_PASSWORD };
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("ru");
+    vi.clearAllMocks();
+  });
+
+  async function mountAndFail(message: string, sshParams: SshParams = params) {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "security_get_status") return makeSecurityStatus();
+      throw new Error(message);
+    });
+    const hook = renderHook(() => useSecurityState(sshParams, mockPushSuccess));
+    await vi.waitFor(() => {
+      expect(hook.result.current.loading).toBe(false);
+    });
+    mockPushSuccess.mockClear();
+    await act(async () => {
+      await hook.result.current.run("probe", async () => {
+        throw new Error(message);
+      });
+    });
+    return hook;
+  }
+
+  it("a known SSH code shows its translation, the code stays in the copyable detail", async () => {
+    await mountAndFail("SSH_CHANNEL_FAILED|x");
+    const expected = lookupSshError("SSH_CHANNEL_FAILED|x", i18n.t.bind(i18n));
+    expect(expected).not.toBeNull();
+    expect(mockPushSuccess).toHaveBeenCalledWith(expected, "error", {
+      detail: expect.stringContaining("SSH_CHANNEL_FAILED"),
+    });
+  });
+
+  it.each([
+    ["SECURITY_UFW_REFUSE_DELETE_SSH", "refuse_delete_ssh"],
+    ["SECURITY_UFW_SSH_REFUSED", "ssh_refused"],
+    ["SECURITY_F2B_START_FAILED", "fail2ban_not_started"],
+  ])("%s shows its mapped text and no copy detail for a bare code", async (code, key) => {
+    await mountAndFail(code);
+    expect(mockPushSuccess).toHaveBeenCalledWith(i18n.t(`server.security.errors.${key}`), "error");
+  });
+
+  it("a mapped marker with a payload drops the payload from the text and keeps it as detail", async () => {
+    await mountAndFail("CERTBOT_TIMER_ENABLE_FAILED|disk quota exceeded");
+    const [text, type, options] = mockPushSuccess.mock.calls.find((c) => c[1] === "error")!;
+    expect(type).toBe("error");
+    expect(text).toBe(i18n.t("server.security.errors.certbot_timer_failed"));
+    expect(text).not.toContain("disk quota");
+    expect(options).toEqual({ detail: expect.stringContaining("disk quota exceeded") });
+  });
+
+  it("unknown text shows the generic sentence without the raw message, with a copy detail", async () => {
+    await mountAndFail("ufw: ERROR: could not load logging rules");
+    const [text, , options] = mockPushSuccess.mock.calls.find((c) => c[1] === "error")!;
+    expect(text).toBe("Операция не выполнена");
+    expect(text).not.toContain("ufw");
+    expect(options).toEqual({ detail: expect.stringContaining("could not load logging rules") });
+  });
+
+  it("the typed SSH password never reaches the toast or the copied detail", async () => {
+    await mountAndFail(`sudo: authentication failed for ${TYPED_PASSWORD}`);
+    for (const call of mockPushSuccess.mock.calls) {
+      expect(JSON.stringify(call)).not.toContain(TYPED_PASSWORD);
+    }
+  });
+
+  const typedAll = { host: "vpn-host.example.net", user: "deploy_user", password: TYPED_PASSWORD };
+
+  it("the typed host and SSH user are removed from the copied detail of an unknown failure", async () => {
+    await mountAndFail(
+      `sudo: ${typedAll.user}@${typedAll.host} rejected ${typedAll.password}: no tty`,
+      { ...mockSshParams, ...typedAll },
+    );
+    const [, , options] = mockPushSuccess.mock.calls.find((c) => c[1] === "error")!;
+    // The unmatched remainder proves the detail was kept and only the typed values were removed.
+    expect(options.detail).toContain("no tty");
+    for (const value of Object.values(typedAll)) {
+      expect(JSON.stringify(mockPushSuccess.mock.calls)).not.toContain(value);
+    }
+  });
+
+  it("the typed host and SSH user are removed from the detail of a mapped marker", async () => {
+    await mountAndFail(
+      `CERTBOT_TIMER_ENABLE_FAILED|${typedAll.user}@${typedAll.host} ${typedAll.password} disk quota exceeded`,
+      { ...mockSshParams, ...typedAll },
+    );
+    const [, , options] = mockPushSuccess.mock.calls.find((c) => c[1] === "error")!;
+    expect(options.detail).toContain("disk quota exceeded");
+    for (const value of Object.values(typedAll)) {
+      expect(JSON.stringify(mockPushSuccess.mock.calls)).not.toContain(value);
+    }
+  });
+
+  it("a failed status load shows the generic sentence with a copy detail", async () => {
+    mockInvoke.mockImplementation(async () => {
+      throw new Error("weird failure from the ufw wrapper");
+    });
+    renderHook(() => useSecurityState(params, mockPushSuccess));
+    await vi.waitFor(() => {
+      expect(mockPushSuccess).toHaveBeenCalledWith("Операция не выполнена", "error", {
+        detail: expect.stringContaining("weird failure"),
+      });
+    });
+  });
+});
+
+describe("a server that does not answer", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("the state of the renewal timer stays unknown, it is not called off", async () => {
+    const timer = { timer_enabled: true, timer_active: true, cron_present: false, auto_renewal_active: true };
+    let answer: () => Promise<unknown> = async () => timer;
+    mockInvoke.mockImplementation(async (cmd: string) =>
+      cmd === "server_get_certbot_timer_status" ? answer() : makeSecurityStatus(),
+    );
+    const { result } = renderHook(() => useSecurityState(mockSshParams, mockPushSuccess));
+    expect(result.current.certbotTimerLoading).toBe(true);
+    await act(async () => { await result.current.loadCertbotTimerStatus(); });
+    expect(result.current.certbotTimerStatus).toEqual(timer);
+
+    answer = async () => { throw new Error("SSH_CHANNEL_FAILED|the server did not answer"); };
+    await act(async () => { await result.current.loadCertbotTimerStatus(); });
+    expect(result.current.certbotTimerStatus).toBeNull();
+    expect(result.current.certbotTimerLoading).toBe(false);
+  });
+
+  it("a read that ended because the user left the server says nothing", async () => {
+    let breakOff: (e: Error) => void = () => {};
+    mockInvoke.mockImplementation(() => new Promise((_, reject) => { breakOff = reject; }));
+    const { unmount } = renderHook(() => useSecurityState(mockSshParams, mockPushSuccess));
+    unmount();
+    await act(async () => { breakOff(new Error("SSH_EXEC_FAILED|no exit status")); });
+    expect(mockPushSuccess).not.toHaveBeenCalled();
+  });
+});
+
+// IN-21 (whole-phase review): the status load reads the current presenter, so after a language
+// switch its error sentence is in the new language although the SSH parameters did not change.
+describe("load after a language switch", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("reports the failure in the current language", async () => {
+    await i18n.changeLanguage("ru");
+    mockInvoke.mockRejectedValue(new Error("unexpected status failure"));
+    const { result } = renderHook(() => useSecurityState(mockSshParams, mockPushSuccess));
+    await act(async () => { await Promise.resolve(); });
+    mockPushSuccess.mockClear();
+    await act(async () => { await i18n.changeLanguage("en"); });
+    try {
+      await act(async () => { await result.current.load(); });
+      const calls = mockPushSuccess.mock.calls;
+      const shown = String(calls[calls.length - 1]?.[0] ?? "");
+      expect(shown).toBe(i18n.t("server.security.errors.backend_generic"));
+    } finally {
+      await i18n.changeLanguage("ru");
+    }
+  });
 });

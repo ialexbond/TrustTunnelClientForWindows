@@ -3,7 +3,7 @@ import { renderHook, act, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { useControlPanelOrchestrator } from "./useControlPanelOrchestrator";
 
-// Pin latestFromGitHubCP = "1.0.33" deterministically (mirrors ControlPanelPage.test.tsx)
+// GitHub's newest release is 1.0.33 (as in ControlPanelPage.test.tsx).
 vi.mock("./useSidecarVersions", () => ({
   useSidecarVersions: () => ({
     versions: [
@@ -21,15 +21,10 @@ vi.mock("./useSidecarVersions", () => ({
   }),
 }));
 
-// Stub useUpdateChecker to prevent real GitHub/SSH calls
-const mockCheckSidecarForServer = vi.fn();
-const mockDismissSidecarUpdate = vi.fn();
-vi.mock("../../shared/hooks/useUpdateChecker", () => ({
-  useUpdateChecker: () => ({
-    checkSidecarForServer: mockCheckSidecarForServer,
-    dismissSidecarUpdate: mockDismissSidecarUpdate,
-  }),
-}));
+// 40-17 (E-06, E-08): the hold flag is flipped per test. The orchestrator is expected not to read
+// it: its 2 s poll only looks at localStorage and makes no network call.
+const heldState = vi.hoisted(() => ({ held: false }));
+vi.mock("../../shared/hooks/useVpnHeld", () => ({ useVpnHeld: () => ({ held: heldState.held }) }));
 
 const mockInvoke = vi.mocked(invoke) as unknown as Mock;
 
@@ -59,7 +54,9 @@ function mockCredsLoaded(creds: { host: string; port?: string; user?: string; pa
 describe("useControlPanelOrchestrator", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    heldState.held = false;
     localStorage.clear();
+    sessionStorage.clear();
     mockCredsLoaded(null);
   });
 
@@ -119,6 +116,58 @@ describe("useControlPanelOrchestrator", () => {
     expect(localStorage.getItem("trusttunnel_control_refresh")).toBeNull();
   });
 
+  it("handleDisconnect closes the pooled SSH connection so the next connect handshakes again (G-38-14)", async () => {
+    mockCredsLoaded({ host: "10.0.0.1", password: "secret" });
+    const { result } = renderHook(() => useControlPanelOrchestrator(defaultParams));
+    await waitFor(() => expect(result.current.creds).not.toBeNull());
+
+    await act(async () => {
+      await result.current.handleDisconnect();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("ssh_disconnect_server");
+    expect(result.current.creds).toBeNull();
+  });
+
+  it("handleDisconnect leaves at once from a server that does not answer", async () => {
+    mockCredsLoaded({ host: "10.0.0.1", password: "secret" });
+    const { result } = renderHook(() => useControlPanelOrchestrator(defaultParams));
+    await waitFor(() => expect(result.current.creds).not.toBeNull());
+    const base = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, ...rest: unknown[]) => {
+      if (cmd === "ssh_disconnect_server") return new Promise(() => {});
+      return base ? base(cmd, ...rest) : null;
+    });
+
+    await act(async () => {
+      await result.current.handleDisconnect();
+    });
+
+    expect(result.current.creds).toBeNull();
+    expect(mockInvoke).toHaveBeenCalledWith("ssh_disconnect_server");
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "write_activity_log",
+      expect.objectContaining({ message: "server.disconnect.done" }),
+    );
+  });
+
+  it("handleDisconnect still signs out when the backend cannot close the connection", async () => {
+    mockCredsLoaded({ host: "10.0.0.1", password: "secret" });
+    const { result } = renderHook(() => useControlPanelOrchestrator(defaultParams));
+    await waitFor(() => expect(result.current.creds).not.toBeNull());
+    const base = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (cmd: string, ...rest: unknown[]) => {
+      if (cmd === "ssh_disconnect_server") throw new Error("boom");
+      return base ? base(cmd, ...rest) : null;
+    });
+
+    await act(async () => {
+      await result.current.handleDisconnect();
+    });
+
+    expect(result.current.creds).toBeNull();
+  });
+
   it("derives localSidecarAvailable as the single source: false at latest, true on downgrade", async () => {
     mockCredsLoaded({ host: "10.0.0.1", password: "secret" });
     const { result } = renderHook(() => useControlPanelOrchestrator(defaultParams));
@@ -165,14 +214,15 @@ describe("useControlPanelOrchestrator", () => {
     await waitFor(() => expect(result.current.creds?.host).toBe("5.5.5.5"), { timeout: 3000 });
   });
 
-  it("handleSidecarUpdateSeen dismisses the GitHub-derived latest version when an update is visible", async () => {
+  it("handleSidecarUpdateSeen puts the dot out for the newest version", async () => {
     mockCredsLoaded({ host: "10.0.0.1", password: "secret" });
     const { result } = renderHook(() => useControlPanelOrchestrator(defaultParams));
     await waitFor(() => expect(result.current.creds).not.toBeNull());
     act(() => result.current.setServerInfoVersion("1.0.31"));
 
     act(() => result.current.handleSidecarUpdateSeen());
-    expect(mockDismissSidecarUpdate).toHaveBeenCalledWith("1.0.33");
+    expect(result.current.sidecarUpdateVisible).toBe(false);
+    expect(sessionStorage.getItem("tt_dismissed_update_1.0.33")).toBe("true");
   });
 
   // ─── C-23 / D-15: target validation before setCreds / auto-connect ──────────
@@ -309,5 +359,23 @@ describe("useControlPanelOrchestrator", () => {
 
     setIntervalSpy.mockRestore();
     clearIntervalSpy.mockRestore();
+  });
+
+  // ─── 40-17 (E-06, E-08): the 2 s refresh poll is quiet during a hold ──────────
+  it("while held, the 2 s poll makes no network call", async () => {
+    heldState.held = true;
+    vi.useFakeTimers();
+    renderHook(() => useControlPanelOrchestrator(defaultParams));
+    // Flush the mount effect's one-time creds read.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const callsAfterMount = mockInvoke.mock.calls.length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+
+    expect(mockInvoke.mock.calls.length).toBe(callsAfterMount);
   });
 });

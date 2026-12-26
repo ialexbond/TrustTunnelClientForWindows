@@ -1,5 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useActivityLog } from "../../shared/hooks/useActivityLog";
 import { type SshCredentials } from "./SshConnectForm";
 import { useSidecarUpdateCascade } from "./useSidecarUpdateCascade";
 import { readStoredCredentials } from "./readStoredCredentials";
@@ -11,7 +12,7 @@ import { credentialsMatchTarget } from "../wizard/useWizardState";
 //
 // Mirrors the in-repo `useSecurityState.ts` container-hook analog: owns ALL of
 // ControlPanelPage's state (creds / loading / refreshKey / lastHost-User-Port /
-// isFirstConnect / serverInfoVersion), the effects (initial creds load, the
+// isFirstConnect), the effects (initial creds load, the
 // `trusttunnel_control_refresh` 2s polling tick, sidecar update detection), and
 // the connect / disconnect / port-changed callbacks.
 //
@@ -34,8 +35,7 @@ interface OrchestratorParams {
    * Phase 19 (UI-SPEC §Block 1) — lift sidecar-update flag to `App` so the
    * bottom TabNavigation can render the dot on «Панель управления».
    *
-   * Receives `sidecarAvailable && !sidecarDismissed` (already collapsed —
-   * caller does not need to apply dismissal logic itself).
+   * The flag is already off when the user has seen the update.
    */
   onSidecarUpdateChange?: (hasUpdate: boolean) => void;
 }
@@ -46,6 +46,7 @@ export function useControlPanelOrchestrator({
   onNavigateToSettings,
   onSidecarUpdateChange,
 }: OrchestratorParams) {
+  const { log: activityLog } = useActivityLog();
   const [creds, setCreds] = useState<SshCredentials | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -65,25 +66,12 @@ export function useControlPanelOrchestrator({
     () => localStorage.getItem("tt_ssh_last_port") ?? "22"
   );
 
-  // ─── Sidecar update cascade — SINGLE owner (D-05, PANEL-02/04) ───────────
-  //
-  // The entire sidecar-version / update-cascade state lives in ONE hook,
-  // instantiated EXACTLY ONCE here (the orchestrator is the single owner from
-  // Plan 08). It owns: the Stage-2 `checkSidecarForServer` refresh, the
-  // `useSidecarVersions` GitHub fetch, the `localSidecarAvailable` derivation
-  // (single source of truth for the bottom-tab dot, Overview Card #8 arrow,
-  // and ServerTabs «Сервис» dot), the dismiss/seen handlers, and the single
-  // `update-protocol-step` listener. Its value is exposed on `ControlPanelState`
-  // and drilled to `ServiceTabSection` / `ProtocolUpdateSection` by props —
-  // children NEVER call the cascade hook themselves (that would be a 2nd probe,
-  // the D-05 violation this consolidation removes). See useSidecarUpdateCascade.ts.
+  // The one owner of "this server has an update" (D-05). The marks reach the tabs by props:
+  // children never call this hook themselves.
   const {
-    serverInfoVersion,
     setServerInfoVersion,
     localSidecarAvailable,
-    latestFromGitHubCP,
     sidecarUpdateVisible,
-    handleSidecarUpdateApplied,
     handleSidecarUpdateSeen,
   } = useSidecarUpdateCascade({ creds, onSidecarUpdateChange });
 
@@ -118,8 +106,8 @@ export function useControlPanelOrchestrator({
     });
   }, []);
 
-  // 2s polling loop that picks up cross-context credential changes (the wizard
-  // writes `trusttunnel_control_refresh` after saving creds, in the same WebView).
+  // 2s polling loop that picks up credential changes made elsewhere in this WebView
+  // (`trusttunnel_control_refresh`; written after a server was rebooted and its panel left).
   //
   // C-02: the old body had a SECOND, unconditional `if (!creds)` branch that
   // called readStoredCredentials EVERY tick while disconnected — double-firing
@@ -187,7 +175,13 @@ export function useControlPanelOrchestrator({
     setIsFirstConnect(false);
     // Per D-10: lastHost/lastUser/lastPort are NOT cleared on disconnect
     setCreds(null);
-  }, []);
+    activityLog("STATE", "server.disconnect.done", "useControlPanelOrchestrator");
+    // G-38-14: close the pooled SSH connection too. Left open it was reused by the next
+    // «Подключиться» without a handshake, so a changed server key went unnoticed. The sign-out
+    // does not wait for it: a server that does not answer is a reason to leave. The error carries
+    // nothing the user needs, so it is dropped (and nothing is logged: D-29).
+    void invoke("ssh_disconnect_server").catch(() => {});
+  }, [activityLog]);
 
   return {
     // SSH state machine
@@ -200,15 +194,12 @@ export function useControlPanelOrchestrator({
     lastUser,
     lastPort,
     // Sidecar update detection (D-05 single source)
-    serverInfoVersion,
     setServerInfoVersion,
     localSidecarAvailable,
-    latestFromGitHubCP,
     sidecarUpdateVisible,
     // Callbacks
     handleConnect,
     handleDisconnect,
-    handleSidecarUpdateApplied,
     handleSidecarUpdateSeen,
     // Parent callbacks threaded through to the presentation layer
     onConfigExported,

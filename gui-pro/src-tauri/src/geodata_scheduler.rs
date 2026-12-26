@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tauri::Manager;
 
 use crate::commands::vpn::VpnStatus;
 use crate::geodata::{self, ActiveGroups, GroupRefreshOutcome, RU_WHITELIST_GROUP_ID};
@@ -127,6 +128,57 @@ pub fn classify_resolve_failure(error: &str) -> &'static str {
     }
 }
 
+/// How often a deferred geodata cycle looks again while the Kill Switch hold is up (E-06). The hold
+/// closes the internet on purpose, so a cycle would only fail; a minute is short enough that the
+/// update runs soon after the hold ends and long enough to cost nothing.
+const HELD_RECHECK_SECS: u64 = 60;
+
+/// How often the group caches that wait for the VPN are looked at again.
+const LISTS_RECHECK_SECS: u64 = 60;
+
+/// When a failed update is tried again, and how many times before the usual day. The first
+/// check of a session comes together with the automatic connect: a download that lost its connection
+/// to it used to wait for the next day, when the same happened again.
+const RETRY_SECS: u64 = 10 * 60;
+const RETRIES: u32 = 3;
+
+/// The pause after a cycle. `failures` counts the failed cycles in a row that are tried again soon.
+fn pause_after(failed: bool, failures: &mut u32) -> Duration {
+    *failures = if failed && *failures < RETRIES {
+        *failures + 1
+    } else {
+        0
+    };
+    Duration::from_secs(if *failures > 0 {
+        RETRY_SECS
+    } else {
+        GEODATA_UPDATE_INTERVAL_SECS
+    })
+}
+
+/// What a cycle leaves behind.
+#[derive(Default)]
+struct Cycle {
+    /// A group cache is old and waits for the VPN (see `ListSite`).
+    lists_wait: bool,
+    /// The `.dat` files or a group cache could not be asked for, loaded or written.
+    failed: bool,
+}
+
+/// What became of the `.dat` files in a cycle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatFiles {
+    Kept,
+    Replaced,
+    Failed,
+}
+
+/// Whether the Kill Switch hold is up (`AppState.held`); false when the state is not there yet.
+fn hold_active(app: &tauri::AppHandle) -> bool {
+    app.try_state::<crate::commands::AppState>()
+        .is_some_and(|state| state.held.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 /// Start the background update loop. Returns immediately.
 ///
 /// Takes an `AppHandle` for PROGRESS ONLY.
@@ -155,8 +207,18 @@ pub fn start_geodata_scheduler(
     tauri::async_runtime::spawn(async move {
         log_app("INFO", "[geodata] Scheduler started");
         tokio::time::sleep(Duration::from_secs(STARTUP_SETTLE_SECS)).await;
+        let mut failures = 0;
 
         loop {
+            // E-06: while the Kill Switch hold keeps the internet closed, no update cycle starts: no
+            // download, no progress, no failure line. The check repeats every HELD_RECHECK_SECS and
+            // the cycle runs once the hold ends.
+            if hold_active(&app) {
+                log_app("DEBUG", "[geodata] hold active - update deferred");
+                tokio::time::sleep(Duration::from_secs(HELD_RECHECK_SECS)).await;
+                continue;
+            }
+
             // IN-03: the wake future is constructed HERE, at the top of the iteration, and enabled
             // so the waiter is queued immediately. `notify_waiters()` stores no permit — it only
             // reaches waiters that already exist — so building it inside the `select!` below would
@@ -168,23 +230,72 @@ pub fn start_geodata_scheduler(
             // D-13: the toggle is re-read FROM DISK on every iteration, never captured at spawn.
             // That is what makes "flip it in Settings and the background work stops" true without
             // a restart.
+            let mut cycle = Cycle::default();
             if crate::app_settings::load_app_settings().geodata_auto_update {
-                run_cycle(&app, &geo_state, &vpn_status, &config_path, &lifecycle_flow).await;
+                cycle =
+                    run_cycle(&app, &geo_state, &vpn_status, &config_path, &lifecycle_flow).await;
             }
+            let mut lists_wait = cycle.lists_wait;
 
             // `sleep`, not `interval`: a slow cycle must not produce burst catch-up ticks.
             //
             // IN-03: ...and the sleep is interruptible. The wake fires only on an OFF→ON
             // transition, so this cannot become a spin: switching OFF, or re-saving the same value,
             // signals nothing, and a woken iteration re-reads the toggle from disk like any other.
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(GEODATA_UPDATE_INTERVAL_SECS)) => {}
-                _ = &mut woken => {
-                    log_app("INFO", "[geodata] auto-update switched on — checking now");
+            let mut next_cycle =
+                tokio::time::Instant::now() + pause_after(cycle.failed, &mut failures);
+            loop {
+                // Lists that wait for the VPN get a look every minute, and only they do.
+                let recheck = Duration::from_secs(LISTS_RECHECK_SECS);
+                let look = if lists_wait {
+                    next_cycle.min(tokio::time::Instant::now() + recheck)
+                } else {
+                    next_cycle
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep_until(look) => {}
+                    _ = &mut woken => {
+                        log_app("INFO", "[geodata] auto-update switched on — checking now");
+                        break;
+                    }
+                }
+                if tokio::time::Instant::now() >= next_cycle {
+                    break;
+                }
+                if current_status(&vpn_status) != VpnStatus::Connected {
+                    continue;
+                }
+                // Switched off in the meantime: nothing waits any more, and switching it on wakes
+                // the loop.
+                if !crate::app_settings::load_app_settings().geodata_auto_update {
+                    lists_wait = false;
+                    continue;
+                }
+                let groups = refresh_groups_and_apply(
+                    &app,
+                    &geo_state,
+                    &vpn_status,
+                    &config_path,
+                    &lifecycle_flow,
+                    false,
+                )
+                .await;
+                lists_wait = groups.waiting;
+                if groups.failed {
+                    let soon = tokio::time::Instant::now() + pause_after(true, &mut failures);
+                    next_cycle = next_cycle.min(soon);
                 }
             }
         }
     });
+}
+
+/// The status of the VPN now. `VpnStatus` is `Copy`, so no guard survives the call.
+fn current_status(vpn_status: &Arc<std::sync::Mutex<VpnStatus>>) -> VpnStatus {
+    match vpn_status.lock() {
+        Ok(guard) => *guard,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
 }
 
 /// One update cycle. Every failure leg — network unreachable, HTTP error, guard rejection, write
@@ -193,13 +304,14 @@ pub fn start_geodata_scheduler(
 ///
 /// The `app` handle is for PROGRESS ONLY (see `start_geodata_scheduler`): a running download reports
 /// itself on the card. Failures stay silent — D-08/D-09 are untouched.
+///
 async fn run_cycle(
     app: &tauri::AppHandle,
     geo_state: &Arc<GeoDataState>,
     vpn_status: &Arc<std::sync::Mutex<VpnStatus>>,
     config_path: &Arc<std::sync::Mutex<Option<String>>>,
     lifecycle_flow: &Arc<tokio::sync::Mutex<()>>,
-) {
+) -> Cycle {
     // Both halves of the cycle feed one flag, and the apply gate is consulted ONCE at the end.
     // Two gate call sites would mean two `VpnStatus` reads and two re-resolves in a cycle that
     // refreshed both a `.dat` file and a group cache — the second doing the first one's work again.
@@ -207,21 +319,44 @@ async fn run_cycle(
     // Note the missing early `return` between them: a `.dat` fetch that failed (upstream down, no
     // network) says nothing about the group sources, which are different hosts entirely. The group
     // half runs regardless — one dead source must not freeze the other pipeline for a day.
-    let mut anything_changed = refresh_dat_files(app, geo_state).await;
+    let dat_files = refresh_dat_files(app, geo_state).await;
 
     // ── Half 2: the group caches (D-14) ──
     // Deliberately OUTSIDE the single-flight guard — see `refresh_dat_files`. Same per-cycle toggle
     // read: one toggle still governs the whole automatic path (D-13).
-    if refresh_group_caches().await {
-        anything_changed = true;
-    }
-
-    if anything_changed {
-        apply_if_safe(geo_state, vpn_status, config_path, lifecycle_flow).await;
+    let groups = refresh_groups_and_apply(
+        app,
+        geo_state,
+        vpn_status,
+        config_path,
+        lifecycle_flow,
+        dat_files == DatFiles::Replaced,
+    )
+    .await;
+    Cycle {
+        lists_wait: groups.waiting,
+        failed: groups.failed || dat_files == DatFiles::Failed,
     }
 }
 
-/// Half 1 of a cycle: the `.dat` databases. Returns true when a new release was committed.
+/// The group half and the one apply that follows it. `already_changed` says that a `.dat` file was
+/// replaced before.
+async fn refresh_groups_and_apply(
+    app: &tauri::AppHandle,
+    geo_state: &Arc<GeoDataState>,
+    vpn_status: &Arc<std::sync::Mutex<VpnStatus>>,
+    config_path: &Arc<std::sync::Mutex<Option<String>>>,
+    lifecycle_flow: &Arc<tokio::sync::Mutex<()>>,
+    already_changed: bool,
+) -> GroupPass {
+    let groups = refresh_group_caches(app, vpn_status).await;
+    if already_changed || groups.replaced {
+        apply_if_safe(geo_state, vpn_status, config_path, lifecycle_flow).await;
+    }
+    groups
+}
+
+/// Half 1 of a cycle: the `.dat` databases.
 ///
 /// **Why the single-flight guard lives HERE and not around the whole cycle (WR-02).** D-17's guard
 /// exists so the scheduler and the manual «Обновить» button are never two writers against the same
@@ -239,7 +374,7 @@ async fn run_cycle(
 /// It is still held across the ENTIRE download → parse → write → memory-refresh sequence inside
 /// `auto_update_dat_inner`, which is the part that matters: `resolve_entries` reads categories from
 /// memory but group caches from disk, so releasing it earlier would open a mixed-state window.
-async fn refresh_dat_files(app: &tauri::AppHandle, geo_state: &Arc<GeoDataState>) -> bool {
+async fn refresh_dat_files(app: &tauri::AppHandle, geo_state: &Arc<GeoDataState>) -> DatFiles {
     // D-17: skip this cycle rather than queue behind a manual download. Non-blocking `try_lock`,
     // never an awaited acquisition — a queued cycle would fire a second full download the moment
     // the user's one finished, against files that are already fresh.
@@ -250,7 +385,7 @@ async fn refresh_dat_files(app: &tauri::AppHandle, geo_state: &Arc<GeoDataState>
                 "INFO",
                 "[geodata] auto-update: skipped — another update is already in flight",
             );
-            return false;
+            return DatFiles::Kept;
         }
     };
     // The card's button is disabled while this runs. Not a D-04 violation: nothing is announced,
@@ -281,33 +416,93 @@ async fn refresh_dat_files(app: &tauri::AppHandle, geo_state: &Arc<GeoDataState>
                 "INFO",
                 &format!("[geodata] auto-update failed: {}", classify_dat_failure(&e)),
             );
-            false
+            DatFiles::Failed
         }
         Ok(AutoUpdateOutcome::UpToDate) => {
             log_app("INFO", "[geodata] auto-update: already up to date");
-            false
+            DatFiles::Kept
         }
         Ok(AutoUpdateOutcome::Rejected) => {
             log_app(
                 "WARN",
                 "[geodata] auto-update: download rejected by the parse guard — previous database kept",
             );
-            false
+            DatFiles::Kept
         }
         Ok(AutoUpdateOutcome::Updated { tag }) => {
             log_app("INFO", &format!("[geodata] auto-update: updated to {tag}"));
-            true
+            DatFiles::Replaced
         }
     }
 }
 
+/// How the site that has the lists of the groups can be asked now.
+///
+/// Its name says what this PC is busy with, and nothing about the lists is urgent, so the app never
+/// asks it past the VPN by itself. The Russian whitelist and the `.dat` files come from GitHub, a
+/// name that says nothing, and do not wait. A tile the user switches on is fetched at once in any
+/// state: that is the user's own request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListSite {
+    /// The request goes through the VPN.
+    ThroughVpn,
+    /// Not connected. The caches wait, and the loop looks again in a minute.
+    Waits,
+    /// Connected, but the user's rules send the site, or the app itself, past the VPN.
+    PastVpn,
+}
+
+fn list_site(
+    status: VpnStatus,
+    rules: &crate::probe_routes::DirectRules,
+    addresses: &[std::net::IpAddr],
+) -> ListSite {
+    if status != VpnStatus::Connected {
+        ListSite::Waits
+    } else if rules.sends_list_site_direct(addresses) {
+        ListSite::PastVpn
+    } else {
+        ListSite::ThroughVpn
+    }
+}
+
+/// `list_site` with the state of this moment. The name is looked up only while connected: the
+/// address decides when the rules hold direct ranges, and the lookup itself says the name too.
+async fn list_site_now(vpn_status: &Arc<std::sync::Mutex<VpnStatus>>) -> ListSite {
+    if current_status(vpn_status) != VpnStatus::Connected {
+        return ListSite::Waits;
+    }
+    let addresses: Vec<std::net::IpAddr> = tokio::net::lookup_host((geodata::IPLIST_HOST, 443))
+        .await
+        .map(|found| found.map(|address| address.ip()).collect())
+        .unwrap_or_default();
+    // The status again: the lookup may have taken its time.
+    list_site(
+        current_status(vpn_status),
+        &crate::probe_routes::current(),
+        &addresses,
+    )
+}
+
+/// What one pass over the group caches did.
+struct GroupPass {
+    /// At least one cache was replaced, i.e. routing has something new to see.
+    replaced: bool,
+    /// At least one old cache waits for the VPN.
+    waiting: bool,
+    /// At least one could not be loaded: the old one stays in use.
+    failed: bool,
+}
+
 /// Refresh every group cache the user is actually using and that is older than the cadence.
-/// Returns true when at least one cache was replaced, i.e. when routing has something new to see.
 ///
 /// There is no in-memory refresh step here and no analogue of the `.dat` mixed-state hazard:
 /// `routing_rules::resolve_entries` reads group caches from DISK on every resolve, so an atomic
 /// file swap IS the update.
-async fn refresh_group_caches() -> bool {
+async fn refresh_group_caches(
+    app: &tauri::AppHandle,
+    vpn_status: &Arc<std::sync::Mutex<VpnStatus>>,
+) -> GroupPass {
     // Both truth sources fail open to empty: a corrupt routing_rules.json must not stop the
     // whitelist from refreshing, and vice versa.
     let active = geodata::load_active_groups().unwrap_or_default();
@@ -320,13 +515,28 @@ async fn refresh_group_caches() -> bool {
 
     let considered = ids.len();
     let (mut refreshed, mut rejected, mut failed) = (0usize, 0usize, 0usize);
+    let (mut waiting, mut past_vpn) = (0usize, 0usize);
 
     for id in ids {
+        // Asked before every single request, not once: a pass can take minutes.
+        if id != RU_WHITELIST_GROUP_ID && geodata::group_cache_wants_refresh(&id, ttl) {
+            match list_site_now(vpn_status).await {
+                ListSite::ThroughVpn => {}
+                ListSite::Waits => {
+                    waiting += 1;
+                    continue;
+                }
+                ListSite::PastVpn => {
+                    past_vpn += 1;
+                    continue;
+                }
+            }
+        }
         // Each id is handled independently: a group whose source is down, whose id no longer
         // exists upstream, or whose result was refused must not abort the rest of the cycle. Every
         // failure leg is silent to the user, leaves that cache untouched, and is retried next
         // cycle (D-08, D-09).
-        match geodata::refresh_group_cache_if_stale(&id, ttl).await {
+        match geodata::refresh_group_cache_if_stale(&id, ttl, Some(app)).await {
             Ok(GroupRefreshOutcome::Fresh) => {}
             Ok(GroupRefreshOutcome::Refreshed { .. }) => refreshed += 1,
             Ok(GroupRefreshOutcome::Rejected) => rejected += 1,
@@ -341,11 +551,16 @@ async fn refresh_group_caches() -> bool {
         "INFO",
         &format!(
             "[geodata] group caches: {considered} considered, {refreshed} refreshed, \
-             {rejected} rejected, {failed} failed"
+             {rejected} rejected, {failed} failed, {waiting} waiting for the VPN, \
+             {past_vpn} left out by the rules"
         ),
     );
 
-    refreshed > 0
+    GroupPass {
+        replaced: refreshed > 0,
+        waiting: waiting > 0,
+        failed: failed > 0,
+    }
 }
 
 /// Which group caches this cycle should consider — the deduplicated UNION of the two places a
@@ -454,11 +669,7 @@ async fn apply_if_safe(
 
     // Scoped locks: `VpnStatus` is `Copy` and the path is cloned, so no `std::sync` guard survives
     // past this function (a guard held across an `.await` would make the spawned future non-`Send`).
-    let status = match vpn_status.lock() {
-        Ok(guard) => *guard,
-        Err(poisoned) => *poisoned.into_inner(),
-    };
-    if !safe_to_apply(status) {
+    if !safe_to_apply(current_status(vpn_status)) {
         log_app(
             "INFO",
             "[geodata] auto-update: routing re-resolve deferred — tunnel is not idle",
@@ -518,7 +729,10 @@ async fn apply_if_safe(
         }
         Err(e) => {
             eprintln!("[geodata] auto-update: re-resolve task failed: {e}");
-            log_app("WARN", "[geodata] auto-update: re-resolve task failed: join error");
+            log_app(
+                "WARN",
+                "[geodata] auto-update: re-resolve task failed: join error",
+            );
         }
     }
     ApplyOutcome::Applied
@@ -537,11 +751,26 @@ mod tests {
         assert!(safe_to_apply(VpnStatus::Disconnected), "idle: safe");
         assert!(safe_to_apply(VpnStatus::Error), "failed and idle: safe");
 
-        assert!(!safe_to_apply(VpnStatus::Connected), "live tunnel must never be touched");
-        assert!(!safe_to_apply(VpnStatus::Connecting), "connect is mid-flight");
-        assert!(!safe_to_apply(VpnStatus::Reconnecting), "tunnel re-establish is mid-flight");
-        assert!(!safe_to_apply(VpnStatus::Recovering), "waiting for the adapter, connect will follow");
-        assert!(!safe_to_apply(VpnStatus::Disconnecting), "teardown is mid-flight");
+        assert!(
+            !safe_to_apply(VpnStatus::Connected),
+            "live tunnel must never be touched"
+        );
+        assert!(
+            !safe_to_apply(VpnStatus::Connecting),
+            "connect is mid-flight"
+        );
+        assert!(
+            !safe_to_apply(VpnStatus::Reconnecting),
+            "tunnel re-establish is mid-flight"
+        );
+        assert!(
+            !safe_to_apply(VpnStatus::Recovering),
+            "waiting for the adapter, connect will follow"
+        );
+        assert!(
+            !safe_to_apply(VpnStatus::Disconnecting),
+            "teardown is mid-flight"
+        );
     }
 
     /// IN-03 truth: a wake that arrives while the loop is busy is NOT lost.
@@ -573,7 +802,9 @@ mod tests {
         notify.notify_waiters();
         let late = notify.notified();
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), late).await.is_err(),
+            tokio::time::timeout(Duration::from_millis(50), late)
+                .await
+                .is_err(),
             "notify_waiters stores no permit — a waiter created afterwards must not be woken"
         );
     }
@@ -625,7 +856,10 @@ mod tests {
             "",
         ] {
             let class = classify_dat_failure(probe);
-            assert!(CLASSES.contains(&class), "unexpected class {class} for {probe}");
+            assert!(
+                CLASSES.contains(&class),
+                "unexpected class {class} for {probe}"
+            );
             assert!(
                 !class.contains("http"),
                 "no class may echo a URL fragment from the error"
@@ -655,7 +889,10 @@ mod tests {
             "",
         ] {
             let class = classify_resolve_failure(probe);
-            assert!(CLASSES.contains(&class), "unexpected class {class} for {probe}");
+            assert!(
+                CLASSES.contains(&class),
+                "unexpected class {class} for {probe}"
+            );
             assert!(
                 !class.contains("my-private-group") && !class.contains("another_one"),
                 "no class may echo the group id from the error"
@@ -765,8 +1002,14 @@ mod tests {
             1,
             "a group present in BOTH sources must be refreshed once, not twice"
         );
-        assert!(selected.contains(&"youtube".to_string()), "active-only group is included");
-        assert!(selected.contains(&"music".to_string()), "rules-only group is included");
+        assert!(
+            selected.contains(&"youtube".to_string()),
+            "active-only group is included"
+        );
+        assert!(
+            selected.contains(&"music".to_string()),
+            "rules-only group is included"
+        );
         assert!(
             selected.contains(&"porn".to_string()),
             "a legacy bare value (no prefix) resolves to the same bare id"
@@ -775,20 +1018,30 @@ mod tests {
             selected.contains(&RU_WHITELIST_GROUP_ID.to_string()),
             "the reserved whitelist id is included when its flag is set"
         );
-        assert_eq!(selected.len(), 5, "exactly the five distinct ids, nothing else");
+        assert_eq!(
+            selected.len(),
+            5,
+            "exactly the five distinct ids, nothing else"
+        );
     }
 
     /// The reserved whitelist id follows its flag, and nothing else conjures it up.
     #[test]
     fn groups_to_refresh_includes_the_whitelist_only_when_its_flag_is_set() {
-        let off = ActiveGroups { ru_whitelist: false, iplist_groups: vec![] };
+        let off = ActiveGroups {
+            ru_whitelist: false,
+            iplist_groups: vec![],
+        };
         assert!(
             !groups_to_refresh(&off, &RoutingRules::default())
                 .contains(&RU_WHITELIST_GROUP_ID.to_string()),
             "whitelist off: nothing to refresh"
         );
 
-        let on = ActiveGroups { ru_whitelist: true, iplist_groups: vec![] };
+        let on = ActiveGroups {
+            ru_whitelist: true,
+            iplist_groups: vec![],
+        };
         assert_eq!(
             groups_to_refresh(&on, &RoutingRules::default()),
             vec![RU_WHITELIST_GROUP_ID.to_string()],
@@ -834,21 +1087,169 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failed_update_is_tried_again_soon_and_a_few_times_only() {
+        let (soon, day) = (
+            Duration::from_secs(RETRY_SECS),
+            Duration::from_secs(GEODATA_UPDATE_INTERVAL_SECS),
+        );
+        let mut failures = 0;
+        assert_eq!(pause_after(false, &mut failures), day);
+        let pauses: Vec<_> = (0..5).map(|_| pause_after(true, &mut failures)).collect();
+        assert_eq!(
+            pauses,
+            [soon, soon, soon, day, soon],
+            "the next day starts anew"
+        );
+        assert_eq!(pause_after(false, &mut failures), day);
+        assert_eq!(pause_after(true, &mut failures), soon);
+    }
+
+    /// The lists come from other hosts than the `.dat` files, so a failure of either half has to bring
+    /// the next cycle forward, also when the lists were only looked at between two cycles.
+    #[test]
+    fn a_list_that_was_not_loaded_is_tried_again_soon_as_well() {
+        let source = include_str!("./geodata_scheduler.rs").replace("\r\n", "\n");
+        let production = source.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        for link in [
+            "failed: failed > 0,",
+            "failed: groups.failed || dat_files == DatFiles::Failed,",
+            "pause_after(cycle.failed, &mut failures)",
+            "if groups.failed {",
+        ] {
+            assert_eq!(production.matches(link).count(), 1, "{link}");
+        }
+    }
+
     /// The cadence and the settle delay must stay sane values: a settle delay longer than the
     /// interval would mean the first check never runs on a short session, and a zero interval would
     /// spin the loop.
     #[test]
     fn cadence_constants_are_coherent() {
-        assert_eq!(GEODATA_UPDATE_INTERVAL_SECS, 24 * 60 * 60, "D-11: one check per day");
+        assert_eq!(
+            GEODATA_UPDATE_INTERVAL_SECS,
+            24 * 60 * 60,
+            "D-11: one check per day"
+        );
         // Const blocks: both operands are compile-time constants, so the ordering invariant is
         // proved while the test binary is compiled and cannot be skipped by a filtered run.
         // See connectivity.rs `offline_floor_is_snappy` for which command actually enforces it.
-        const { assert!(STARTUP_SETTLE_SECS > 0, "the first check must not race startup work") };
+        const {
+            assert!(
+                STARTUP_SETTLE_SECS > 0,
+                "the first check must not race startup work"
+            )
+        };
         const {
             assert!(
                 STARTUP_SETTLE_SECS < GEODATA_UPDATE_INTERVAL_SECS,
                 "the settle delay must be far shorter than the cadence"
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod held_deferral_tests {
+    fn production() -> String {
+        let source = include_str!("./geodata_scheduler.rs").replace("\r\n", "\n");
+        source
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_scheduler_defers_the_cycle_while_the_hold_is_up() {
+        let src = production();
+        let from = src
+            .find("pub fn start_geodata_scheduler(")
+            .expect("the scheduler");
+        let body = &src[from..];
+        let body = &body[..body.find("\n}\n").expect("end of the scheduler")];
+        let held = body.find("hold_active(&app)").expect("the held check");
+        let cycle = body.find("run_cycle(").expect("the cycle");
+        assert!(held < cycle, "the held check comes before the cycle");
+        let toggle = body.find("geodata_auto_update").expect("the toggle read");
+        assert!(held < toggle, "no toggle read or work while held");
+        assert!(body.contains("HELD_RECHECK_SECS"));
+        assert!(body.contains("[geodata] hold active - update deferred"));
+    }
+
+    #[test]
+    fn the_hold_recheck_is_one_minute() {
+        assert_eq!(super::HELD_RECHECK_SECS, 60);
+    }
+
+    /// The site with the lists is never asked past the VPN by the app itself.
+    #[test]
+    fn the_list_site_is_asked_only_through_the_vpn() {
+        use super::{list_site, ListSite, VpnStatus};
+        let rules = crate::probe_routes::DirectRules::default();
+        assert_eq!(
+            list_site(VpnStatus::Connected, &rules, &[]),
+            ListSite::ThroughVpn
+        );
+        for status in [
+            VpnStatus::Disconnected,
+            VpnStatus::Connecting,
+            VpnStatus::Disconnecting,
+            VpnStatus::Reconnecting,
+            VpnStatus::Recovering,
+            VpnStatus::Error,
+        ] {
+            assert_eq!(list_site(status, &rules, &[]), ListSite::Waits);
+        }
+        // Connected, but the address of the site lies in a direct range.
+        let ranges = crate::probe_routes::DirectRules::of_policy(
+            "general",
+            &["192.0.2.0/24".to_string()],
+            &[],
+        );
+        let at = |address: &str| [address.parse().expect("an address")];
+        assert_eq!(
+            list_site(VpnStatus::Connected, &ranges, &at("192.0.2.7")),
+            ListSite::PastVpn
+        );
+        assert_eq!(
+            list_site(VpnStatus::Connected, &ranges, &at("198.51.100.7")),
+            ListSite::ThroughVpn
+        );
+    }
+
+    /// The question stands before every request of the automatic path, and only the whitelist from
+    /// GitHub goes without it.
+    #[test]
+    fn every_group_asks_for_the_vpn_before_its_request() {
+        let src = production();
+        let from = src
+            .find("async fn refresh_group_caches(")
+            .expect("the group half");
+        let body = &src[from..];
+        let body = &body[..body.find("\n}\n").expect("end of the group half")];
+        let each = body.find("for id in ids").expect("the loop");
+        let gate = body.find("list_site_now(vpn_status)").expect("the gate");
+        let request = body
+            .find("refresh_group_cache_if_stale(")
+            .expect("the request");
+        assert!(each < gate && gate < request, "{body}");
+        assert!(body.contains("id != RU_WHITELIST_GROUP_ID"));
+        // Only a tunnel that is up starts a pass between two daily cycles.
+        let from = src
+            .find("pub fn start_geodata_scheduler(")
+            .expect("the scheduler");
+        let body = &src[from..];
+        let body = &body[..body.find("\n}\n").expect("end of the scheduler")];
+        let connected = body
+            .find("current_status(&vpn_status) != VpnStatus::Connected")
+            .expect("the status check");
+        let pass = body
+            .find("refresh_groups_and_apply(")
+            .expect("the pass between two cycles");
+        assert!(connected < pass);
     }
 }

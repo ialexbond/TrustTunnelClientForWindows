@@ -71,6 +71,23 @@ describe("Toggle", () => {
     ).toBeInTheDocument();
   });
 
+  it("aria-describedby links the switch to its hint", () => {
+    render(
+      <>
+        <Toggle checked={false} onChange={() => {}} label="Local network" aria-describedby="why" disabled />
+        <p id="why">Available only with Kill Switch on</p>
+      </>
+    );
+    const toggle = screen.getByRole("switch", { name: "Local network" });
+    expect(toggle).toHaveAttribute("aria-describedby", "why");
+    expect(toggle).toHaveAccessibleDescription("Available only with Kill Switch on");
+  });
+
+  it("has no aria-describedby unless asked", () => {
+    render(<Toggle checked={false} onChange={() => {}} label="Plain" />);
+    expect(screen.getByRole("switch", { name: "Plain" })).not.toHaveAttribute("aria-describedby");
+  });
+
   it("aria-checked is true when checked", () => {
     render(<Toggle checked={true} onChange={() => {}} label="On" />);
     expect(screen.getByRole("switch")).toHaveAttribute("aria-checked", "true");
@@ -123,6 +140,22 @@ describe("Toggle", () => {
   it("loading: preserves the on/off position (aria-checked unchanged)", () => {
     render(<Toggle checked={true} onChange={() => {}} label="BBR" loading />);
     expect(screen.getByRole("switch")).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("descriptionId puts the id on the description so aria-describedby can read it", () => {
+    render(
+      <Toggle
+        checked={true}
+        onChange={() => {}}
+        label="LAN"
+        description="Needs Kill Switch"
+        descriptionId="toggle-test-desc"
+        aria-describedby="toggle-test-desc"
+        disabled
+      />
+    );
+    expect(screen.getByText("Needs Kill Switch")).toHaveAttribute("id", "toggle-test-desc");
+    expect(screen.getByRole("switch")).toHaveAccessibleDescription("Needs Kill Switch");
   });
 
   it("does not import from colors module", () => {

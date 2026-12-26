@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -156,6 +157,115 @@ TEST_F(PingOfflineTest, Timeout) {
 
     ASSERT_EQ(test_ctx.results.size(), std::size(TEST_DATA));
     ASSERT_TRUE(test_ctx.finished);
+}
+
+// A filter has dropped the first ClientHello, and the other one gets through. Nobody waits for the next round.
+TEST_F(PingOfflineTest, OtherClientHelloInTheSameRound) {
+    VpnEndpoint endpoint = {.address = sockaddr_from_str("94.140.14.200:443"), .name = "example.org"};
+    SocketAddress address{endpoint.address};
+    test::mock_ping_sockets::set_tcp_error(address, 0);
+    test::mock_ping_sockets::set_tcp_silent_connections(address, 1);
+
+    TestCtx test_ctx = generate_test_ctx();
+    PingInfo info = {
+            .loop = test_ctx.loop,
+            .network_manager = test_ctx.network_manager,
+            .endpoints = {&endpoint, 1},
+            .timeout_ms = LONG_PING_TIMEOUT_MS,
+            .nrounds = 1,
+            .anti_dpi = true,
+            .handoff = true,
+    };
+    auto start = std::chrono::steady_clock::now();
+    test_ctx.ping.reset(ping_start(&info, {standard_ping_cb, &test_ctx}));
+    run_event_loop();
+
+    ASSERT_TRUE(test_ctx.finished);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, Millis{SHORT_PING_TIMEOUT_MS});
+    EXPECT_EQ(2, test::mock_ping_sockets::get_tcp_connections_num(address));
+    ASSERT_EQ(1, test_ctx.results.size());
+    PingResult &result = test_ctx.results.begin()->second;
+    EXPECT_EQ(PING_OK, result.status);
+    EXPECT_FALSE(result.relay);
+    ASSERT_TRUE(result.conn_state);
+    tcp_socket_destroy((TcpSocket *) result.conn_state);
+}
+
+TEST_F(PingOfflineTest, NoAnswerToAnyClientHello) {
+    VpnEndpoint endpoint = {.address = sockaddr_from_str("94.140.14.200:443"), .name = "example.org"};
+    SocketAddress address{endpoint.address};
+    test::mock_ping_sockets::set_tcp_error(address, 0);
+    test::mock_ping_sockets::set_tcp_silent_connections(address, 10);
+
+    TestCtx test_ctx = generate_test_ctx();
+    PingInfo info = {
+            .loop = test_ctx.loop,
+            .network_manager = test_ctx.network_manager,
+            .endpoints = {&endpoint, 1},
+            .timeout_ms = SHORT_PING_TIMEOUT_MS,
+            .nrounds = 1,
+            .anti_dpi = true,
+    };
+    test_ctx.ping.reset(ping_start(&info, {standard_ping_cb, &test_ctx}));
+    run_event_loop();
+
+    ASSERT_TRUE(test_ctx.finished);
+    EXPECT_EQ(2, test::mock_ping_sockets::get_tcp_connections_num(address));
+    ASSERT_EQ(1, test_ctx.results.size());
+    EXPECT_EQ(PING_TIMEDOUT, test_ctx.results.begin()->second.status);
+}
+
+// The network is away before the second connection starts: the round has nothing to wait for
+TEST_F(PingOfflineTest, SecondConnectionFailsAtOnce) {
+    VpnEndpoint endpoint = {.address = sockaddr_from_str("94.140.14.200:443"), .name = "example.org"};
+    SocketAddress address{endpoint.address};
+    test::mock_ping_sockets::set_tcp_error(address, 0);
+    test::mock_ping_sockets::set_tcp_silent_connections(address, 1, /*then_reset*/ true);
+
+    TestCtx test_ctx = generate_test_ctx();
+    PingInfo info = {
+            .loop = test_ctx.loop,
+            .network_manager = test_ctx.network_manager,
+            .endpoints = {&endpoint, 1},
+            .timeout_ms = LONG_PING_TIMEOUT_MS,
+            .nrounds = 1,
+            .anti_dpi = true,
+    };
+    auto start = std::chrono::steady_clock::now();
+    test_ctx.ping.reset(ping_start(&info, {standard_ping_cb, &test_ctx}));
+    run_event_loop();
+
+    ASSERT_TRUE(test_ctx.finished);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, Millis{SHORT_PING_TIMEOUT_MS});
+    ASSERT_EQ(1, test_ctx.results.size());
+    EXPECT_EQ(PING_SOCKET_ERROR, test_ctx.results.begin()->second.status);
+}
+
+// An endpoint may refuse a client without a word, there is nothing to wait for either
+TEST_F(PingOfflineTest, ClosedConnections) {
+    VpnEndpoint endpoint = {.address = sockaddr_from_str("94.140.14.200:443"), .name = "example.org"};
+    SocketAddress address{endpoint.address};
+    test::mock_ping_sockets::set_tcp_error(address, 0);
+    test::mock_ping_sockets::set_tcp_closed(address);
+
+    TestCtx test_ctx = generate_test_ctx();
+    PingInfo info = {
+            .loop = test_ctx.loop,
+            .network_manager = test_ctx.network_manager,
+            .endpoints = {&endpoint, 1},
+            .timeout_ms = LONG_PING_TIMEOUT_MS,
+            .nrounds = 1,
+            .anti_dpi = true,
+    };
+    auto start = std::chrono::steady_clock::now();
+    test_ctx.ping.reset(ping_start(&info, {standard_ping_cb, &test_ctx}));
+    run_event_loop();
+
+    ASSERT_TRUE(test_ctx.finished);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, Millis{SHORT_PING_TIMEOUT_MS});
+    EXPECT_EQ(2, test::mock_ping_sockets::get_tcp_connections_num(address));
+    ASSERT_EQ(1, test_ctx.results.size());
+    EXPECT_EQ(PING_SOCKET_ERROR, test_ctx.results.begin()->second.status);
 }
 
 TEST_F(PingOfflineTest, Multiple) {

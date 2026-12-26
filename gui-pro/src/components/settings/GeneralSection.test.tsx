@@ -4,8 +4,12 @@ import { invoke } from "@tauri-apps/api/core";
 import i18n from "../../shared/i18n";
 import ru from "../../shared/i18n/locales/ru.json";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { save } from "@tauri-apps/plugin-dialog";
 import { GeneralSection } from "./GeneralSection";
+import { logArchiveFileName } from "../../shared/utils/logArchiveFileName";
 import { GEODATA_AUTO_UPDATE_CHANGED } from "../../shared/utils/geodataAutoUpdateSignal";
+import { VpnProvider, useOptionalVpn, RECONNECT_BUSY, RECONNECT_SUPERSEDED, type VpnContextValue, type ReconnectBefore } from "../../shared/context/VpnContext";
+import type { VpnStatus } from "../../shared/types";
 
 // No `@tauri-apps/plugin-autostart` module mock anymore — and that absence is the point. The
 // autostart row writes through plain Tauri commands (`get_autostart`/`set_autostart`) since the
@@ -76,7 +80,7 @@ describe("GeneralSection", () => {
 
   it("renders description", () => {
     render(<GeneralSection {...defaultProps} />);
-    expect(screen.getByText("Поведение при запуске приложения")).toBeInTheDocument();
+    expect(screen.getByText("Запуск, защита DNS и логи")).toBeInTheDocument();
   });
 
   it("renders autostart toggle", () => {
@@ -131,6 +135,7 @@ describe("GeneralSection", () => {
     for (const name of [
       "Запускать вместе с системой",
       "Запускать в свёрнутом режиме",
+      "Защита от утечек DNS",
       "Собирать логи",
       "Обновлять базу маршрутов автоматически",
     ]) {
@@ -891,12 +896,14 @@ describe("GeneralSection", () => {
    * accessible names IN ORDER — the order itself is the claim, unlike an assertion that reaches a
    * single control by its index.
    */
-  it("renders the four rows in the fixed order: autostart, start minimized, logging, geodata", () => {
+  it("renders the six rows in the fixed order: autostart, start minimized, DNS leaks, logging, client verbose, geodata", () => {
     render(<GeneralSection {...defaultProps} />);
     expect(screen.getAllByRole("switch").map((el) => el.getAttribute("aria-label"))).toEqual([
       "Запускать вместе с системой",
       "Запускать в свёрнутом режиме",
+      "Защита от утечек DNS",
       "Собирать логи",
+      "Подробный журнал клиента",
       "Обновлять базу маршрутов автоматически",
     ]);
   });
@@ -915,7 +922,7 @@ describe("GeneralSection", () => {
       "Запускать TrustTunnel при старте Windows",
       "Скрывать окно при запуске, показывать только в трее",
       ru.settings.app.logging_desc,
-      "Базы GeoIP/GeoSite и списки групп обновляются в фоне раз в сутки",
+      ru.settings.app.geodata_auto_update_desc,
     ]) {
       expect(screen.getByText(description)).toBeInTheDocument();
     }
@@ -971,8 +978,8 @@ describe("GeneralSection", () => {
     expect(loggingRow.contains(folder)).toBe(true);
     // Not the whole card: the row that holds the icon must not also hold another setting.
     expect(loggingRow.contains(autostartSwitch)).toBe(false);
-    // The card still reads as four rows — the icon widened a right-hand group, it did not add one.
-    expect(screen.getAllByRole("switch")).toHaveLength(4);
+    // The card still reads as six rows — the icon widened a right-hand group, it did not add one.
+    expect(screen.getAllByRole("switch")).toHaveLength(6);
   });
 
   it("asks the app to open the log folder when the icon is pressed", async () => {
@@ -985,6 +992,161 @@ describe("GeneralSection", () => {
     render(<GeneralSection {...defaultProps} />);
     fireEvent.click(await screen.findByRole("button", { name: "Показать в папке" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_logs_folder"));
+  });
+
+  // ─── «Очистить логи»: an icon beside the folder, behind a confirmation ───
+
+  function withLoggingOn(clear: () => Promise<unknown> = async () => null) {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "get_start_minimized") return false;
+      if (cmd === "get_logging_enabled") return true;
+      if (cmd === "get_geodata_auto_update") return true;
+      if (cmd === "clear_log_files") return clear();
+      return null;
+    });
+  }
+
+  it("shows no «Очистить логи» icon while the log is off", () => {
+    render(<GeneralSection {...defaultProps} />);
+    expect(screen.queryByRole("button", { name: "Очистить логи" })).toBeNull();
+  });
+
+  it("puts «Очистить логи» in the logging row and only asks when pressed", async () => {
+    withLoggingOn();
+    render(<GeneralSection {...defaultProps} />);
+
+    const clear = await screen.findByRole("button", { name: "Очистить логи" });
+    const loggingSwitch = screen.getByRole("switch", { name: "Собирать логи" });
+    expect(rowOf(loggingSwitch, "Собирать логи").contains(clear)).toBe(true);
+    expect(clear.textContent?.trim()).toBe("");
+
+    fireEvent.click(clear);
+    expect(await screen.findByText("Очистить логи?")).toBeVisible();
+    expect(screen.getByText(ru.settings.app.logging_clear_message)).toBeVisible();
+    expect(invoke).not.toHaveBeenCalledWith("clear_log_files");
+  });
+
+  it("clears nothing when the question is cancelled", async () => {
+    withLoggingOn();
+    render(<GeneralSection {...defaultProps} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Очистить логи" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Отмена" }));
+
+    await waitFor(() => expect(screen.queryByText("Очистить логи?")).toBeNull());
+    expect(invoke).not.toHaveBeenCalledWith("clear_log_files");
+  });
+
+  it("clears the logs on confirm and says so", async () => {
+    withLoggingOn();
+    const onSaved = vi.fn();
+    render(<GeneralSection onSaved={onSaved} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Очистить логи" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Очистить" }));
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("clear_log_files"));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("messages.logs_cleared"));
+    await waitFor(() => expect(screen.queryByText("Очистить логи?")).toBeNull());
+  });
+
+  it("reports a failed clear with its own sentence, never the backend's code", async () => {
+    withLoggingOn(async () => {
+      throw "LOGS_CLEAR_PARTIAL";
+    });
+    const onSaved = vi.fn();
+    const onSaveFailed = vi.fn();
+    render(<GeneralSection onSaved={onSaved} onSaveFailed={onSaveFailed} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Очистить логи" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Очистить" }));
+
+    await waitFor(() =>
+      expect(onSaveFailed).toHaveBeenCalledWith("messages.logs_clear_failed")
+    );
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  // ─── «Сохранить логи в архив»: a save dialog, then one ZIP written by the app ───
+
+  it("names the archive by date and time so archives sort", () => {
+    expect(logArchiveFileName(new Date(2026, 10, 4, 9, 5))).toBe(
+      "TrustTunnel-logs-2026-11-04_09-05.zip"
+    );
+  });
+
+  it("shows no archive icon while the log is off", () => {
+    render(<GeneralSection {...defaultProps} />);
+    expect(screen.queryByRole("button", { name: "Сохранить логи в архив" })).toBeNull();
+  });
+
+  it("asks where to save, then has the app write the archive there", async () => {
+    withLoggingOn();
+    vi.mocked(save).mockResolvedValue("C:/Users/x/Desktop/logs.zip");
+    const onSaved = vi.fn();
+    render(<GeneralSection onSaved={onSaved} />);
+
+    const icon = await screen.findByRole("button", { name: "Сохранить логи в архив" });
+    expect(rowOf(screen.getByRole("switch", { name: "Собирать логи" }), "Собирать логи").contains(icon)).toBe(true);
+    fireEvent.click(icon);
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "save_log_archive",
+        expect.objectContaining({ destination: "C:/Users/x/Desktop/logs.zip" })
+      )
+    );
+    const options = vi.mocked(save).mock.calls[0]?.[0];
+    expect(String(options?.defaultPath)).toMatch(/TrustTunnel-logs-.*\.zip$/);
+    expect(options?.filters).toEqual([{ name: "Архив ZIP", extensions: ["zip"] }]);
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("messages.logs_archive_saved"));
+  });
+
+  it("writes nothing and says nothing when the save dialog is cancelled", async () => {
+    withLoggingOn();
+    vi.mocked(save).mockResolvedValue(null);
+    const onSaved = vi.fn();
+    const onSaveFailed = vi.fn();
+    render(<GeneralSection onSaved={onSaved} onSaveFailed={onSaveFailed} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Сохранить логи в архив" }));
+
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(invoke).not.toHaveBeenCalledWith("save_log_archive", expect.anything());
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onSaveFailed).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed archive with its own sentence", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "get_logging_enabled") return true;
+      if (cmd === "save_log_archive") throw "LOG_ARCHIVE_WRITE_FAILED";
+      return null;
+    });
+    vi.mocked(save).mockResolvedValue("C:/Users/x/Desktop/logs.zip");
+    const onSaveFailed = vi.fn();
+    render(<GeneralSection onSaveFailed={onSaveFailed} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Сохранить логи в архив" }));
+
+    await waitFor(() =>
+      expect(onSaveFailed).toHaveBeenCalledWith("messages.logs_archive_failed")
+    );
+  });
+
+  it("has the clear-logs strings in both languages", () => {
+    for (const lang of ["ru", "en"] as const) {
+      const t = i18n.getFixedT(lang);
+      for (const key of [
+        "settings.app.logging_clear",
+        "settings.app.logging_clear_title",
+        "settings.app.logging_clear_message",
+        "settings.app.logging_clear_confirm",
+        "messages.logs_cleared",
+        "messages.logs_clear_failed",
+        "settings.app.logging_archive",
+        "messages.logs_archive_saved",
+        "messages.logs_archive_failed",
+        "common.zip_archive",
+      ]) {
+        expect(t(key), `${lang}:${key}`).not.toBe(key);
+      }
+    }
   });
 
   // ─── Phase 32 (32-FIX-08, gap G-32-2d): where the two folders are ───
@@ -1094,7 +1256,7 @@ describe("GeneralSection", () => {
 
     expect(row.outerHTML).not.toContain("--opacity-disabled");
     expect(row.querySelectorAll("button")).toHaveLength(controlsBefore);
-    expect(screen.getAllByRole("switch")).toHaveLength(4);
+    expect(screen.getAllByRole("switch")).toHaveLength(6);
 
     write.resolve(null);
     await waitFor(() => expect(target).not.toHaveAttribute("aria-busy"));
@@ -1158,5 +1320,697 @@ describe("GeneralSection", () => {
 
     await waitFor(() => expect(onSaveFailed).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(target).toHaveAttribute("aria-checked", "true"));
+  });
+});
+
+// ─── Phase 37.1 (37.1-09): the client verbose switch (D-19) ───
+
+const CLIENT_VERBOSE = "Подробный журнал клиента";
+
+/** A VPN context value in the given status; the three actions are spies the test can inspect. */
+function vpnValue(status: VpnStatus): VpnContextValue & { onReconnect: ReturnType<typeof vi.fn> } {
+  return {
+    status,
+    connectedSince: null,
+    configPath: "",
+    vpnMode: "general",
+    onConnect: vi.fn().mockResolvedValue(undefined),
+    onDisconnect: vi.fn().mockResolvedValue(undefined),
+    onReconnect: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
+/** Like `vpnValue`, but the reconnect starts: it runs its `before` step as the real one does. */
+function startingVpnValue(status: VpnStatus): VpnContextValue & { onReconnect: ReturnType<typeof vi.fn> } {
+  return {
+    ...vpnValue(status),
+    onReconnect: vi.fn(async (_between?: () => Promise<void>, before?: ReconnectBefore) => {
+      if (before) await before();
+    }),
+  };
+}
+
+function mockBackend(overrides: Record<string, unknown> = {}) {
+  vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+    if (cmd in overrides) {
+      const answer = overrides[cmd];
+      if (answer instanceof Error) throw answer;
+      return answer;
+    }
+    if (cmd === "get_autostart") return false;
+    if (cmd === "get_start_minimized") return false;
+    if (cmd === "get_geodata_auto_update") return true;
+    if (cmd === "get_client_verbose") return false;
+    if (cmd === "get_log_retention") return { maxMb: 5, keepDays: 30 };
+    return null;
+  });
+}
+
+function calls(cmd: string) {
+  return vi.mocked(invoke).mock.calls.filter(([name]) => name === cmd);
+}
+
+describe("GeneralSection: client verbose switch", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.changeLanguage("ru");
+    localStorage.clear();
+    mockBackend();
+  });
+
+  it("shows the switch on after a restart and keeps a visible note while it is on", async () => {
+    mockBackend({ get_client_verbose: true });
+    render(<GeneralSection onSaved={vi.fn()} />);
+
+    const target = screen.getByRole("switch", { name: CLIENT_VERBOSE });
+    await waitFor(() => expect(target).toHaveAttribute("aria-checked", "true"));
+    expect(screen.getByText("Подробный журнал включён")).toBeVisible();
+  });
+
+  it("shows no note while the switch is off", async () => {
+    render(<GeneralSection onSaved={vi.fn()} />);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    expect(screen.queryByText("Подробный журнал включён")).toBeNull();
+  });
+
+  it("sits right after the logging row", () => {
+    render(<GeneralSection onSaved={vi.fn()} />);
+    const names = screen.getAllByRole("switch").map((el) => el.getAttribute("aria-label"));
+    expect(names.indexOf(CLIENT_VERBOSE)).toBe(names.indexOf(LOGGING) + 1);
+  });
+
+  it("writes at once, with no question, when there is no VPN provider", async () => {
+    render(<GeneralSection onSaved={vi.fn()} />);
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("set_client_verbose", { enabled: true })
+    );
+    expect(calls("set_client_verbose")).toHaveLength(1);
+    expect(screen.queryByText("Когда применить настройку?")).toBeNull();
+    expect(calls("note_planned_restart")).toHaveLength(0);
+  });
+
+  it("writes at once, with no question, while the provider says disconnected", async () => {
+    const vpn = vpnValue("disconnected");
+    render(
+      <VpnProvider value={vpn}>
+        <GeneralSection onSaved={vi.fn()} />
+      </VpnProvider>
+    );
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("set_client_verbose", { enabled: true })
+    );
+    expect(screen.queryByText("Когда применить настройку?")).toBeNull();
+    expect(vpn.onReconnect).not.toHaveBeenCalled();
+  });
+
+  it("puts the switch back and reports through onSaveFailed when the write is refused", async () => {
+    mockBackend({ set_client_verbose: new Error("settings file is read-only") });
+    const onSaveFailed = vi.fn();
+    render(<GeneralSection onSaved={vi.fn()} onSaveFailed={onSaveFailed} />);
+
+    const target = screen.getByRole("switch", { name: CLIENT_VERBOSE });
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(target);
+
+    await waitFor(() => expect(onSaveFailed).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(target).toHaveAttribute("aria-checked", "false"));
+    expect(screen.queryByText(/read-only/)).toBeNull();
+    expect(screen.queryByText("Подробный журнал включён")).toBeNull();
+  });
+
+  it("useOptionalVpn returns null outside the provider and the value inside it", () => {
+    const seen: Array<VpnContextValue | null> = [];
+    function Probe() {
+      seen.push(useOptionalVpn());
+      return null;
+    }
+    render(<Probe />);
+    const vpn = vpnValue("connected");
+    render(
+      <VpnProvider value={vpn}>
+        <Probe />
+      </VpnProvider>
+    );
+    expect(seen[0]).toBeNull();
+    expect(seen[seen.length - 1]).toBe(vpn);
+  });
+
+  it("has both strings of the new rows in both languages", () => {
+    // The user never sees a raw key: every key this plan adds resolves in ru and en.
+    for (const lang of ["ru", "en"] as const) {
+      const t = i18n.getFixedT(lang);
+      for (const key of [
+        "settings.app.client_verbose",
+        "settings.app.client_verbose_desc",
+        "settings.app.client_verbose_on_note",
+        "settings.app.dns_inside",
+        "settings.app.dns_inside_desc",
+        "settings.app.dns_inside_help",
+        "settings.app.restart_title",
+        "settings.app.restart_message",
+        "settings.app.restart_now",
+        "settings.app.restart_later",
+        "settings.app.restart_next_connect",
+        "settings.app.log_size",
+        "settings.app.log_size_desc",
+        "settings.app.log_keep",
+        "settings.app.log_keep_desc",
+      ]) {
+        expect(t(key), `${lang}:${key}`).not.toBe(key);
+      }
+    }
+  });
+});
+
+
+// ─── 37.1-09 Task 2: the question while the VPN is connected (D-19, E-01, E-04) ───
+
+describe("GeneralSection: client verbose switch on a live connection", () => {
+  const TITLE = "Когда применить настройку?";
+  const MESSAGE = ru.settings.app.restart_message;
+  const RECONNECT_NOW = "Переподключить сейчас";
+  const LATER = "При следующем подключении";
+
+  /** The two writes of this plan, in the order the app received them. */
+  function writeOrder() {
+    return vi
+      .mocked(invoke)
+      .mock.calls.map(([name]) => name)
+      .filter((name) => ["set_client_verbose", "note_planned_restart"].includes(name));
+  }
+
+  function renderWith(vpn: VpnContextValue, onSaveFailed?: () => void) {
+    return render(
+      <VpnProvider value={vpn}>
+        <GeneralSection onSaved={vi.fn()} onSaveFailed={onSaveFailed} />
+      </VpnProvider>
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.changeLanguage("ru");
+    localStorage.clear();
+    mockBackend();
+  });
+
+  it("asks before doing anything while connected", async () => {
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+
+    expect(await screen.findByText(TITLE)).toBeVisible();
+    expect(screen.getByText(MESSAGE)).toBeVisible();
+    expect(screen.getByRole("button", { name: RECONNECT_NOW })).toBeVisible();
+    expect(screen.getByRole("button", { name: LATER })).toBeVisible();
+    expect(calls("set_client_verbose")).toHaveLength(0);
+    expect(vpn.onReconnect).not.toHaveBeenCalled();
+  });
+
+  it("«Переподключить сейчас» saves, then reconnects once with the planned restart as its before step", async () => {
+    const vpn = startingVpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    fireEvent.click(await screen.findByRole("button", { name: RECONNECT_NOW }));
+
+    await waitFor(() => expect(vpn.onReconnect).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(calls("note_planned_restart")).toHaveLength(1));
+    expect(invoke).toHaveBeenCalledWith("set_client_verbose", { enabled: true });
+    expect(invoke).toHaveBeenCalledWith("note_planned_restart", { kind: "client-verbose" });
+    expect(writeOrder()).toEqual(["set_client_verbose", "note_planned_restart"]);
+
+    // R2-01: the announcement is the reconnect's own `before` step, made once the reconnect has
+    // started, never a call made ahead of a request that can still be dropped.
+    const [between, before] = vpn.onReconnect.mock.calls[0];
+    expect(between).toBeUndefined();
+    expect(typeof before).toBe("function");
+    const names = vi.mocked(invoke).mock.calls.map(([name]) => name);
+    const noteAt = vi.mocked(invoke).mock.invocationCallOrder[names.indexOf("note_planned_restart")];
+    expect(noteAt).toBeGreaterThan(vpn.onReconnect.mock.invocationCallOrder[0]);
+    await waitFor(() => expect(screen.queryByText(TITLE)).toBeNull());
+  });
+
+  // R2-01: a reconnect that does not start (the DNS question was cancelled, another flow was busy)
+  // never runs its `before` step, so nothing is announced and no planned-restart window opens.
+  it("announces nothing when the reconnect does not start (cancelled DNS question, busy flow)", async () => {
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    fireEvent.click(await screen.findByRole("button", { name: RECONNECT_NOW }));
+
+    await waitFor(() => expect(vpn.onReconnect).toHaveBeenCalledTimes(1));
+    expect(invoke).toHaveBeenCalledWith("set_client_verbose", { enabled: true });
+    expect(calls("note_planned_restart")).toHaveLength(0);
+  });
+
+  // R3-01: the reconnect was dropped because another connection flow is busy, so the step never ran.
+  // The setting is saved; the user is told in plain words when it takes effect, not left to think
+  // the core already logs verbosely.
+  it("tells the user the setting applies on the next connect when a busy flow dropped the reconnect", async () => {
+    const vpn = vpnValue("connected");
+    vpn.onReconnect.mockRejectedValue(new Error(RECONNECT_BUSY));
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    fireEvent.click(await screen.findByRole("button", { name: RECONNECT_NOW }));
+
+    expect(
+      await screen.findByText("Сохранено. Настройка применится при следующем подключении"),
+    ).toBeVisible();
+    expect(invoke).toHaveBeenCalledWith("set_client_verbose", { enabled: true });
+    expect(calls("note_planned_restart")).toHaveLength(0);
+    expect(screen.queryByText(/RECONNECT_BUSY/)).toBeNull();
+  });
+
+  it("says the same in English", async () => {
+    i18n.changeLanguage("en");
+    const vpn = vpnValue("connected");
+    vpn.onReconnect.mockRejectedValue(new Error(RECONNECT_BUSY));
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: "Client verbose log" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Reconnect now" }));
+
+    expect(
+      await screen.findByText("Saved. The setting applies the next time you connect"),
+    ).toBeVisible();
+  });
+
+  // The cancelled DNS question resolves the call without running the step too; that silence is
+  // chosen by the user, so no sentence is added.
+  it("adds no sentence when the reconnect resolves without running (the DNS question)", async () => {
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    fireEvent.click(await screen.findByRole("button", { name: RECONNECT_NOW }));
+
+    await waitFor(() => expect(vpn.onReconnect).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByText(TITLE)).toBeNull());
+    expect(screen.queryByText(/применится при следующем подключении/)).toBeNull();
+  });
+
+  // R2-02: the session moved on while the announcement ran and the reconnect stopped before its
+  // teardown, so the announcement is taken back. The setting stays saved.
+  it("withdraws the announcement when the reconnect stops after it", async () => {
+    const vpn = vpnValue("connected");
+    vpn.onReconnect.mockImplementation(
+      async (_between?: () => Promise<void>, before?: ReconnectBefore) => {
+        const undo = await before?.();
+        if (typeof undo === "function") await undo();
+        throw new Error(RECONNECT_SUPERSEDED);
+      },
+    );
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    fireEvent.click(await screen.findByRole("button", { name: RECONNECT_NOW }));
+
+    await waitFor(() => expect(calls("withdraw_planned_restart")).toHaveLength(1));
+    expect(calls("withdraw_planned_restart")[0][1]).toEqual({ kind: "client-verbose" });
+    expect(invoke).toHaveBeenCalledWith("set_client_verbose", { enabled: true });
+    expect(screen.queryByText(/RECONNECT_SUPERSEDED/)).toBeNull();
+    // The switch is free again for the next change.
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: CLIENT_VERBOSE })).not.toHaveAttribute("aria-busy"),
+    );
+  });
+
+  it("still reconnects when the planned-restart entry cannot be written", async () => {
+    mockBackend({ note_planned_restart: new Error("journal is not writable") });
+    const vpn = startingVpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    fireEvent.click(await screen.findByRole("button", { name: RECONNECT_NOW }));
+
+    await waitFor(() => expect(vpn.onReconnect).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(/journal/)).toBeNull();
+  });
+
+  it("does not reconnect when the setting itself was refused", async () => {
+    mockBackend({ set_client_verbose: new Error("read-only") });
+    const onSaveFailed = vi.fn();
+    const vpn = vpnValue("connected");
+    renderWith(vpn, onSaveFailed);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    fireEvent.click(await screen.findByRole("button", { name: RECONNECT_NOW }));
+
+    await waitFor(() => expect(onSaveFailed).toHaveBeenCalledTimes(1));
+    expect(vpn.onReconnect).not.toHaveBeenCalled();
+    expect(calls("note_planned_restart")).toHaveLength(0);
+  });
+
+  it("«Позже» saves the setting only", async () => {
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    fireEvent.click(await screen.findByRole("button", { name: LATER }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("set_client_verbose", { enabled: true })
+    );
+    expect(vpn.onReconnect).not.toHaveBeenCalled();
+    expect(calls("note_planned_restart")).toHaveLength(0);
+    await waitFor(() => expect(screen.queryByText(TITLE)).toBeNull());
+    expect(screen.getByRole("switch", { name: CLIENT_VERBOSE })).toHaveAttribute(
+      "aria-checked",
+      "true"
+    );
+  });
+
+  // Owner UAT (2026-10-28): the question had no way back, so every switch was a saved change.
+  it.each([
+    ["«Отмена»", () => fireEvent.click(screen.getByRole("button", { name: "Отмена" }))],
+    ["Escape", () => fireEvent.keyDown(document, { key: "Escape" })],
+  ])("%s saves nothing and leaves the switch as it was", async (_label, dismiss) => {
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    await screen.findByText(TITLE);
+    dismiss();
+
+    await waitFor(() => expect(screen.queryByText(TITLE)).toBeNull());
+    expect(calls("set_client_verbose")).toHaveLength(0);
+    expect(vpn.onReconnect).not.toHaveBeenCalled();
+    expect(screen.getByRole("switch", { name: CLIENT_VERBOSE })).toHaveAttribute(
+      "aria-checked",
+      "false"
+    );
+  });
+
+  it("the question has a close cross that saves nothing", async () => {
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+    await screen.findByText(TITLE);
+    expect(screen.getByRole("button", { name: "Отмена" })).toBeVisible();
+    expect(screen.getByRole("button", { name: LATER })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: ru.buttons.close }));
+
+    await waitFor(() => expect(screen.queryByText(TITLE)).toBeNull());
+    expect(calls("set_client_verbose")).toHaveLength(0);
+  });
+
+  it.each(["connecting", "reconnecting", "recovering", "disconnecting"] as const)(
+    "applies from the next connect with no question while %s",
+    async (status) => {
+      const vpn = vpnValue(status);
+      renderWith(vpn);
+      await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+      fireEvent.click(screen.getByRole("switch", { name: CLIENT_VERBOSE }));
+
+      await waitFor(() => expect(calls("set_client_verbose")).toHaveLength(1));
+      expect(screen.queryByText(TITLE)).toBeNull();
+      expect(vpn.onReconnect).not.toHaveBeenCalled();
+      expect(calls("note_planned_restart")).toHaveLength(0);
+    }
+  );
+
+  it("gives one question and at most one reconnect for a double click", async () => {
+    const vpn = startingVpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    const target = screen.getByRole("switch", { name: CLIENT_VERBOSE });
+    fireEvent.click(target);
+    fireEvent.click(target);
+
+    expect(await screen.findAllByText(TITLE)).toHaveLength(1);
+    const confirm = screen.getByRole("button", { name: RECONNECT_NOW });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(vpn.onReconnect).toHaveBeenCalledTimes(1));
+    expect(calls("set_client_verbose")).toHaveLength(1);
+    expect(calls("note_planned_restart")).toHaveLength(1);
+  });
+
+  it("asks the same question when switching off", async () => {
+    mockBackend({ get_client_verbose: true });
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    const target = screen.getByRole("switch", { name: CLIENT_VERBOSE });
+    await waitFor(() => expect(target).toHaveAttribute("aria-checked", "true"));
+    fireEvent.click(target);
+
+    expect(await screen.findByText(TITLE)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: RECONNECT_NOW }));
+    await waitFor(() => expect(vpn.onReconnect).toHaveBeenCalledTimes(1));
+    expect(invoke).toHaveBeenCalledWith("set_client_verbose", { enabled: false });
+  });
+
+  it("can ask again after the first question was answered", async () => {
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    await waitFor(() => expect(calls("get_client_verbose")).toHaveLength(1));
+    const target = screen.getByRole("switch", { name: CLIENT_VERBOSE });
+    fireEvent.click(target);
+    fireEvent.click(await screen.findByRole("button", { name: LATER }));
+    await waitFor(() => expect(screen.queryByText(TITLE)).toBeNull());
+    await waitFor(() => expect(target).not.toHaveAttribute("aria-busy"));
+
+    fireEvent.click(target);
+    expect(await screen.findByText(TITLE)).toBeVisible();
+  });
+});
+
+
+// ─── The switch against DNS leaks: one for every connection, read by the core at its start ───
+
+describe("GeneralSection: DNS leak protection", () => {
+  const DNS = "Защита от утечек DNS";
+  const TITLE = "Когда применить настройку?";
+  const RECONNECT_NOW = "Переподключить сейчас";
+  const LATER = "При следующем подключении";
+
+  function renderWith(vpn: VpnContextValue) {
+    return render(
+      <VpnProvider value={vpn}>
+        <GeneralSection onSaved={vi.fn()} />
+      </VpnProvider>
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.changeLanguage("ru");
+    localStorage.clear();
+    mockBackend({ get_dns_inside: false });
+  });
+
+  it("is off until the user presses it, and shows a stored choice", async () => {
+    const { unmount } = render(<GeneralSection onSaved={vi.fn()} />);
+    await waitFor(() => expect(calls("get_dns_inside")).toHaveLength(1));
+    expect(screen.getByRole("switch", { name: DNS })).toHaveAttribute("aria-checked", "false");
+    unmount();
+
+    mockBackend({ get_dns_inside: true });
+    render(<GeneralSection onSaved={vi.fn()} />);
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: DNS })).toHaveAttribute("aria-checked", "true")
+    );
+  });
+
+  it("is saved at once while nothing is connected", async () => {
+    const vpn = vpnValue("disconnected");
+    renderWith(vpn);
+    fireEvent.click(screen.getByRole("switch", { name: DNS }));
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("set_dns_inside", { enabled: true }));
+    expect(screen.queryByText(TITLE)).toBeNull();
+    expect(vpn.onReconnect).not.toHaveBeenCalled();
+  });
+
+  it("asks on a live connection, then reconnects once and announces nothing to the drop journal", async () => {
+    const vpn = startingVpnValue("connected");
+    renderWith(vpn);
+    fireEvent.click(screen.getByRole("switch", { name: DNS }));
+    expect(await screen.findByText(TITLE)).toBeVisible();
+    expect(calls("set_dns_inside")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: RECONNECT_NOW }));
+    await waitFor(() => expect(vpn.onReconnect).toHaveBeenCalledTimes(1));
+    expect(vpn.onReconnect).toHaveBeenCalledWith(undefined, undefined);
+    expect(invoke).toHaveBeenCalledWith("set_dns_inside", { enabled: true });
+    expect(calls("note_planned_restart")).toHaveLength(0);
+    // The question of one switch never writes the other one.
+    expect(calls("set_client_verbose")).toHaveLength(0);
+  });
+
+  it("can wait for the next connect", async () => {
+    const vpn = vpnValue("connected");
+    renderWith(vpn);
+    fireEvent.click(screen.getByRole("switch", { name: DNS }));
+    fireEvent.click(await screen.findByRole("button", { name: LATER }));
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("set_dns_inside", { enabled: true }));
+    expect(vpn.onReconnect).not.toHaveBeenCalled();
+  });
+
+  it("says in its own row that a busy flow put it off", async () => {
+    const vpn = vpnValue("connected");
+    vpn.onReconnect.mockRejectedValue(new Error(RECONNECT_BUSY));
+    renderWith(vpn);
+    fireEvent.click(screen.getByRole("switch", { name: DNS }));
+    fireEvent.click(await screen.findByRole("button", { name: RECONNECT_NOW }));
+
+    expect(
+      await screen.findAllByText("Сохранено. Настройка применится при следующем подключении")
+    ).toHaveLength(1);
+  });
+
+  it("goes back when the app refuses to store it", async () => {
+    mockBackend({ get_dns_inside: false, set_dns_inside: new Error("read-only") });
+    const onSaveFailed = vi.fn();
+    render(<GeneralSection onSaved={vi.fn()} onSaveFailed={onSaveFailed} />);
+    const target = screen.getByRole("switch", { name: DNS });
+    fireEvent.click(target);
+
+    await waitFor(() => expect(onSaveFailed).toHaveBeenCalledTimes(1));
+    expect(onSaveFailed).toHaveBeenCalledWith();
+    expect(target).toHaveAttribute("aria-checked", "false");
+  });
+});
+
+
+// ─── 37.1-09 Task 3: log size and age (D-13) ───
+
+describe("GeneralSection: log retention selects", () => {
+  const SIZE = "Размер логов";
+  const KEEP = "Хранить логи";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.changeLanguage("ru");
+    localStorage.clear();
+    mockBackend({ get_logging_enabled: true });
+  });
+
+  /** Open a select by its accessible name and pick an option by its visible text. */
+  function choose(selectName: string, optionText: string) {
+    fireEvent.click(screen.getByRole("combobox", { name: selectName }));
+    fireEvent.click(screen.getByRole("option", { name: new RegExp(optionText) }));
+  }
+
+  it("shows both selects with the stored values while logging is on", async () => {
+    mockBackend({ get_logging_enabled: true, get_log_retention: { maxMb: 20, keepDays: 90 } });
+    render(<GeneralSection onSaved={vi.fn()} />);
+
+    const size = await screen.findByRole("combobox", { name: SIZE });
+    const keep = screen.getByRole("combobox", { name: KEEP });
+    await waitFor(() => expect(size).toHaveTextContent("20 МБ"));
+    await waitFor(() => expect(keep).toHaveTextContent("90 дней"));
+  });
+
+  it("offers exactly the allowed sizes and ages, with the right plural forms", async () => {
+    mockBackend({ get_logging_enabled: true, get_log_retention: { maxMb: 5, keepDays: 7 } });
+    render(<GeneralSection onSaved={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("combobox", { name: SIZE }));
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "5 МБ",
+      "20 МБ",
+      "50 МБ",
+    ]);
+    fireEvent.keyDown(screen.getByRole("combobox", { name: SIZE }), { key: "Escape" });
+
+    fireEvent.click(screen.getByRole("combobox", { name: KEEP }));
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "7 дней",
+      "30 дней",
+      "90 дней",
+    ]);
+  });
+
+  it("falls back to 5 МБ and 30 дней when the app answers nothing", async () => {
+    mockBackend({ get_logging_enabled: true, get_log_retention: null });
+    render(<GeneralSection onSaved={vi.fn()} />);
+
+    expect(await screen.findByRole("combobox", { name: SIZE })).toHaveTextContent("5 МБ");
+    expect(screen.getByRole("combobox", { name: KEEP })).toHaveTextContent("30 дней");
+  });
+
+  it("saves the new size with the current age, once", async () => {
+    mockBackend({ get_logging_enabled: true, get_log_retention: { maxMb: 5, keepDays: 90 } });
+    const onSaved = vi.fn();
+    render(<GeneralSection onSaved={onSaved} />);
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: KEEP })).toHaveTextContent("90 дней")
+    );
+
+    choose(SIZE, "20 МБ");
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("set_log_retention", { maxMb: 20, keepDays: 90 })
+    );
+    expect(calls("set_log_retention")).toHaveLength(1);
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    expect(screen.getByRole("combobox", { name: SIZE })).toHaveTextContent("20 МБ");
+  });
+
+  it("saves the new age with the current size, once", async () => {
+    mockBackend({ get_logging_enabled: true, get_log_retention: { maxMb: 50, keepDays: 30 } });
+    render(<GeneralSection onSaved={vi.fn()} />);
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: SIZE })).toHaveTextContent("50 МБ")
+    );
+
+    choose(KEEP, "7 дней");
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("set_log_retention", { maxMb: 50, keepDays: 7 })
+    );
+    expect(calls("set_log_retention")).toHaveLength(1);
+  });
+
+  it("restores the previous value and reports a refused write", async () => {
+    mockBackend({
+      get_logging_enabled: true,
+      get_log_retention: { maxMb: 5, keepDays: 30 },
+      set_log_retention: new Error("settings file is read-only"),
+    });
+    const onSaveFailed = vi.fn();
+    render(<GeneralSection onSaved={vi.fn()} onSaveFailed={onSaveFailed} />);
+    await waitFor(() => expect(calls("get_log_retention")).toHaveLength(1));
+
+    choose(SIZE, "50 МБ");
+
+    await waitFor(() => expect(onSaveFailed).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: SIZE })).toHaveTextContent("5 МБ")
+    );
+    expect(screen.queryByText(/read-only/)).toBeNull();
+  });
+
+  it("does not render the selects while logging is off", async () => {
+    mockBackend({ get_logging_enabled: false });
+    render(<GeneralSection onSaved={vi.fn()} />);
+    await waitFor(() => expect(calls("get_logging_enabled")).toHaveLength(1));
+
+    expect(screen.queryByRole("combobox", { name: SIZE })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: KEEP })).toBeNull();
+  });
+
+  it("shows them as soon as logging is switched on", async () => {
+    mockBackend({ get_logging_enabled: false });
+    render(<GeneralSection onSaved={vi.fn()} />);
+    await waitFor(() => expect(calls("get_logging_enabled")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("switch", { name: LOGGING }));
+
+    expect(await screen.findByRole("combobox", { name: SIZE })).toBeVisible();
+    expect(screen.getByRole("combobox", { name: KEEP })).toBeVisible();
   });
 });

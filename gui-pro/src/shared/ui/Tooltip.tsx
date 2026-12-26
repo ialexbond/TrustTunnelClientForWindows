@@ -12,6 +12,7 @@ import {
   type FocusEvent as ReactFocusEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { cn } from "../lib/cn";
 import {
   canObservePointer,
   isFocusBeingPlaced,
@@ -291,7 +292,9 @@ export function Tooltip({ text, children, position = "bottom", maxWidth = 224, d
 
   return (
     <div
-      className={`relative ${className ?? "inline-flex"}`}
+      // cn (tailwind-merge) lets a caller's position class such as "absolute" replace
+      // "relative"; both classes together resolve by stylesheet order, not by intent.
+      className={cn("relative", className ?? "inline-flex")}
       ref={triggerRef}
       onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}

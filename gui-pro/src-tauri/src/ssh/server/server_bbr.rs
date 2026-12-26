@@ -11,12 +11,14 @@ pub async fn detect_bbr_status(
     app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
 ) -> Result<bool, String> {
-    let (out, _) = exec_command(
-        handle,
-        app,
-        "sysctl net.ipv4.tcp_congestion_control 2>/dev/null || echo ''",
-    )
-    .await?;
+    let (out, _) = ended(
+        exec_command(
+            handle,
+            app,
+            "sysctl net.ipv4.tcp_congestion_control 2>/dev/null || echo ''",
+        )
+        .await?,
+    )?;
     Ok(out.to_lowercase().contains("bbr"))
 }
 
@@ -66,10 +68,30 @@ pub(crate) fn build_bbr_prior_read(sudo: &str) -> String {
 /// before it reaches any `sysctl -w`, so this never widens the injection surface.
 pub(crate) fn parse_bbr_prior_marker(raw: &str) -> Option<String> {
     let v = raw.trim();
-    if v.is_empty() { None } else { Some(v.to_string()) }
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
 }
 
-/// Enable BBR: load kernel module, set sysctl values, persist to /etc/sysctl.conf.
+/// Where the setting lives over a reboot. A file of our own: Debian 13 and new Ubuntu releases do
+/// not read `/etc/sysctl.conf` at boot any more, and in the older ones this name comes after it.
+const BBR_SYSCTL_FILE: &str = "/etc/sysctl.d/99-trusttunnel-bbr.conf";
+
+fn build_bbr_enable(sudo: &str) -> String {
+    format!(
+        "{sudo}bash -c 'set -e; \
+         modprobe tcp_bbr 2>/dev/null || true; \
+         sysctl -w net.core.default_qdisc=fq; \
+         sysctl -w net.ipv4.tcp_congestion_control=bbr; \
+         mkdir -p /etc/sysctl.d; \
+         printf \"%s\\n\" net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr > {BBR_SYSCTL_FILE}; \
+         echo BBR_OK'"
+    )
+}
+
+/// Enable BBR: load kernel module, set sysctl values, keep them over a reboot.
 /// Returns `true` on success after verifying BBR is actually active.
 pub async fn enable_bbr(
     app: &tauri::AppHandle,
@@ -85,27 +107,11 @@ pub async fn enable_bbr(
     // records the TRUE pre-install algorithm (never `bbr`); `bbr_revert_target` still
     // refuses to revert to `bbr`/unknown, so an admin's own BBR is never reverted even if
     // the marker somehow captured it (D-02b preserved).
-    exec_command(handle, app, &build_bbr_prior_capture(sudo)).await.ok();
+    exec_command(handle, app, &build_bbr_prior_capture(sudo))
+        .await
+        .ok();
 
-    // Apply BBR + persist to sysctl.conf (grep-then-sed avoids duplicates per T-05-03)
-    let (out, code) = exec_command(
-        handle,
-        app,
-        &format!(
-            "{sudo}bash -c 'set -e; \
-             modprobe tcp_bbr 2>/dev/null || true; \
-             sysctl -w net.core.default_qdisc=fq; \
-             sysctl -w net.ipv4.tcp_congestion_control=bbr; \
-             grep -q \"net.core.default_qdisc\" /etc/sysctl.conf && \
-               sed -i \"s/^net\\.core\\.default_qdisc=.*/net.core.default_qdisc=fq/\" /etc/sysctl.conf || \
-               echo \"net.core.default_qdisc=fq\" >> /etc/sysctl.conf; \
-             grep -q \"net.ipv4.tcp_congestion_control\" /etc/sysctl.conf && \
-               sed -i \"s/^net\\.ipv4\\.tcp_congestion_control=.*/net.ipv4.tcp_congestion_control=bbr/\" /etc/sysctl.conf || \
-               echo \"net.ipv4.tcp_congestion_control=bbr\" >> /etc/sysctl.conf; \
-             echo BBR_OK'"
-        ),
-    )
-    .await?;
+    let (out, code) = exec_command(handle, app, &build_bbr_enable(sudo)).await?;
 
     if !out.contains("BBR_OK") {
         return Err(format!("BBR_ENABLE_FAILED|exit_code={code}"));
@@ -130,8 +136,8 @@ pub async fn enable_bbr(
 ///
 /// Phase 18 / D-02b: extracted from `disable_bbr` so plan 18-04 can FOLD the BBR
 /// revert into the SINGLE uninstall script (`build_uninstall_script`). The fragment
-/// sets `net.ipv4.tcp_congestion_control=cubic` and deletes the two lines we appended
-/// in `enable_bbr` from `/etc/sysctl.conf` (`net.core.default_qdisc=fq` and
+/// sets `net.ipv4.tcp_congestion_control=cubic`, removes our file and deletes the two lines
+/// the versions up to 3.2.0 appended to `/etc/sysctl.conf` (`net.core.default_qdisc=fq` and
 /// `net.ipv4.tcp_congestion_control=bbr`). The sed deletes are ANCHORED (`^…$`) so
 /// only OUR exact lines are removed — never a substring of an admin's own config.
 /// `default_qdisc` is not reverted via `sysctl -w` (fq is harmless without BBR),
@@ -165,8 +171,11 @@ pub async fn enable_bbr(
 pub(crate) fn build_bbr_revert(sudo: &str, restore_algo: &str) -> String {
     format!(
         "{sudo}sysctl -w net.ipv4.tcp_congestion_control={restore_algo}; \
+         {sudo}rm -f {BBR_SYSCTL_FILE}; \
+         if [ -f /etc/sysctl.conf ]; then \
          {sudo}sed -i \"/^net\\.core\\.default_qdisc=fq$/d\" /etc/sysctl.conf; \
          {sudo}sed -i \"/^net\\.ipv4\\.tcp_congestion_control=bbr$/d\" /etc/sysctl.conf; \
+         fi; \
          {sudo}rm -f {BBR_PRIOR_MARKER_PATH}"
     )
 }
@@ -183,16 +192,29 @@ pub(crate) fn build_bbr_revert(sudo: &str, restore_algo: &str) -> String {
 /// an admin's BBR, D-02b / T-18-15).
 pub(crate) fn bbr_revert_target(bbr_value: &str) -> Option<&'static str> {
     const KNOWN_NON_BBR: &[&str] = &[
-        "cubic", "reno", "htcp", "vegas", "westwood", "illinois", "dctcp", "cdg",
-        "hybla", "highspeed", "nv", "lp", "scalable", "veno", "yeah", "bic",
+        "cubic",
+        "reno",
+        "htcp",
+        "vegas",
+        "westwood",
+        "illinois",
+        "dctcp",
+        "cdg",
+        "hybla",
+        "highspeed",
+        "nv",
+        "lp",
+        "scalable",
+        "veno",
+        "yeah",
+        "bic",
     ];
     let v = bbr_value.trim();
     KNOWN_NON_BBR.iter().copied().find(|&algo| algo == v)
 }
 
-/// Disable BBR: revert to cubic, remove BBR/fq lines from /etc/sysctl.conf.
-/// Note: default_qdisc is not reverted via sysctl -w (fq is harmless without BBR),
-/// but both lines are removed from sysctl.conf for cleanliness.
+/// Disable BBR: back to the algorithm from before, nothing left for the next boot.
+/// Note: default_qdisc is not reverted via sysctl -w (fq is harmless without BBR).
 pub async fn disable_bbr(
     app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
@@ -242,6 +264,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bbr_is_kept_for_the_next_boot_in_a_file_of_our_own() {
+        let Some(h) = super::super::script_harness::ScriptHarness::new() else {
+            return;
+        };
+        let run = h.run(
+            &build_bbr_enable("")
+                .replace("bash -c '", "( ")
+                .replace("BBR_OK'", "BBR_OK )"),
+        );
+        assert!(run.stdout.contains("BBR_OK"), "{run:?}");
+        assert_eq!(
+            h.read(BBR_SYSCTL_FILE),
+            "net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n"
+        );
+        // On a new Debian there is no `/etc/sysctl.conf`, and the revert runs under `set -e`.
+        let revert = build_bbr_revert("", "cubic");
+        assert!(
+            revert.contains(&format!("rm -f {BBR_SYSCTL_FILE};")),
+            "{revert}"
+        );
+        assert!(
+            revert.contains("if [ -f /etc/sysctl.conf ]; then"),
+            "{revert}"
+        );
+    }
+
+    #[test]
     fn bbr_revert_restores_requested_algo_and_deletes_both_anchored_sysctl_lines() {
         let s = build_bbr_revert("sudo ", "cubic");
         // Revert the RUNNING congestion control back to the requested algo.
@@ -250,7 +299,9 @@ mod tests {
         // appended in enable_bbr are deleted — never a substring match on an
         // admin's pre-existing sysctl.conf entry.
         assert!(s.contains(r#"sed -i "/^net\.core\.default_qdisc=fq$/d" /etc/sysctl.conf"#));
-        assert!(s.contains(r#"sed -i "/^net\.ipv4\.tcp_congestion_control=bbr$/d" /etc/sysctl.conf"#));
+        assert!(
+            s.contains(r#"sed -i "/^net\.ipv4\.tcp_congestion_control=bbr$/d" /etc/sysctl.conf"#)
+        );
     }
 
     #[test]
@@ -266,7 +317,7 @@ mod tests {
         assert_eq!(bbr_revert_target("cubic"), Some("cubic"));
         assert_eq!(bbr_revert_target("reno"), Some("reno"));
         assert_eq!(bbr_revert_target(" htcp "), Some("htcp")); // trimmed
-        // An admin's own BBR is never reverted.
+                                                               // An admin's own BBR is never reverted.
         assert_eq!(bbr_revert_target("bbr"), None);
         assert_eq!(bbr_revert_target("bbr2"), None);
         // A FAILED/absent probe is NOT proof of absence → do not revert.
@@ -293,33 +344,63 @@ mod tests {
         // rm must be the LAST op (a mid-script failure must never delete the marker without
         // also reverting).
         let s = build_bbr_revert("sudo ", "cubic");
-        assert!(s.contains(&format!("rm -f {BBR_PRIOR_MARKER_PATH}")), "revert must rm the prior marker: {s}");
+        assert!(
+            s.contains(&format!("rm -f {BBR_PRIOR_MARKER_PATH}")),
+            "revert must rm the prior marker: {s}"
+        );
         let rm_off = s.rfind("rm -f").expect("rm present");
         let restore_off = s.find("sysctl -w").expect("restore present");
-        assert!(restore_off < rm_off, "marker rm must come AFTER the algo restore");
+        assert!(
+            restore_off < rm_off,
+            "marker rm must come AFTER the algo restore"
+        );
     }
 
     #[test]
     fn bbr_prior_capture_is_first_write_wins_and_writes_via_sudo_tee_18_10() {
         let s = build_bbr_prior_capture("sudo ");
         // Targets the marker path inside our dir + ensures the dir exists.
-        assert!(s.contains(BBR_PRIOR_MARKER_PATH), "must target the marker path: {s}");
-        assert!(s.contains("mkdir -p /opt/trusttunnel"), "must ensure the marker dir: {s}");
+        assert!(
+            s.contains(BBR_PRIOR_MARKER_PATH),
+            "must target the marker path: {s}"
+        );
+        assert!(
+            s.contains("mkdir -p /opt/trusttunnel"),
+            "must ensure the marker dir: {s}"
+        );
         // First-write-wins: only capture when the marker does NOT already exist, so a
         // second enable never overwrites the true pre-install algo with "bbr".
-        assert!(s.contains(&format!("test -f {BBR_PRIOR_MARKER_PATH}")), "must guard on marker absence: {s}");
+        assert!(
+            s.contains(&format!("test -f {BBR_PRIOR_MARKER_PATH}")),
+            "must guard on marker absence: {s}"
+        );
         // Reads the CURRENT algo and writes it via `sudo tee` (privileged write) — never an
         // unprivileged `> marker` redirect (would fail for a non-root sudo admin, H-05).
-        assert!(s.contains("sysctl -n net.ipv4.tcp_congestion_control"), "must read the current algo: {s}");
-        assert!(s.contains(&format!("tee {BBR_PRIOR_MARKER_PATH}")), "must write via sudo tee: {s}");
-        assert!(!s.contains(&format!("> {BBR_PRIOR_MARKER_PATH}")), "must NOT use an unprivileged redirect: {s}");
+        assert!(
+            s.contains("sysctl -n net.ipv4.tcp_congestion_control"),
+            "must read the current algo: {s}"
+        );
+        assert!(
+            s.contains(&format!("tee {BBR_PRIOR_MARKER_PATH}")),
+            "must write via sudo tee: {s}"
+        );
+        assert!(
+            !s.contains(&format!("> {BBR_PRIOR_MARKER_PATH}")),
+            "must NOT use an unprivileged redirect: {s}"
+        );
     }
 
     #[test]
     fn bbr_prior_read_cats_marker_defaulting_empty_18_10() {
         let s = build_bbr_prior_read("sudo ");
-        assert!(s.contains(&format!("cat {BBR_PRIOR_MARKER_PATH}")), "must cat the marker: {s}");
-        assert!(s.contains("|| echo ''"), "absent marker must read as empty: {s}");
+        assert!(
+            s.contains(&format!("cat {BBR_PRIOR_MARKER_PATH}")),
+            "must cat the marker: {s}"
+        );
+        assert!(
+            s.contains("|| echo ''"),
+            "absent marker must read as empty: {s}"
+        );
     }
 
     #[test]

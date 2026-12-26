@@ -5,9 +5,21 @@ import {
   validateUrlPath,
   validateAuthStatusCode,
   validateFqdnSni,
+  NON_CONNECT_AUTH_CODES,
+  isNonConnectAuthCode,
 } from "./validators";
+import listenAddresses from "../../../src-tauri/tests/fixtures/listen_addresses.json";
 
 describe("validateListenAddress", () => {
+  // WR-24 (whole-phase review): whitelist-first like sanitize.rs — the same fixture drives the
+  // Rust test, so the two validators accept and refuse exactly the same addresses.
+  it.each(listenAddresses.valid)("accepts %s", (v) => {
+    expect(validateListenAddress(v)).toBe("");
+  });
+  it.each(listenAddresses.invalid)("refuses %j", (v) => {
+    expect(validateListenAddress(v)).not.toBe("");
+  });
+
   it("accepts IPv4 addresses with port", () => {
     expect(validateListenAddress("0.0.0.0:443")).toBe("");
     expect(validateListenAddress("192.168.1.1:8080")).toBe("");
@@ -88,8 +100,24 @@ describe("validateUrlPath", () => {
   });
 });
 
+describe("NON_CONNECT_AUTH_CODES", () => {
+  it("lists the chooser order and every entry passes validateAuthStatusCode", () => {
+    expect([...NON_CONNECT_AUTH_CODES]).toEqual([404, 403, 405, 407]);
+    for (const code of NON_CONNECT_AUTH_CODES) expect(validateAuthStatusCode(code)).toBe("");
+  });
+
+  it("isNonConnectAuthCode accepts only those numbers, not strings or other values", () => {
+    expect(isNonConnectAuthCode(403)).toBe(true);
+    for (const bad of ["404", 200, 406, null, undefined, true, 404.5, {}]) {
+      expect(isNonConnectAuthCode(bad)).toBe(false);
+    }
+  });
+});
+
 describe("validateAuthStatusCode", () => {
-  it("accepts 405 and 407", () => {
+  it("accepts 403, 404, 405 and 407 (parity with sanitize.rs)", () => {
+    expect(validateAuthStatusCode(403)).toBe("");
+    expect(validateAuthStatusCode(404)).toBe("");
     expect(validateAuthStatusCode(405)).toBe("");
     expect(validateAuthStatusCode(407)).toBe("");
   });
@@ -97,7 +125,8 @@ describe("validateAuthStatusCode", () => {
   it("rejects all other codes", () => {
     expect(validateAuthStatusCode(200)).not.toBe("");
     expect(validateAuthStatusCode(401)).not.toBe("");
-    expect(validateAuthStatusCode(403)).not.toBe("");
+    expect(validateAuthStatusCode(402)).not.toBe("");
+    expect(validateAuthStatusCode(406)).not.toBe("");
     expect(validateAuthStatusCode(500)).not.toBe("");
     expect(validateAuthStatusCode(0)).not.toBe("");
   });

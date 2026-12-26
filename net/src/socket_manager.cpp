@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
-#include <iterator>
 #include <map>
 #include <optional>
 #include <unordered_map>
@@ -13,6 +12,7 @@
 #include <event2/bufferevent.h>
 #include <event2/event.h>
 
+#include "client_hello.h"
 #include "vpn/event_loop.h"
 #include "vpn/utils.h"
 
@@ -63,6 +63,7 @@ struct DeferredWrites {
 struct SocketManager {
     DeferredWrites deferred_writes;
     std::optional<TimerInfo> timer;
+    ClientHelloForm client_hello_form;
 
     int timer_subscribe(event_base *base, uint32_t timeout_ms, void (*tick_handler)(void *, struct timeval), void *arg);
 
@@ -94,6 +95,10 @@ extern "C" int socket_manager_timer_subscribe(SocketManager *manager, VpnEventLo
  * @param id the subscriber identifier returned from `socket_manager_timer_subscribe`
  */
 extern "C" void socket_manager_timer_unsubscribe(SocketManager *manager, int id);
+/**
+ * What the connections to the endpoint have learned about its ClientHello
+ */
+extern "C" ClientHelloForm *socket_manager_get_client_hello_form(SocketManager *manager);
 
 /**
  * Socket's bufferevent after-destruction handler for write flush (shutdowns socket writes)
@@ -134,11 +139,14 @@ static void deferred_write_timer_tick(void *arg, struct timeval) {
                 // @todo: handle different bases
                 bufferevent_get_base(self->deferred_writes.by_fd.begin()->second->bev.get()), &now);
 
+        std::vector<evutil_socket_t> expired;
         auto non_expired = self->deferred_writes.deadlines.upper_bound(now);
         for (auto it = self->deferred_writes.deadlines.begin(); it != non_expired; ++it) {
-            self->deferred_writes.remove_by_fd(it->second);
+            expired.push_back(it->second);
         }
-        self->deferred_writes.deadlines.erase(self->deferred_writes.deadlines.begin(), non_expired);
+        for (evutil_socket_t fd : expired) {
+            self->deferred_writes.remove_by_fd(fd);
+        }
     }
 
     if (self->deferred_writes.by_fd.empty()) {
@@ -158,6 +166,10 @@ void socket_manager_complete_all(SocketManager *manager) {
 
 void socket_manager_destroy(SocketManager *manager) {
     delete manager;
+}
+
+ClientHelloForm *socket_manager_get_client_hello_form(SocketManager *manager) {
+    return &manager->client_hello_form;
 }
 
 bool socket_manager_complete_write(SocketManager *manager, struct bufferevent *bev) {
@@ -192,24 +204,27 @@ bool socket_manager_complete_write(SocketManager *manager, struct bufferevent *b
 
 static void timer_callback(evutil_socket_t, short, void *arg) {
     auto *ctx = (TimerCallbackCtx *) arg;
-    if (!ctx->manager->timer.has_value()) {
+    // The timer and the context do not outlive the last subscriber, which may be gone after any handler
+    SocketManager *manager = ctx->manager;
+    if (!manager->timer.has_value()) {
         return;
     }
 
     timeval now; // NOLINT(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
     event_base_gettimeofday_cached(ctx->base, &now);
 
-    const TimerInfo &timer = ctx->manager->timer.value();
-    std::vector<int> subscribers;
-    subscribers.reserve(timer.subscribers.size());
+    std::vector<int> ids;
+    ids.reserve(manager->timer->subscribers.size());
+    for (const auto &[id, _] : manager->timer->subscribers) {
+        ids.push_back(id);
+    }
 
-    std::transform(timer.subscribers.begin(), timer.subscribers.end(), std::back_inserter(subscribers),
-            [](const auto &i) -> int {
-                return i.first;
-            });
-
-    for (int subscriber_id : subscribers) {
-        if (auto it = timer.subscribers.find(subscriber_id); it != timer.subscribers.end()) {
+    for (int id : ids) {
+        if (!manager->timer.has_value()) {
+            break;
+        }
+        const std::map<int, TimerSubscriber> &subscribers = manager->timer->subscribers;
+        if (auto it = subscribers.find(id); it != subscribers.end()) {
             it->second.tick_handler(it->second.arg, now);
         }
     }
@@ -281,6 +296,10 @@ void DeferredWrites::insert(std::unique_ptr<DeferredWriteCtx> ctx) {
 
 void DeferredWrites::remove_by_fd(evutil_socket_t fd) {
     this->by_fd.erase(fd);
+    // The system soon gives the same descriptor to another socket, which has a deadline of its own
+    std::erase_if(this->deadlines, [fd](const auto &i) {
+        return i.second == fd;
+    });
 }
 
 } // namespace ag

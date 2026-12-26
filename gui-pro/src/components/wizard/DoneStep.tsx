@@ -1,6 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, ChevronRight, Download, Plug, AlertTriangle } from "lucide-react";
 import { Button } from "../../shared/ui/Button";
+import { CopyDetailsButton } from "../../shared/ui/CopyDetailsButton";
+import { ErrorBanner } from "../../shared/ui/ErrorBanner";
 import type { WizardState } from "./useWizardState";
 
 export function DoneStep(w: WizardState) {
@@ -13,6 +15,14 @@ export function DoneStep(w: WizardState) {
   // Done now shows only: hero, title, description, the config-file card, the (info-only)
   // reachability warning, and the action buttons. The generated password is still
   // session-only and never logged (D-29) — it is simply no longer surfaced here.
+
+  // CAM-02 / D-14: the site is an optional extra after the VPN is up. When that step ended in
+  // "warn" the install itself still succeeded, so the hero stays green and a calm warning says
+  // the site can be switched on later. The detail is the step's bare code (T-39-71): anything
+  // else (for example a text naming a domain or a path) is not offered for copying.
+  const siteStep = w.deploySteps.site;
+  const siteWarned = siteStep?.status === "warn";
+  const siteDetail = siteWarned && /^[A-Z][A-Z0-9_]*$/.test(siteStep.message) ? siteStep.message : undefined;
 
   // DoneStep — success hero on the v3.0 onboarding language (D-05; UI-SPEC "Done"
   // row). The 64px success square keeps `--color-success-fg` + `--shadow-lg` (the
@@ -63,16 +73,27 @@ export function DoneStep(w: WizardState) {
           </div>
         )}
 
+        {siteWarned && (
+          <ErrorBanner
+            variant="warning"
+            className="text-left"
+            message={t('wizard.done.camouflage_failed')}
+            detail={siteDetail}
+          />
+        )}
+
         <div className="space-y-2 w-full">
           {w.configPath ? (
             <>
               {/* R-7: «Добавить конфиг» is the PRIMARY next step after a successful install
                   (owner). The freshly-installed config is ALREADY saved to the app config
-                  folder (deploy_export_config, same filename scheme as Save-As). This button is
-                  the EXPLICIT «add this config» action: it registers the config as a card in
-                  «Подключение» (register=true) and navigates there. «Перейти к панели управления»
-                  (secondary, below) does NOT register — leaving to the panel no longer drops an
-                  unwanted card into «Подключение» (BACKLOG auto-add-config fix). */}
+                  folder (deploy_export_config, same filename scheme as Save-As), but it stays out
+                  of «Подключение» behind a pending marker (manifest.rs, G-39-50) — otherwise the
+                  folder adoption would card it on the next list. This button is the EXPLICIT «add
+                  this config» action: it registers the config (add_config clears the marker) as a
+                  card in «Подключение» (register=true) and navigates there. «Перейти к панели
+                  управления» (secondary, below) does NOT register — leaving to the panel no longer
+                  drops an unwanted card into «Подключение» (BACKLOG auto-add-config fix). */}
               <Button
                 variant="primary"
                 size="sm"
@@ -117,12 +138,16 @@ export function DoneStep(w: WizardState) {
                   enabled so the user can simply try again, and the success hero above is
                   untouched — the install did succeed, only this one save did not. */}
               {w.saveAsError && (
-                <p
-                  role="alert"
-                  className="text-body-sm text-left leading-relaxed text-[var(--color-danger-fg)]"
-                >
-                  {w.saveAsError}
-                </p>
+                <div className="flex items-start gap-2">
+                  <p
+                    role="alert"
+                    className="flex-1 text-body-sm text-left leading-relaxed text-[var(--color-danger-fg)]"
+                  >
+                    {w.saveAsError}
+                  </p>
+                  {/* FIX-03: the raw text never shows; the redacted copy sits behind a button. */}
+                  {w.saveAsDetail && <CopyDetailsButton detail={w.saveAsDetail} />}
+                </div>
               )}
             </>
           ) : (

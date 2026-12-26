@@ -8,9 +8,7 @@ pub async fn server_restart_service(
 ) -> Result<(), String> {
     let sudo = detect_sudo(handle, app).await;
 
-    let (_, code) = exec_command(handle, app, &format!("{sudo}systemctl --no-block restart trusttunnel")).await?;
-
-    if code != 0 {
+    if !restart::restart_endpoint(handle, sudo).await? {
         return Err("SSH_SERVICE_RESTART_FAILED".into());
     }
 
@@ -21,7 +19,9 @@ pub async fn server_restart_service(
 pub async fn server_stop_service(
     app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
+    params: &SshParams,
 ) -> Result<(), String> {
+    restart::refuse_over_its_own_vpn(handle, &params.host).await?;
     let sudo = detect_sudo(handle, app).await;
 
     let (_, code) = exec_command(handle, app, &format!("{sudo}systemctl stop trusttunnel")).await?;
@@ -40,7 +40,8 @@ pub async fn server_start_service(
 ) -> Result<(), String> {
     let sudo = detect_sudo(handle, app).await;
 
-    let (_, code) = exec_command(handle, app, &format!("{sudo}systemctl start trusttunnel")).await?;
+    let (_, code) =
+        exec_command(handle, app, &format!("{sudo}systemctl reset-failed trusttunnel 2>/dev/null; {sudo}systemctl start trusttunnel")).await?;
 
     if code != 0 {
         return Err("SSH_SERVICE_START_FAILED".into());

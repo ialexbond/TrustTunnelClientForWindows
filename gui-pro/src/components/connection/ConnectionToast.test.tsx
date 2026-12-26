@@ -146,4 +146,99 @@ describe("ConnectionToast", () => {
     renderKind("connected", "Sweden");
     expect(screen.getByRole("status")).toHaveAttribute("data-variant", "card");
   });
+
+  it("renders note lines under the body, and none when notes are absent (Phase 36)", () => {
+    const { rerender } = render(
+      <ConnectionToast
+        icon={createElement(notificationCopy.connected.icon)}
+        iconColor={notificationCopy.connected.iconColor}
+        title="Подключено"
+        body="VPN активен"
+        notes={[{ text: "Kill Switch оставлен включённым" }, { text: "Нет DNS", color: "var(--color-status-warning)" }]}
+      />,
+    );
+    expect(screen.getByText("Kill Switch оставлен включённым")).toBeVisible();
+    expect(screen.getByText("Нет DNS")).toBeVisible();
+
+    rerender(
+      <ConnectionToast
+        icon={createElement(notificationCopy.connected.icon)}
+        iconColor={notificationCopy.connected.iconColor}
+        title="Подключено"
+        body="VPN активен"
+      />,
+    );
+    expect(screen.queryByText("Kill Switch оставлен включённым")).not.toBeInTheDocument();
+  });
+});
+
+describe("ConnectionToast — action slot (Phase 40, S3)", () => {
+  it("renders the action inside the text column after the body and notes", () => {
+    render(
+      <ConnectionToast
+        icon={<span />}
+        iconColor="var(--color-status-warning)"
+        title="Нет связи с сервером"
+        body="Kill Switch закрыл интернет"
+        notes={[{ text: "Заметка" }]}
+        action={<button type="button">Go</button>}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Go" });
+    const column = screen.getByText("Нет связи с сервером").parentElement as HTMLElement;
+    expect(column).toContainElement(button);
+    const body = screen.getByText("Kill Switch закрыл интернет");
+    const note = screen.getByText("Заметка");
+    // DOCUMENT_POSITION_FOLLOWING: the action comes after both the body and the note.
+    expect(body.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(note.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("pressing the action calls its own handler and never the body click", async () => {
+    const user = userEvent.setup();
+    const onBodyClick = vi.fn();
+    const onAction = vi.fn();
+    render(
+      <ConnectionToast
+        icon={<span />}
+        iconColor="var(--color-status-warning)"
+        title="Нет связи с сервером"
+        body="Kill Switch закрыл интернет"
+        onBodyClick={onBodyClick}
+        action={
+          <button type="button" onClick={onAction}>
+            Go
+          </button>
+        }
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Go" }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onBodyClick).not.toHaveBeenCalled();
+  });
+
+  it("a click elsewhere on a toast with an action still fires the body click", async () => {
+    const user = userEvent.setup();
+    const onBodyClick = vi.fn();
+    render(
+      <ConnectionToast
+        icon={<span />}
+        iconColor="var(--color-status-warning)"
+        title="Нет связи с сервером"
+        body="Kill Switch закрыл интернет"
+        onBodyClick={onBodyClick}
+        action={<button type="button">Go</button>}
+      />,
+    );
+    await user.click(screen.getByText("Kill Switch закрыл интернет"));
+    expect(onBodyClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders no action row without an action", () => {
+    render(
+      <ConnectionToast icon={<span />} iconColor="var(--color-status-connected)" title="Т" body="Б" />,
+    );
+    // Only the × is a button.
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+  });
 });

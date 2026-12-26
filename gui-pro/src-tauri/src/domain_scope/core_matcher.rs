@@ -104,11 +104,17 @@ fn domain_table(exclusions: &str) -> HashMap<String, Flags> {
         let (key, flags) = match entry.strip_prefix(WILDCARD_PREFIX) {
             Some(rest) => (
                 rest.to_string(),
-                Flags { exact: false, subdomains: true },
+                Flags {
+                    exact: false,
+                    subdomains: true,
+                },
             ),
             None => (
                 entry.strip_prefix(WWW_PREFIX).unwrap_or(entry).to_string(),
-                Flags { exact: true, subdomains: false },
+                Flags {
+                    exact: true,
+                    subdomains: false,
+                },
             ),
         };
         let slot = table.entry(key).or_default();

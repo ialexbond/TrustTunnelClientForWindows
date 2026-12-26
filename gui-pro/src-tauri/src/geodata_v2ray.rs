@@ -291,10 +291,19 @@ impl<'a> ProtobufReader<'a> {
     /// behaviour change in the one place a `.dat` is read.
     fn skip_field(&mut self, wire_type: u32) -> Option<()> {
         match wire_type {
-            0 => { self.read_varint()?; }          // varint
-            1 => { self.pos += 8; }                 // 64-bit
-            2 => { let b = self.read_bytes()?; let _ = b; }  // length-delimited
-            5 => { self.pos += 4; }                 // 32-bit
+            0 => {
+                self.read_varint()?;
+            } // varint
+            1 => {
+                self.pos += 8;
+            } // 64-bit
+            2 => {
+                let b = self.read_bytes()?;
+                let _ = b;
+            } // length-delimited
+            5 => {
+                self.pos += 4;
+            } // 32-bit
             _ => return None,
         }
         Some(())
@@ -309,15 +318,21 @@ fn parse_geoip_dat(data: &[u8]) -> Vec<GeoIP> {
     let mut entries = Vec::new();
 
     while reader.remaining() > 0 {
-        let Some((field, wire_type)) = reader.read_tag() else { break };
+        let Some((field, wire_type)) = reader.read_tag() else {
+            break;
+        };
         if field == 1 && wire_type == 2 {
             // GeoIP entry
-            let Some(entry_bytes) = reader.read_bytes() else { break };
+            let Some(entry_bytes) = reader.read_bytes() else {
+                break;
+            };
             if let Some(entry) = parse_single_geoip(entry_bytes) {
                 entries.push(entry);
             }
         } else {
-            if reader.skip_field(wire_type).is_none() { break; }
+            if reader.skip_field(wire_type).is_none() {
+                break;
+            }
         }
     }
 
@@ -332,21 +347,28 @@ fn parse_single_geoip(data: &[u8]) -> Option<GeoIP> {
     while reader.remaining() > 0 {
         let (field, wire_type) = reader.read_tag()?;
         match (field, wire_type) {
-            (1, 2) => { country_code = reader.read_string()?; }
+            (1, 2) => {
+                country_code = reader.read_string()?;
+            }
             (2, 2) => {
                 let cidr_bytes = reader.read_bytes()?;
                 if let Some(cidr) = parse_cidr(cidr_bytes) {
                     cidrs.push(cidr);
                 }
             }
-            _ => { reader.skip_field(wire_type)?; }
+            _ => {
+                reader.skip_field(wire_type)?;
+            }
         }
     }
 
     if country_code.is_empty() {
         return None;
     }
-    Some(GeoIP { country_code, cidrs })
+    Some(GeoIP {
+        country_code,
+        cidrs,
+    })
 }
 
 fn parse_cidr(data: &[u8]) -> Option<CidrEntry> {
@@ -357,13 +379,21 @@ fn parse_cidr(data: &[u8]) -> Option<CidrEntry> {
     while reader.remaining() > 0 {
         let (field, wire_type) = reader.read_tag()?;
         match (field, wire_type) {
-            (1, 2) => { ip = reader.read_bytes()?.to_vec(); }
-            (2, 0) => { prefix = reader.read_varint()? as u32; }
-            _ => { reader.skip_field(wire_type)?; }
+            (1, 2) => {
+                ip = reader.read_bytes()?.to_vec();
+            }
+            (2, 0) => {
+                prefix = reader.read_varint()? as u32;
+            }
+            _ => {
+                reader.skip_field(wire_type)?;
+            }
         }
     }
 
-    if ip.is_empty() { return None; }
+    if ip.is_empty() {
+        return None;
+    }
     Some(CidrEntry { ip, prefix })
 }
 
@@ -375,14 +405,20 @@ fn parse_geosite_dat(data: &[u8]) -> Vec<GeoSite> {
     let mut entries = Vec::new();
 
     while reader.remaining() > 0 {
-        let Some((field, wire_type)) = reader.read_tag() else { break };
+        let Some((field, wire_type)) = reader.read_tag() else {
+            break;
+        };
         if field == 1 && wire_type == 2 {
-            let Some(entry_bytes) = reader.read_bytes() else { break };
+            let Some(entry_bytes) = reader.read_bytes() else {
+                break;
+            };
             if let Some(entry) = parse_single_geosite(entry_bytes) {
                 entries.push(entry);
             }
         } else {
-            if reader.skip_field(wire_type).is_none() { break; }
+            if reader.skip_field(wire_type).is_none() {
+                break;
+            }
         }
     }
 
@@ -397,21 +433,28 @@ fn parse_single_geosite(data: &[u8]) -> Option<GeoSite> {
     while reader.remaining() > 0 {
         let (field, wire_type) = reader.read_tag()?;
         match (field, wire_type) {
-            (1, 2) => { country_code = reader.read_string()?; }
+            (1, 2) => {
+                country_code = reader.read_string()?;
+            }
             (2, 2) => {
                 let domain_bytes = reader.read_bytes()?;
                 if let Some(domain) = parse_geo_domain(domain_bytes) {
                     domains.push(domain);
                 }
             }
-            _ => { reader.skip_field(wire_type)?; }
+            _ => {
+                reader.skip_field(wire_type)?;
+            }
         }
     }
 
     if country_code.is_empty() {
         return None;
     }
-    Some(GeoSite { country_code, domains })
+    Some(GeoSite {
+        country_code,
+        domains,
+    })
 }
 
 fn parse_geo_domain(data: &[u8]) -> Option<GeoDomain> {
@@ -422,13 +465,21 @@ fn parse_geo_domain(data: &[u8]) -> Option<GeoDomain> {
     while reader.remaining() > 0 {
         let (field, wire_type) = reader.read_tag()?;
         match (field, wire_type) {
-            (1, 0) => { domain_type = reader.read_varint()? as u32; }
-            (2, 2) => { value = reader.read_string()?; }
-            _ => { reader.skip_field(wire_type)?; }
+            (1, 0) => {
+                domain_type = reader.read_varint()? as u32;
+            }
+            (2, 2) => {
+                value = reader.read_string()?;
+            }
+            _ => {
+                reader.skip_field(wire_type)?;
+            }
         }
     }
 
-    if value.is_empty() { return None; }
+    if value.is_empty() {
+        return None;
+    }
     Some(GeoDomain { domain_type, value })
 }
 
@@ -438,7 +489,10 @@ fn format_cidr(entry: &CidrEntry) -> Option<String> {
     match entry.ip.len() {
         4 => {
             // IPv4
-            let ip = format!("{}.{}.{}.{}", entry.ip[0], entry.ip[1], entry.ip[2], entry.ip[3]);
+            let ip = format!(
+                "{}.{}.{}.{}",
+                entry.ip[0], entry.ip[1], entry.ip[2], entry.ip[3]
+            );
             Some(format!("{}/{}", ip, entry.prefix))
         }
         16 => {
@@ -497,7 +551,11 @@ fn format_geo_domain(domain: &GeoDomain) -> Vec<String> {
             // The hand-typed-domain guard deliberately treats dotless input differently.
             if !domain.value.contains('.') {
                 if let Ok(label) = idna::domain_to_ascii(&domain.value) {
-                    if !label.is_empty() && label.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+                    if !label.is_empty()
+                        && label
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+                    {
                         return vec![label.clone(), format!("*.{label}")];
                     }
                 }
@@ -509,11 +567,24 @@ fn format_geo_domain(domain: &GeoDomain) -> Vec<String> {
     }
 }
 
+/// How many entries of a category `format_geo_domain` drops (regex and keyword types, or a value the
+/// rule expansion refuses). Reported as a number only, so the user's log never names a category or a
+/// domain; routing still follows the list strictly (D-06).
+fn count_dropped_geo_domains(domains: &[GeoDomain]) -> usize {
+    domains
+        .iter()
+        .filter(|domain| format_geo_domain(domain).is_empty())
+        .count()
+}
+
 // ─── Tauri commands ─────────────────────────────────
 
-const GEOIP_URL: &str = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat";
-const GEOSITE_URL: &str = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat";
-const RELEASES_API: &str = "https://api.github.com/repos/runetfreedom/russia-v2ray-rules-dat/releases/latest";
+const GEOIP_URL: &str =
+    "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat";
+const GEOSITE_URL: &str =
+    "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat";
+const RELEASES_API: &str =
+    "https://api.github.com/repos/runetfreedom/russia-v2ray-rules-dat/releases/latest";
 
 #[derive(Debug, Clone, Serialize)]
 struct GeoDataProgressPayload {
@@ -551,14 +622,21 @@ async fn download_bytes(
     for attempt in 1..=max_retries {
         eprintln!("[geodata] Downloading {file_name} (attempt {attempt}/{max_retries})...");
         if let Some(app) = app {
-            app.emit("geodata-progress", GeoDataProgressPayload {
-                file: file_name.into(), downloaded_bytes: 0, total_bytes: 0, percent: 0,
-                step: if attempt > 1 {
-                    format!("Retry {file_name} ({attempt}/{max_retries})...")
-                } else {
-                    "Connecting...".into()
+            app.emit(
+                "geodata-progress",
+                GeoDataProgressPayload {
+                    file: file_name.into(),
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    percent: 0,
+                    step: if attempt > 1 {
+                        format!("Retry {file_name} ({attempt}/{max_retries})...")
+                    } else {
+                        "Connecting...".into()
+                    },
                 },
-            }).ok();
+            )
+            .ok();
         }
 
         match download_single_attempt(app, client, url, file_name).await {
@@ -566,11 +644,17 @@ async fn download_bytes(
                 eprintln!("[geodata] {file_name} downloaded ({} bytes)", buffer.len());
 
                 if let Some(app) = app {
-                    app.emit("geodata-progress", GeoDataProgressPayload {
-                        file: file_name.into(), downloaded_bytes: buffer.len() as u64,
-                        total_bytes: buffer.len() as u64, percent: 100,
-                        step: format!("{file_name} downloaded"),
-                    }).ok();
+                    app.emit(
+                        "geodata-progress",
+                        GeoDataProgressPayload {
+                            file: file_name.into(),
+                            downloaded_bytes: buffer.len() as u64,
+                            total_bytes: buffer.len() as u64,
+                            percent: 100,
+                            step: format!("{file_name} downloaded"),
+                        },
+                    )
+                    .ok();
                 }
 
                 return Ok(buffer);
@@ -585,7 +669,9 @@ async fn download_bytes(
         }
     }
 
-    Err(format!("Failed to download {file_name} after {max_retries} attempts: {last_error}"))
+    Err(format!(
+        "Failed to download {file_name} after {max_retries} attempts: {last_error}"
+    ))
 }
 
 /// IN-06 — hard ceiling on a single geodata download.
@@ -619,8 +705,7 @@ async fn download_single_attempt(
 ) -> Result<Vec<u8>, String> {
     use futures_util::StreamExt;
 
-    let resp = client.get(url).send().await
-        .map_err(|e| format!("{e}"))?;
+    let resp = client.get(url).send().await.map_err(|e| format!("{e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
@@ -669,17 +754,21 @@ async fn download_single_attempt(
             if let Some(app) = app {
                 let mb = downloaded as f64 / 1024.0 / 1024.0;
                 let total_mb = total as f64 / 1024.0 / 1024.0;
-                app.emit("geodata-progress", GeoDataProgressPayload {
-                    file: file_name.into(),
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    percent,
-                    step: if total > 0 {
-                        format!("{file_name}: {mb:.1} / {total_mb:.1} MB ({percent}%)")
-                    } else {
-                        format!("{file_name}: {mb:.1} MB...")
+                app.emit(
+                    "geodata-progress",
+                    GeoDataProgressPayload {
+                        file: file_name.into(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent,
+                        step: if total > 0 {
+                            format!("{file_name}: {mb:.1} / {total_mb:.1} MB ({percent}%)")
+                        } else {
+                            format!("{file_name}: {mb:.1} MB...")
+                        },
                     },
-                }).ok();
+                )
+                .ok();
             }
         }
     }
@@ -703,12 +792,16 @@ pub const GEODATA_ALREADY_UPDATING: &str = "GEODATA_ALREADY_UPDATING";
 fn guard_dat_buffers(geoip: Option<&[u8]>, geosite: Option<&[u8]>) -> Result<(), String> {
     if let Some(bytes) = geoip {
         if parse_geoip_dat(bytes).is_empty() {
-            return Err(format!("{GEODATA_PARSE_EMPTY}: geoip.dat parsed to zero categories"));
+            return Err(format!(
+                "{GEODATA_PARSE_EMPTY}: geoip.dat parsed to zero categories"
+            ));
         }
     }
     if let Some(bytes) = geosite {
         if parse_geosite_dat(bytes).is_empty() {
-            return Err(format!("{GEODATA_PARSE_EMPTY}: geosite.dat parsed to zero categories"));
+            return Err(format!(
+                "{GEODATA_PARSE_EMPTY}: geosite.dat parsed to zero categories"
+            ));
         }
     }
     Ok(())
@@ -818,7 +911,8 @@ pub enum AutoUpdateOutcome {
 /// redirect to). Note this list is deliberately SEPARATE from the sidecar updater's
 /// `validate_download_url`: that one guards a download of an executable which later runs elevated,
 /// so its host set must stay minimal and is NOT widened to accommodate geodata.
-const GEODATA_ALLOWED_HOSTS: [&str; 3] = ["github.com", "githubusercontent.com", "iplist.opencck.org"];
+const GEODATA_ALLOWED_HOSTS: [&str; 3] =
+    ["github.com", "githubusercontent.com", "iplist.opencck.org"];
 
 /// How many redirects a geodata fetch may follow. Every hop is re-validated below.
 const GEODATA_MAX_REDIRECTS: usize = 5;
@@ -921,13 +1015,8 @@ pub async fn auto_update_dat_inner(
     let tag = check.latest_tag.clone();
     // WR-04: the write + parse run on a blocking thread. Nothing else changes — the guard still
     // runs before either rename, and the memory refresh still happens without an await in between.
-    match commit_and_cache_blocking(
-        Arc::clone(state),
-        geoip_bytes,
-        geosite_bytes,
-        tag.clone(),
-    )
-    .await
+    match commit_and_cache_blocking(Arc::clone(state), geoip_bytes, geosite_bytes, tag.clone())
+        .await
     {
         Ok(()) => {}
         // D-07: a database that parses to nothing is discarded, silently. The previous one stays
@@ -974,7 +1063,6 @@ pub(crate) async fn download_geodata_locked(
     app: &tauri::AppHandle,
     state: &Arc<GeoDataState>,
 ) -> Result<GeoDataStatus, String> {
-
     // Validate the release-API constant up front rather than after the two downloads, so a
     // mis-edited constant fails before tens of megabytes are pulled.
     validate_geodata_url(RELEASES_API)?;
@@ -988,21 +1076,34 @@ pub(crate) async fn download_geodata_locked(
     let geosite_bytes = download_bytes(Some(app), &client, GEOSITE_URL, "geosite.dat").await?;
 
     // Parsing step
-    app.emit("geodata-progress", GeoDataProgressPayload {
-        file: "".into(), downloaded_bytes: 0, total_bytes: 0, percent: 100,
-        step: "Parsing categories...".into(),
-    }).ok();
+    app.emit(
+        "geodata-progress",
+        GeoDataProgressPayload {
+            file: "".into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            percent: 100,
+            step: "Parsing categories...".into(),
+        },
+    )
+    .ok();
 
     // Fetch release tag from GitHub API
-    let release_tag = match client.get(RELEASES_API)
+    let release_tag = match client
+        .get(RELEASES_API)
         .header("User-Agent", "TrustTunnel")
         .timeout(std::time::Duration::from_secs(10))
-        .send().await
+        .send()
+        .await
     {
         Ok(resp) => {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
-                json.get("tag_name").and_then(|v| v.as_str()).map(String::from)
-            } else { None }
+                json.get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            } else {
+                None
+            }
         }
         Err(_) => None,
     };
@@ -1017,24 +1118,27 @@ pub(crate) async fn download_geodata_locked(
     // it is a Tauri command on the async runtime, so tens of megabytes of fsync plus two full
     // protobuf parses parked a shared worker while the user watched a progress bar that had already
     // reached 100%.
-    commit_and_cache_blocking(
-        Arc::clone(state),
-        geoip_bytes,
-        geosite_bytes,
-        release_tag,
-    )
-    .await?;
+    commit_and_cache_blocking(Arc::clone(state), geoip_bytes, geosite_bytes, release_tag).await?;
 
-    app.emit("geodata-progress", GeoDataProgressPayload {
-        file: "".into(), downloaded_bytes: 0, total_bytes: 0, percent: 100,
-        step: "Done!".into(),
-    }).ok();
+    app.emit(
+        "geodata-progress",
+        GeoDataProgressPayload {
+            file: "".into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            percent: 100,
+            step: "Done!".into(),
+        },
+    )
+    .ok();
 
     get_geodata_status_inner(state)
 }
 
 #[tauri::command]
-pub fn get_geodata_status(state: tauri::State<'_, Arc<GeoDataState>>) -> Result<GeoDataStatus, String> {
+pub fn get_geodata_status(
+    state: tauri::State<'_, Arc<GeoDataState>>,
+) -> Result<GeoDataStatus, String> {
     get_geodata_status_inner(&state)
 }
 
@@ -1042,20 +1146,25 @@ fn get_geodata_status_inner(state: &GeoDataState) -> Result<GeoDataStatus, Strin
     let geoip_exists = geoip_dat_path().exists();
     let geosite_exists = geosite_dat_path().exists();
 
-    let (release_tag, downloaded_at) = if let Ok(content) = std::fs::read_to_string(geodata_meta_path()) {
-        if let Ok(meta) = serde_json::from_str::<GeoDataMeta>(&content) {
-            // Use release_tag, fallback to legacy version field
-            let tag = meta.release_tag.or(meta.version);
-            (tag, Some(meta.downloaded_at))
+    let (release_tag, downloaded_at) =
+        if let Ok(content) = std::fs::read_to_string(geodata_meta_path()) {
+            if let Ok(meta) = serde_json::from_str::<GeoDataMeta>(&content) {
+                // Use release_tag, fallback to legacy version field
+                let tag = meta.release_tag.or(meta.version);
+                (tag, Some(meta.downloaded_at))
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
-        }
-    } else {
-        (None, None)
-    };
+        };
 
     let geoip_count = state.geoip_categories.lock().map(|c| c.len()).unwrap_or(0);
-    let geosite_count = state.geosite_categories.lock().map(|c| c.len()).unwrap_or(0);
+    let geosite_count = state
+        .geosite_categories
+        .lock()
+        .map(|c| c.len())
+        .unwrap_or(0);
 
     Ok(GeoDataStatus {
         downloaded: geoip_exists && geosite_exists,
@@ -1069,7 +1178,9 @@ fn get_geodata_status_inner(state: &GeoDataState) -> Result<GeoDataStatus, Strin
 }
 
 #[tauri::command]
-pub fn load_geodata_categories(state: tauri::State<'_, Arc<GeoDataState>>) -> Result<GeoDataIndex, String> {
+pub fn load_geodata_categories(
+    state: tauri::State<'_, Arc<GeoDataState>>,
+) -> Result<GeoDataIndex, String> {
     load_cached_geodata(&state)
 }
 
@@ -1116,7 +1227,8 @@ fn load_and_cache_geodata(state: &GeoDataState, geoip_bytes: &[u8], geosite_byte
     // Parse geoip
     if !geoip_bytes.is_empty() {
         let geoip_entries = parse_geoip_dat(geoip_bytes);
-        let categories: Vec<String> = geoip_entries.iter()
+        let categories: Vec<String> = geoip_entries
+            .iter()
             .map(|e| e.country_code.to_lowercase())
             .collect();
         eprintln!("[geodata] Parsed {} geoip categories", categories.len());
@@ -1131,7 +1243,8 @@ fn load_and_cache_geodata(state: &GeoDataState, geoip_bytes: &[u8], geosite_byte
     // Parse geosite
     if !geosite_bytes.is_empty() {
         let geosite_entries = parse_geosite_dat(geosite_bytes);
-        let categories: Vec<String> = geosite_entries.iter()
+        let categories: Vec<String> = geosite_entries
+            .iter()
             .map(|e| e.country_code.to_lowercase())
             .collect();
         eprintln!("[geodata] Parsed {} geosite categories", categories.len());
@@ -1147,16 +1260,17 @@ fn load_and_cache_geodata(state: &GeoDataState, geoip_bytes: &[u8], geosite_byte
 /// Resolve a geoip category to CIDR list
 pub fn resolve_geoip(state: &GeoDataState, category: &str) -> Result<Vec<String>, String> {
     let data = state.geoip_data.lock().map_err(|e| e.to_string())?;
-    let entries = data.as_ref().ok_or("GeoIP data not loaded. Download geodata first.")?;
+    let entries = data
+        .as_ref()
+        .ok_or("GeoIP data not loaded. Download geodata first.")?;
 
     let cat_lower = category.to_lowercase();
-    let entry = entries.iter()
+    let entry = entries
+        .iter()
         .find(|e| e.country_code.to_lowercase() == cat_lower)
         .ok_or(format!("GeoIP category '{}' not found", category))?;
 
-    let cidrs: Vec<String> = entry.cidrs.iter()
-        .filter_map(format_cidr)
-        .collect();
+    let cidrs: Vec<String> = entry.cidrs.iter().filter_map(format_cidr).collect();
 
     Ok(cidrs)
 }
@@ -1164,16 +1278,23 @@ pub fn resolve_geoip(state: &GeoDataState, category: &str) -> Result<Vec<String>
 /// Resolve a geosite category to domain list
 pub fn resolve_geosite(state: &GeoDataState, category: &str) -> Result<Vec<String>, String> {
     let data = state.geosite_data.lock().map_err(|e| e.to_string())?;
-    let entries = data.as_ref().ok_or("GeoSite data not loaded. Download geodata first.")?;
+    let entries = data
+        .as_ref()
+        .ok_or("GeoSite data not loaded. Download geodata first.")?;
 
     let cat_lower = category.to_lowercase();
-    let entry = entries.iter()
+    let entry = entries
+        .iter()
         .find(|e| e.country_code.to_lowercase() == cat_lower)
         .ok_or(format!("GeoSite category '{}' not found", category))?;
 
-    let domains: Vec<String> = entry.domains.iter()
-        .flat_map(format_geo_domain)
-        .collect();
+    let domains: Vec<String> = entry.domains.iter().flat_map(format_geo_domain).collect();
+
+    let dropped = count_dropped_geo_domains(&entry.domains);
+    if dropped > 0 {
+        // A number only: never the category name or a domain (D-29).
+        crate::logging::log_app("INFO", &format!("[geosite] dropped_entries={dropped}"));
+    }
 
     Ok(domains)
 }
@@ -1191,9 +1312,7 @@ pub async fn check_geodata_updates(
 ///
 /// This split is mandatory, not cosmetic: `tauri::State` is a COMMAND EXTRACTOR and is unreachable
 /// from a spawned background task, which holds a plain `Arc<GeoDataState>` instead.
-pub async fn check_geodata_updates_inner(
-    state: &GeoDataState,
-) -> Result<GeoUpdateCheck, String> {
+pub async fn check_geodata_updates_inner(state: &GeoDataState) -> Result<GeoUpdateCheck, String> {
     // Get current tag from meta
     let current_tag = if let Ok(content) = std::fs::read_to_string(geodata_meta_path()) {
         serde_json::from_str::<GeoDataMeta>(&content)
@@ -1208,28 +1327,36 @@ pub async fn check_geodata_updates_inner(
     validate_geodata_url(RELEASES_API)?;
     let client = geodata_http_client(10)?;
 
-    let resp = client.get(RELEASES_API)
+    let resp = client
+        .get(RELEASES_API)
         .header("User-Agent", "TrustTunnel")
-        .send().await
+        .send()
+        .await
         .map_err(|e| format!("Failed to check for updates: {e}"))?;
 
-    let json: serde_json::Value = resp.json().await
+    let json: serde_json::Value = resp
+        .json()
+        .await
         .map_err(|e| format!("Failed to parse response: {e}"))?;
 
-    let latest_tag = json.get("tag_name")
+    let latest_tag = json
+        .get("tag_name")
         .and_then(|v| v.as_str())
         .map(String::from);
 
     let update_available = match (&current_tag, &latest_tag) {
         (Some(current), Some(latest)) => current != latest,
-        (None, Some(_)) => true,   // never downloaded
+        (None, Some(_)) => true, // never downloaded
         _ => false,
     };
 
     // Also refresh category counts if data is loaded
     let _ = get_geodata_status_inner(state);
 
-    eprintln!("[geodata] Update check: current={:?}, latest={:?}, available={}", current_tag, latest_tag, update_available);
+    eprintln!(
+        "[geodata] Update check: current={:?}, latest={:?}, available={}",
+        current_tag, latest_tag, update_available
+    );
 
     Ok(GeoUpdateCheck {
         update_available,
@@ -1249,7 +1376,7 @@ fn chrono_now() -> String {
 // Watches geodata/ directory for changes and emits "geodata-files-changed" event.
 
 pub fn start_geodata_watcher(app: tauri::AppHandle, state: Arc<GeoDataState>) {
-    use notify::{Watcher, RecursiveMode, Event, EventKind};
+    use notify::{Event, EventKind, RecursiveMode, Watcher};
 
     let dir = geodata_dir();
     eprintln!("[geodata] Starting file watcher on {}", dir.display());
@@ -1258,8 +1385,8 @@ pub fn start_geodata_watcher(app: tauri::AppHandle, state: Arc<GeoDataState>) {
         let app_handle = app.clone();
         let state_ref = state.clone();
 
-        let mut watcher = match notify::recommended_watcher(
-            move |res: Result<Event, notify::Error>| {
+        let mut watcher =
+            match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
                 if let Ok(event) = res {
                     match event.kind {
                         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_) => {
@@ -1272,14 +1399,13 @@ pub fn start_geodata_watcher(app: tauri::AppHandle, state: Arc<GeoDataState>) {
                         _ => {}
                     }
                 }
-            },
-        ) {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("[geodata] Failed to create watcher: {e}");
-                return;
-            }
-        };
+            }) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("[geodata] Failed to create watcher: {e}");
+                    return;
+                }
+            };
 
         if let Err(e) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
             eprintln!("[geodata] Failed to watch directory: {e}");
@@ -1300,13 +1426,17 @@ mod tests {
     #[test]
     fn geosite_tld_suffixes_keep_their_wildcard_scope() {
         let mut entries = super::format_geo_domain(&super::GeoDomain {
-            domain_type: 2, value: "ru".to_string(),
+            domain_type: 2,
+            value: "ru".to_string(),
         });
         entries.extend(super::format_geo_domain(&super::GeoDomain {
-            domain_type: 2, value: "рф".to_string(),
+            domain_type: 2,
+            value: "рф".to_string(),
         }));
-        assert_eq!(entries.join("\n"),
-            include_str!("../../../core/test/fixtures/geosite_tld_suffixes.txt").trim_end());
+        assert_eq!(
+            entries.join("\n"),
+            include_str!("../../../core/test/fixtures/geosite_tld_suffixes.txt").trim_end()
+        );
     }
 
     use super::*;
@@ -1367,8 +1497,14 @@ mod tests {
         // Refused: empty, and non-empty-but-unparseable — both yield zero categories.
         for (label, bytes) in [
             ("an empty file", Vec::new()),
-            ("random bytes that parse to nothing", vec![0xFF, 0xFF, 0xFF, 0xFF]),
-            ("an entry with an empty country_code", dat_with_one_category("")),
+            (
+                "random bytes that parse to nothing",
+                vec![0xFF, 0xFF, 0xFF, 0xFF],
+            ),
+            (
+                "an entry with an empty country_code",
+                dat_with_one_category(""),
+            ),
         ] {
             let err = guard_dat_buffers(Some(&bytes), None)
                 .expect_err(&format!("{label} must be refused"));
@@ -1438,7 +1574,10 @@ mod tests {
         // A missing Content-Length reserves nothing, and the Vec simply grows.
         assert_eq!(prealloc_capacity(0), 0);
         // Absurd claims clamp, including the value that would otherwise be the worst case.
-        assert_eq!(prealloc_capacity(u64::MAX), MAX_GEODATA_PREALLOC_BYTES as usize);
+        assert_eq!(
+            prealloc_capacity(u64::MAX),
+            MAX_GEODATA_PREALLOC_BYTES as usize
+        );
         assert_eq!(
             prealloc_capacity(8 * 1024 * 1024 * 1024),
             MAX_GEODATA_PREALLOC_BYTES as usize
@@ -1507,9 +1646,11 @@ mod tests {
         use std::io::{Read, Write};
 
         async fn assert_hop_refused(location: &str) {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")
-                .expect("a loopback listener must bind");
-            let addr = listener.local_addr().expect("the bound port must be readable");
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener must bind");
+            let addr = listener
+                .local_addr()
+                .expect("the bound port must be readable");
             let response = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
@@ -1597,7 +1738,10 @@ mod tests {
 
         {
             let _busy = BusyFlag::acquire();
-            assert!(is_update_in_flight(), "a write in progress must report busy");
+            assert!(
+                is_update_in_flight(),
+                "a write in progress must report busy"
+            );
         }
 
         assert!(
@@ -1726,7 +1870,10 @@ mod tests {
     use crate::domain_scope::core_matcher::{core_match_domain, entry_kind, EntryKind};
 
     fn geo_domain(domain_type: u32, value: &str) -> GeoDomain {
-        GeoDomain { domain_type, value: value.to_string() }
+        GeoDomain {
+            domain_type,
+            value: value.to_string(),
+        }
     }
 
     /// Load a category into a fresh state, exactly as a parsed `.dat` would.
@@ -1747,7 +1894,10 @@ mod tests {
         // question as guessing at scope nobody stated.
         assert_eq!(
             format_geo_domain(&geo_domain(2, "googlevideo.com")),
-            vec!["googlevideo.com".to_string(), "*.googlevideo.com".to_string()],
+            vec![
+                "googlevideo.com".to_string(),
+                "*.googlevideo.com".to_string()
+            ],
         );
         assert_eq!(
             format_geo_domain(&geo_domain(3, "youtube.com")),
@@ -1772,6 +1922,21 @@ mod tests {
         // has no substring mode at all, so a bare keyword would be stored EXACT and match nothing.
         // Dropped for the same reason and recorded here so the choice is not silent.
         assert!(format_geo_domain(&geo_domain(0, "youtube")).is_empty());
+    }
+
+    #[test]
+    fn count_dropped_geo_domains_counts_only_the_entries_the_core_cannot_use() {
+        // Only the number of dropped entries is reported (EC-27); routing stays strictly by the list.
+        let usable = [geo_domain(2, "googlevideo.com"), geo_domain(3, "youtu.be")];
+        assert_eq!(count_dropped_geo_domains(&usable), 0);
+
+        let mixed = [
+            geo_domain(2, "googlevideo.com"),
+            geo_domain(1, r"^r+[0-9]+\.googlevideo\.com$"),
+            geo_domain(3, "youtu.be"),
+            geo_domain(0, "youtube"),
+        ];
+        assert_eq!(count_dropped_geo_domains(&mixed), 2);
     }
 
     #[test]

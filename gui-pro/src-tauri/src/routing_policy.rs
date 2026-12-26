@@ -80,6 +80,20 @@ pub(crate) fn build_policy(
     result
 }
 
+/// The app's own questions to `host` go through the VPN. In the mode for chosen sites the host is
+/// one of them. Otherwise everything goes there already, and only a direct range or list could take
+/// it out: it gets its exception when this policy has exceptions anyway, so that no profile gets
+/// the core's exception mode because of it. What the user typed about the name still wins.
+pub(crate) fn keep_inside(mode: &str, policy: &mut Vec<String>, host: &str) {
+    if mode == "selective" {
+        if !policy.iter().any(|entry| entry == host) {
+            policy.push(host.to_string());
+        }
+    } else if requires_override_support(policy) {
+        policy.push(format!("!{host}"));
+    }
+}
+
 pub(crate) fn core_supports_overrides(help: &str) -> bool {
     help.lines()
         .any(|line| line.trim_start().starts_with("--routing-policy-version"))
@@ -118,6 +132,27 @@ mod tests {
             &values(&["*.example.com"]),
         );
         assert_eq!(compiled, values(&["*.example.com", "!direct.example.com"]));
+    }
+
+    #[test]
+    fn the_apps_own_host_stays_inside_without_a_new_core_mode() {
+        let host = "lists.example";
+        // Chosen sites only: the host is one of them, once.
+        let mut chosen = values(&["video.example"]);
+        keep_inside("selective", &mut chosen, host);
+        keep_inside("selective", &mut chosen, host);
+        assert_eq!(chosen, values(&["video.example", "lists.example"]));
+        // Everything through the VPN: nothing to add for a policy without exceptions.
+        let mut plain = build_general_exclusions(&values(&["192.0.2.0/24"]), &[]);
+        let before = plain.clone();
+        keep_inside("general", &mut plain, host);
+        assert_eq!(plain, before);
+        assert!(!requires_override_support(&plain));
+        // A policy with exceptions gets one more, ahead of its direct ranges.
+        let mut mixed =
+            build_general_exclusions(&values(&["192.0.2.0/24"]), &values(&["video.example"]));
+        keep_inside("general", &mut mixed, host);
+        assert_eq!(mixed.last().map(String::as_str), Some("!lists.example"));
     }
 
     #[test]

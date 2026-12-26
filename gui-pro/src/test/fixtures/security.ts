@@ -112,6 +112,7 @@ export function mockSecurityFactory(
 ): SecurityState {
   return {
     certbotTimerStatus: null,
+    certbotTimerLoading: false,
     loadCertbotTimerStatus: vi.fn().mockResolvedValue(undefined),
     enableCertbotTimer: vi.fn().mockResolvedValue(undefined),
     isBusy: vi.fn().mockReturnValue(false),

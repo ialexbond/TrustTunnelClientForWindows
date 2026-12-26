@@ -63,7 +63,7 @@ describe("resolveResume", () => {
     ).toBe("recovery");
   });
 
-  // Codex #5 — "done" requires a real local export.
+  // "done" requires a real local export.
 
   it('fully installed + enabled + active but localExportComplete:false → "fetching" (NOT "done")', () => {
     expect(

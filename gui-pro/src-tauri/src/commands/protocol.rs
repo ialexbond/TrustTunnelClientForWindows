@@ -34,8 +34,8 @@ fn deeplink_pending_path() -> std::path::PathBuf {
 /// instance) is handled by the single-instance handler instead, so this only fires on a
 /// genuine cold launch. Best-effort; returns the captured URL if any.
 pub fn capture_cold_start_deeplink() -> Option<String> {
-    let url = std::env::args()
-        .find(|a| a.starts_with("trusttunnel://") || a.starts_with("tt://"))?;
+    let url =
+        std::env::args().find(|a| a.starts_with("trusttunnel://") || a.starts_with("tt://"))?;
     let _ = std::fs::write(deeplink_pending_path(), &url);
     Some(url)
 }
@@ -91,8 +91,7 @@ fn is_protocol_registered(scheme: &str) -> bool {
 pub fn register_url_protocols() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("Failed to get exe path: {e}"))?;
+        let exe = std::env::current_exe().map_err(|e| format!("Failed to get exe path: {e}"))?;
         let exe_path = exe.to_string_lossy().to_string();
 
         // Always (re)write the command — this MIGRATES installs whose registry still holds
@@ -171,7 +170,8 @@ mod tests {
 
     #[test]
     fn protocol_command_quotes_a_path_with_spaces() {
-        let cmd = build_protocol_command(r"C:\Program Files\TrustTunnel Client Pro\trusttunnel.exe");
+        let cmd =
+            build_protocol_command(r"C:\Program Files\TrustTunnel Client Pro\trusttunnel.exe");
         // The exe path is quoted as one argument, then a separate quoted %1.
         assert!(cmd.starts_with("\"C:\\Program Files\\TrustTunnel Client Pro\\trusttunnel.exe\""));
         assert!(cmd.ends_with("\"%1\""));

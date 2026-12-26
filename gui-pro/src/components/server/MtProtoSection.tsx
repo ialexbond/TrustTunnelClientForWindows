@@ -1,12 +1,16 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Send } from "lucide-react";
-import { Card } from "../../shared/ui/Card";
 import { Button } from "../../shared/ui/Button";
-import { StatusIndicator } from "../../shared/ui/StatusIndicator";
-import { ErrorBanner } from "../../shared/ui/ErrorBanner";
 import { MtProtoModal } from "./MtProtoModal";
-import type { MtProtoState, SshParams } from "./useMtProtoState";
+import { ServiceCard } from "./ServiceCard";
+import {
+  isForeignProxy,
+  proxyUnread,
+  upgradeNoticeVisible,
+  type MtProtoState,
+  type SshParams,
+} from "./useMtProtoState";
 
 /**
  * MtProtoSection — Phase 17 Plan 04 (D-4.1).
@@ -14,6 +18,10 @@ import type { MtProtoState, SshParams } from "./useMtProtoState";
  * Card preview для MTProto Proxy в табе «Утилиты».
  * Показывает StatusIndicator (active port / not installed) + кнопку «Установить» / «Настроить».
  * Вся install/configure логика перенесена в MtProtoModal compound.
+ *
+ * Phase 39 (G-39-25, owner rules 2 and 3, 2026-11-12): an available update is only a dot on the
+ * «Настроить» button. The notice with the offer lives in the MTProto window alone, so one update is
+ * explained once; the Overview strip and the Service tab dot (D-07 main-screen mark) are unchanged.
  *
  * Pattern: identical to SecuritySection Card-1 (Firewall) — Phase 16.
  */
@@ -37,74 +45,82 @@ export function MtProtoSection({ state, sshParams }: MtProtoSectionProps) {
   // BBR's `loading` handling: while loading, show a neutral state instead of
   // the stale cached active:false guess. Once the probe resolves the real
   // status (installed/active or installed/stopped) renders authoritatively.
-  const loading = state.loading;
+  const loading = state.loading || !state.statusSettled;
+  const unread = proxyUnread(state);
 
-  // StatusIndicator: neutral while loading; otherwise
+  // D-09: a proxy the app did not install is named as such (info, not a warning): it works, the
+  // app just does not manage it. The remembered cache guess does not count as foreign.
+  const foreign = isForeignProxy(state.status);
+  // G-39-36: the official MTProxy is named before any install; only its port is known.
+  const legacy = foreign && Boolean(state.status?.legacyMtproxy);
+  const port = state.status?.port ?? 0;
+
+  // StatusIndicator: neutral while loading or unread; otherwise info = installed outside the app,
   // success = installed && active, warning = installed && !active, danger = !installed
-  const indicatorStatus: "success" | "warning" | "danger" | "neutral" = loading
+  const indicatorStatus: "success" | "warning" | "danger" | "neutral" | "info" = loading || unread
     ? "neutral"
-    : installed && active
-      ? "success"
-      : installed
-        ? "warning"
-        : "danger";
+    : foreign
+      ? "info"
+      : installed && active
+        ? "success"
+        : installed
+          ? "warning"
+          : "danger";
 
   // Subtitle label describing current state (neutral loading label while probing)
   const subtitleLabel = loading
     ? t("server.service.mtproto.card.checking")
-    : installed && active
-      ? t("server.service.mtproto.card.active_on_port", { port: state.status?.port })
-      : installed
-        ? t("server.service.mtproto.card.installed_inactive")
-        : t("server.service.mtproto.card.not_installed");
+    : unread
+      ? t("server.service.mtproto.card.unread")
+      : legacy
+        ? port > 0
+          ? t("server.service.mtproto.foreign.legacy.subtitle", { port })
+          : t("server.service.mtproto.foreign.legacy.subtitle_no_port")
+        : foreign
+          ? t("server.service.mtproto.foreign.subtitle")
+          : installed && active
+            ? t("server.service.mtproto.card.active_on_port", { port: state.status?.port })
+            : installed
+              ? t("server.service.mtproto.card.installed_inactive")
+              : t("server.service.mtproto.card.not_installed");
 
+  // The dot shows under the same condition that used to show the card notice, so a due, running or
+  // failed-restore update is still marked here; the window explains it.
+  const updateDot = upgradeNoticeVisible(state);
   return (
-    <Card data-testid="mtproto-section-card">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 flex-1 min-w-0">
-          <Send
-            className="w-5 h-5 shrink-0"
-            style={{ color: "var(--color-accent-interactive)" }}
-            aria-hidden="true"
-          />
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2">
-              <h3 className="text-subtitle">{t("server.service.mtproto.card.title")}</h3>
-              <StatusIndicator
-                status={indicatorStatus}
-                size="sm"
-                label={subtitleLabel}
-              />
-            </div>
-            <p className="text-caption" style={{ color: "var(--color-text-muted)" }}>
-              {subtitleLabel}
-            </p>
-          </div>
-        </div>
-        <Button
-          variant={installed ? "secondary" : "primary"}
-          size="sm"
-          onClick={() => setOpen(true)}
-          data-testid="mtproto-open-button"
-        >
-          {installed
-            ? t("server.service.mtproto.configure")
-            : t("server.service.mtproto.install")}
-        </Button>
-      </div>
-
-      {/* Phase 17.1 D-4.3 — legacy migration banner (Option B). Показываем
-          в Card-уровне когда modal закрыт но миграция была — пользователь
-          снова видит сводку при beглом взгляде на таб «Утилиты». */}
-      {state.legacyMigrationNote && (
-        <div className="mt-[var(--space-3)]">
-          <ErrorBanner
-            variant="info"
-            message={state.legacyMigrationNote}
-            data-testid="mtproto-section-legacy-banner"
-          />
-        </div>
-      )}
+    <>
+      <ServiceCard
+        data-testid="mtproto-section-card"
+        icon={<Send />}
+        title={t("server.service.mtproto.card.title")}
+        subtitle={subtitleLabel}
+        indicator={{ variant: indicatorStatus, label: subtitleLabel }}
+        actionIndicator={updateDot ? { label: t("tabs.service_mtproto_fix_dot") } : undefined}
+        action={
+          unread && !installed ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void state.load()}
+              loading={loading}
+              data-testid="mtproto-retry-button"
+            >
+              {t("server.service.mtproto.retry")}
+            </Button>
+          ) : (
+            <Button
+              variant={installed ? "secondary" : "primary"}
+              size="sm"
+              onClick={() => setOpen(true)}
+              data-testid="mtproto-open-button"
+            >
+              {installed
+                ? t("server.service.mtproto.configure")
+                : t("server.service.mtproto.install")}
+            </Button>
+          )
+        }
+      />
 
       {/* MtProtoModal always in JSX tree — T-03: NEVER {open && <MtProtoModal />} */}
       <MtProtoModal
@@ -113,6 +129,6 @@ export function MtProtoSection({ state, sshParams }: MtProtoSectionProps) {
         state={state}
         sshParams={sshParams}
       />
-    </Card>
+    </>
   );
 }

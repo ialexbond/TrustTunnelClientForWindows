@@ -4,11 +4,15 @@ use std::os::windows::process::CommandExt;
 use crate::logging::sanitize;
 use crate::ssh::user_data_dir;
 
-/// Run a PowerShell command and return stdout (empty string on failure).
+/// Run a PowerShell command and return stdout (empty string on failure). PowerShell writes in the
+/// console's own code page, which turned Russian adapter names into question marks here.
 #[cfg(windows)]
 fn ps(cmd: &str) -> String {
-    std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", cmd])
+    let cmd = format!(
+        "try{{[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $false}}catch{{}}; {cmd}"
+    );
+    std::process::Command::new(crate::commands::updater::powershell_exe_path())
+        .args(["-NoProfile", "-Command", &cmd])
         .creation_flags(0x08000000)
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -31,7 +35,10 @@ pub fn collect_system_info() -> String {
     let mut info = String::new();
 
     info.push_str("=== TrustTunnel System Diagnostics ===\n");
-    info.push_str(&format!("Timestamp: {}\n\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
+    info.push_str(&format!(
+        "Timestamp: {}\n\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
 
     // OS version
     #[cfg(windows)]
@@ -57,11 +64,9 @@ pub fn collect_system_info() -> String {
     // Conflicting VPN adapters
     #[cfg(windows)]
     {
-        let conflicts = ps(
-            "Get-NetAdapter -IncludeHidden | Where-Object { \
+        let conflicts = ps("Get-NetAdapter -IncludeHidden | Where-Object { \
                 $_.InterfaceDescription -match 'WireGuard|Wintun|TAP-Windows|tun|Amnezia|OpenVPN' \
-            } | Format-Table Name, Status, InterfaceDescription -AutoSize | Out-String -Width 200"
-        );
+            } | Format-Table Name, Status, InterfaceDescription -AutoSize | Out-String -Width 200");
         if conflicts.is_empty() {
             info.push_str("--- VPN Adapters ---\nNone detected\n\n");
         } else {
@@ -77,7 +82,13 @@ pub fn collect_system_info() -> String {
             info.push_str(&format!("--- VPN Config (sanitized) ---\n{sanitized}\n\n"));
         }
     } else {
-        info.push_str("--- VPN Config ---\nNo config file found\n\n");
+        let saved = crate::commands::manifest::read_manifest(&user_data_dir()).map_or_else(
+            |_| "unknown (the list could not be read)".to_string(),
+            |manifest| manifest.configs.len().to_string(),
+        );
+        info.push_str(&format!(
+            "--- VPN Config ---\nSaved connections: {saved}\n\n"
+        ));
     }
 
     // Where the app's data actually lives, which source answered, and WHO this process is.
@@ -85,7 +96,11 @@ pub fn collect_system_info() -> String {
     // The path is a directory name, never file contents — nothing here can carry a credential.
     {
         let (root, origin) = crate::ssh::user_data_dir_with_origin();
-        info.push_str(&data_root_report(&root, &format!("{origin:?}"), &process_account()));
+        info.push_str(&data_root_report(
+            &root,
+            &format!("{origin:?}"),
+            &process_account(),
+        ));
     }
 
     // Disk space
@@ -173,6 +188,13 @@ pub fn write_system_snapshot() {
 mod tests {
     use super::*;
 
+    /// Names of adapters are Russian on a Russian Windows, whose console is not UTF-8.
+    #[cfg(windows)]
+    #[test]
+    fn a_russian_letter_comes_back_from_powershell() {
+        assert_eq!(ps("[string][char]0x0411"), "Б");
+    }
+
     /// **The elevated-identity substitution must be VISIBLE in a diagnostics bundle** (32-FIX-03).
     ///
     /// Under over-the-shoulder UAC the process runs as the supplying administrator, so the data
@@ -215,4 +237,3 @@ mod tests {
         }
     }
 }
-

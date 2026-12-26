@@ -85,6 +85,7 @@ bool VpnClient::drop_non_app_initiated_dns_queries() const {
 }
 
 void VpnClient::update_bypass_ip_availability() {
+    ++test_mock::g_client.bypass_availability_updates;
 }
 
 void VpnClient::on_network_change() {

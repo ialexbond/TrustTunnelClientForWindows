@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, fireEvent, waitFor } from "@testing-library/react";
+import { screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import i18n from "../../shared/i18n";
 import { SecuritySection } from "./SecuritySection";
@@ -129,6 +129,21 @@ describe("SecuritySection Phase 16 Plan 05 layout", () => {
     // CertSection only renders when certRaw is provided. Passing null → no card.
   });
 
+  it("a relay has no certificate, so there is no card for one", async () => {
+    const serverInfo = {
+      installed: false,
+      version: "",
+      serviceActive: false,
+      users: [],
+      relay: { active: true, port: 443, targets: [] },
+    };
+    render(<SecuritySection state={makeServerState({ serverInfo })} />);
+    expect(screen.queryByTestId("cert-card-skeleton")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("firewall-summary-card")).toBeVisible();
+    expect(screen.getByTestId("fail2ban-summary-card")).toBeVisible();
+    expect(screen.queryByText(/сертификат/i)).not.toBeInTheDocument();
+  });
+
   it("renders CertSection card when certRaw provided (4th block)", async () => {
     const certRaw = {
       issuer: "C = US, O = Let's Encrypt, CN = R3",
@@ -180,6 +195,30 @@ describe("SecuritySection Phase 16 Plan 05 layout", () => {
   });
 
   // P UAT 2026-05-04: SSH-ключ Configure button test removed (card удалён из UI).
+
+  // Seen in a log of 2026-12-26: the panel was opened while the VPN changed servers, the read failed,
+  // and both cards said in red that the server had no protection.
+  it("a status that was not read is not called «not installed», and the cards ask again", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "security_get_status") throw new Error("SSH_CONNECT_FAILED|cut");
+      return null;
+    });
+    render(<SecuritySection state={makeServerState()} />);
+    const cards = [await screen.findByTestId("firewall-summary-card"), screen.getByTestId("fail2ban-summary-card")];
+    for (const card of cards) {
+      expect(within(card).getByText("Не удалось проверить состояние")).toBeVisible();
+      expect(card).not.toHaveTextContent(/не установлен|открыты/i);
+      expect(card).not.toHaveTextContent("Настроить");
+    }
+
+    mockStatus(makeStatus({ firewall: makeFirewall({ installed: true, active: true }) }));
+    fireEvent.click(within(cards[1]).getByRole("button", { name: "Повторить" }));
+    await waitFor(() =>
+      expect(within(screen.getByTestId("firewall-summary-card")).getByRole("button", { name: "Настроить" })).toBeVisible(),
+    );
+    expect(screen.queryByText("Не удалось проверить состояние")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
 
   it("aria-live wrapper preserved on root (screen-reader announce status changes)", async () => {
     render(<SecuritySection state={makeServerState()} />);
@@ -309,6 +348,7 @@ describe("SecuritySection — firewall status variants", () => {
       action: "allow",
       proto: "tcp",
       comment: "",
+      keeps_ssh: false,
     }));
     mockStatus(
       makeStatus({

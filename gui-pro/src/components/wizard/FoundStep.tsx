@@ -8,12 +8,16 @@ import {
 } from "lucide-react";
 import { Button } from "../../shared/ui/Button";
 import { useConfirm } from "../../shared/ui/useConfirm";
-import { translateSshError } from "../../shared/utils/translateSshError";
+import { presentError, type PresentedError } from "../../shared/utils/presentError";
+import { hostKeyProblem } from "../../shared/utils/sshRetry";
+import { copyText } from "../../shared/utils/copyText";
 import { IconButton } from "../../shared/ui/IconButton";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { UserQRModal } from "./UserQRModal";
 import { AddUserForm } from "./AddUserForm";
 import { StepBar } from "./StepBar";
+import { hasRelay } from "../server/relayView";
+import type { RelayStatus } from "../server/useRelayState";
 import type { WizardState } from "./useWizardState";
 
 // FoundStep — re-skinned onto the v3.0 onboarding hero language (D-05; UI-SPEC
@@ -32,8 +36,17 @@ import type { WizardState } from "./useWizardState";
 // `useConfirm`/`ConfirmDialog` (PATTERNS §D — never a bare destructive click).
 
 // ─── Setup mode: TT installed or not ──────────────
-function FoundSetupMode(w: WizardState & { pushSuccess: (msg: string) => void }) {
+function FoundSetupMode(w: WizardState & { pushSuccess: ReturnType<typeof useSnackBar> }) {
   const { t } = useTranslation();
+
+  const pushFailure = (failure: PresentedError) =>
+    w.pushSuccess(failure.text, "error", failure.detail ? { detail: failure.detail } : undefined);
+
+  // WR-06: a file that could not be copied into the data folder comes back as a sentence.
+  const handleSkipClick = async () => {
+    const failure = await w.handleSkip();
+    if (failure) pushFailure(failure);
+  };
   const confirm = useConfirm();
   const isInstalled = w.serverInfo?.installed;
 
@@ -42,6 +55,7 @@ function FoundSetupMode(w: WizardState & { pushSuccess: (msg: string) => void })
   const [qrLink, setQrLink] = useState("");
   const [qrLoading, setQrLoading] = useState(false);
   const [linkLoadingUser, setLinkLoadingUser] = useState<string | null>(null);
+  const [askingRelay, setAskingRelay] = useState(false);
 
   const handleDeleteUserPrompt = async (u: string) => {
     const ok = await confirm({
@@ -49,20 +63,30 @@ function FoundSetupMode(w: WizardState & { pushSuccess: (msg: string) => void })
       message: t("wizard.found.confirm_delete_message", { user: u }),
       variant: "danger",
       confirmText: t("buttons.confirm_delete"),
-      cancelText: t("buttons.cancel"),
     });
     if (!ok) return;
-    await w.handleDeleteUser(u);
-    w.pushSuccess(t("server.users.user_deleted", { user: u }));
+    const failure = await w.handleDeleteUser(u);
+    if (failure) pushFailure(failure);
+    else w.pushSuccess(t("server.users.user_deleted", { user: u }));
   };
 
   const handleUninstallPrompt = async () => {
+    // With the server goes the record of its relay, so a relay is named before the question.
+    setAskingRelay(true);
+    const relay = await invoke<RelayStatus | null>("relay_get_status", {
+      host: w.host,
+      port: parseInt(w.port),
+      user: w.sshUser,
+      ...w.buildAuthArgs(),
+      look: false,
+    }).catch(() => null);
+    setAskingRelay(false);
+    const consequences = t("wizard.found.uninstall_consequences");
     const ok = await confirm({
       title: t("wizard.found.confirm_uninstall_title"),
-      message: t("wizard.found.uninstall_consequences"),
+      message: hasRelay(relay) ? `${t("wizard.found.uninstall_relay")}\n\n${consequences}` : consequences,
       variant: "danger",
       confirmText: t("buttons.confirm_delete"),
-      cancelText: t("buttons.cancel"),
     });
     if (!ok) return;
     w.handleUninstall();
@@ -98,8 +122,8 @@ function FoundSetupMode(w: WizardState & { pushSuccess: (msg: string) => void })
     setLinkLoadingUser(username);
     try {
       const link = await getDeeplink(username);
-      await navigator.clipboard.writeText(link);
-      w.pushSuccess(t("server.users.link_copied"));
+      if (await copyText(link)) w.pushSuccess(t("server.users.link_copied"));
+      else w.pushSuccess(t("errors.copy_failed"), "error");
     } catch { /* ignore */ }
     finally { setLinkLoadingUser(null); }
   };
@@ -187,13 +211,19 @@ function FoundSetupMode(w: WizardState & { pushSuccess: (msg: string) => void })
         <UserQRModal qrUser={qrUser} qrLink={qrLink} qrLoading={qrLoading} onClose={() => setQrUser(null)} />
 
         {/* ── Add new user ── */}
-        <AddUserForm w={w} onUserAdded={(username) => w.pushSuccess(t("server.users.user_added", { user: username }))} />
+        <AddUserForm
+          w={w}
+          onUserAdded={(username, failure) => {
+            if (failure) pushFailure(failure);
+            else w.pushSuccess(t("server.users.user_added", { user: username }));
+          }}
+        />
 
         {/* 06-uat: the «Continue as user» button drove the fetch flow (handleFetchConfig)
             that was removed. Importing an existing user's config to this PC is done via
             the per-user QR/Link export above or «У меня уже есть конфиг» on Connection. */}
         <div className="space-y-2 pt-1">
-          <Button variant="secondary" size="sm" fullWidth icon={<FolderOpen className="w-4 h-4" />} onClick={w.handleSkip}>
+          <Button variant="secondary" size="sm" fullWidth icon={<FolderOpen className="w-4 h-4" />} onClick={() => void handleSkipClick()}>
             {t('wizard.found.skip_have_config')}
           </Button>
           {/* C-05: cameFromFound=true is the carrier the EndpointStep install button
@@ -203,7 +233,7 @@ function FoundSetupMode(w: WizardState & { pushSuccess: (msg: string) => void })
           <Button variant="secondary" size="sm" fullWidth icon={<RefreshCw className="w-4 h-4" />} onClick={() => { w.setCameFromFound(true); w.setWizardStep("endpoint"); }}>
             {t('wizard.found.reinstall_tt')}
           </Button>
-          <Button variant="danger-outline" size="sm" fullWidth icon={<Trash2 className="w-4 h-4" />} onClick={handleUninstallPrompt}>
+          <Button variant="danger-outline" size="sm" fullWidth icon={<Trash2 className="w-4 h-4" />} loading={askingRelay} onClick={() => void handleUninstallPrompt()}>
             {t('wizard.found.delete_tt')}
           </Button>
         </div>
@@ -233,19 +263,24 @@ function FoundSetupMode(w: WizardState & { pushSuccess: (msg: string) => void })
 
   // Not installed
   if (w.checkError) {
+    // The key of the server is not trusted. «Unavailable» and «check the address» would send the
+    // user the wrong way, and the sentence below says what happened.
+    const keyProblem = hostKeyProblem(w.checkError);
     return (
       <>
         <div className="mx-auto w-16 h-16 rounded-[var(--radius-xl)] flex items-center justify-center bg-[var(--color-status-error-bg)]">
           <XCircle className="w-8 h-8 text-[var(--color-danger-fg)]" />
         </div>
         <div className="space-y-1.5">
-          <h2 id="wizard-heading" className="text-display-sm text-[var(--color-danger-fg)]">{t('wizard.found.server_unreachable')}</h2>
-          <p className="text-body text-[var(--color-text-secondary)]">
-            {t('wizard.found.connection_error_help')}
-          </p>
+          <h2 id="wizard-heading" className="text-display-sm text-[var(--color-danger-fg)]">{t(keyProblem ? `server.unavailable.${keyProblem}.heading` : 'wizard.found.server_unreachable')}</h2>
+          {!keyProblem && (
+            <p className="text-body text-[var(--color-text-secondary)]">
+              {t('wizard.found.connection_error_help')}
+            </p>
+          )}
           <div className="max-h-20 overflow-y-auto rounded-[var(--radius-lg)] p-2 mt-2 bg-[var(--color-bg-elevated)]">
             <p className="text-mono-sm leading-relaxed select-text cursor-text break-words text-[var(--color-danger-fg)]">
-              {translateSshError(w.checkError, t)}
+              {presentError(w.checkError, t, "errors.action.check_server").text}
             </p>
           </div>
         </div>

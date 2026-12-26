@@ -389,8 +389,11 @@ describe("Russian plural completeness (30.1-05)", () => {
       "about.when_minutes",
       "connection.import.config_count",
       "drop.configs_added",
+      "failover.exhausted_title",
       "server.logs.modal.match_count",
       "server.security.summary.firewall_subtitle_active_rules",
+      "server.service.camouflage.modal.checked",
+      "settings.app.log_keep_option",
     ]);
   });
 });

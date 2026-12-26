@@ -1,5 +1,7 @@
 #include <algorithm>
 
+#include <openssl/rand.h>
+
 #include "common/socket_address.h"
 #include "vpn/event_loop.h"
 #include "vpn/utils.h"
@@ -27,6 +29,7 @@ static void prepare_for_recovery_nc(void *ctx, void *data);
 static void reconnect_client(void *ctx, void *data);
 static void finalize_recovery(void *ctx, void *data);
 static void do_disconnect(void *ctx, void *data);
+static void disconnect_with_error(void *ctx, void *data);
 static void start_listening(void *ctx, void *data);
 static void on_wrong_connect_state(void *ctx, void *data);
 static void on_wrong_listen_state(void *ctx, void *data);
@@ -77,7 +80,7 @@ static constexpr FsmTransitionEntry TRANSITION_TABLE[] = {
         {VPN_SS_WAITING_RECOVERY, CE_NETWORK_CHANGE,      Fsm::OTHERWISE,           run_ping,               VPN_SS_RECOVERING,       raise_state},
         {VPN_SS_WAITING_RECOVERY, CE_DO_RECOVERY,         need_to_ping_on_recovery, run_ping,               VPN_SS_RECOVERING,       raise_state},
         {VPN_SS_WAITING_RECOVERY, CE_DO_RECOVERY,         Fsm::OTHERWISE,           connect_client,         VPN_SS_RECOVERING,       raise_state},
-        {VPN_SS_WAITING_RECOVERY, CE_CLIENT_DISCONNECTED, is_fatal_error,           do_disconnect,          VPN_SS_DISCONNECTED,     raise_state},
+        {VPN_SS_WAITING_RECOVERY, CE_CLIENT_DISCONNECTED, is_fatal_error,           disconnect_with_error,  VPN_SS_DISCONNECTED,     raise_state},
         {VPN_SS_WAITING_RECOVERY, CE_CLIENT_DISCONNECTED, Fsm::OTHERWISE,           Fsm::DO_NOTHING,        Fsm::SAME_TARGET_STATE,  Fsm::DO_NOTHING},
         {VPN_SS_WAITING_RECOVERY, CE_ABANDON_ENDPOINT,    is_fatal_error,           do_disconnect,          VPN_SS_DISCONNECTED,     raise_state},
 
@@ -95,7 +98,7 @@ static constexpr FsmTransitionEntry TRANSITION_TABLE[] = {
         {VPN_SS_WAITING_FOR_NETWORK, CE_NETWORK_CHANGE,   no_connect_attempts,      fail_connect_with_no_attempts, VPN_SS_DISCONNECTED,     raise_state},
         {VPN_SS_WAITING_FOR_NETWORK, CE_NETWORK_CHANGE,   Fsm::OTHERWISE,           retry_connect,                 VPN_SS_CONNECTING,       raise_state},
 
-        {Fsm::ANY_SOURCE_STATE,   CE_CLIENT_DISCONNECTED, is_fatal_error,           do_disconnect,          VPN_SS_DISCONNECTED,     raise_state},
+        {Fsm::ANY_SOURCE_STATE,   CE_CLIENT_DISCONNECTED, is_fatal_error,           disconnect_with_error,  VPN_SS_DISCONNECTED,     raise_state},
         {Fsm::ANY_SOURCE_STATE,   CE_CLIENT_DISCONNECTED, Fsm::OTHERWISE,           prepare_for_recovery,   VPN_SS_WAITING_RECOVERY, raise_state},
         {Fsm::ANY_SOURCE_STATE,   CE_SHUTDOWN,            Fsm::ANYWAY,              do_disconnect,          VPN_SS_DISCONNECTED,     raise_state},
         {Fsm::ANY_SOURCE_STATE,   CE_DO_CONNECT,          Fsm::ANYWAY,              on_wrong_connect_state, VPN_SS_DISCONNECTED,     raise_state},
@@ -138,11 +141,19 @@ static void initiate_recovery(Vpn *vpn) {
         evtimer_add(vpn->postponement_window_timer.get(), &tv);
     }
 
+    const Millis longest_pause = vpn->recovery.time.no_network ? vpn_manager::RecoveryInfo::LONGEST_PAUSE_NO_NETWORK
+                                                               : vpn_manager::RecoveryInfo::LONGEST_PAUSE;
+    vpn->recovery.time.between_attempts = std::min(vpn->recovery.time.between_attempts, longest_pause);
+
     // try to recover immediately if a previous attempt has taken the whole period
     Millis time_to_next{};
     if (vpn->recovery.time.between_attempts >= elapsed) {
         time_to_next = vpn->recovery.time.between_attempts - elapsed;
     }
+    // Up to a fifth less or more, so that the attempts have no rhythm of their own
+    uint8_t random = 0;
+    RAND_bytes(&random, sizeof(random));
+    time_to_next = time_to_next * 4 / 5 + time_to_next * 2 / 5 * random / UINT8_MAX;
 
     log_vpn(vpn, dbg, "Time to next recovery: {}", time_to_next);
 
@@ -157,13 +168,15 @@ static void initiate_recovery(Vpn *vpn) {
             },
             time_to_next);
 
-    vpn->recovery.time.between_attempts = std::chrono::round<Millis>(
-            vpn->recovery.time.between_attempts * vpn->upstream_config->recovery.backoff_rate);
+    vpn->recovery.time.between_attempts = std::min(longest_pause,
+            std::chrono::round<Millis>(
+                    vpn->recovery.time.between_attempts * vpn->upstream_config->recovery.backoff_rate));
     auto next_attempt_ts = now + time_to_next;
     if (next_attempt_ts - vpn->recovery.time.start_ts
             >= Millis{vpn->upstream_config->recovery.location_update_period_ms}) {
         log_vpn(vpn, dbg, "Resetting recovery state due to the recovery took too long");
-        vpn->recovery.time = {};
+        // The pause stays as long as it is, or the attempts would become frequent again every few seconds
+        vpn->recovery.time = {.between_attempts = vpn->recovery.time.between_attempts};
     }
 
     vpn->recovery.time.to_next = time_to_next;
@@ -180,6 +193,7 @@ static void pinger_handler(void *arg, const LocationsPingerResult *result) {
     vpn->selected_endpoint.reset();
     vpn->client.tcp_socket.reset();
     vpn->client.quic_connector.reset();
+    vpn->recovery.time.no_network = result->no_network;
     bool failure_induces_location_unavailable = std::exchange(vpn->ping_failure_induces_location_unavailable, false);
     if (result->ping_ms < 0) {
         VpnError error = failure_induces_location_unavailable
@@ -320,6 +334,7 @@ static void run_ping(void *ctx, void *) {
     if (vpn->recovery.task.has_value()) {
         vpn->recovery.task.reset();
         vpn->recovery.time.attempt_start_ts = SteadyClock::now();
+        vpn->recovery.time.between_attempts = Millis{VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS};
     }
 
     log_vpn(vpn, trace, "Done");
@@ -350,6 +365,8 @@ static void complete_connect(void *ctx, void *data) {
     vpn->recovery = {};
 
     if (!vpn->pending_error.has_value()) {
+        // A listener that started before the session opened has not been asked yet whether direct IPv6 loops into it
+        vpn->client.update_bypass_ip_availability();
         vpn->client.do_health_check();
     }
 
@@ -396,6 +413,8 @@ static void prepare_for_recovery(void *ctx, void *data) {
 }
 
 void prepare_for_recovery_nc(void *ctx, void *) {
+    // On another network the endpoint may well be there at once
+    ((Vpn *) ctx)->recovery.time.between_attempts = Millis{VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS};
     // `prepare_for_recovery` expects `VpnError *` as parameters, we have `VpnNetworkState *`.
     prepare_for_recovery(ctx, nullptr);
 }
@@ -433,6 +452,17 @@ static void do_disconnect(void *ctx, void *) {
     vpn->disconnect();
 
     log_vpn(vpn, trace, "Done");
+}
+
+// Keep the error passed with the transition so that it is reported in the
+// state changed event. Used by fatal transitions whose data is a `VpnError`.
+static void disconnect_with_error(void *ctx, void *data) {
+    Vpn *vpn = (Vpn *) ctx;
+    const auto *error = (const VpnError *) data;
+    if (!vpn->pending_error.has_value() && error != nullptr && error->code != VPN_EC_NOERROR) {
+        vpn->pending_error = *error;
+    }
+    do_disconnect(ctx, data);
 }
 
 static void start_listening(void *ctx, void *data) {

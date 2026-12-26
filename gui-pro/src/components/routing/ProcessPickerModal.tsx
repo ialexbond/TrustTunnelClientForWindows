@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { Search, Loader2, AlertTriangle, FolderOpen } from "lucide-react";
 import { Modal, Button, Checkbox, Input, EmptyState } from "../../shared/ui";
+import { ActionRow, type ActionRowItem } from "../../shared/ui/ActionRow";
 import { ProcessIcon } from "./ProcessIcon";
 import {
   ICON_BATCH_SIZE,
@@ -239,7 +240,7 @@ export function ProcessPickerModal({
     try {
       picked = await openFileDialog({
         multiple: true,
-        filters: [{ name: "Executable", extensions: ["exe"] }],
+        filters: [{ name: t("common.executable_file"), extensions: ["exe"] }],
       });
     } catch {
       // The raw failure never reaches the screen — a dialog error can carry a file system path,
@@ -296,6 +297,17 @@ export function ProcessPickerModal({
     onClose();
   };
 
+  const footerActions: ActionRowItem[] = [
+    { key: "cancel", label: t("buttons.cancel"), variant: "ghost", onClick: handleClose },
+    {
+      key: "add-selected",
+      label: `${t("routing.addSelected")}${selected.size > 0 ? ` (${selected.size})` : ""}`,
+      variant: "primary",
+      disabled: selected.size === 0,
+      onClick: handleConfirm,
+    },
+  ];
+
   return (
     // UAT-F04: render directly on the shared Modal surface. Modal already owns
     // the surface/border/radius/shadow/padding — the old nested rounded-2xl +
@@ -315,6 +327,11 @@ export function ProcessPickerModal({
       size="md"
       title={t("routing.selectProcesses")}
       showCloseButton
+      // Pinned layout (Phase 37, D-18): the title stays in the header and the two TERMINAL actions
+      // in the footer, so a long process list never pushes «Добавить выбранные» out of view.
+      // «Обзор» deliberately does NOT live in the footer — it does not end the window's job, it
+      // feeds the list above, so it sits in the find-a-program row at the top.
+      footer={<ActionRow surface="dialog" actions={footerActions} />}
     >
       <div className="flex flex-col overflow-hidden">
         {/* Search — the shared Input primitive, same shape as the logs viewer's search field.
@@ -517,30 +534,6 @@ export function ProcessPickerModal({
               })}
             </div>
           )}
-        </div>
-
-        {/* Footer — the window's two TERMINAL actions and nothing else: Cancel abandons, AddSelected
-            (primary, right) keeps. Border-top + top padding only; horizontal padding comes from the
-            shared Modal surface (UAT-F04). «Обзор» deliberately does NOT live here — it does not end
-            the window's job, it feeds the list above, so it sits in the find-a-program row at the top. */}
-        <div
-          className="flex items-center justify-end gap-2 pt-3 mt-1 border-t"
-          style={{ borderColor: "var(--color-border)" }}
-        >
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={handleClose}>
-              {t("buttons.cancel")}
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={selected.size === 0}
-              onClick={handleConfirm}
-            >
-              {t("routing.addSelected")}
-              {selected.size > 0 && ` (${selected.size})`}
-            </Button>
-          </div>
         </div>
       </div>
     </Modal>

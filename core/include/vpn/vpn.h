@@ -38,7 +38,7 @@ static constexpr int VPN_DEFAULT_RECOVERY_LOCATION_UPDATE_PERIOD_MS = 10 * 1000;
 static constexpr int VPN_DEFAULT_INITIAL_RECOVERY_INTERVAL_MS = 1 * 1000;
 static constexpr int VPN_DEFAULT_CONNECT_ATTEMPTS_NUM = 5;
 static constexpr int VPN_DEFAULT_FALLBACK_CONNECT_DELAY_MS = 1 * 1000;
-static constexpr int VPN_DEFAULT_POSTPONEMENT_WINDOW_MS = 3 * 1000; // how long after recovery starts connections are postponed instead of bypassed
+static constexpr int VPN_DEFAULT_POSTPONEMENT_WINDOW_MS = 6 * 1000; // how long after recovery starts connections are postponed instead of bypassed
 // clang-format on
 
 static const float VPN_DEFAULT_RECOVERY_BACKOFF_RATE = 1.3f;
@@ -254,7 +254,7 @@ typedef struct {
     const char *password;
     /** Session recovery settings */
     VpnUpstreamSessionRecoverySettings recovery;
-    /** Enable anti-dpi measures */
+    /** If the endpoint does not answer the TLS ClientHello, hide the server name in the next one from filters on the way */
     bool anti_dpi;
 } VpnUpstreamConfig;
 
@@ -283,6 +283,10 @@ typedef enum {
                                             `VpnTunnelConnectionClosedEvent`) */
     VPN_EVENT_CONNECTION_INFO,           /** Notifies that connection info is ready (raised with
                                             `VpnConnectionInfoEvent`) */
+#ifdef __APPLE__
+    VPN_EVENT_CHECK_LOCAL_NETWORK_PERMISSION, /** Raised when we detect that the process is probably missing the Local
+                                                  Network permission (raised with null) */
+#endif
 } VpnEvent;
 
 typedef enum {
@@ -608,6 +612,10 @@ typedef struct {
     VpnConnectAction action; // what to do with the connection (see `VpnConnectAction`)
     const char *appname;     // name of the application which initiated connection
     int uid;                 // the application id
+    // True only when the client tried to identify the program that owns the connection and could not.
+    // Read only in the selective mode, where such a connection goes into the tunnel unless a site rule
+    // decides otherwise. False when no lookup was attempted or the program was found.
+    bool owner_unknown;
 } VpnConnectionInfo;
 
 /**

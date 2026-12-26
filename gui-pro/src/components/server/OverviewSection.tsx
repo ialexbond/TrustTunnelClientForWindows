@@ -14,28 +14,31 @@ import {
   Package,
   Shield,
   Gauge,
-  RefreshCw,
-  ChevronRight,
   ArrowDown,
   ArrowUp,
   ArrowUpCircle,
   Eye,
   EyeOff,
+  Server,
 } from "lucide-react";
-import { Card } from "../../shared/ui/Card";
 import { IconButton } from "../../shared/ui/IconButton";
-import { IpDustOverlay } from "../../shared/ui/IpDustOverlay";
 import { ProgressBar } from "../../shared/ui/ProgressBar";
 import { Skeleton } from "../../shared/ui/Skeleton";
 import { EcgSvg, ecgHeartbeat, ecgFlatline } from "../../shared/ui/EcgSvg";
-import type { ServerState } from "./useServerState";
+import type { ServerInfo, ServerState } from "./useServerState";
 import { useServerStats } from "./useServerStats";
 import { useServerGeoIp } from "./useServerGeoIp";
 import { formatServerUptime } from "../../shared/utils/uptime";
-import { parseCertInfo, daysUntil } from "./certUtils";
+import { certExpiryTone, parseCertInfo, daysUntil } from "./certUtils";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
+import { errorLogCode } from "../../shared/utils/presentError";
 import { useDocumentVisible } from "../../shared/hooks/useDocumentVisible";
 import type { ServerTabId } from "../../shared/types";
+import { MtProtoUpgradeNotice } from "./MtProtoUpgradeNotice";
+import { MaskedAddress } from "./MaskedAddress";
+import { OverviewCard } from "./OverviewCard";
+import { OverviewCardTitle as Title } from "./OverviewCardTitle";
+import { RelayMainServerCard } from "./RelayMainServerCard";
 
 // Re-export ServerTabId as TabId here so this component keeps its existing
 // public `TabId` type-alias (consumed by ServerTabs.tsx via re-export). Phase
@@ -65,7 +68,6 @@ export type { TabId };
 /* ── Shared styles ── */
 const muted: React.CSSProperties = { color: "var(--color-text-muted)" };
 const primary: React.CSSProperties = { color: "var(--color-text-primary)" };
-const accent: React.CSSProperties = { color: "var(--color-accent-interactive)" };
 // Card big-number value — token-driven (UI-REVIEW Typography BLOCKER). Was a
 // hardcoded `2rem`/`600`; now --font-size-card-value (32px) + --font-weight-semibold
 // so a card-value retune lives in tokens.css, not scattered inline styles.
@@ -96,70 +98,41 @@ const PRESS_STATE_CLASS =
 
 // Overview card rule (owner UAT): the error caption is NEVER truncated and NEVER
 // line-capped — it wraps to as many lines as the width needs. This is the shared
-// MINIMUM flex-basis an error-capable card (Ping / Speed) adopts WHILE in its
-// error state: wide enough that the full «Не удалось получить данные. Проверьте
+// MINIMUM flex-basis an error-capable card (Ping / Speed) adopts WHILE it has a
+// caption: wide enough that the full «Не удалось получить данные. Проверьте
 // подключение и нажмите «Обновить».» caption lands in ~2 lines at the normal
 // width. On a narrower window the card just wraps taller (3–4 lines) and grows —
 // it only stops shrinking at this basis (the floor below which it won't compress).
 // Sized to the same 280px the Speed card uses; Ping's compact 140px basis widens
-// to this only on error.
+// to this only with a caption.
 const ERROR_CARD_MIN_BASIS = 280;
 
-/* ── Title ── */
-function Title({ icon, text, onRefresh, refreshing, clickable, refreshAriaLabel, action }: {
-  icon: React.ReactNode;
-  text: string;
-  onRefresh?: () => void;
-  refreshing?: boolean;
-  clickable?: boolean;
-  refreshAriaLabel: string;
-  // D-08 (Plan 07-06): optional right-side action node — used by the IP card to
-  // host the Eye/EyeOff reveal button. Lives in the SAME fixed-height action row
-  // as refresh/chevron, so adding it never reflows the card title (no layout shift).
-  action?: React.ReactNode;
-}) {
-  return (
-    <div className="flex items-center justify-between mb-3" style={{ height: 32 }}>
-      {/* Title rule (owner UAT): NEVER truncate the title to «…». whitespace-nowrap
-          keeps it on one line and — with NO min-w-0 on this block — the flex item's
-          automatic min-width floors the card to (icon + full title + action) width.
-          So the card grows to fit the whole title AND the chevron never overflows
-          the frame (the card simply can't get narrower than its content). */}
-      <div className="flex items-center gap-2 h-full">
-        <span className="flex items-center justify-center w-5 h-5 shrink-0" style={accent}>{icon}</span>
-        <span className="text-title-sm whitespace-nowrap" style={primary}>{text}</span>
-      </div>
-      <div className="flex items-center h-full shrink-0 ml-1">
-        {action}
-        {onRefresh && (
-          // A-1 (Plan 09-19): adopt the shared IconButton primitive instead of a
-          // hand-rolled <button> with a RefreshCw/Loader2 swap. IconButton owns
-          // the h-8 w-8 box, focus-ring, hover/active states, and the loading
-          // spinner swap (loading → Loader2). aria-busy is forwarded via ...rest
-          // so AT users hear the in-flight state; the button also disables while
-          // loading (IconButton sets disabled = disabled || loading).
-          <IconButton
-            icon={<RefreshCw className="w-4 h-4" />}
-            aria-label={refreshAriaLabel}
-            aria-busy={refreshing}
-            loading={refreshing}
-            onClick={onRefresh}
-          />
-        )}
-        {clickable && (
-          // Chevron affordance rule (owner UAT): the › occupies the SAME 32px box as
-          // the refresh IconButton (w-8 h-8, glyph centered), so the right-side
-          // affordance sits at the same inset from the card edge AND keeps a clear gap
-          // from the (truncating) title — instead of a bare glyph jammed against the
-          // edge. The whole card is the button, so the chevron needs no hover box of
-          // its own; the box is purely for consistent spacing/rhythm with refresh cards.
-          <span className="flex items-center justify-center w-8 h-8 shrink-0" style={muted}>
-            <ChevronRight className="w-5 h-5" />
-          </span>
-        )}
-      </div>
-    </div>
-  );
+/** `ms` is null when the server gave no answer. A `silentPort` is the VPN port that stayed silent
+ *  while SSH on the same server answered: the number then belongs to SSH. */
+interface Ping {
+  ms: number | null;
+  silentPort: number | null;
+}
+const NO_PING: Ping = { ms: null, silentPort: null };
+/** The answers of `ping_endpoint` for a port that was asked and stayed silent, and for one that could not be asked. */
+const PORT_SILENT = -1;
+const PORT_NOT_ASKED = -2;
+
+/** Where the VPN of this server listens, null while that is not known. */
+function vpnPortOf(info: ServerInfo | null): number | null {
+  return info?.relay?.port ?? info?.listenPort ?? null;
+}
+
+async function measurePing(host: string, vpnPort: number | null, sshPort: number): Promise<Ping> {
+  // Below zero is no answer. A server in the same network answers within 0 ms.
+  const ask = async (port: number) =>
+    (await invoke<number | null>("ping_endpoint", { host, port })) ?? PORT_NOT_ASKED;
+  const shown = (ms: number) => Math.max(ms, 1);
+  const vpn = await ask(vpnPort ?? 443);
+  if (vpn >= 0) return { ms: shown(vpn), silentPort: null };
+  const ssh = await ask(sshPort);
+  if (ssh < 0) return NO_PING;
+  return { ms: shown(ssh), silentPort: vpn === PORT_SILENT ? vpnPort : null };
 }
 
 /* ── ClickableCard — вся карточка как кнопка (D-09 a11y) ── */
@@ -175,8 +148,7 @@ function ClickableCard({
   style?: React.CSSProperties;
 }) {
   return (
-    <Card
-      padding="md"
+    <OverviewCard
       style={style}
       // D-10 (Plan 07-06): extend the existing press pattern with active:scale-[0.98]
       // + a transform/background transition (PRESS_STATE_CLASS). The press-scale is
@@ -196,7 +168,7 @@ function ClickableCard({
       }}
     >
       {children}
-    </Card>
+    </OverviewCard>
   );
 }
 
@@ -204,44 +176,50 @@ function ClickableCard({
    Extracted verbatim from the original `serverInfo === null` branch so it can be
    reused as the D-07 all-cards-loaded gate (Plan 07-06) WITHOUT authoring a new
    loading visual. Same flex/gap/sub-tile shape as the real grid, so the swap to
-   real content never jumps the layout. Takes only `t` + `refreshAriaLabel`. */
-function OverviewSkeleton({ t, refreshAriaLabel }: { t: TFunction; refreshAriaLabel: string }) {
+   real content never jumps the layout. `relay`: the cards of a relay instead. */
+function OverviewSkeleton({ t, refreshAriaLabel, relay }: { t: TFunction; refreshAriaLabel: string; relay: boolean }) {
   return (
     <div style={{ display: "flex", flexWrap: "wrap", gap: 12, width: "100%" }}>
       {[
-        { icon: <HeartPulse className="w-5 h-5" />, text: t("server.overview.cards.status"), flex: "1 1 220px", h: 56 },
+        { icon: <HeartPulse className="w-5 h-5" />, text: t(relay ? "server.overview.cards.relayStatus" : "server.overview.cards.status"), flex: "1 1 220px", h: 56 },
         { icon: <Activity className="w-5 h-5" />, text: t("server.overview.cards.ping"), flex: "1 1 140px", h: 48 },
-        { icon: <Zap className="w-5 h-5" />, text: t("server.overview.cards.speed"), flex: "1 1 280px", maxWidth: "360px", h: 48 },
-        { icon: <Users className="w-5 h-5" />, text: t("server.overview.cards.userCount"), flex: "1 1 180px", h: 48 },
+        ...(relay ? [
+          { icon: <Server className="w-5 h-5" />, text: t("server.overview.cards.mainServer"), flex: "1 1 320px", h: 72 },
+        ] : [
+          { icon: <Zap className="w-5 h-5" />, text: t("server.overview.cards.speed"), flex: "1 1 280px", h: 48 },
+          { icon: <Users className="w-5 h-5" />, text: t("server.overview.cards.userCount"), flex: "1 1 180px", h: 48 },
+        ]),
         { icon: <Network className="w-5 h-5" />, text: t("server.overview.cards.ip"), flex: "1 1 240px", h: 48 },
         { icon: <Globe className="w-5 h-5" />, text: t("server.overview.cards.country"), flex: "1 1 180px", h: 36 },
         { icon: <Clock className="w-5 h-5" />, text: t("server.overview.cards.uptime"), flex: "1 1 160px", h: 48 },
-        { icon: <Package className="w-5 h-5" />, text: t("server.overview.cards.protocolVersion"), flex: "1 1 220px", h: 48 },
-      ].map((c) => (
-        <Card key={c.text} padding="md" style={{ flex: c.flex, maxWidth: c.maxWidth }}>
+        ...(relay ? [] : [
+          { icon: <Package className="w-5 h-5" />, text: t("server.overview.cards.protocolVersion"), flex: "1 1 220px", h: 48 },
+        ]),
+      ].map((c: { icon: React.ReactNode; text: string; flex: string; h: number }) => (
+        <OverviewCard key={c.text} style={{ flex: c.flex }}>
           <Title icon={c.icon} text={c.text} refreshAriaLabel={refreshAriaLabel} />
           <div className="flex items-center justify-center py-2" style={{ minHeight: c.h }}>
             <Skeleton variant="line" width={100} height={32} />
           </div>
-        </Card>
+        </OverviewCard>
       ))}
-      <Card padding="md" style={{ flex: "1 1 300px" }}>
+      <OverviewCard style={{ flex: "1 1 300px" }}>
         <Title icon={<Shield className="w-5 h-5" />} text={t("server.overview.cards.security")} refreshAriaLabel={refreshAriaLabel} />
         {/* D-04 / H-03 (Plan 04-14): 3 sub-tiles to match the loaded layout
             (Firewall / Fail2Ban / TLS — SSH-key removed in Phase 16). A 4-tile
             skeleton produced a visible 4→3 jump when serverInfo arrived. */}
-        <div className="grid grid-cols-2 gap-2 mt-1">
-          {[1, 2, 3].map(i => (
+        <div className="grid grid-cols-2 gap-2 pt-1">
+          {(relay ? [1, 2] : [1, 2, 3]).map(i => (
             <div key={i} data-testid="security-skeleton-tile" className="rounded-[var(--radius-md)] px-3 py-2" style={{ backgroundColor: "var(--color-bg-elevated)" }}>
               <Skeleton variant="line" width={60} height={14} className="mb-1" />
               <Skeleton variant="line" width={50} height={14} />
             </div>
           ))}
         </div>
-      </Card>
-      <Card padding="md" style={{ flex: "1 1 300px" }}>
+      </OverviewCard>
+      <OverviewCard style={{ flex: "1 1 300px" }}>
         <Title icon={<Gauge className="w-5 h-5" />} text={t("server.overview.cards.load")} refreshAriaLabel={refreshAriaLabel} />
-        <div className="space-y-2 mt-1">
+        <div className="space-y-2 pt-1">
           {[1, 2].map(i => (
             <div key={i}>
               <div className="flex items-center justify-between mb-1">
@@ -252,7 +230,7 @@ function OverviewSkeleton({ t, refreshAriaLabel }: { t: TFunction; refreshAriaLa
             </div>
           ))}
         </div>
-      </Card>
+      </OverviewCard>
     </div>
   );
 }
@@ -277,6 +255,10 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
   const { t, i18n } = useTranslation();
   const { log: activityLog } = useActivityLog();
   const { serverInfo, sshParams, rebooting, setRebooting, setServerInfo, usersKnown } = state;
+  // On a relay the relay's own program stands in for the VPN.
+  const relay = serverInfo?.relay ?? null;
+  const isRunning = relay ? relay.active : serverInfo?.serviceActive === true;
+  const vpnPort = vpnPortOf(serverInfo);
 
   // ─── Live data hooks (Phase 13) ───
   const isOverviewVisible = activeServerTab === undefined || activeServerTab === "overview";
@@ -289,7 +271,7 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
     enabled: isOverviewVisible && windowVisible && !rebooting && !!serverInfo,
     intervalMs: 10_000,
   });
-  const { geo, loading: geoLoading } = useServerGeoIp({ host: state.host });
+  const { geo, loading: geoLoading } = useServerGeoIp(sshParams);
 
   // D-08 (Plan 07-06): the server IP is blurred by default and revealed only on
   // an explicit eye-toggle click — a shoulder-surfing privacy guard. Hidden is
@@ -316,13 +298,29 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
   // to the skeleton. The latch makes the gate a true first-load-only gate.
   const gateOpenedRef = useRef(false);
 
-  const [ping, setPing] = useState<number | null>(null);
+  const [ping, setPing] = useState<Ping | null>(null);
   // G-08: guard против rapid-fire ping клика — иначе каждый tick открывает новый
   // SSH channel на общий pool (single handle, MaxSessions ~10). 4 пинга за секунду
   // + stats poller + security + fastUptime → SSH_CHANNEL_FAILED на следующей команде.
   const [pingLoading, setPingLoading] = useState(false);
+  // Only the last measurement is shown: an answer that comes after the server was stopped, or after
+  // a newer question, is dropped.
+  const pingRun = useRef(0);
+  const askPing = useCallback(async (host: string, port: number | null, sshPort: number) => {
+    const run = ++pingRun.current;
+    const show = (result: Ping) => {
+      if (run === pingRun.current) setPing(result);
+    };
+    try {
+      const result = await measurePing(host, port, sshPort);
+      show(result);
+      return result;
+    } catch (e) {
+      show(NO_PING);
+      throw e;
+    }
+  }, []);
   const [rebootCountdown, setRebootCountdown] = useState(0);
-  const healthPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // ── Speed test (BUG fix — manual, не polling) ──
   const [speed, setSpeed] = useState<{ download_mbps: number; upload_mbps: number } | null>(null);
@@ -348,7 +346,7 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
     } catch (e) {
       setSpeed(null);
       setSpeedFailed(true);
-      activityLog("ERROR", `overview.speedtest.failed err=${String(e)}`, "speedtest_run");
+      activityLog("ERROR", `overview.speedtest.failed code=${errorLogCode(e)}`, "speedtest_run");
     } finally {
       setSpeedTesting(false);
     }
@@ -379,7 +377,7 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
     // stats/skeleton/«—» instead of showing a stale value forever. The pre-fix
     // effect only early-returned (leaving the last value frozen on screen after
     // a stop).
-    if (!serverInfo?.serviceActive || rebooting || !isOverviewVisible) {
+    if (!isRunning || rebooting || !isOverviewVisible) {
       setFastUptime(null);
       return;
     }
@@ -403,7 +401,7 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
     // one-shot actually forwards, NOT the whole sshParams object — we pass only
     // { host, port, user, password, keyPath }, so the password is never spread
     // into extra IPC arg keys (mirrors useServerStats).
-  }, [uptimeHost, uptimePort, uptimeUser, uptimePassword, uptimeKeyPath, serverInfo?.serviceActive, rebooting, isOverviewVisible]);
+  }, [uptimeHost, uptimePort, uptimeUser, uptimePassword, uptimeKeyPath, isRunning, rebooting, isOverviewVisible]);
 
   // ── Security status (firewall + fail2ban) — on-demand, не polling ──
   const [security, setSecurity] = useState<{ firewall: { installed: boolean; active: boolean }; fail2ban: { installed: boolean; active: boolean } } | null>(null);
@@ -437,7 +435,6 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
   const securityUser = sshParams.user;
   const securityPassword = sshParams.password;
   const securityKeyPath = sshParams.keyPath;
-  const serviceActive = serverInfo?.serviceActive;
   const refetchSecurity = useCallback(() => {
     // Round-3 re-UAT fix: firewall (ufw) + fail2ban are SERVER-side services whose
     // status is INDEPENDENT of whether the VPN protocol is running. Gating this
@@ -461,7 +458,7 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
       })
       .catch((e) => {
         setSecurity(null);
-        activityLog("ERROR", `overview.security.failed err=${String(e)}`, "security_get_status");
+        activityLog("ERROR", `overview.security.failed code=${errorLogCode(e)}`, "security_get_status");
       })
       .finally(() => { setSecurityLoading(false); setSecurityHasSettled(true); });
     // serviceActive intentionally NOT a dep: the fetch no longer branches on it
@@ -475,11 +472,11 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
   // mount→cleanup→remount cycle (same approach as the Phase-2 listener guards).
   const securityFetchedSigRef = useRef<string | null>(null);
   useEffect(() => {
-    const sig = `${securityHost}|${securityPort}|${securityUser}|${securityPassword}|${securityKeyPath}|${serviceActive}|${rebooting}`;
+    const sig = `${securityHost}|${securityPort}|${securityUser}|${securityPassword}|${securityKeyPath}|${isRunning}|${rebooting}`;
     if (securityFetchedSigRef.current === sig) return;
     securityFetchedSigRef.current = sig;
     refetchSecurity();
-  }, [refetchSecurity, securityHost, securityPort, securityUser, securityPassword, securityKeyPath, serviceActive, rebooting]);
+  }, [refetchSecurity, securityHost, securityPort, securityUser, securityPassword, securityKeyPath, isRunning, rebooting]);
 
   // Listen to cross-component «security state changed» events from
   // SecuritySection / FirewallModal / Fail2banModal. Even when user is
@@ -492,27 +489,17 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
     return () => window.removeEventListener("tt:security-changed", handler);
   }, [refetchSecurity]);
 
-  // ── Initial ping ──
+  // ── Ping ──
+  // Once, and then only by the refresh button. A bare connection to the VPN port every 30 seconds
+  // shows everybody on the line a program that asks a server and never says a word to it.
   useEffect(() => {
-    if (!serverInfo?.serviceActive) { setPing(null); return; }
-    invoke<number>("ping_endpoint", { host: state.host, port: 443 })
-      .then((ms) => setPing(ms))
-      .catch(() => setPing(-1));
-  }, [state.host, serverInfo?.serviceActive]);
-
-  // ── Background health check: ping every 30s ──
-  // QE-05 (Plan 09-19): gate on `windowVisible` so the 30s ping pauses while the
-  // window is hidden (resumes on visibilitychange — the effect re-runs because
-  // windowVisible is a dep). Saves a needless ping the user can't see anyway.
-  useEffect(() => {
-    if (!serverInfo?.serviceActive || rebooting || !windowVisible) return;
-    healthPollRef.current = setInterval(() => {
-      invoke<number>("ping_endpoint", { host: state.host, port: 443 })
-        .then((ms) => setPing(ms))
-        .catch(() => setPing(-1));
-    }, 30000);
-    return () => { if (healthPollRef.current) clearInterval(healthPollRef.current); };
-  }, [state.host, serverInfo?.serviceActive, rebooting, windowVisible]);
+    if (!isRunning) {
+      pingRun.current += 1;
+      setPing(null);
+      return;
+    }
+    askPing(state.host, vpnPort, sshParams.port).catch(() => {});
+  }, [state.host, vpnPort, sshParams.port, isRunning, askPing]);
 
   // ── Reboot polling ──
   // WR-01 fix: use a ref-based stable handle so the 1-shot effect (deps=[rebooting]) always
@@ -563,9 +550,7 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
       setRebootCountdown(elapsed);
       const refs = rebootRefs.current;
       try {
-        const info = await invoke<{ installed: boolean; version: string; serviceActive: boolean; users: string[] }>(
-          "check_server_installation", refs.sshParams
-        );
+        const info = await invoke<ServerInfo>("check_server_installation", refs.sshParams);
         if (info) {
           done = true;
           clearInterval(interval);
@@ -573,9 +558,10 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
           setRebootCountdown(0);
           refs.setServerInfo(info);
           refs.pushSuccess(refs.t("server.actions.success_reboot_done"));
-          invoke<number>("ping_endpoint", { host: refs.host, port: 443 })
-            .then((ms) => setPing(ms))
-            .catch(() => setPing(-1));
+          // A server that comes back without its VPN has nothing to measure.
+          if (info.relay ? info.relay.active : info.serviceActive) {
+            askPing(refs.host, vpnPortOf(info), refs.sshParams.port).catch(() => {});
+          }
         }
       } catch {
         if (elapsed >= 120) {
@@ -607,31 +593,30 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
       }
     }, 10000);
     return () => { done = true; clearInterval(interval); };
-    // Effect intentionally runs once per reboot cycle (deps=[rebooting]). Fresh closures
+    // Effect intentionally runs once per reboot cycle (askPing never changes). Fresh closures
     // would spawn duplicate intervals → SSH-storm on wake. All mutable refs come via
     // rebootRefs.current, which is updated on every render above.
-  }, [rebooting]);
+  }, [rebooting, askPing]);
 
   const refreshPing = useCallback(() => {
     if (pingLoading) return;
     activityLog("USER", "overview.ping.manual_refresh", "OverviewSection.PingRefresh");
     setPingLoading(true);
-    invoke<number>("ping_endpoint", { host: state.host, port: 443 })
-      .then((ms) => {
-        setPing(ms);
-        activityLog("STATE", `overview.ping.result ms=${ms}`, "ping_endpoint");
+    askPing(state.host, vpnPort, sshParams.port)
+      .then((result) => {
+        const over = result.silentPort === null ? "vpn" : "ssh";
+        activityLog("STATE", `overview.ping.result ms=${result.ms ?? -1} port=${over}`, "ping_endpoint");
       })
       .catch((e) => {
-        setPing(-1);
-        activityLog("ERROR", `overview.ping.failed err=${String(e)}`, "ping_endpoint");
+        activityLog("ERROR", `overview.ping.failed code=${errorLogCode(e)}`, "ping_endpoint");
       })
       .finally(() => setPingLoading(false));
-  }, [pingLoading, state.host, activityLog]);
+  }, [pingLoading, state.host, vpnPort, sshParams.port, activityLog, askPing]);
 
   // ── Skeleton: пока нет данных ──
   const refreshAriaLabel = t("server.overview.refreshAria");
   if (!serverInfo) {
-    return <OverviewSkeleton t={t} refreshAriaLabel={refreshAriaLabel} />;
+    return <OverviewSkeleton t={t} refreshAriaLabel={refreshAriaLabel} relay={false} />;
   }
 
   // ── D-07 (Plan 07-06): all-cards-loaded gate (+60s fallback) ──
@@ -639,12 +624,12 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
   // skeleton until EVERY async per-card signal is SETTLED (success OR failure —
   // RESEARCH Pitfall 4), then swap to the real grid in one go (no per-card
   // progressive flash). "settled" — not "succeeded" — is critical: a genuinely
-  // down card (ping=-1, a geo error, a stats failure) counts as ready, so a
+  // down card (no ping, a geo error, a stats failure) counts as ready, so a
   // permanently-failing card does NOT hold the skeleton for the full 60s.
   //
   // The async signals we wait on (others derive from `serverInfo`, already
   // present here, so they are ready by construction):
-  //   • ping     — settled once `ping !== null` (a number, or -1 on failure)
+  //   • ping     — settled once `ping !== null` (a number, or NO_PING on failure)
   //   • geo      — settled once `!geoLoading`
   //   • stats    — settled once `!statsLoading` (drives Load + the Uptime fallback)
   //   • security — settled once `!securityLoading`
@@ -658,13 +643,13 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
   // rebooting spinner regardless). `fallbackElapsed` is flipped by a 60s timer
   // below; once either all-ready or the fallback fires, the gate opens and stays
   // open for this mount.
-  const pingSettled = !serverInfo.serviceActive || rebooting || ping !== null;
+  const pingSettled = !isRunning || rebooting || ping !== null;
   // security is "settled" once its first fetch completes (.finally sets the flag),
   // OR when the service is stopped/rebooting (refetchSecurity early-returns then, so
   // it never fetches — gating on it would hang the panel until the 60s fallback).
   // Using `!securityLoading` was wrong: it inits true-equivalent (!false) before the
   // fetch starts, so the gate could open before security loaded (skeleton flash).
-  const securitySettled = !serverInfo.serviceActive || rebooting || securityHasSettled;
+  const securitySettled = !isRunning || rebooting || securityHasSettled;
   const allReady = pingSettled && !geoLoading && !statsLoading && securitySettled;
 
   // Gate: hold the full skeleton until all-ready OR the 60s fallback fires, then
@@ -678,19 +663,25 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
     gateOpenedRef.current = true;
   }
   if (!gateOpenedRef.current) {
-    return <OverviewSkeleton t={t} refreshAriaLabel={refreshAriaLabel} />;
+    return <OverviewSkeleton t={t} refreshAriaLabel={refreshAriaLabel} relay={relay !== null} />;
   }
 
   // ── Computed values ──
-  const isRunning = serverInfo.serviceActive;
   const userCount = serverInfo.users?.length ?? 0;
   const version = serverInfo.version || "—";
 
+  const pingMs = ping?.ms ?? null;
   const pingColor = (() => {
-    if (ping === null || ping <= 0) return "var(--color-text-muted)";
-    if (ping < 100) return "var(--color-success-fg)";
-    if (ping < 300) return "var(--color-warning-fg)";
+    if (pingMs === null) return "var(--color-text-muted)";
+    if (pingMs < 100) return "var(--color-success-fg)";
+    if (pingMs < 300) return "var(--color-warning-fg)";
     return "var(--color-danger-fg)";
+  })();
+  const pingNote = (() => {
+    if (ping === null) return null;
+    if (ping.ms === null) return t("server.overview.pingSilent");
+    if (ping.silentPort !== null) return t("server.overview.pingOverSsh", { port: ping.silentPort });
+    return null;
   })();
 
   // TLS expiry calculation (3 states: >14d green, 7-14d warning, ≤7d danger).
@@ -708,11 +699,7 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
     ? null
     : tlsDaysLeft === null
       ? "ok"
-      : tlsDaysLeft <= 7
-        ? "danger"
-        : tlsDaysLeft <= 14
-          ? "warning"
-          : "ok";
+      : certExpiryTone(tlsDaysLeft);
   const tlsLabel = !hasTls
     ? t("server.overview.security.placeholder")
     : tlsDaysLeft === null
@@ -724,11 +711,20 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
   return (
     <div style={{ display: "flex", flexWrap: "wrap", gap: 12, width: "100%" }}>
 
+      {/* D-07: a pending MTProto fix is marked on the main screen. The strip only navigates to
+          «Сервис»; the server changes only when the user clicks «Обновить прокси» there. No
+          dismiss: it goes away once the upgrade reloads the server info. */}
+      {!relay && serverInfo.mtprotoFixAvailable === true && (
+        <div style={{ flex: "1 1 100%" }}>
+          <MtProtoUpgradeNotice variant="strip" onAction={() => onNavigate?.("service")} />
+        </div>
+      )}
+
       {/* ── Row 1: Status | Ping | Speed | Users ── */}
 
       {/* Status — ECG */}
-      <Card padding="md" style={{ flex: "1 1 220px" }}>
-        <Title icon={<HeartPulse className="w-5 h-5" />} text={t("server.overview.cards.status")} refreshAriaLabel={refreshAriaLabel} />
+      <OverviewCard style={{ flex: "1 1 220px" }}>
+        <Title icon={<HeartPulse className="w-5 h-5" />} text={t(relay ? "server.overview.cards.relayStatus" : "server.overview.cards.status")} refreshAriaLabel={refreshAriaLabel} />
         {/* R4-F01: bound the Status content to the skeleton's height hint (h:56)
             and vertically center it. The EcgSvg is a fixed 36px-tall SVG; without
             a bounded, centered envelope the ECG + label stack drifted taller than
@@ -760,13 +756,13 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
             </span>
           </div>
         )}
-      </Card>
+      </OverviewCard>
 
       {/* Ping — refresh скрыт когда протокол off (UAT consistency со Speed карточкой).
           Width rule: compact 140px basis for the normal "45 ms" value; widens to
-          ERROR_CARD_MIN_BASIS in the error state so the 2-line caption fits (see
+          ERROR_CARD_MIN_BASIS when there is a caption so that it fits in 2 lines (see
           the ERROR_CARD_MIN_BASIS note above — keeps Ping & Speed consistent). */}
-      <Card padding="md" style={{ flex: ping === -1 ? `1 1 ${ERROR_CARD_MIN_BASIS}px` : "1 1 140px" }}>
+      <OverviewCard style={{ flex: pingNote ? `1 1 ${ERROR_CARD_MIN_BASIS}px` : "1 1 140px" }}>
         <Title
           icon={<Activity className="w-5 h-5" />}
           text={t("server.overview.cards.ping")}
@@ -774,133 +770,133 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
           refreshing={pingLoading}
           refreshAriaLabel={refreshAriaLabel}
         />
-        {/* M-07: если ping упал (setPing(-1)) — прочерк + приписка
-            «Не удалось получить данные». В pending state (null) тоже
-            прочерк, но без приписки. Refresh button в Title (выше)
+        {/* M-07: если ответа нет — прочерк + приписка. В pending state (null)
+            тоже прочерк, но без приписки. Refresh button в Title (выше)
             перезапускает measurement.
             R4-F01: bound the value area to the skeleton's height hint (h:48) and
             vertically center it (matches the Speed card's minHeight:48 empty/error
             state). Без minHeight прочерк (32px) + длинная приписка раздували карточку
             намного выше остальных карточек первого ряда. */}
         <div className="flex flex-col items-center justify-center gap-0.5" style={{ minHeight: 48 }}>
-          {ping !== null && ping > 0 ? (
+          {pingMs !== null ? (
             <div className="flex items-baseline justify-center gap-1">
-              <span className="font-mono whitespace-nowrap" style={{ ...bigNum, color: pingColor }}>{ping}</span>
-              <span className="text-sm font-mono whitespace-nowrap" style={muted}>ms</span>
+              <span className="font-mono whitespace-nowrap" style={{ ...bigNum, color: pingColor }}>{pingMs}</span>
+              <span className="text-sm font-mono whitespace-nowrap" style={muted}>{t("connection.ping.unit")}</span>
             </div>
           ) : (
-            <>
-              <span className="font-mono" style={{ ...bigNum, ...muted }}>—</span>
-              {ping === -1 && (
-                // Error caption rule (owner UAT): show the FULL «Не удалось
-                // получить данные…» text and let it wrap freely — NO line cap, NO
-                // truncation/ellipsis. The card is wide enough (ERROR_CARD_MIN_BASIS)
-                // that this lands in 2 lines at the normal width; on a narrower
-                // window it simply wraps to 3–4 lines and the card grows taller
-                // (minHeight is a floor, not a ceiling). Nothing is ever clipped.
-                <span className="text-xs text-center max-w-full" style={muted}>
-                  {t("server.overview.dataUnavailable")}
-                </span>
-              )}
-            </>
-          )}
-        </div>
-      </Card>
-
-      {/* Speed — server-side speedtest via SSH+curl на Cloudflare (Phase 13.UAT).
-          Измеряет server bandwidth (потолок VPN throughput). Refresh disabled
-          когда протокол остановлен или ребутится — тест бессмысленный.
-          Design: Screens/Overview Cards story 3a — coloured ↓↑ icons + значение + Мбит/с. */}
-      <Card padding="md" style={{ flex: "1 1 280px", maxWidth: 360 }}>
-        <Title
-          icon={<Zap className="w-5 h-5" />}
-          text={t("server.overview.cards.speed")}
-          onRefresh={isRunning && !rebooting ? runSpeedTest : undefined}
-          refreshing={speedTesting}
-          refreshAriaLabel={refreshAriaLabel}
-        />
-        {!isRunning || rebooting ? (
-          <div className="flex items-center justify-center py-2" style={{ minHeight: 48 }}>
-            <span className="text-sm" style={muted}>{t("server.overview.speedRequiresProtocol")}</span>
-          </div>
-        ) : speedTesting ? (
-          <div className="flex items-center justify-center gap-4 py-2" style={{ minHeight: 48 }}>
-            <div className="flex items-center gap-1.5" style={{ minWidth: 100 }}>
-              <Skeleton variant="circle" width={24} height={24} />
-              <Skeleton variant="line" width={60} height={28} />
-            </div>
-            <div className="h-7 shrink-0" style={{ width: 1, backgroundColor: "var(--color-border)" }} />
-            <div className="flex items-center gap-1.5" style={{ minWidth: 100 }}>
-              <Skeleton variant="circle" width={24} height={24} />
-              <Skeleton variant="line" width={60} height={28} />
-            </div>
-          </div>
-        ) : speed ? (
-          <div className="flex items-center justify-center gap-4 py-2" style={{ minHeight: 48 }}>
-            <div className="flex items-center gap-1.5" style={{ minWidth: 100 }}>
-              <ArrowDown className="w-6 h-6 shrink-0" style={{ color: "var(--color-success-fg)" }} />
-              <div className="flex items-baseline gap-1">
-                <span className="font-mono" style={bigNum}>{Math.round(speed.download_mbps)}</span>
-                <span className="text-sm whitespace-nowrap font-mono" style={muted}>{t("server.overview.speedUnit")}</span>
-              </div>
-            </div>
-            <div className="h-7 shrink-0" style={{ width: 1, backgroundColor: "var(--color-border)" }} />
-            <div className="flex items-center gap-1.5" style={{ minWidth: 100 }}>
-              <ArrowUp className="w-6 h-6 shrink-0" style={{ color: "var(--color-warning-fg)" }} />
-              <div className="flex items-baseline gap-1">
-                <span className="font-mono" style={bigNum}>{Math.round(speed.upload_mbps)}</span>
-                <span className="text-sm whitespace-nowrap font-mono" style={muted}>{t("server.overview.speedUnit")}</span>
-              </div>
-            </div>
-          </div>
-        ) : speedFailed ? (
-          /* M-08: прочерк + приписка «Не удалось получить данные».
-             Refresh в Title перезапустит speedtest_run. */
-          <div className="flex flex-col items-center justify-center gap-0.5 py-2" style={{ minHeight: 48 }}>
             <span className="font-mono" style={{ ...bigNum, ...muted }}>—</span>
-            {/* Error caption rule (unified with the Ping card): centered, full text,
-                wraps freely — NO line cap, NO ellipsis. The Speed card's 280px basis
-                lands it in 2 lines at the normal width; narrower just wraps taller. */}
+          )}
+          {pingNote && (
+            // Caption rule (owner UAT): show the FULL text and let it wrap freely —
+            // NO line cap, NO truncation/ellipsis. The card is wide enough
+            // (ERROR_CARD_MIN_BASIS) that this lands in 2 lines at the normal width; on
+            // a narrower window it simply wraps to 3–4 lines and the card grows taller
+            // (minHeight is a floor, not a ceiling). Nothing is ever clipped.
             <span className="text-xs text-center max-w-full" style={muted}>
-              {t("server.overview.dataUnavailable")}
+              {pingNote}
             </span>
-          </div>
-        ) : (
-          <div className="flex items-center justify-center py-2" style={{ minHeight: 48 }}>
-            <span className="text-sm" style={muted}>{t("server.overview.speedNotMeasured")}</span>
-          </div>
-        )}
-      </Card>
-
-      {/* Users — drill-down (D-11) */}
-      <ClickableCard
-        style={{ flex: "1 1 180px" }}
-        onClick={() => onNavigate?.("users")}
-        ariaLabel={t("server.overview.cards.userCount")}
-      >
-        <Title icon={<Users className="w-5 h-5" />} text={t("server.overview.cards.userCount")} clickable refreshAriaLabel={refreshAriaLabel} />
-        <div className="flex items-center justify-center py-2">
-          {/* R2-F08 (Plan 09-37): while the user count is not yet authoritatively
-              known (silent cold-start race — serverInfo.users:[] before the real
-              probe ran), show the EXACT loading skeleton OverviewSkeleton uses for
-              this card (:192) instead of the digit 0. A populated/non-silent-settled
-              load flips usersKnown, after which 0 is a CONFIRMED zero, not the race.
-              This sentinel lives strictly inside the Users-card value branch, AFTER
-              the D-07 all-cards gate has already opened — it does NOT feed
-              allReady/gateOpenedRef. See 09-UAT-2-DIAGNOSIS.md (R2-F08). */}
-          {usersKnown ? (
-            <span className="font-mono whitespace-nowrap" style={userCount > 0 ? bigNum : { ...bigNum, ...muted }}>{userCount}</span>
-          ) : (
-            <Skeleton variant="line" width={100} height={32} data-testid="users-count-skeleton" />
           )}
         </div>
-      </ClickableCard>
+      </OverviewCard>
+
+      {relay && <RelayMainServerCard relay={relay} />}
+
+      {!relay && (<>
+        {/* Speed — server-side speedtest via SSH+curl на Cloudflare (Phase 13.UAT).
+            Измеряет server bandwidth (потолок VPN throughput). Refresh disabled
+            когда протокол остановлен или ребутится — тест бессмысленный.
+            Design: Screens/Overview Cards story 3a — coloured ↓↑ icons + значение + Мбит/с. */}
+        <OverviewCard style={{ flex: "1 1 280px" }}>
+          <Title
+            icon={<Zap className="w-5 h-5" />}
+            text={t("server.overview.cards.speed")}
+            onRefresh={isRunning && !rebooting ? runSpeedTest : undefined}
+            refreshing={speedTesting}
+            refreshAriaLabel={refreshAriaLabel}
+          />
+          {!isRunning || rebooting ? (
+            <div className="flex items-center justify-center py-2" style={{ minHeight: 48 }}>
+              <span className="text-sm text-center" style={muted}>{t("server.overview.speedRequiresProtocol")}</span>
+            </div>
+          ) : speedTesting ? (
+            <div className="flex items-center justify-center gap-4 py-2" style={{ minHeight: 48 }}>
+              <div className="flex items-center gap-1.5" style={{ minWidth: 100 }}>
+                <Skeleton variant="circle" width={24} height={24} />
+                <Skeleton variant="line" width={60} height={28} />
+              </div>
+              <div className="h-7 shrink-0" style={{ width: 1, backgroundColor: "var(--color-border)" }} />
+              <div className="flex items-center gap-1.5" style={{ minWidth: 100 }}>
+                <Skeleton variant="circle" width={24} height={24} />
+                <Skeleton variant="line" width={60} height={28} />
+              </div>
+            </div>
+          ) : speed ? (
+            <div className="flex items-center justify-center gap-4 py-2" style={{ minHeight: 48 }}>
+              <div className="flex items-center gap-1.5" style={{ minWidth: 100 }}>
+                <ArrowDown className="w-6 h-6 shrink-0" style={{ color: "var(--color-success-fg)" }} />
+                <div className="flex items-baseline gap-1">
+                  <span className="font-mono" style={bigNum}>{Math.round(speed.download_mbps)}</span>
+                  <span className="text-sm whitespace-nowrap font-mono" style={muted}>{t("server.overview.speedUnit")}</span>
+                </div>
+              </div>
+              <div className="h-7 shrink-0" style={{ width: 1, backgroundColor: "var(--color-border)" }} />
+              <div className="flex items-center gap-1.5" style={{ minWidth: 100 }}>
+                <ArrowUp className="w-6 h-6 shrink-0" style={{ color: "var(--color-warning-fg)" }} />
+                <div className="flex items-baseline gap-1">
+                  <span className="font-mono" style={bigNum}>{Math.round(speed.upload_mbps)}</span>
+                  <span className="text-sm whitespace-nowrap font-mono" style={muted}>{t("server.overview.speedUnit")}</span>
+                </div>
+              </div>
+            </div>
+          ) : speedFailed ? (
+            /* M-08: прочерк + приписка «Не удалось получить данные».
+               Refresh в Title перезапустит speedtest_run. */
+            <div className="flex flex-col items-center justify-center gap-0.5 py-2" style={{ minHeight: 48 }}>
+              <span className="font-mono" style={{ ...bigNum, ...muted }}>—</span>
+              {/* Error caption rule (unified with the Ping card): centered, full text,
+                  wraps freely — NO line cap, NO ellipsis. The Speed card's 280px basis
+                  lands it in 2 lines at the normal width; narrower just wraps taller. */}
+              <span className="text-xs text-center max-w-full" style={muted}>
+                {t("server.overview.dataUnavailable")}
+              </span>
+            </div>
+          ) : (
+            <div className="flex items-center justify-center py-2" style={{ minHeight: 48 }}>
+              <span className="text-sm text-center" style={muted}>{t("server.overview.speedNotMeasured")}</span>
+            </div>
+          )}
+        </OverviewCard>
+
+        {/* Users — drill-down (D-11) */}
+        <ClickableCard
+          style={{ flex: "1 1 180px" }}
+          onClick={() => onNavigate?.("users")}
+          ariaLabel={t("server.overview.cards.userCount")}
+        >
+          <Title icon={<Users className="w-5 h-5" />} text={t("server.overview.cards.userCount")} clickable refreshAriaLabel={refreshAriaLabel} />
+          <div className="flex items-center justify-center py-2">
+            {/* R2-F08 (Plan 09-37): while the user count is not yet authoritatively
+                known (silent cold-start race — serverInfo.users:[] before the real
+                probe ran), show the EXACT loading skeleton OverviewSkeleton uses for
+                this card (:192) instead of the digit 0. A populated/non-silent-settled
+                load flips usersKnown, after which 0 is a CONFIRMED zero, not the race.
+                This sentinel lives strictly inside the Users-card value branch, AFTER
+                the D-07 all-cards gate has already opened — it does NOT feed
+                allReady/gateOpenedRef. See 09-UAT-2-DIAGNOSIS.md (R2-F08). */}
+            {usersKnown ? (
+              <span className="font-mono whitespace-nowrap" style={userCount > 0 ? bigNum : { ...bigNum, ...muted }}>{userCount}</span>
+            ) : (
+              <Skeleton variant="line" width={100} height={32} data-testid="users-count-skeleton" />
+            )}
+          </div>
+        </ClickableCard>
+      </>)}
 
       {/* ── Row 2: IP | Country | Uptime | Version ── */}
 
       {/* IP / Сервер — CONTROL-PANEL-SPEC §4.1: «Сервер» card.
           UAT 2026-05-20: Restart Service removed entirely (not needed in Overview). */}
-      <Card padding="md" style={{ flex: "1 1 240px" }}>
+      <OverviewCard style={{ flex: "1 1 240px" }}>
         <Title
           icon={<Network className="w-5 h-5" />}
           text={t("server.overview.cards.ip")}
@@ -918,40 +914,12 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
           }
         />
         <div className="flex items-center justify-center py-2">
-          {/* IP masking: when hidden the address is NOT rendered (opacity 0) and an animated dust
-              field (IpDustOverlay) covers it; revealing CROSS-FADES the value IN as the dust fades
-              OUT (400ms ease-out). The dust is sized to the ADDRESS, not the whole card — a relative
-              inline-block wrapper sized to the value, with the dust as its absolute inset-0 child.
-              Replaced the old blur(6px) (readable silhouette + hard halo edge). The value reserves
-              its width in both states → no layout shift on toggle. */}
-          <span className="relative inline-block whitespace-nowrap" style={bigNum}>
-            <span
-              className="font-mono whitespace-nowrap"
-              style={{
-                opacity: ipRevealed ? 1 : 0,
-                transition: "opacity 400ms var(--ease-out)",
-                // While hidden the value is transparent but still occupies its box, and the dust
-                // canvas above is pointer-events:none — so a hover lands on this text and the UA
-                // paints a text/I-beam cursor over the invisible characters. Suppress it (default
-                // arrow + no text selection) while masked; revealed → normal selectable IP for copy.
-                cursor: ipRevealed ? undefined : "default",
-                userSelect: ipRevealed ? undefined : "none",
-              }}
-            >
-              {state.host || "—"}
-            </span>
-            <span
-              className="absolute inset-0"
-              style={{ opacity: ipRevealed ? 0 : 1, transition: "opacity 400ms var(--ease-out)", pointerEvents: "none" }}
-            >
-              <IpDustOverlay active={!ipRevealed} />
-            </span>
-          </span>
+          <MaskedAddress value={state.host || "—"} revealed={ipRevealed} style={bigNum} />
         </div>
-      </Card>
+      </OverviewCard>
 
       {/* Country — live (D-05) */}
-      <Card padding="md" style={{ flex: "1 1 180px" }}>
+      <OverviewCard style={{ flex: "1 1 180px" }}>
         <Title icon={<Globe className="w-5 h-5" />} text={t("server.overview.cards.country")} refreshAriaLabel={refreshAriaLabel} />
         <div className="flex items-center justify-center py-2">
           {geoLoading ? (
@@ -994,14 +962,14 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
             <span className="text-xl font-semibold" style={muted}>—</span>
           )}
         </div>
-      </Card>
+      </OverviewCard>
 
       {/* Uptime — the live 10s stats poll (stats.uptime_seconds) is AUTHORITATIVE and
           advances over the session. The one-shot server_get_uptime (<100ms) is only a
           FAST-FIRST-PAINT fallback shown until that first poll lands, so the card isn't
           blank for ~10s on open. (WR-04 10.1 review: prefer the live poll — fastUptime
           previously won for the whole mount, freezing the value at the open-time snapshot.) */}
-      <Card padding="md" style={{ flex: "1 1 160px" }}>
+      <OverviewCard style={{ flex: "1 1 160px" }}>
         <Title icon={<Clock className="w-5 h-5" />} text={t("server.overview.cards.uptime")} refreshAriaLabel={refreshAriaLabel} />
         <div className="flex items-center justify-center py-2">
           {/* Uptime value rule (owner UAT, overrides D-09): NEVER wrap, NEVER
@@ -1021,34 +989,36 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
             <span className="font-mono" style={{ ...bigNum, ...muted }}>—</span>
           )}
         </div>
-      </Card>
+      </OverviewCard>
 
-      {/* Protocol version — drill-down (D-11). Phase 19: target is «Сервис» tab
-          (was «Конфигурация» — bug fix per UI-SPEC §Block 3 §B). ArrowUp icon
-          appears next to the version when `sidecarAvailable` is truthy
-          (warning-500 colour, matches «Доступно новое обновление» Badge tone). */}
-      <ClickableCard
-        style={{ flex: "1 1 220px" }}
-        onClick={() => onNavigate?.("service")}
-        ariaLabel={t("server.overview.cards.protocolVersion")}
-      >
-        <Title icon={<Package className="w-5 h-5" />} text={t("server.overview.cards.protocolVersion")} clickable refreshAriaLabel={refreshAriaLabel} />
-        <div className="flex items-center justify-center gap-3 py-2">
-          <span className="font-mono whitespace-nowrap" style={bigNum}>{version}</span>
-          {sidecarAvailable && (
-            // Phase 19: дизайн-спека (Storybook «8b. Версия — обновление»)
-            // предписывает `ArrowUpCircle` w-6 h-6 warning-500 — стрелка в
-            // круглой обводке, как пиктограмма уведомления. Раньше тут была
-            // голая `ArrowUp` без круга — мискомпонент vs спека.
-            <ArrowUpCircle
-              className="w-6 h-6 shrink-0"
-              style={{ color: "var(--color-warning-fg)" }}
-              aria-label={t("server.service.protocol.update_available_badge")}
-              data-testid="overview-protocol-update-arrow"
-            />
-          )}
-        </div>
-      </ClickableCard>
+      {!relay && (<>
+        {/* Protocol version — drill-down (D-11). Phase 19: target is «Сервис» tab
+            (was «Конфигурация» — bug fix per UI-SPEC §Block 3 §B). ArrowUp icon
+            appears next to the version when `sidecarAvailable` is truthy
+            (warning-500 colour, matches «Доступно новое обновление» Badge tone). */}
+        <ClickableCard
+          style={{ flex: "1 1 220px" }}
+          onClick={() => onNavigate?.("service")}
+          ariaLabel={t("server.overview.cards.protocolVersion")}
+        >
+          <Title icon={<Package className="w-5 h-5" />} text={t("server.overview.cards.protocolVersion")} clickable refreshAriaLabel={refreshAriaLabel} />
+          <div className="flex items-center justify-center gap-3 py-2">
+            <span className="font-mono whitespace-nowrap" style={bigNum}>{version}</span>
+            {sidecarAvailable && (
+              // Phase 19: дизайн-спека (Storybook «8b. Версия — обновление»)
+              // предписывает `ArrowUpCircle` w-6 h-6 warning-500 — стрелка в
+              // круглой обводке, как пиктограмма уведомления. Раньше тут была
+              // голая `ArrowUp` без круга — мискомпонент vs спека.
+              <ArrowUpCircle
+                className="w-6 h-6 shrink-0"
+                style={{ color: "var(--color-warning-fg)" }}
+                aria-label={t("server.service.protocol.update_available_badge")}
+                data-testid="overview-protocol-update-arrow"
+              />
+            )}
+          </div>
+        </ClickableCard>
+      </>)}
 
       {/* ── Row 3: Security | Load ── */}
 
@@ -1069,8 +1039,8 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
             event dispatch и refetch completion. 3 cards: firewall+fail2ban+tls
             (Phase 16 ssh-key card удалён). */}
         {securityLoading ? (
-          <div className="grid grid-cols-2 gap-2 mt-1">
-            {[1, 2, 3].map((i) => (
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            {(relay ? [1, 2] : [1, 2, 3]).map((i) => (
               <div key={i} data-testid="security-skeleton-tile" className="rounded-[var(--radius-md)] px-3 py-2" style={{ backgroundColor: "var(--color-bg-elevated)" }}>
                 <Skeleton variant="line" width={70} height={14} className="mb-1.5" />
                 <Skeleton variant="line" width={50} height={14} />
@@ -1078,7 +1048,7 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
             ))}
           </div>
         ) : (
-        <div className="grid grid-cols-2 gap-2 mt-1">
+        <div className="grid grid-cols-2 gap-2 pt-1">
           {[
             {
               name: t("server.overview.security.firewall"),
@@ -1102,7 +1072,8 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
                     ? t("server.overview.security.inactive")
                     : t("server.overview.security.placeholder"),
             },
-            { name: t("server.overview.security.tls"), ok: hasTls, label: tlsLabel, tone: tlsState },
+            // A relay has no certificate: it reads nothing of what it passes on.
+            ...(relay ? [] : [{ name: t("server.overview.security.tls"), ok: hasTls, label: tlsLabel, tone: tlsState }]),
           ].map((item) => {
             // tone — explicit 3-state (ok/warning/danger) for TLS; ok — boolean for firewall/fail2ban.
             // E-1 (Plan 09-19): the TLS sub-tile supplies an EXPLICIT 3-state
@@ -1155,9 +1126,9 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
       {/* Load — live (CPU + RAM). Skeleton state per Screens/Overview Cards 10c:
           ALL elements skeletoned (label + value + bar) — никаких текстов CPU/RAM.
           flex basis 300 (G-09) — парный с Security чтобы держать Row 3 в одну строку. */}
-      <Card padding="md" style={{ flex: "1 1 300px" }}>
+      <OverviewCard style={{ flex: "1 1 300px" }}>
         <Title icon={<Gauge className="w-5 h-5" />} text={t("server.overview.cards.load")} refreshAriaLabel={refreshAriaLabel} />
-        <div className="space-y-2 mt-1">
+        <div className="space-y-2 pt-1">
           {stats === null && statsLoading ? (
             // Full skeleton state — no labels, just placeholders
             [1, 2].map((i) => (
@@ -1199,10 +1170,28 @@ export function OverviewSection({ state, activeServerTab, onNavigate, sidecarAva
                   color="accent"
                 />
               </div>
+              {/* FIX-01 / E-10: a stopped endpoint is stated plainly, never shown as zero clients. */}
+              {stats && (
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  {stats.endpoint_running ? (
+                    <>
+                      <span className="text-sm font-semibold font-mono tabular-nums" style={primary}>
+                        {/* IN-06: unknown counts read as a dash, never as zero clients. */}
+                        {t("server.stats.clients", { count: stats.connections_known === false ? "—" : stats.unique_ips })}
+                      </span>
+                      <span className="text-sm font-mono tabular-nums" style={muted}>
+                        {t("server.stats.tcp_connections", { count: stats.connections_known === false ? "—" : stats.total_connections })}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="text-sm" style={muted}>{t(relay ? "server.overview.relay.not_running" : "server.stats.endpoint_not_running")}</span>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>
-      </Card>
+      </OverviewCard>
     </div>
   );
 }

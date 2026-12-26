@@ -1,0 +1,422 @@
+Subject: Fix HTTP/3 FIN loss under packet loss
+Upstream: https://github.com/TrustTunnel/TrustTunnel/commit/908ff1a0f2aeee5e73c0437cf3e7abd16e886065
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 4e8ee73..3adf3f0 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+ 
+ ### Fixed
+ 
++- [Fix] HTTP/3 responses that allow content, including `Content-Length: 0` error responses, no longer stall without EOF when packet loss occurs near the end of the response. The endpoint queues the final close as an empty DATA frame with FIN and retries until send capacity is available.
++- [Fix] Forwarded responses with status `205 Reset Content` are now sent bodyless with `Content-Length: 0` on HTTP/1.1, HTTP/2 and HTTP/3.
+ - [Fix] HTTP/2: the endpoint process no longer aborts with `assertion failed: self.window_size.0 >= sz as i32` (`h2` `flow_control.rs`) when a tunnel stream is dropped while waiting for flow-control capacity. Caused by [hyperium/h2#607](https://github.com/hyperium/h2/issues/607), fixed only in `h2` 0.4; the endpoint now uses `h2` 0.4 and `http` 1.x. See [#140](https://github.com/TrustTunnel/TrustTunnel/issues/140).
+ 
+ ### Security
+diff --git a/lib/src/http3_codec.rs b/lib/src/http3_codec.rs
+index 3c802f0..37dec86 100644
+--- a/lib/src/http3_codec.rs
++++ b/lib/src/http3_codec.rs
+@@ -23,6 +23,7 @@ pub(crate) struct Http3Codec {
+ 
+ enum StreamMessage {
+     WaitingWritable(/* stream ID */ u64),
++    Fin(/* stream ID */ u64),
+     /// stream ID, shutdown direction (`None` means both directions)
+     Shutdown(u64, Option<quiche::Shutdown>),
+ }
+@@ -68,6 +69,9 @@ struct StreamSink {
+     /// `StreamBlocked`. Consumed on the first `wait_writable()` cycle.
+     /// The second boolean parameter represents EOF.
+     pending_response: Option<(ResponseHeaders, bool)>,
++    request_method: http::Method,
++    is_body_allowed: bool,
++    is_closed: bool,
+ }
+ 
+ impl Http3Codec {
+@@ -89,12 +93,35 @@ impl Http3Codec {
+                 self.socket.notify_stream_waiting_writable(stream_id);
+                 Ok(())
+             }
++            StreamMessage::Fin(stream_id) => self.on_stream_fin(stream_id),
+             StreamMessage::Shutdown(stream_id, direction) => {
+                 self.on_stream_shutdown(stream_id, direction)
+             }
+         }
+     }
+ 
++    fn on_stream_fin(&mut self, stream_id: u64) -> io::Result<()> {
++        let remove = {
++            let stream = self
++                .streams
++                .get_mut(&stream_id)
++                .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
++            if stream.write_shutdown {
++                return Ok(());
++            }
++            stream.write_shutdown = true;
++            stream.read_shutdown
++        };
++
++        self.socket.finish_stream(stream_id);
++
++        if remove {
++            self.streams.remove(&stream_id);
++        }
++
++        Ok(())
++    }
++
+     fn on_stream_shutdown(
+         &mut self,
+         stream_id: u64,
+@@ -159,6 +186,7 @@ impl Http3Codec {
+     ) -> io::Result<Box<dyn http_codec::Stream>> {
+         let (readable_tx, readable_rx) = mpsc::channel(1);
+         let (writable_tx, writable_rx) = mpsc::channel(1);
++        let request_method = request.method.clone();
+ 
+         let id = self.parent_id_chain.extended(log_utils::IdItem::new(
+             log_utils::CONNECTION_ID_FMT,
+@@ -192,6 +220,9 @@ impl Http3Codec {
+                 data_frame_overhead: net_utils::MIN_USABLE_QUIC_STREAM_CAPACITY,
+                 id,
+                 pending_response: None,
++                request_method,
++                is_body_allowed: false,
++                is_closed: false,
+             },
+         }))
+     }
+@@ -317,6 +348,7 @@ impl StreamMessage {
+     fn stream_id(&self) -> u64 {
+         match self {
+             StreamMessage::WaitingWritable(stream_id) => *stream_id,
++            StreamMessage::Fin(stream_id) => *stream_id,
+             StreamMessage::Shutdown(stream_id, _) => *stream_id,
+         }
+     }
+@@ -401,18 +433,59 @@ impl Drop for StreamSource {
+     }
+ }
+ 
++fn close_message(
++    is_body_allowed: bool,
++    has_pending_response: bool,
++    stream_id: u64,
++) -> StreamMessage {
++    if is_body_allowed && !has_pending_response {
++        StreamMessage::Fin(stream_id)
++    } else {
++        StreamMessage::Shutdown(stream_id, Some(quiche::Shutdown::Write))
++    }
++}
++
+ impl StreamSink {
++    fn close_message(&self) -> StreamMessage {
++        close_message(
++            self.is_body_allowed,
++            self.pending_response.is_some(),
++            self.stream_id,
++        )
++    }
++
+     fn try_send_pending_response(&mut self) -> io::Result<()> {
+         if let Some((ref response, eof)) = self.pending_response {
+             match self.socket.send_response(self.stream_id, response, false) {
+                 Ok(()) => {
+                     self.pending_response = None;
+                     if eof {
+-                        self.codec_tx
+-                            .send(StreamMessage::Shutdown(self.stream_id, None))
+-                            .map_err(|e| {
+-                                io::Error::other(format!("Failed to send shutdown message: {}", e))
+-                            })?;
++                        self.is_closed = true;
++
++                        if self.is_body_allowed {
++                            self.codec_tx
++                                .send(StreamMessage::Shutdown(
++                                    self.stream_id,
++                                    Some(quiche::Shutdown::Read),
++                                ))
++                                .map_err(|e| {
++                                    io::Error::other(format!("Failed to send read shutdown: {}", e))
++                                })?;
++                            self.codec_tx
++                                .send(StreamMessage::Fin(self.stream_id))
++                                .map_err(|e| {
++                                    io::Error::other(format!("Failed to send FIN message: {}", e))
++                                })?;
++                        } else {
++                            self.codec_tx
++                                .send(StreamMessage::Shutdown(self.stream_id, None))
++                                .map_err(|e| {
++                                    io::Error::other(format!(
++                                        "Failed to send shutdown message: {}",
++                                        e
++                                    ))
++                                })?;
++                        }
+                     }
+                 }
+                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
+@@ -465,6 +538,9 @@ impl http_codec::PendingRespond for StreamSink {
+             eof
+         );
+ 
++        self.is_body_allowed =
++            !http_codec::response_has_no_body(&self.request_method, Some(response.status.as_u16()));
++
+         self.pending_response = Some((response, eof));
+         self.try_send_pending_response()?;
+ 
+@@ -489,6 +565,12 @@ impl pipe::Sink for StreamSink {
+     }
+ 
+     fn write(&mut self, data: Bytes) -> io::Result<Bytes> {
++        // Temporary: the FIN is queued asynchronously, so reject writes after eof.
++        // See `pending_fin_streams` in quic_multiplexer.rs.
++        if self.is_closed {
++            return Err(io::Error::from(ErrorKind::BrokenPipe));
++        }
++
+         if self.pending_response.is_some() {
+             log_id!(
+                 error,
+@@ -516,9 +598,10 @@ impl pipe::Sink for StreamSink {
+     }
+ 
+     fn eof(&mut self) -> io::Result<()> {
+-        self.socket
+-            .shutdown_stream(self.stream_id, quiche::Shutdown::Write);
+-        Ok(())
++        self.is_closed = true;
++        self.codec_tx
++            .send(self.close_message())
++            .map_err(|_| io::Error::from(ErrorKind::UnexpectedEof))
+     }
+ 
+     async fn wait_writable(&mut self) -> io::Result<()> {
+@@ -558,12 +641,38 @@ impl http_codec::DroppingSink for StreamSink {
+ 
+ impl Drop for StreamSink {
+     fn drop(&mut self) {
+-        match self.codec_tx.send(StreamMessage::Shutdown(
+-            self.stream_id,
+-            Some(quiche::Shutdown::Write),
+-        )) {
++        if self.is_closed {
++            return;
++        }
++
++        match self.codec_tx.send(self.close_message()) {
+             Ok(_) => (),
+             Err(e) => log_id!(debug, self.id, "Failed to notify of write shutdown: {}", e),
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn close_message_uses_fin_for_body_responses() {
++        assert!(matches!(
++            close_message(true, false, 4),
++            StreamMessage::Fin(4)
++        ));
++    }
++
++    #[test]
++    fn close_message_uses_shutdown_for_bodyless_or_pending_headers() {
++        assert!(matches!(
++            close_message(false, false, 4),
++            StreamMessage::Shutdown(4, Some(quiche::Shutdown::Write))
++        ));
++        assert!(matches!(
++            close_message(true, true, 4),
++            StreamMessage::Shutdown(4, Some(quiche::Shutdown::Write))
++        ));
++    }
++}
+diff --git a/lib/src/http_codec.rs b/lib/src/http_codec.rs
+index 804b79c..5a2a45a 100644
+--- a/lib/src/http_codec.rs
++++ b/lib/src/http_codec.rs
+@@ -10,6 +10,14 @@ use std::net::IpAddr;
+ pub(crate) type RequestHeaders = http::request::Parts;
+ pub(crate) type ResponseHeaders = http::response::Parts;
+ 
++/// Returns true when an HTTP response must not contain a body.
++pub(crate) fn response_has_no_body(method: &http::Method, status: Option<u16>) -> bool {
++    *method == http::Method::HEAD
++        || status.is_some_and(|code| {
++            (100..200).contains(&code) || code == 204 || code == 205 || code == 304
++        })
++}
++
+ /// Encapsulates an HTTP stream implementation
+ pub(crate) trait Stream: Send {
+     /// Get the request ID for logging
+@@ -201,3 +209,21 @@ impl HttpCodec for SingleRequestCodec {
+         self.protocol
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn response_has_no_body_for_head_and_empty_statuses() {
++        assert!(!response_has_no_body(&http::Method::GET, Some(200)));
++
++        assert!(response_has_no_body(&http::Method::HEAD, Some(200)));
++
++        for status in [100, 204, 205, 304] {
++            assert!(response_has_no_body(&http::Method::GET, Some(status)));
++        }
++
++        assert!(!response_has_no_body(&http::Method::GET, None));
++    }
++}
+diff --git a/lib/src/http_forwarded_stream.rs b/lib/src/http_forwarded_stream.rs
+index 95e2064..d95b08c 100644
+--- a/lib/src/http_forwarded_stream.rs
++++ b/lib/src/http_forwarded_stream.rs
+@@ -553,6 +553,7 @@ impl SinkWaitingResponse {
+         let mut body_length = None;
+         let mut drop_headers =
+             HashSet::from(["proxy-connection", "keep-alive", "upgrade"].map(|h| h.to_string()));
++
+         for h in response.headers {
+             match (h.name.to_ascii_lowercase().as_str(), self.request_version) {
+                 (x, _) if drop_headers.contains(x) => (),
+@@ -596,20 +597,25 @@ impl SinkWaitingResponse {
+             }
+         }
+ 
+-        if self.request_method == http::Method::HEAD
+-            || response
+-                .code
+-                .is_some_and(|x| (100..200).contains(&x) || x == 204 || x == 304)
+-        {
+-            body_length = Some(BodyLength::Determined(0));
+-        }
+-
+-        let response = builder
++        let mut response = builder
+             .body(())
+             .map_err(|e| io::Error::other(format!("Invalid response: {}", e)))?
+             .into_parts()
+             .0;
+ 
++        if response.status == http::StatusCode::RESET_CONTENT {
++            // 205 is not self-delimiting in HTTP/1.1; use an explicit zero length.
++            response.headers.insert(
++                http::header::CONTENT_LENGTH,
++                http::HeaderValue::from_static("0"),
++            );
++            response.headers.remove(http::header::TRANSFER_ENCODING);
++        }
++
++        if http_codec::response_has_no_body(&self.request_method, Some(response.status.as_u16())) {
++            body_length = Some(BodyLength::Determined(0));
++        }
++
+         Ok((response, body_length))
+     }
+ }
+diff --git a/lib/src/quic_multiplexer.rs b/lib/src/quic_multiplexer.rs
+index 98dc33a..36ae23f 100644
+--- a/lib/src/quic_multiplexer.rs
++++ b/lib/src/quic_multiplexer.rs
+@@ -54,6 +54,12 @@ pub(crate) struct QuicSocket {
+     quic_conn: Arc<std::sync::Mutex<QuicConnection>>,
+     h3_conn: Arc<std::sync::Mutex<h3::Connection>>,
+     waiting_writable_streams: std::sync::Mutex<HashSet<u64>>,
++    /// Streams whose graceful FIN is waiting for send capacity.
++    ///
++    /// Works around <https://github.com/cloudflare/quiche/issues/2800>.
++    /// TODO: remove after <https://github.com/cloudflare/quiche/pull/2804> is merged
++    /// and the dependency is updated.
++    pending_fin_streams: std::sync::Mutex<HashSet<u64>>,
+     id: log_utils::IdChain<u64>,
+     tls_connection_meta: tls_demultiplexer::ConnectionMeta,
+     /// TLS client_random extracted from QUIC handshake
+@@ -558,6 +564,7 @@ impl QuicMultiplexer {
+             quic_conn,
+             h3_conn,
+             waiting_writable_streams: Default::default(),
++            pending_fin_streams: Default::default(),
+             id: self.id.extended(log_utils::IdItem::new(
+                 SOCKET_ID_FMT,
+                 self.next_socket_id.fetch_add(1, Ordering::Relaxed),
+@@ -899,6 +906,16 @@ impl QuicSocket {
+         let _ = self.flush_pending_data();
+     }
+ 
++    /// Queues a graceful FIN for a stream that may have no send capacity yet.
++    ///
++    /// An empty DATA frame is used instead of a zero-length FIN because quiche
++    /// can drop a pending zero-length FIN while retransmitting data.
++    /// See the `pending_fin_streams` comment for the removal condition.
++    pub fn finish_stream(&self, stream_id: u64) {
++        self.pending_fin_streams.lock().unwrap().insert(stream_id);
++        let _ = self.flush_pending_data();
++    }
++
+     pub fn graceful_shutdown(&self) -> io::Result<()> {
+         {
+             let mut quic_conn = self.quic_conn.lock().unwrap();
+@@ -979,6 +996,35 @@ impl QuicSocket {
+     fn flush_pending_data(&self) -> io::Result<()> {
+         let (result, conn_id) = {
+             let mut quic_conn = self.quic_conn.lock().unwrap();
++            {
++                let mut pending = self.pending_fin_streams.lock().unwrap();
++                pending.retain(|&stream_id| {
++                    let capacity = match quic_conn.stream_capacity(stream_id) {
++                        Ok(capacity) => capacity,
++                        Err(_) => return false,
++                    };
++
++                    if capacity < 2 {
++                        return true;
++                    }
++
++                    // [0, 0] is an empty HTTP/3 DATA frame: type 0, length 0.
++                    match quic_conn.stream_send(stream_id, &[0, 0], true) {
++                        Ok(2) => false,
++                        Err(quiche::Error::Done) => true,
++                        other => {
++                            log_id!(
++                                warn,
++                                self.id,
++                                "Dropping pending FIN: stream id={}, result={:?}",
++                                stream_id,
++                                other
++                            );
++                            false
++                        }
++                    }
++                });
++            }
+             let r = flush_pending_data(&mut quic_conn, &self.udp_socket, &self.id);
+             (r, quic_conn.source_id().into_owned())
+         };
+@@ -999,6 +1045,10 @@ impl QuicSocket {
+     }
+ 
+     fn process_pending_h3_events(&self) -> io::Result<Option<QuicSocketEvent>> {
++        if !self.pending_fin_streams.lock().unwrap().is_empty() {
++            self.flush_pending_data()?;
++        }
++
+         match self.poll_h3_connection() {
+             Ok((stream_id, h3::Event::Headers { list, .. })) => {
+                 match self.on_request(stream_id, list) {

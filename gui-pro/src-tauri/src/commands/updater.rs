@@ -1,12 +1,10 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::Emitter;
-use tauri::Manager;
-use url::Url;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use tauri::Emitter;
+use url::Url;
 
-use super::vpn::{AppState, kill_sidecar_from_state};
 use crate::ssh;
 
 #[derive(Clone, Serialize)]
@@ -36,8 +34,14 @@ fn validate_download_url(url: &str) -> Result<(), String> {
         .host_str()
         .ok_or("Download URL has no host")?
         .to_lowercase();
-    if !allowed_hosts.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
-        return Err(format!("Downloads only allowed from: {}", allowed_hosts.join(", ")));
+    if !allowed_hosts
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    {
+        return Err(format!(
+            "Downloads only allowed from: {}",
+            allowed_hosts.join(", ")
+        ));
     }
     Ok(())
 }
@@ -135,6 +139,16 @@ fn make_run_dir_name() -> String {
 /// finding F7), so a naive read of that value yields a path that does not exist.
 const INSTALL_DIR_PRODUCT_KEY: &str = r"Software\trusttunnel\TrustTunnel Client Pro";
 
+/// The file the update batch writes into the protected updates folder when the installer exits
+/// with an error (38-16: a program file stayed in use, so the installer replaced nothing and the
+/// old build starts again). The next start reads and removes it
+/// ([`take_update_install_failure`]) and tells the person once.
+const UPDATE_INSTALL_FAILED_MARKER: &str = "update-install-failed";
+
+/// A marker path for the tests that build a batch.
+#[cfg(test)]
+const TEST_MARKER: &str = r"C:\ProgramData\TrustTunnel Client Pro\updates\update-install-failed";
+
 /// Everything [`build_updater_bat`] splices into the batch.
 ///
 /// A struct rather than positional parameters: WIN-16 adds an eighth input (the
@@ -143,7 +157,7 @@ const INSTALL_DIR_PRODUCT_KEY: &str = r"Software\trusttunnel\TrustTunnel Client 
 /// unnoticed.
 struct UpdaterBatPaths<'a> {
     pid: u32,
-    /// The downloaded installer, run with `/S`.
+    /// The downloaded installer, run with `/S /UPDATE`.
     setup: &'a str,
     /// The executable path captured BEFORE the install (`TT_EXE`, the fallback target).
     app: &'a str,
@@ -155,6 +169,10 @@ struct UpdaterBatPaths<'a> {
     /// Program Files root from HKLM (`resolve_program_files_dir`). `None` makes the
     /// batch ignore every registry install dir and relaunch through `TT_EXE`.
     program_files_dir: Option<&'a str>,
+    /// Where the batch records that the installer exited with an error
+    /// ([`UPDATE_INSTALL_FAILED_MARKER`] in the protected updates folder, outside the run
+    /// folder the batch removes).
+    failure_marker: &'a str,
 }
 
 /// The updater batch text (see the notes above `INSTALL_DIR_PRODUCT_KEY` for the
@@ -165,10 +183,31 @@ struct UpdaterBatPaths<'a> {
 /// System32 would win. Every external executable (`tasklist`, `find`, `timeout`,
 /// `reg`, `cmd`) is written as `%SystemRoot%\System32\<name>.exe`. `%SystemRoot%`
 /// expands when the line is parsed and holds no spaces on a stock install, so these
-/// paths stay unquoted, which keeps the nested `""{run_dir}""` quoting of the cleanup
-/// line intact. `ComSpec` is pinned first for the same reason: pipes and `for /f
+/// paths stay unquoted. `ComSpec` is pinned first for the same reason: pipes and `for /f
 /// ('...')` start their child shell through `%ComSpec%`, not through a path the batch
 /// writes out.
+///
+/// The detached cleanup line is parsed twice: by this batch, then by the child
+/// `cmd /d /c`, which strips only the outer quote pair (cmd's `/c` rule 2). The run
+/// folder lives under `TrustTunnel Client Pro`, so it always has spaces; spliced in as
+/// `""{run_dir}""` the child read each `""` as an empty string and ran `rmdir /S /Q`,
+/// with the administrator token, on the three pieces of a split path. The path
+/// therefore reaches the child through `TT_RUN_DIR`: the batch writes `%%TT_RUN_DIR%%`,
+/// which it reduces to a literal `%TT_RUN_DIR%`, and the child expands it inside its
+/// own quotes, so the path is quoted at both levels whatever it contains. `/d` keeps
+/// the AutoRun commands out of that elevated child, as in the VBS launcher.
+///
+/// 38-16 (owner, 2026-11-10): the installer runs as an update, `/S /UPDATE`, the way standard
+/// updaters run theirs. In this template `/UPDATE` only skips the WebView2 install (the running
+/// app already has it) and keeps the shortcuts as the person left them: without it every update
+/// re-created a Start-menu and desktop shortcut the person had deleted. The pre-32 per-user
+/// migration does not need that re-creation here: this batch is written by a per-machine build,
+/// whose shortcuts already exist, and the one migration update is run by the old build's own
+/// batch. The installer's exit code is then acted on: a stale marker is removed before the run,
+/// and a non-zero exit (a program file stayed in use, so the preflight replaced nothing) leaves
+/// the code in [`UPDATE_INSTALL_FAILED_MARKER`], outside the run folder. The batch still
+/// relaunches the app, which is then the old build, and that start reads the marker and says
+/// the update did not install.
 ///
 /// `start`, `del`, `rmdir`, `goto`, `set`, `if`, `echo`, `title` and
 /// `setlocal`/`endlocal` are cmd.exe built-ins with no file to name. For `start` the
@@ -184,6 +223,7 @@ fn build_updater_bat(paths: &UpdaterBatPaths<'_>) -> String {
         loader: loader_str,
         run_dir: run_dir_str,
         program_files_dir,
+        failure_marker,
     } = paths;
     let product_key = INSTALL_DIR_PRODUCT_KEY;
     let narrowing = registry_dir_narrowing(program_files_dir);
@@ -199,7 +239,9 @@ if not errorlevel 1 (
     goto waitloop
 )
 echo Installing update...
-"{setup_str}" /S
+del "{failure_marker}" >nul 2>&1
+"{setup_str}" /S /UPDATE
+if errorlevel 1 >"{failure_marker}" echo %ERRORLEVEL%
 echo Starting TrustTunnel...
 %SystemRoot%\System32\timeout.exe /t 2 /nobreak >nul
 set "TT_EXE={app_str}"
@@ -214,7 +256,8 @@ echo Cleaning up...
 del "{vbs_str}" >nul 2>&1
 del "{loader_str}" >nul 2>&1
 del "{setup_str}" >nul 2>&1
-start "" /b %SystemRoot%\System32\cmd.exe /c "%SystemRoot%\System32\timeout.exe /t 5 /nobreak >nul & rmdir /S /Q ""{run_dir_str}""" >nul 2>&1
+set "TT_RUN_DIR={run_dir_str}"
+start "" /b %SystemRoot%\System32\cmd.exe /d /c "%SystemRoot%\System32\timeout.exe /t 5 /nobreak >nul & rmdir /S /Q "%%TT_RUN_DIR%%"" >nul 2>&1
 (goto) 2>nul & del "%~f0"
 "#
     )
@@ -240,7 +283,9 @@ fn sanitize_program_files_dir(raw: &str) -> Option<String> {
         || root.ends_with('\\')
         || root.contains("..")
         || root[2..].contains(':')
-        || root.chars().any(|c| c.is_control() || FORBIDDEN.contains(&c))
+        || root
+            .chars()
+            .any(|c| c.is_control() || FORBIDDEN.contains(&c))
     {
         return None;
     }
@@ -370,17 +415,19 @@ fn resolve_program_files_dir() -> Option<String> {
 /// itself failing, only feeds into it.
 fn wscript_exe_path() -> std::path::PathBuf {
     match std::env::var("SystemRoot") {
-        Ok(root) => std::path::Path::new(&root).join("System32").join("wscript.exe"),
+        Ok(root) => std::path::Path::new(&root)
+            .join("System32")
+            .join("wscript.exe"),
         Err(_) => std::path::PathBuf::from("wscript.exe"),
     }
 }
 
-/// Absolute path of Windows PowerShell for the cosmetic loader window `self_update`
-/// spawns from the same elevated process. Same reason as `wscript_exe_path`: a bare
+/// Absolute path of Windows PowerShell for every place where the elevated app starts it, first
+/// of all the cosmetic loader window of `self_update`. Same reason as `wscript_exe_path`: a bare
 /// `powershell` name is a PATH/CWD lookup under the admin token (security audit of
 /// phase 02, same class as CR-02). Falls back to the bare name only if `SystemRoot` is
 /// unset, which does not happen on a real Windows install.
-fn powershell_exe_path() -> std::path::PathBuf {
+pub(crate) fn powershell_exe_path() -> std::path::PathBuf {
     match std::env::var("SystemRoot") {
         Ok(root) => std::path::Path::new(&root)
             .join("System32")
@@ -389,6 +436,13 @@ fn powershell_exe_path() -> std::path::PathBuf {
             .join("powershell.exe"),
         Err(_) => std::path::PathBuf::from("powershell"),
     }
+}
+
+/// A script file for Windows PowerShell. Without the mark at its beginning it takes the file for
+/// one in the code page of the system: a Russian letter then turns into two others, one of which
+/// may be a quotation mark, and the script does not run at all.
+fn powershell_script(text: &str) -> String {
+    format!("\u{FEFF}{text}")
 }
 
 /// The VBS launcher text `self_update` writes to hide the updater `.bat` window.
@@ -419,18 +473,64 @@ fn build_vbs_launcher_content(bat_path: &str) -> String {
     )
 }
 
-/// Best-effort sweep of orphaned `tt_update_*` dirs left in `%TEMP%` by earlier
-/// runs (review be-1 belt-and-suspenders). Removes only dirs matching our own
-/// `tt_update_` prefix, never touching unrelated temp content; all errors are
-/// swallowed (a locked or in-progress dir is simply skipped and retried next
-/// run). Runs at `self_update` start so accumulation can never grow unbounded
-/// even if a previous run's delayed cleanup lost the loader race.
+/// Create this run's staging folder inside the protected updates folder (D-11, SEC-05).
 ///
-/// Takes the temp dir as a parameter (instead of reading `std::env::temp_dir()`
-/// internally) so the prefix-filter contract is unit-testable without mutating
-/// process-global env vars.
-fn sweep_stale_update_dirs_in(temp: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(temp) else {
+/// There is NO fallback folder. When the protected folder cannot be prepared (wrong owner,
+/// extra permission, a link in its place, creation refused) the update stops with
+/// `UPDATE_STAGING_UNSAFE|<class>` and nothing is downloaded: a folder a standard user can
+/// write would let a same-account process swap the installer or the scripts between the
+/// checksum and the elevated launch. The class is the stable word after the bar of the
+/// `PROTECTED_DIR_UNSAFE|<class>` code, never a path or an OS error text (D-29).
+fn prepare_update_run_dir() -> Result<std::path::PathBuf, String> {
+    let dir = crate::protected_dir::updates_dir().map_err(staging_unsafe)?;
+    // Reclaim runs an earlier session left behind BEFORE this run's folder exists, so the
+    // fresh folder can never be swept. The folder is machine-wide, so a run another account
+    // started a moment ago may still be installing: only folders idle for
+    // `STALE_RUN_DIR_MIN_AGE` are reclaimed.
+    sweep_stale_update_dirs_in(&dir, STALE_RUN_DIR_MIN_AGE);
+    // One level inside the validated folder, created with the protected descriptor.
+    crate::protected_dir::create_child_dir(&dir, &make_run_dir_name()).map_err(staging_unsafe)
+}
+
+/// `PROTECTED_DIR_UNSAFE|<class>` -> `UPDATE_STAGING_UNSAFE|<class>`.
+fn staging_unsafe(code: String) -> String {
+    let class = code.rsplit('|').next().unwrap_or("create");
+    format!("UPDATE_STAGING_UNSAFE|{class}")
+}
+
+/// Startup sweep of `tt_update_*` folders that 3.2.0 left in the OS temp folder. Update runs
+/// are never staged there any more (see `prepare_update_run_dir`), so this only reclaims old
+/// leftovers.
+///
+/// Detached for the reason `spawn_stale_staged_config_sweep` gives: it enumerates `%TEMP%`,
+/// a directory the app does not control, and must never sit in front of the window.
+pub fn sweep_legacy_temp_update_dirs() {
+    // Every leftover there is reclaimable at once. The first start after an update from 3.2.0 can
+    // still meet the folder of that very update, but its script has only this removal left to do.
+    std::thread::spawn(|| {
+        sweep_stale_update_dirs_in(&std::env::temp_dir(), std::time::Duration::ZERO)
+    });
+}
+
+/// How long a run folder in the protected updates folder must stay untouched before the
+/// pre-run sweep reclaims it. That folder is shared by every account on the machine, so a
+/// younger folder may belong to an update another session is running right now: deleting it
+/// would remove the installer and the scripts before they run, and the app would not come
+/// back. A run writes its files within minutes and its own cleanup removes the folder, so an
+/// hour without a change only leaves the leftovers of runs that ended.
+const STALE_RUN_DIR_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Best-effort sweep of orphaned `tt_update_*` dirs left by earlier runs (review be-1
+/// belt-and-suspenders). Removes only dirs matching our own `tt_update_` prefix, never
+/// touching unrelated content, and only those last modified at least `min_age` ago
+/// (`Duration::ZERO` removes every one); all errors are swallowed (a locked or in-progress
+/// dir is simply skipped and retried next run). Runs at `self_update` start so accumulation
+/// can never grow unbounded even if a previous run's delayed cleanup lost the loader race.
+///
+/// Takes the folder as a parameter (instead of reading it internally) so the prefix-filter
+/// and age contracts are unit-testable without mutating process-global env vars.
+fn sweep_stale_update_dirs_in(base: &std::path::Path, min_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(base) else {
         return;
     };
     for entry in entries.flatten() {
@@ -442,65 +542,44 @@ fn sweep_stale_update_dirs_in(temp: &std::path::Path) {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("tt_update_"));
-        if is_ours {
+        if is_ours && is_idle_for(&path, min_age) {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
 
+/// True when neither `path` nor any of its direct children (files and sub-folders) was
+/// modified within `min_age`. The children count because NTFS leaves a folder's own
+/// last-write time alone while a file inside it is being written: a slow download in another
+/// session would otherwise look idle and be swept mid-download. A zero age accepts every
+/// folder. Times are read without following reparse points, and only one level deep. An
+/// unreadable time, or one in the future, counts as recent: a folder is removed only when it
+/// is known to be idle, and the next run looks again.
+fn is_idle_for(path: &std::path::Path, min_age: std::time::Duration) -> bool {
+    if min_age.is_zero() {
+        return true;
+    }
+    let idle_long_enough = |item: &std::path::Path| {
+        // `symlink_metadata` opens the item itself (not a link target) and reads the live
+        // times from its handle, not the possibly stale copy in the folder listing.
+        std::fs::symlink_metadata(item)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= min_age)
+    };
+    if !idle_long_enough(path) {
+        return false;
+    }
+    let Ok(mut children) = std::fs::read_dir(path) else {
+        return false;
+    };
+    children.all(|child| child.is_ok_and(|child| idle_long_enough(&child.path())))
+}
+
 // ─── Phase 18: Sidecar + app version detection helpers ────────────────────
 //
-// Pure helpers (no I/O) для check_sidecar_version / check_app_update_info.
-// Wrapped Tauri commands ниже. Все три функции testable изолированно через
-// `#[cfg(test)] mod sidecar_version_tests`.
-
-/// Strip "v" prefix + extract first `N.N.N` SemVer sequence from raw output.
-///
-/// Tolerates множество форматов которые может вернуть `trusttunnel_endpoint --version`:
-/// - `"1.0.33"` → `"1.0.33"`
-/// - `"v1.0.33\n"` → `"1.0.33"`
-/// - `"trusttunnel 1.0.33\n"` → `"1.0.33"`
-/// - `"trusttunnel-endpoint 1.0.33 (release)\n"` → `"1.0.33"`
-/// - empty / "unknown" / "no-version-here" → `"unknown"`
-///
-/// Manual scan (no regex crate dep) — finds first `\d+\.\d+\.\d+` sequence
-/// validated через `u32::parse` for each segment.
-fn parse_version_from_output(raw: &str) -> String {
-    let cleaned = raw.trim();
-    if cleaned.is_empty() || cleaned == "unknown" {
-        return "unknown".to_string();
-    }
-    let bytes = cleaned.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            let mut dots = 0;
-            let mut j = i;
-            while j < bytes.len() {
-                let c = bytes[j];
-                if c.is_ascii_digit() {
-                    j += 1;
-                } else if c == b'.' && dots < 2 {
-                    dots += 1;
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if dots == 2 {
-                let candidate = &cleaned[start..j];
-                if candidate.split('.').all(|p| p.parse::<u32>().is_ok()) {
-                    return candidate.to_string();
-                }
-            }
-            i = j.max(i + 1);
-        } else {
-            i += 1;
-        }
-    }
-    "unknown".to_string()
-}
+// Pure helpers (no I/O) of the app update check and of the server's release list.
 
 /// Compare semver-ish strings. Returns -1 if a < b, 0 if equal, 1 if a > b.
 ///
@@ -511,7 +590,9 @@ fn parse_version_from_output(raw: &str) -> String {
 fn compare_semver(a: &str, b: &str) -> i32 {
     let clean = |s: &str| -> Vec<u32> {
         s.trim_start_matches('v')
-            .split('-').next().unwrap_or("") // strip "-beta.1"
+            .split('-')
+            .next()
+            .unwrap_or("") // strip "-beta.1"
             .split('.')
             .map(|p| p.parse::<u32>().unwrap_or(0))
             .collect()
@@ -521,8 +602,12 @@ fn compare_semver(a: &str, b: &str) -> i32 {
     for i in 0..pa.len().max(pb.len()) {
         let na = pa.get(i).copied().unwrap_or(0);
         let nb = pb.get(i).copied().unwrap_or(0);
-        if na > nb { return 1; }
-        if na < nb { return -1; }
+        if na > nb {
+            return 1;
+        }
+        if na < nb {
+            return -1;
+        }
     }
     0
 }
@@ -544,13 +629,12 @@ fn select_sidecar_asset(assets: &[serde_json::Value], arch: &str) -> Option<(Str
             && !name.contains("-dbgsym")
             && name.starts_with("trusttunnel-v")
         {
-            let url = asset.get("browser_download_url")
+            let url = asset
+                .get("browser_download_url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let size = asset.get("size")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
             if !url.is_empty() {
                 return Some((url, size));
             }
@@ -559,149 +643,35 @@ fn select_sidecar_asset(assets: &[serde_json::Value], arch: &str) -> Option<(Str
     None
 }
 
-// ─── Phase 18: Sidecar + app version Tauri commands ──────────────────────
-
-/// REQ-18-UPDATE-DETECTION-02 — Sidecar version probe result.
-///
-/// Returned from `check_sidecar_version`. Frontend Plan 18-04 useUpdateChecker
-/// hook aggregates это с `AppUpdateInfo` → `{ appUpdate, sidecarUpdate }`.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct SidecarVersionInfo {
-    pub current_version: String,      // "3.0.0" либо "unknown"
-    pub latest_version: String,       // "1.0.33"
-    pub latest_tag: String,           // "v1.0.33"
-    pub available: bool,              // current < latest AND current != "unknown"
-    pub asset_download_url: String,   // https://github.com/.../trusttunnel-v1.0.33-linux-x86_64.tar.gz
-    pub asset_size_bytes: u64,
-}
-
-/// REQ-18-UPDATE-DETECTION-02 — Sidecar version probe (SSH + GitHub API).
-///
-/// 1. SSH connect → `{ENDPOINT_BINARY} --version` (REUSE pattern из `server_install.rs:23-26`)
-/// 2. GitHub API `releases/latest` для `TrustTunnel/TrustTunnel` repo
-/// 3. validate_version(tag) + validate_download_url(asset_url) — S-02 + V9 invariants
-/// 4. Asset filter `trusttunnel-v{TAG}-linux-x86_64.tar.gz`, EXCLUDES `-dbgsym`
-///
-/// Errors: `UPDATE_CHECK_FAILED` (silent failure per D-2.x — GitHub API down /
-/// rate-limit / parse failure → frontend swallows). SSH-level errors bubble через
-/// existing SshParams::connect_with_app error contract.
-///
-/// PLAN-REVIEW Blocker #1 fix: individual fields (per Phase 17.1 `mtproto_install`
-/// precedent в commands/ssh_commands.rs); Plan 18-04 frontend invokes
-/// `invoke("check_sidecar_version", { host, port, user, password, keyPath, keyData })`
-/// — Tauri auto-maps camelCase → snake_case на frontend boundary.
-///
-/// D-29 invariant: only host + version + error code logged (eprintln debug-only,
-/// NOT activity_log / emit_log). Password parameter NEVER reaches log channel.
-#[tauri::command]
-pub async fn check_sidecar_version(
-    app: tauri::AppHandle,
-    host: String,
-    port: u16,
-    user: String,
-    password: String,
-    key_path: Option<String>,
-    key_data: Option<String>,
-) -> Result<SidecarVersionInfo, String> {
-    use ssh::ENDPOINT_BINARY;
-
-    // Reconstruct SshParams (matches Phase 17.1 mtproto_install pattern).
-    let params = ssh::SshParams {
-        host: host.clone(),
-        port,
-        ssh_user: user,
-        ssh_password: password,
-        key_path,
-        key_data,
-        // Internal (non-wizard) caller — None ⇒ legacy try-key-then-password (D-06).
-        auth_method: None,
-    };
-
-    // 1. SSH probe for current version (REUSE pattern из server_install.rs:23-26)
-    let handle = params.connect_with_app(app.clone()).await?;
-    let (ver_out, _) = ssh::exec_command(
-        &handle,
-        &app,
-        &format!("{bin} --version 2>/dev/null || echo unknown", bin = ENDPOINT_BINARY),
-    )
-    .await
-    .unwrap_or_else(|e| {
-        eprintln!("[check_sidecar_version] SSH probe failed: {e}");
-        ("unknown".to_string(), 1)
-    });
-    handle.disconnect(russh::Disconnect::ByApplication, "", "en").await.ok();
-
-    let current_version = parse_version_from_output(&ver_out);
-
-    // 2. GitHub API — latest release (TrustTunnel/TrustTunnel repo, verified §Finding 1)
-    // NOT `reqwest::Client::new()` (30.1 item 10). This probe shipped untimed: the same
-    // unbounded wait phase 30 removed from `check_app_update_info`, left standing in the
-    // two siblings beside it. It is one small JSON document from api.github.com, so there
-    // is no slow-but-progressing case to protect and the check-budgets fit it exactly.
-    let client = build_update_check_client(UPDATE_CHECK_CONNECT_TIMEOUT, UPDATE_CHECK_TIMEOUT)?;
-    let res = client
-        .get("https://api.github.com/repos/TrustTunnel/TrustTunnel/releases/latest")
+/// What `sha256sum` prints for the archive of an official server release, as GitHub tells it.
+/// The server that installs the release compares the file with it.
+pub async fn official_archive_digest(version: &str, arch: &str) -> Result<String, String> {
+    let failed = || "UPDATE_CHECK_FAILED".to_string();
+    let answer = build_update_check_client(UPDATE_CHECK_CONNECT_TIMEOUT, UPDATE_CHECK_TIMEOUT)?
+        .get(format!(
+            "https://api.github.com/repos/TrustTunnel/TrustTunnel/releases/tags/v{version}"
+        ))
         .header("User-Agent", "TrustTunnel-UpdateChecker")
         .header("Accept", "application/vnd.github.v3+json")
         .send()
         .await
-        .map_err(|e| {
-            eprintln!("[check_sidecar_version] GitHub API request failed: {e}");
-            "UPDATE_CHECK_FAILED".to_string()
-        })?;
-
-    if !res.status().is_success() {
-        eprintln!("[check_sidecar_version] GitHub API status {}", res.status());
-        return Err("UPDATE_CHECK_FAILED".into());
+        .map_err(|_| failed())?;
+    if !answer.status().is_success() {
+        return Err(failed());
     }
+    let release: serde_json::Value = answer.json().await.map_err(|_| failed())?;
+    archive_digest(&release, version, arch).ok_or_else(|| "UPDATE_NO_BUILD".into())
+}
 
-    let data: serde_json::Value = res
-        .json()
-        .await
-        .map_err(|_| "UPDATE_CHECK_FAILED".to_string())?;
-
-    let latest_tag = data
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if latest_tag.is_empty() {
-        return Err("UPDATE_CHECK_FAILED".into());
-    }
-
-    // S-02 — defence-in-depth: GitHub tag might in future embed в shell heredoc
-    // (Plan 18-05 update_sidecar pipeline). Reject anything outside char-whitelist
-    // (`[A-Za-z0-9.+-]`) до того как value покинет команду.
-    ssh::sanitize::validate_version(&latest_tag)
-        .map_err(|_| "UPDATE_CHECK_FAILED".to_string())?;
-
-    let latest_version = latest_tag.trim_start_matches('v').to_string();
-
-    // 3. Asset selection (default x86_64 — researcher §Pitfall 4: arch detect
-    // adds complexity, ARM64 future enhancement за пределами Phase 18 first ship)
-    let assets = data
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let (asset_download_url, asset_size_bytes) = select_sidecar_asset(&assets, "x86_64")
-        .ok_or_else(|| "UPDATE_CHECK_FAILED".to_string())?;
-
-    // V9 — validate download URL whitelist (github.com / objects.githubusercontent.com)
-    validate_download_url(&asset_download_url)
-        .map_err(|_| "UPDATE_CHECK_FAILED".to_string())?;
-
-    let available = current_version != "unknown"
-        && compare_semver(&current_version, &latest_version) < 0;
-
-    Ok(SidecarVersionInfo {
-        current_version,
-        latest_version,
-        latest_tag,
-        available,
-        asset_download_url,
-        asset_size_bytes,
-    })
+fn archive_digest(release: &serde_json::Value, version: &str, arch: &str) -> Option<String> {
+    let name = format!("trusttunnel-v{version}-linux-{arch}.tar.gz");
+    let asset = release
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|asset| asset.get("name").and_then(|v| v.as_str()) == Some(name.as_str()))?;
+    let digest = asset.get("digest")?.as_str()?.strip_prefix("sha256:")?;
+    is_hex_sha256(digest).then(|| digest.to_ascii_lowercase())
 }
 
 // ─── Phase 30: app-update failure classification (REQ ABOUT-01) ────────────
@@ -851,9 +821,8 @@ fn classify_reqwest_failure(e: reqwest::Error) -> String {
 /// that connects and then stalls is the server's. reqwest reports a connect-PHASE
 /// timeout as both `is_connect()` and `is_timeout()`, which `classify_update_failure`
 /// already accounts for.
-/// `pub(crate)` since 30.1: `ssh/server/server_version.rs` is the third member of this
-/// class and takes the SAME two budgets through the SAME builder. Two constants that mean
-/// «how long a GitHub version probe may wait» would drift the moment one of them is tuned.
+/// Every GitHub version probe takes the SAME two budgets through the SAME builder. Two constants
+/// that mean «how long a probe may wait» would drift the moment one of them is tuned.
 pub(crate) const UPDATE_CHECK_CONNECT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
@@ -887,10 +856,6 @@ pub(crate) const UPDATE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration
 /// Returns the reason code rather than the builder error: `ClientBuilder::build`
 /// fails on TLS-backend initialisation, which the user can do nothing about and
 /// which must not put a rendered error on the wire (D-29).
-///
-/// `pub(crate)` since 30.1 so the server-version probe in `ssh/server/server_version.rs`
-/// can reach it. Exporting the builder rather than copying four lines into that file is
-/// what makes «every version probe carries a budget» a property one guard can check.
 pub(crate) fn build_update_check_client(
     connect_timeout: std::time::Duration,
     total_timeout: std::time::Duration,
@@ -1036,7 +1001,8 @@ async fn resolve_release_sha256(
                 // length is refused first because it costs nothing; the streaming
                 // cap is what holds when the server declares nothing at all.
                 if res.status().is_success() && !digest_body_too_large(res.content_length()) {
-                    if let Some(text) = read_capped_digest_text(res, MAX_DIGEST_BYTES as usize).await
+                    if let Some(text) =
+                        read_capped_digest_text(res, MAX_DIGEST_BYTES as usize).await
                     {
                         // `sha256sum` output is "<digest>  <filename>" — take the digest.
                         let candidate = text.split_whitespace().next().unwrap_or("").to_string();
@@ -1111,7 +1077,7 @@ pub struct AppUpdateInfo {
     pub latest_version: String,
     pub latest_tag: String,
     pub available: bool,
-    pub download_url: String,    // installer .exe URL либо html_url fallback
+    pub download_url: String, // installer .exe URL либо html_url fallback
     pub release_notes: String,
     /// Expected SHA-256 of the installer, or "" when the release publishes none.
     ///
@@ -1143,9 +1109,7 @@ pub struct AppUpdateInfo {
 /// commands in this file still use the old collapsed token — that is the OTHER
 /// update track, with its own surfaces, and it is out of this change's scope.
 #[tauri::command]
-pub async fn check_app_update_info(
-    app: tauri::AppHandle,
-) -> Result<AppUpdateInfo, String> {
+pub async fn check_app_update_info(app: tauri::AppHandle) -> Result<AppUpdateInfo, String> {
     let current_version = app.package_info().version.to_string();
 
     // Built, never defaulted — see `UPDATE_CHECK_TIMEOUT` for why the default
@@ -1206,16 +1170,14 @@ pub async fn check_app_update_info(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let installer_asset_name = assets
-        .iter()
-        .find_map(|a| {
-            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if is_pro_installer_asset_name(name) {
-                Some(name.to_string())
-            } else {
-                None
-            }
-        });
+    let installer_asset_name = assets.iter().find_map(|a| {
+        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if is_pro_installer_asset_name(name) {
+            Some(name.to_string())
+        } else {
+            None
+        }
+    });
     let download_url = installer_asset_name
         .as_ref()
         .and_then(|name| {
@@ -1240,7 +1202,13 @@ pub async fn check_app_update_info(
     // Same three-step resolution the frontend used to perform: the digest asset
     // that belongs to THIS installer, else any published digest asset, else a
     // 64-hex string in the release body. A missing digest is not an error.
-    let sha256 = resolve_release_sha256(&client, &assets, installer_asset_name.as_deref(), &release_notes).await;
+    let sha256 = resolve_release_sha256(
+        &client,
+        &assets,
+        installer_asset_name.as_deref(),
+        &release_notes,
+    )
+    .await;
 
     let available = compare_semver(&current_version, &latest_version) < 0;
 
@@ -1258,8 +1226,7 @@ pub async fn check_app_update_info(
 // ─── Phase 19: list_sidecar_versions (REQ-19-LIST-VERSIONS-CMD) ────────────
 //
 // Returns a list of the last N GitHub releases for the `TrustTunnel/TrustTunnel`
-// repo. Used by Plan 19-03 ProtocolUpdateSection dropdown. Mirrors the
-// `check_sidecar_version` pattern (Phase 18 Plan 18-03) and reuses
+// repo. Used by Plan 19-03 ProtocolUpdateSection dropdown. Reuses
 // `select_sidecar_asset` + `validate_download_url` + `ssh::sanitize::validate_version`.
 //
 // Pure helper `parse_releases_to_info` is extracted so unit tests can exercise
@@ -1300,16 +1267,17 @@ pub struct SidecarReleaseInfo {
 /// HTTP wrapper around this helper. All filtering / validation decisions live
 /// here. Tests in `list_sidecar_versions_tests` exercise this function with
 /// hand-crafted `serde_json::Value` fixtures.
-fn parse_releases_to_info(
-    releases: &[serde_json::Value],
-    cap: usize,
-) -> Vec<SidecarReleaseInfo> {
+fn parse_releases_to_info(releases: &[serde_json::Value], cap: usize) -> Vec<SidecarReleaseInfo> {
     let mut result: Vec<SidecarReleaseInfo> = Vec::with_capacity(cap.min(releases.len()));
 
     for release in releases.iter() {
         // Filter prereleases (defensive — TrustTunnel/TrustTunnel currently has none,
         // but future-proof).
-        if release.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if release
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             continue;
         }
 
@@ -1397,8 +1365,7 @@ pub async fn list_sidecar_versions(
     // result still has a chance to reach `cap` after filtering.
     let per_page = cap + 5;
 
-    // NOT `reqwest::Client::new()` (30.1 item 10) — the second member of the same class
-    // as the probe in `check_sidecar_version`. One releases page on a user-initiated
+    // NOT `reqwest::Client::new()` (30.1 item 10): one releases page on a user-initiated
     // request; the check budgets are the right size and they live in exactly one place.
     let client = build_update_check_client(UPDATE_CHECK_CONNECT_TIMEOUT, UPDATE_CHECK_TIMEOUT)?;
     let res = client
@@ -1465,24 +1432,16 @@ pub async fn self_update(
 
     emit("download", 0, "update.starting");
 
-    let exe_path = std::env::current_exe()
-        .map_err(|e| format!("Cannot determine exe path: {e}"))?;
-    let app_dir = exe_path
-        .parent()
-        .ok_or("Cannot determine app directory")?;
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Cannot determine exe path: {e}"))?;
+    let app_dir = exe_path.parent().ok_or("Cannot determine app directory")?;
 
-    // be-1: reclaim any `tt_update_*` dirs orphaned by an earlier run BEFORE we
-    // create ours (so our fresh dir is never swept). Best-effort; keeps temp
-    // usage bounded even if a prior run's delayed cleanup lost the loader race.
-    sweep_stale_update_dirs_in(&std::env::temp_dir());
-
-    // SEC-05/06 TOCTOU: all four updater artifacts live in a fresh, unguessable
-    // per-run dir (`tt_update_<uuid>`) instead of fixed names in the shared,
-    // world-writable %TEMP%. An attacker cannot predict the path to pre-stage a
-    // malicious file. The .bat removes the whole run_dir on completion.
-    let run_dir = std::env::temp_dir().join(make_run_dir_name());
-    std::fs::create_dir_all(&run_dir)
-        .map_err(|e| format!("Cannot create update dir: {e}"))?;
+    // SEC-05/06 TOCTOU + D-11: all four updater artifacts live in a fresh, unguessable
+    // per-run folder (`tt_update_<uuid>`) inside the protected updates folder, which only
+    // SYSTEM and Administrators can write. Earlier runs' leftovers are swept there first. If
+    // the folder cannot be made safe this fails with a code and stages nothing elsewhere. The
+    // .bat removes the whole run_dir on completion.
+    let run_dir = prepare_update_run_dir()?;
     let setup_path = run_dir.join("trusttunnel_setup.exe");
 
     // Download setup.exe with progress
@@ -1561,14 +1520,11 @@ pub async fn self_update(
 
     emit("install", 92, "update.preparing");
 
-    // Kill only our own VPN sidecar before exit (not other app's processes)
-    if let Some(state) = app.try_state::<AppState>() {
-        kill_sidecar_from_state(&state);
-    }
-
+    // The VPN core is not stopped here: a step below can still fail, and the app would go on with
+    // the connection gone. The exit at the end stops it, and the script waits for that exit.
     emit("install", 96, "update.launching");
 
-    // Create updater batch script: run setup /S → wait → launch app
+    // Create updater batch script: run setup /S /UPDATE → record a failure → launch app
     // SEC-05/06: all artifacts in the per-run run_dir, not fixed names in %TEMP%.
     let bat_path = run_dir.join("trusttunnel_updater.bat");
     let pid = std::process::id();
@@ -1593,6 +1549,13 @@ pub async fn self_update(
     let loader_path = run_dir.join("trusttunnel_loader.ps1");
     let loader_str = loader_path.to_string_lossy();
     let run_dir_str = run_dir.to_string_lossy();
+    // The marker sits next to the run folder, in the protected updates folder: the batch removes
+    // the run folder itself, and the next start reads the marker from there.
+    let failure_marker = run_dir
+        .parent()
+        .unwrap_or(&run_dir)
+        .join(UPDATE_INSTALL_FAILED_MARKER);
+    let failure_marker_str = failure_marker.to_string_lossy();
     let program_files_dir = resolve_program_files_dir();
     let bat_content = build_updater_bat(&UpdaterBatPaths {
         pid,
@@ -1603,6 +1566,7 @@ pub async fn self_update(
         loader: &loader_str,
         run_dir: &run_dir_str,
         program_files_dir: program_files_dir.as_deref(),
+        failure_marker: &failure_marker_str,
     });
 
     {
@@ -1635,8 +1599,16 @@ pub async fn self_update(
     // Launch a small loader window (parallel to bat, cosmetic only)
     let is_ru = _lang != "en";
     let is_light = _theme == "light";
-    let loader_text = if is_ru { "Обновление TrustTunnel..." } else { "Updating TrustTunnel..." };
-    let wait_text = if is_ru { "Подождите..." } else { "Please wait..." };
+    let loader_text = if is_ru {
+        "Обновление TrustTunnel..."
+    } else {
+        "Updating TrustTunnel..."
+    };
+    let wait_text = if is_ru {
+        "Подождите..."
+    } else {
+        "Please wait..."
+    };
     let (bg, fg, sub_c, bar_bg) = if is_light {
         ("245,246,250", "26,26,46", "100,100,120", "220,220,230")
     } else {
@@ -1691,9 +1663,15 @@ pub async fn self_update(
          $f.ShowDialog()\n\
          Remove-Item $MyInvocation.MyCommand.Path -Force -EA 0\n"
     );
-    std::fs::write(&loader_ps, &loader_content).ok();
+    std::fs::write(&loader_ps, powershell_script(&loader_content)).ok();
     std::process::Command::new(powershell_exe_path())
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", &loader_ps.to_string_lossy()])
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &loader_ps.to_string_lossy(),
+        ])
         .creation_flags(0x08000000)
         .spawn()
         .ok(); // Non-critical — if loader fails, update still works
@@ -1703,6 +1681,31 @@ pub async fn self_update(
     app.exit(0);
 
     Ok(())
+}
+
+/// Whether the last in-app update's installer exited with an error (38-16). The front end asks
+/// once at start and shows the notice; the marker is removed by the same call, so the notice
+/// shows once. The folder is the validated protected updates folder the batch wrote into; when it
+/// cannot be made safe there is no notice. Nothing is logged: the marker carries no detail the
+/// person needs (D-29).
+#[tauri::command]
+pub async fn take_update_install_failure() -> bool {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::protected_dir::updates_dir()
+            .map(|dir| take_update_install_failure_in(&dir))
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Reads and removes the marker in `dir`. Only a plain file counts (read without following a
+/// link), and it is reported only when it could be removed, so a marker that cannot be removed
+/// never repeats the notice at every start.
+fn take_update_install_failure_in(dir: &std::path::Path) -> bool {
+    let marker = dir.join(UPDATE_INSTALL_FAILED_MARKER);
+    let is_file = std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file());
+    is_file && std::fs::remove_file(&marker).is_ok()
 }
 
 #[cfg(test)]
@@ -1781,6 +1784,301 @@ mod self_update_integrity_tests {
 }
 
 #[cfg(test)]
+mod update_install_failure_marker_tests {
+    use super::*;
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tt_marker_read_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The notice shows once: the first read finds and removes the marker, the next finds none.
+    #[test]
+    fn a_failure_marker_is_reported_once_and_removed() {
+        let dir = temp_dir();
+        assert!(
+            !take_update_install_failure_in(&dir),
+            "no marker, no notice"
+        );
+        std::fs::write(dir.join(UPDATE_INSTALL_FAILED_MARKER), b"2\r\n").unwrap();
+        assert!(
+            take_update_install_failure_in(&dir),
+            "the marker is reported"
+        );
+        assert!(
+            !dir.join(UPDATE_INSTALL_FAILED_MARKER).exists(),
+            "and removed, so the next start says nothing"
+        );
+        assert!(!take_update_install_failure_in(&dir), "reported once");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Only a plain file counts: a folder of that name is neither reported nor removed.
+    #[test]
+    fn a_folder_with_the_marker_name_is_not_a_failure() {
+        let dir = temp_dir();
+        std::fs::create_dir(dir.join(UPDATE_INSTALL_FAILED_MARKER)).unwrap();
+        assert!(!take_update_install_failure_in(&dir));
+        assert!(dir.join(UPDATE_INSTALL_FAILED_MARKER).is_dir());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod update_staging_tests {
+    use super::*;
+
+    /// The text of one top-level function: from its signature to the closing brace in column
+    /// zero. (The shared splitter of the D-29 tests ends a window at the next `fn`, which for
+    /// the last function before a test module swallows the tests as well.)
+    fn function_body(source: &str, signature: &str) -> String {
+        let source = source.replace("\r\n", "\n");
+        let after = source.split(signature).nth(1).unwrap_or("");
+        after.split("\n}\n").next().unwrap_or("").to_string()
+    }
+
+    /// Set a folder's last-write time to `age` ago. A folder handle needs
+    /// `FILE_FLAG_BACKUP_SEMANTICS`, and changing its times needs `FILE_WRITE_ATTRIBUTES`.
+    fn backdate_dir(path: &std::path::Path, age: std::time::Duration) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .expect("open folder for its times")
+            .set_modified(std::time::SystemTime::now() - age)
+            .expect("backdate folder");
+    }
+
+    #[test]
+    fn run_dir_is_created_inside_the_protected_updates_folder_and_stale_ones_are_swept() {
+        let _g = crate::protected_dir::UPDATES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let updates = crate::protected_dir::updates_dir().expect("updates folder");
+        let stale = updates.join("tt_update_stale0000");
+        let active = updates.join("tt_update_active0000");
+        let other = updates.join("keep_me_not_ours");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        backdate_dir(&stale, STALE_RUN_DIR_MIN_AGE * 2);
+
+        let run = prepare_update_run_dir().expect("run dir");
+        assert_eq!(run.parent(), Some(updates.as_path()));
+        assert!(run
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("tt_update_")));
+        assert!(run.is_dir());
+        assert!(!stale.exists(), "a stale tt_update_ folder must be swept");
+        assert!(
+            active.exists(),
+            "a run folder another session touched within the last hour must be left alone"
+        );
+        assert!(
+            other.exists(),
+            "a folder that is not ours must be left alone"
+        );
+
+        let _ = std::fs::remove_dir_all(&run);
+        let _ = std::fs::remove_dir_all(&active);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn sweep_with_a_minimum_age_removes_only_run_dirs_idle_that_long() {
+        let base =
+            std::env::temp_dir().join(format!("tt_sweep_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let old = base.join("tt_update_old");
+        let recent = base.join("tt_update_recent");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&recent).unwrap();
+        std::fs::write(recent.join("trusttunnel_updater.bat"), b"x").unwrap();
+        backdate_dir(
+            &old,
+            STALE_RUN_DIR_MIN_AGE + std::time::Duration::from_secs(60),
+        );
+        backdate_dir(
+            &recent,
+            STALE_RUN_DIR_MIN_AGE - std::time::Duration::from_secs(60),
+        );
+
+        sweep_stale_update_dirs_in(&base, STALE_RUN_DIR_MIN_AGE);
+        let old_gone = !old.exists();
+        let recent_kept = recent.join("trusttunnel_updater.bat").exists();
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(old_gone, "a run folder idle for the minimum age must go");
+        assert!(
+            recent_kept,
+            "a run folder modified within the minimum age must stay with its files"
+        );
+    }
+
+    /// Set a file's last-write time to `age` ago.
+    fn backdate_file(path: &std::path::Path, age: std::time::Duration) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open file for its times")
+            .set_modified(std::time::SystemTime::now() - age)
+            .expect("backdate file");
+    }
+
+    #[test]
+    fn sweep_keeps_a_run_folder_whose_own_time_is_old_but_a_child_is_fresh() {
+        // NTFS does not touch a folder's last-write time while a file inside it is being
+        // written, so a slow download in another session leaves its run folder looking idle.
+        let base =
+            std::env::temp_dir().join(format!("tt_sweep_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let old_age = STALE_RUN_DIR_MIN_AGE * 2;
+
+        let downloading = base.join("tt_update_downloading");
+        std::fs::create_dir_all(&downloading).unwrap();
+        std::fs::write(downloading.join("installer.exe.part"), b"x").unwrap();
+        backdate_dir(&downloading, old_age);
+
+        let fresh_subdir = base.join("tt_update_fresh_subdir");
+        std::fs::create_dir_all(fresh_subdir.join("payload")).unwrap();
+        backdate_dir(&fresh_subdir, old_age);
+
+        let all_old = base.join("tt_update_all_old");
+        std::fs::create_dir_all(all_old.join("payload")).unwrap();
+        std::fs::write(all_old.join("installer.exe"), b"x").unwrap();
+        backdate_file(&all_old.join("installer.exe"), old_age);
+        backdate_dir(&all_old.join("payload"), old_age);
+        backdate_dir(&all_old, old_age);
+
+        sweep_stale_update_dirs_in(&base, STALE_RUN_DIR_MIN_AGE);
+        let downloading_kept = downloading.join("installer.exe.part").exists();
+        let fresh_subdir_kept = fresh_subdir.join("payload").exists();
+        let all_old_gone = !all_old.exists();
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            downloading_kept,
+            "a run folder with a file written within the minimum age must stay"
+        );
+        assert!(
+            fresh_subdir_kept,
+            "a run folder with a sub-folder changed within the minimum age must stay"
+        );
+        assert!(
+            all_old_gone,
+            "a run folder whose own time and every child are old must go"
+        );
+    }
+
+    #[test]
+    fn staging_never_falls_back_to_the_os_temp_folder() {
+        let source = include_str!("./updater.rs");
+        let prepare = function_body(source, "fn prepare_update_run_dir() -> Result");
+        let update = function_body(source, "pub async fn self_update(");
+        assert!(!prepare.is_empty() && !update.is_empty());
+        assert!(
+            prepare.contains("protected_dir::updates_dir"),
+            "the run folder must come from the protected updates folder"
+        );
+        assert!(
+            update.contains("prepare_update_run_dir()"),
+            "self_update must stage through prepare_update_run_dir"
+        );
+        for (name, body) in [
+            ("prepare_update_run_dir", &prepare),
+            ("self_update", &update),
+        ] {
+            assert!(
+                !body.contains("temp_dir()"),
+                "{name} must not name the OS temp folder"
+            );
+            assert!(
+                !body.contains("create_dir_all"),
+                "{name} must not use create_dir_all"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unpreparable_folder_stops_the_update_and_stages_nothing_in_temp() {
+        let _g = crate::protected_dir::UPDATES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count_ours = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.file_name().to_string_lossy().starts_with("tt_update_"))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let before = count_ours();
+        crate::protected_dir::force_failure_for_test(Some("acl"));
+        let r = prepare_update_run_dir();
+        crate::protected_dir::force_failure_for_test(None);
+        let err = r.expect_err("must refuse");
+        assert_eq!(err, "UPDATE_STAGING_UNSAFE|acl");
+        assert_eq!(
+            count_ours(),
+            before,
+            "nothing may be staged in the temp folder"
+        );
+    }
+
+    /// The protected path contains spaces ("TrustTunnel Client Pro"): every place the run
+    /// folder is spliced into an elevated script must sit inside double quotes. This
+    /// counts quotes at the batch level only; the child `cmd /c` parse of the detached
+    /// cleanup is proven by running it in
+    /// `detached_cleanup_removes_only_a_spaced_run_dir_through_real_cmd`.
+    #[test]
+    fn a_run_dir_with_spaces_only_appears_inside_double_quotes() {
+        let run_dir = r"C:\ProgramData\TrustTunnel Client Pro\updates\tt_update_abc";
+        let setup = format!(r"{run_dir}\trusttunnel_setup.exe");
+        let vbs = format!(r"{run_dir}\trusttunnel_updater.vbs");
+        let loader = format!(r"{run_dir}\trusttunnel_loader.ps1");
+        let bat = build_updater_bat(&UpdaterBatPaths {
+            pid: 1,
+            setup: &setup,
+            app: r"C:\Program Files\TrustTunnel Client Pro\trusttunnel.exe",
+            exe_name: "trusttunnel.exe",
+            vbs: &vbs,
+            loader: &loader,
+            run_dir,
+            program_files_dir: None,
+            failure_marker: TEST_MARKER,
+        });
+        let bat_path = format!(r"{run_dir}\trusttunnel_updater.bat");
+        let vbs_text = build_vbs_launcher_content(&bat_path);
+        let escaped = run_dir.replace('\\', "\\\\");
+
+        let assert_quoted = |text: &str, needle: &str| {
+            let mut seen = 0;
+            for line in text.lines() {
+                let mut from = 0;
+                while let Some(i) = line[from..].find(needle) {
+                    let at = from + i;
+                    let quotes = line[..at].matches('"').count();
+                    assert!(quotes % 2 == 1, "unquoted run dir in line: {line}");
+                    seen += 1;
+                    from = at + needle.len();
+                }
+            }
+            assert!(seen > 0, "needle {needle} never appeared");
+        };
+        assert_quoted(&bat, run_dir);
+        assert_quoted(&vbs_text, &escaped);
+    }
+}
+
+#[cfg(test)]
 mod self_update_cleanup_tests {
     use super::*;
 
@@ -1801,6 +2099,7 @@ mod self_update_cleanup_tests {
             loader: &loader,
             run_dir: RUN_DIR,
             program_files_dir,
+            failure_marker: TEST_MARKER,
         })
     }
 
@@ -1825,15 +2124,25 @@ mod self_update_cleanup_tests {
             "must not run a self-blocking non-recursive rmdir of run_dir inline:\n{bat}"
         );
 
-        // The whole run_dir must be removed recursively and quietly...
+        // The whole run_dir must be removed recursively and quietly. The path reaches
+        // the child cmd through TT_RUN_DIR, which the child expands inside its own
+        // quotes; the old `""{run_dir}""` splice split a spaced path in the child.
         assert!(
-            bat.contains(&format!("rmdir /S /Q \"\"{run_dir}\"\"")),
+            bat.contains(&format!("set \"TT_RUN_DIR={run_dir}\"")),
+            "the run dir must be handed to the cleanup through TT_RUN_DIR:\n{bat}"
+        );
+        assert!(
+            bat.contains("rmdir /S /Q \"%%TT_RUN_DIR%%\"\""),
             "must recursively (/S /Q) remove the whole run_dir:\n{bat}"
         );
-        // ...by a DETACHED process (start "" /b cmd.exe /c ...) so it survives the
+        assert!(
+            !bat.contains(&format!("\"\"{run_dir}\"\"")),
+            "the run dir must not be spliced into the child command:\n{bat}"
+        );
+        // ...by a DETACHED process (start "" /b cmd.exe /d /c ...) so it survives the
         // .bat's own (goto)/del self-delete on the final line. D-11: by full path.
         assert!(
-            bat.contains(r#"start "" /b %SystemRoot%\System32\cmd.exe /c"#),
+            bat.contains(r#"start "" /b %SystemRoot%\System32\cmd.exe /d /c"#),
             "recursive cleanup must run in a detached cmd that outlives the .bat:\n{bat}"
         );
         // ...after a short delay so the .bat + loader release their handles.
@@ -1849,11 +2158,203 @@ mod self_update_cleanup_tests {
         );
     }
 
+    /// 38-16 (owner, 2026-11-10): the update runs the installer as an update (`/UPDATE`, as
+    /// standard updaters do: no shortcut the person deleted comes back) and records a failed
+    /// install. A stale marker is removed before the run, the marker is written only when the
+    /// installer exits non-zero, and the old build is still relaunched afterwards.
+    #[test]
+    fn the_update_runs_the_installer_as_an_update_and_records_a_failed_install() {
+        let bat = bat_for(
+            r"C:\Program Files\TrustTunnel\app.exe",
+            "app.exe",
+            Some(PROGRAM_FILES),
+        );
+        let lines: Vec<&str> = bat.lines().collect();
+        let at = |line: &str| {
+            lines
+                .iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("missing line `{line}`:\n{bat}"))
+        };
+        let setup = format!(r"{RUN_DIR}\trusttunnel_setup.exe");
+        let clear = at(&format!("del \"{TEST_MARKER}\" >nul 2>&1"));
+        let run = at(&format!("\"{setup}\" /S /UPDATE"));
+        let record = at(&format!(
+            "if errorlevel 1 >\"{TEST_MARKER}\" echo %ERRORLEVEL%"
+        ));
+        let relaunch = at("start \"\" \"%TT_EXE%\"");
+        assert!(
+            clear < run && record == run + 1 && record < relaunch,
+            "clear the old marker, run, record the exit code at once, then relaunch:\n{bat}"
+        );
+        assert_eq!(
+            bat.matches(setup.as_str()).count(),
+            2,
+            "the installer is run once (and deleted once):\n{bat}"
+        );
+    }
+
+    /// The marker lines through the real cmd.exe: a non-zero exit leaves the code in the marker,
+    /// a zero exit leaves no marker, and an old marker never survives a successful run.
+    #[cfg(windows)]
+    #[test]
+    fn the_failure_marker_lines_record_only_a_non_zero_exit_through_real_cmd() {
+        let base =
+            std::env::temp_dir().join(format!("tt_marker_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(base.join("updates dir")).unwrap();
+        let marker = base.join("updates dir").join(UPDATE_INSTALL_FAILED_MARKER);
+        let marker_str = marker.to_string_lossy().into_owned();
+        let setup = r"C:\Temp\tt_update_x\trusttunnel_setup.exe";
+        let bat = build_updater_bat(&UpdaterBatPaths {
+            pid: 1,
+            setup,
+            app: r"C:\Program Files\TrustTunnel Client Pro\trusttunnel.exe",
+            exe_name: "trusttunnel.exe",
+            vbs: r"C:\Temp\tt_update_x\trusttunnel_updater.vbs",
+            loader: r"C:\Temp\tt_update_x\trusttunnel_loader.ps1",
+            run_dir: r"C:\Temp\tt_update_x",
+            program_files_dir: None,
+            failure_marker: &marker_str,
+        });
+        let system_root =
+            std::env::var("SystemRoot").expect("SystemRoot is set on every Windows install");
+        let run = |exit_code: u32| {
+            // The batch's own lines from the marker clean-up to the record, with the installer
+            // replaced by a process that exits with `exit_code`.
+            let lines: Vec<String> = bat
+                .lines()
+                .skip_while(|l| !l.starts_with("del \"") || !l.contains(&marker_str))
+                .take(3)
+                .map(|l| {
+                    if l.starts_with(&format!("\"{setup}\"")) {
+                        format!(r"%SystemRoot%\System32\cmd.exe /d /c exit {exit_code}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect();
+            assert_eq!(lines.len(), 3, "marker lines not found:\n{bat}");
+            let script = base.join("marker.bat");
+            std::fs::write(&script, format!("@echo off\r\n{}\r\n", lines.join("\r\n"))).unwrap();
+            let status = std::process::Command::new(format!(r"{system_root}\System32\cmd.exe"))
+                .args(["/d", "/c"])
+                .arg(&script)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::read_to_string(&marker).ok()
+        };
+        assert_eq!(run(2).map(|s| s.trim().to_string()), Some("2".to_string()));
+        assert_eq!(
+            run(0),
+            None,
+            "a successful run removes an old marker and writes none"
+        );
+        assert_eq!(run(1).map(|s| s.trim().to_string()), Some("1".to_string()));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// 38-01 post-verification: the protected run folder always contains spaces
+    /// ("TrustTunnel Client Pro"), and the detached cleanup line is parsed twice: once by
+    /// the batch and again by the child `cmd /c`, which strips only the outer quote pair.
+    /// A quote count over the batch text cannot see the second parse, so this runs the
+    /// batch's real cleanup tail through `%SystemRoot%\System32\cmd.exe` on a spaced run
+    /// folder, with canary folders wherever a path split at its spaces would land
+    /// (`<base>\TrustTunnel`, `<cwd>\Client`, `<cwd>\Pro\updates\tt_update_x`). Only the
+    /// run folder may disappear.
+    #[test]
+    fn detached_cleanup_removes_only_a_spaced_run_dir_through_real_cmd() {
+        let base =
+            std::env::temp_dir().join(format!("tt_cleanup_test_{}", uuid::Uuid::new_v4().simple()));
+        // A regressed line splits the path at its first space. If the temp path already
+        // has one, that split would land outside this sandbox, so do not run there.
+        if base.to_string_lossy().contains(' ') {
+            eprintln!("skipped: the temp path contains a space");
+            return;
+        }
+        let run_dir = base
+            .join("TrustTunnel Client Pro")
+            .join("updates")
+            .join("tt_update_x");
+        let cwd = base.join("cwd");
+        let canaries = [
+            base.join("TrustTunnel"),
+            cwd.join("Client"),
+            cwd.join("Pro").join("updates").join("tt_update_x"),
+        ];
+        for dir in canaries.iter().chain(std::iter::once(&run_dir)) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(run_dir.join("leftover.txt"), b"x").unwrap();
+
+        let run_dir_str = run_dir.to_string_lossy().into_owned();
+        let setup = format!(r"{run_dir_str}\trusttunnel_setup.exe");
+        let vbs = format!(r"{run_dir_str}\trusttunnel_updater.vbs");
+        let loader = format!(r"{run_dir_str}\trusttunnel_loader.ps1");
+        let bat = build_updater_bat(&UpdaterBatPaths {
+            pid: 1,
+            setup: &setup,
+            app: r"C:\Program Files\TrustTunnel Client Pro\trusttunnel.exe",
+            exe_name: "trusttunnel.exe",
+            vbs: &vbs,
+            loader: &loader,
+            run_dir: &run_dir_str,
+            program_files_dir: None,
+            failure_marker: TEST_MARKER,
+        });
+        // The batch's own cleanup tail, verbatim apart from the 5 s wait.
+        let tail: Vec<&str> = bat
+            .lines()
+            .skip_while(|l| *l != "echo Cleaning up...")
+            .take_while(|l| !l.starts_with("(goto)"))
+            .collect();
+        assert!(tail.len() > 1, "cleanup tail not found:\n{bat}");
+        let tail = tail.join("\r\n");
+        assert!(tail.contains("/t 5 "), "cleanup wait changed:\n{tail}");
+        let tail = tail.replace("/t 5 ", "/t 0 ");
+        let bat_path = base.join("cleanup_tail.bat");
+        std::fs::write(&bat_path, format!("@echo off\r\n{tail}\r\n")).unwrap();
+
+        let system_root =
+            std::env::var("SystemRoot").expect("SystemRoot is set on every Windows install");
+        let status = std::process::Command::new(format!(r"{system_root}\System32\cmd.exe"))
+            .args(["/d", "/c"])
+            .arg(&bat_path)
+            .current_dir(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("cmd.exe must run");
+        assert!(status.success(), "cleanup tail failed: {status:?}");
+
+        // The removal runs in the detached child, after the batch itself has exited.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while run_dir.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let run_dir_removed = !run_dir.exists();
+        let updates_kept = run_dir.parent().is_some_and(|p| p.exists());
+        let alive: Vec<bool> = canaries.iter().map(|c| c.exists()).collect();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(run_dir_removed, "the spaced run folder was not removed");
+        assert!(updates_kept, "the updates folder itself must stay");
+        for (canary, alive) in canaries.iter().zip(alive) {
+            assert!(
+                alive,
+                "cleanup deleted an unrelated folder: {}",
+                canary.display()
+            );
+        }
+    }
+
     // be-1 belt-and-suspenders: a start-time sweep removes ONLY our own
     // tt_update_* orphans and never touches unrelated temp content.
     #[test]
     fn sweep_removes_only_our_orphan_dirs() {
-        let base = std::env::temp_dir().join(format!("tt_sweep_test_{}", uuid::Uuid::new_v4().simple()));
+        let base =
+            std::env::temp_dir().join(format!("tt_sweep_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&base).unwrap();
 
         // An orphaned updater dir (our prefix) with a leftover file inside,
@@ -1866,11 +2367,20 @@ mod self_update_cleanup_tests {
         let foreign_file = base.join("tt_update_not_a_dir.txt");
         std::fs::write(&foreign_file, b"x").unwrap();
 
-        sweep_stale_update_dirs_in(&base);
+        sweep_stale_update_dirs_in(&base, std::time::Duration::ZERO);
 
-        assert!(!ours.exists(), "our orphaned tt_update_* dir must be removed (incl. its contents)");
-        assert!(foreign_dir.exists(), "an unrelated dir must be left untouched");
-        assert!(foreign_file.exists(), "a non-dir name must be left untouched");
+        assert!(
+            !ours.exists(),
+            "our orphaned tt_update_* dir must be removed (incl. its contents)"
+        );
+        assert!(
+            foreign_dir.exists(),
+            "an unrelated dir must be left untouched"
+        );
+        assert!(
+            foreign_file.exists(),
+            "a non-dir name must be left untouched"
+        );
 
         // Cleanup the test scratch dir.
         let _ = std::fs::remove_dir_all(&base);
@@ -2095,7 +2605,10 @@ mod self_update_cleanup_tests {
         let hklm_at = bat
             .find(&format!("HKLM\\{INSTALL_DIR_PRODUCT_KEY}"))
             .unwrap_or_else(|| panic!("no machine-hive probe in the batch:\n{bat}"));
-        assert!(fallback_at < hklm_at, "TT_EXE must be assigned before the probes:\n{bat}");
+        assert!(
+            fallback_at < hklm_at,
+            "TT_EXE must be assigned before the probes:\n{bat}"
+        );
         assert!(
             bat.contains("set \"TT_DIR=\"\nendlocal & set \"TT_DIR=%TT_DIR%\""),
             "without a root, TT_DIR must be cleared right before endlocal:\n{bat}"
@@ -2156,7 +2669,11 @@ mod self_update_cleanup_tests {
             .map(str::trim_start)
             .filter(|l| l.starts_with("start "))
             .collect();
-        assert_eq!(starts.len(), 2, "expected the relaunch and the cleanup start:\n{bat}");
+        assert_eq!(
+            starts.len(),
+            2,
+            "expected the relaunch and the cleanup start:\n{bat}"
+        );
         for line in starts {
             let target = line
                 .strip_prefix("start \"\" ")
@@ -2191,8 +2708,8 @@ mod registry_narrowing_tests {
     /// delayed expansion, so quotes and ampersands in it reach the narrowing exactly as
     /// a registry value would after the `REG_SZ` split: unparsed.
     fn run_narrowing(program_files: Option<&str>, candidate: &str) -> String {
-        let scratch = std::env::temp_dir()
-            .join(format!("tt_narrow_test_{}", uuid::Uuid::new_v4().simple()));
+        let scratch =
+            std::env::temp_dir().join(format!("tt_narrow_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&scratch).unwrap();
         let bat_path = scratch.join("narrow.bat");
         let harness = [
@@ -2238,7 +2755,10 @@ mod registry_narrowing_tests {
     #[test]
     fn narrowing_adopts_an_install_dir_inside_program_files() {
         assert_eq!(
-            run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files\TrustTunnel Client Pro"),
+            run_narrowing(
+                Some(PROGRAM_FILES),
+                r"C:\Program Files\TrustTunnel Client Pro"
+            ),
             "ADOPTED"
         );
     }
@@ -2254,7 +2774,10 @@ mod registry_narrowing_tests {
             "not in drive-letter form: {root}"
         );
         assert!(!root.ends_with('\\'), "trailing backslash: {root}");
-        assert_eq!(sanitize_program_files_dir(&root).as_deref(), Some(root.as_str()));
+        assert_eq!(
+            sanitize_program_files_dir(&root).as_deref(),
+            Some(root.as_str())
+        );
     }
 
     // ── The rejection surface, one class per case ─────────────────────────────────
@@ -2262,7 +2785,10 @@ mod registry_narrowing_tests {
     // D-10: a custom folder at a drive root is outside Program Files → TT_EXE.
     #[test]
     fn narrowing_rejects_a_drive_root_custom_folder() {
-        assert_eq!(run_narrowing(Some(PROGRAM_FILES), r"C:\TrustTunnel"), "REJECTED");
+        assert_eq!(
+            run_narrowing(Some(PROGRAM_FILES), r"C:\TrustTunnel"),
+            "REJECTED"
+        );
     }
 
     #[test]
@@ -2283,7 +2809,10 @@ mod registry_narrowing_tests {
 
     #[test]
     fn narrowing_rejects_a_relative_path() {
-        assert_eq!(run_narrowing(Some(PROGRAM_FILES), r"Program Files\TT"), "REJECTED");
+        assert_eq!(
+            run_narrowing(Some(PROGRAM_FILES), r"Program Files\TT"),
+            "REJECTED"
+        );
     }
 
     #[test]
@@ -2298,7 +2827,10 @@ mod registry_narrowing_tests {
     // the same letters is a different directory.
     #[test]
     fn narrowing_rejects_a_sibling_sharing_the_root_prefix() {
-        assert_eq!(run_narrowing(Some(PROGRAM_FILES), r"C:\Program FilesX\TT"), "REJECTED");
+        assert_eq!(
+            run_narrowing(Some(PROGRAM_FILES), r"C:\Program FilesX\TT"),
+            "REJECTED"
+        );
         assert_eq!(
             run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files (x86)\TT"),
             "REJECTED"
@@ -2308,8 +2840,14 @@ mod registry_narrowing_tests {
     // The root itself is not an install directory, with or without the separator.
     #[test]
     fn narrowing_rejects_the_bare_root() {
-        assert_eq!(run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files"), "REJECTED");
-        assert_eq!(run_narrowing(Some(PROGRAM_FILES), "C:\\Program Files\\"), "REJECTED");
+        assert_eq!(
+            run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files"),
+            "REJECTED"
+        );
+        assert_eq!(
+            run_narrowing(Some(PROGRAM_FILES), "C:\\Program Files\\"),
+            "REJECTED"
+        );
     }
 
     #[test]
@@ -2321,7 +2859,10 @@ mod registry_narrowing_tests {
     #[test]
     fn narrowing_adopts_the_root_in_any_letter_case() {
         assert_eq!(
-            run_narrowing(Some(PROGRAM_FILES), r"c:\PROGRAM FILES\TrustTunnel Client Pro"),
+            run_narrowing(
+                Some(PROGRAM_FILES),
+                r"c:\PROGRAM FILES\TrustTunnel Client Pro"
+            ),
             "ADOPTED"
         );
     }
@@ -2342,15 +2883,24 @@ mod registry_narrowing_tests {
     // wildcard value that got through would relaunch nothing at all.
     #[test]
     fn narrowing_rejects_wildcards() {
-        assert_eq!(run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files\Trust*"), "REJECTED");
-        assert_eq!(run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files\Trust?"), "REJECTED");
+        assert_eq!(
+            run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files\Trust*"),
+            "REJECTED"
+        );
+        assert_eq!(
+            run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files\Trust?"),
+            "REJECTED"
+        );
     }
 
     // A second colon is an alternate data stream or a second drive spec; neither is an
     // install directory.
     #[test]
     fn narrowing_rejects_a_colon_after_the_drive() {
-        assert_eq!(run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files\TT:ads"), "REJECTED");
+        assert_eq!(
+            run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files\TT:ads"),
+            "REJECTED"
+        );
         assert_eq!(
             run_narrowing(Some(PROGRAM_FILES), r"C:\Program Files\C:\Program Files\TT"),
             "REJECTED"
@@ -2382,6 +2932,7 @@ mod registry_narrowing_tests {
             loader: r"C:\Temp\tt_update_abc\trusttunnel_loader.ps1",
             run_dir: r"C:\Temp\tt_update_abc",
             program_files_dir: Some(program_files),
+            failure_marker: TEST_MARKER,
         });
         let from = bat.find("set \"TT_EXE=").expect("TT_EXE assignment");
         let to = bat.find("start \"\" \"%TT_EXE%\"").expect("relaunch line");
@@ -2395,8 +2946,8 @@ mod registry_narrowing_tests {
         }
         lines.push("set TT_EXE".to_string());
 
-        let scratch = std::env::temp_dir()
-            .join(format!("tt_narrow_test_{}", uuid::Uuid::new_v4().simple()));
+        let scratch =
+            std::env::temp_dir().join(format!("tt_narrow_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&scratch).unwrap();
         let bat_path = scratch.join("tail.bat");
         std::fs::write(&bat_path, format!("{}\r\n", lines.join("\r\n"))).unwrap();
@@ -2417,8 +2968,8 @@ mod registry_narrowing_tests {
     /// A scratch "Program Files" with one install dir named `name` holding the exe, so
     /// the builder's `if exist` guard has something real to find.
     fn scratch_root_with_install(name: &str) -> (std::path::PathBuf, String, String) {
-        let root = std::env::temp_dir()
-            .join(format!("tt_narrow_root_{}", uuid::Uuid::new_v4().simple()));
+        let root =
+            std::env::temp_dir().join(format!("tt_narrow_root_{}", uuid::Uuid::new_v4().simple()));
         let install = root.join(name);
         std::fs::create_dir_all(&install).unwrap();
         std::fs::write(install.join("trusttunnel.exe"), b"").unwrap();
@@ -2506,7 +3057,9 @@ mod autorun_bypass_tests {
             use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
             use winreg::RegKey;
 
-            let serial = AUTORUN_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let serial = AUTORUN_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let key = RegKey::predef(HKEY_CURRENT_USER)
                 .create_subkey_with_flags(Self::PATH, KEY_READ | KEY_SET_VALUE)
                 .expect("HKCU Command Processor is writable by the current user")
@@ -2514,7 +3067,11 @@ mod autorun_bypass_tests {
             let original = key.get_value::<String, _>("AutoRun").ok();
             key.set_value("AutoRun", &marker_cmd)
                 .expect("setting a per-user AutoRun value needs no admin rights");
-            Self { key, original, _serial: serial }
+            Self {
+                key,
+                original,
+                _serial: serial,
+            }
         }
     }
 
@@ -2552,7 +3109,19 @@ mod autorun_bypass_tests {
     #[test]
     fn launcher_content_escapes_quotes_in_the_bat_path() {
         let vbs = build_vbs_launcher_content(r#"C:\Temp\weird "quoted" dir\updater.bat"#);
-        assert!(vbs.contains(r#"weird ""quoted"" dir"#), "unexpected escaping: {vbs}");
+        assert!(
+            vbs.contains(r#"weird ""quoted"" dir"#),
+            "unexpected escaping: {vbs}"
+        );
+    }
+
+    #[test]
+    fn a_script_for_powershell_is_marked_as_utf_8() {
+        let script = powershell_script("$l.Text='Обновление'");
+        assert_eq!(&script.as_bytes()[..3], [0xEF, 0xBB, 0xBF]);
+        assert!(script.ends_with("$l.Text='Обновление'"));
+        let written = concat!("write(&loader_ps, ", "powershell_script(&loader_content))");
+        assert!(include_str!("updater.rs").contains(written));
     }
 
     // CR-02 and the security audit's follow-up: both interpreters the elevated
@@ -2564,14 +3133,23 @@ mod autorun_bypass_tests {
         let system32 = std::path::Path::new(&root).join("System32");
 
         let wscript = wscript_exe_path();
-        assert!(wscript.is_absolute(), "wscript path is not absolute: {wscript:?}");
+        assert!(
+            wscript.is_absolute(),
+            "wscript path is not absolute: {wscript:?}"
+        );
         assert_eq!(wscript, system32.join("wscript.exe"));
 
         let powershell = powershell_exe_path();
-        assert!(powershell.is_absolute(), "powershell path is not absolute: {powershell:?}");
+        assert!(
+            powershell.is_absolute(),
+            "powershell path is not absolute: {powershell:?}"
+        );
         assert_eq!(
             powershell,
-            system32.join("WindowsPowerShell").join("v1.0").join("powershell.exe")
+            system32
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
         );
     }
 
@@ -2624,7 +3202,10 @@ mod autorun_bypass_tests {
         let _ = std::fs::remove_dir_all(&scratch);
 
         assert!(bat_ran, "the stand-in .bat did not run at all");
-        assert!(autorun_ran, "AutoRun did not fire without /d — harness cannot detect it");
+        assert!(
+            autorun_ran,
+            "AutoRun did not fire without /d — harness cannot detect it"
+        );
     }
 
     // CR-01: with `/d` — the flag `build_vbs_launcher_content` now uses — the AutoRun
@@ -2640,13 +3221,19 @@ mod autorun_bypass_tests {
         // Sanity: `build_vbs_launcher_content` for this exact path really does produce
         // the `/d` command this test then runs directly.
         let vbs = build_vbs_launcher_content(&bat_path.to_string_lossy());
-        assert!(vbs.contains("cmd.exe /d /c"), "generated command lost /d: {vbs}");
+        assert!(
+            vbs.contains("cmd.exe /d /c"),
+            "generated command lost /d: {vbs}"
+        );
 
         let (bat_ran, autorun_ran) = run_launcher_command(&bat_path, true);
         let _ = std::fs::remove_dir_all(&scratch);
 
         assert!(bat_ran, "the stand-in .bat did not run under /d");
-        assert!(!autorun_ran, "AutoRun ran despite /d — the CR-01 fix regressed");
+        assert!(
+            !autorun_ran,
+            "AutoRun ran despite /d — the CR-01 fix regressed"
+        );
     }
 }
 
@@ -2670,7 +3257,14 @@ mod program_files_root_tests {
 
     #[test]
     fn sanitizer_refuses_anything_but_drive_letter_form() {
-        for raw in ["", "Program Files", r"\\srv\pf", "C:", "C:\\", r"\Program Files"] {
+        for raw in [
+            "",
+            "Program Files",
+            r"\\srv\pf",
+            "C:",
+            "C:\\",
+            r"\Program Files",
+        ] {
             assert_eq!(sanitize_program_files_dir(raw), None, "accepted {raw:?}");
         }
     }
@@ -2679,7 +3273,14 @@ mod program_files_root_tests {
     // the `!TT_DIR:*<root>\=!` substitution early.
     #[test]
     fn sanitizer_refuses_batch_metacharacters() {
-        for raw in [r"C:\Pro%gram", r"C:\A=B", r#"C:\x"y"#, r"C:\a!b", r"C:\a^b", r"C:\a&b"] {
+        for raw in [
+            r"C:\Pro%gram",
+            r"C:\A=B",
+            r#"C:\x"y"#,
+            r"C:\a!b",
+            r"C:\a^b",
+            r"C:\a&b",
+        ] {
             assert_eq!(sanitize_program_files_dir(raw), None, "accepted {raw:?}");
         }
     }
@@ -2690,19 +3291,22 @@ mod sidecar_version_tests {
     use super::*;
 
     #[test]
-    fn parse_version_extracts_semver_from_plain() {
-        assert_eq!(parse_version_from_output("1.0.33"), "1.0.33");
-        assert_eq!(parse_version_from_output("v1.0.33\n"), "1.0.33");
-        assert_eq!(parse_version_from_output("trusttunnel 1.0.33\n"), "1.0.33");
-        assert_eq!(parse_version_from_output("trusttunnel-endpoint 1.0.33 (release)\n"), "1.0.33");
-    }
-
-    #[test]
-    fn parse_version_handles_empty_and_unknown() {
-        assert_eq!(parse_version_from_output(""), "unknown");
-        assert_eq!(parse_version_from_output("unknown"), "unknown");
-        assert_eq!(parse_version_from_output("\n\n"), "unknown");
-        assert_eq!(parse_version_from_output("no-version-here"), "unknown");
+    fn the_digest_belongs_to_the_asked_archive() {
+        let hash = "AB".repeat(32);
+        let release = serde_json::json!({ "assets": [
+            { "name": "trusttunnel-v1.3.0-linux-x86_64-dbgsym.tar.gz", "digest": format!("sha256:{}", "0".repeat(64)) },
+            { "name": "trusttunnel-v1.3.0-linux-x86_64.tar.gz", "digest": format!("sha256:{hash}") },
+            { "name": "trusttunnel-v1.3.0-linux-aarch64.tar.gz", "digest": serde_json::Value::Null },
+            { "name": "trusttunnel-v1.3.0-linux-armv7.tar.gz", "digest": "sha256:'; reboot #" },
+        ] });
+        assert_eq!(
+            archive_digest(&release, "1.3.0", "x86_64"),
+            Some(hash.to_lowercase())
+        );
+        // No digest, not a digest, no such archive: the file could not be checked.
+        for arch in ["aarch64", "armv7", "riscv64"] {
+            assert_eq!(archive_digest(&release, "1.3.0", arch), None, "{arch}");
+        }
     }
 
     #[test]
@@ -2753,7 +3357,10 @@ mod sidecar_version_tests {
     fn validate_download_url_rejects_non_github() {
         assert!(validate_download_url("https://evil.com/setup.exe").is_err());
         assert!(validate_download_url("http://github.com/file").is_err()); // not HTTPS
-        assert!(validate_download_url("https://github.com/x/y/releases/download/v1/file.tar.gz").is_ok());
+        assert!(
+            validate_download_url("https://github.com/x/y/releases/download/v1/file.tar.gz")
+                .is_ok()
+        );
         assert!(validate_download_url("https://objects.githubusercontent.com/x/y").is_ok());
     }
 }
@@ -2963,7 +3570,13 @@ mod update_check_timeout_tests {
     /// (Same shape, and the same reason, as `about-hygiene.sh`'s `strip_comments`.)
     fn strip_line_comments(body: &str) -> String {
         body.lines()
-            .map(|l| if l.trim_start().starts_with("//") { "" } else { l })
+            .map(|l| {
+                if l.trim_start().starts_with("//") {
+                    ""
+                } else {
+                    l
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -2982,7 +3595,7 @@ mod update_check_timeout_tests {
     /// * Anchored to `\n` — column zero, so an indented mention inside another test
     ///   cannot be mistaken for a definition.
     /// * Anchored to the opening `(` — WITHOUT IT THE RENAME ARM IS A LIE. Renaming
-    ///   `server_get_available_versions` to `server_get_available_versions_renamed`
+    ///   `list_sidecar_versions` to `list_sidecar_versions_renamed`
     ///   leaves the shorter name present as a PREFIX of the longer one, so a substring
     ///   count still returns exactly 1, the body of the renamed function is scanned,
     ///   and the guard reports PASS on a subject it did not find. Measured: it did
@@ -3018,10 +3631,9 @@ mod update_check_timeout_tests {
         // THE CLASS, NOT THE INSTANCE (30.1 item 10, CONTEXT standing rule 3).
         //
         // Phase 30 removed the untimed client from `check_app_update_info` and guarded
-        // that ONE function. Its three siblings kept theirs: two in this file, and a
-        // third in `server_version.rs` that the review never named and that only a
-        // sweep of the class would ever have found. A guard scoped to one member of a
-        // class is how the other members stay broken while the gate reads green.
+        // that ONE function. Its siblings kept theirs, one of them in another file, where
+        // only a sweep of the class found it. A guard scoped to one member of a class is
+        // how the other members stay broken while the gate reads green.
         //
         // Belt to the socket test's braces: the socket test proves the BUILDER honours
         // a budget, this proves every probe COMMAND goes through it. Neither alone is
@@ -3034,17 +3646,11 @@ mod update_check_timeout_tests {
         // watchdog in `UpdateCard.tsx`, not by a deadline. Adding it to this list would
         // read as rigour and would in fact be a regression.
         let updater = include_str!("./updater.rs");
-        let server_version = include_str!("../ssh/server/server_version.rs");
 
-        let subjects: [(&str, &str, &str); 4] = [
+        let subjects: [(&str, &str, &str); 3] = [
             ("commands/updater.rs", updater, "check_app_update_info"),
-            ("commands/updater.rs", updater, "check_sidecar_version"),
+            ("commands/updater.rs", updater, "official_archive_digest"),
             ("commands/updater.rs", updater, "list_sidecar_versions"),
-            (
-                "ssh/server/server_version.rs",
-                server_version,
-                "server_get_available_versions",
-            ),
         ];
 
         let mut violations: Vec<String> = Vec::new();
@@ -3057,10 +3663,9 @@ mod update_check_timeout_tests {
                 }
             };
             // Both constructors, not just the bare one. `Client::builder()` without a
-            // `.timeout(...)` is the same defect wearing a longer spelling — it is what
-            // `server_get_available_versions` actually shipped, setting only a user
-            // agent — so the rule is «no probe constructs its own client», which needs
-            // no per-site reasoning about which builder calls were remembered.
+            // `.timeout(...)` is the same defect wearing a longer spelling, so the rule is
+            // «no probe constructs its own client», which needs no per-site reasoning about
+            // which builder calls were remembered.
             if body.contains("reqwest::Client::new()") {
                 violations.push(format!(
                     "{file}::{func} constructs `reqwest::Client::new()` — no timeout of any kind, \
@@ -3156,7 +3761,9 @@ mod digest_read_cap_tests {
             Ok::<_, std::io::Error>(head.to_string()),
             Ok(tail.to_string()),
         ]));
-        let text = read_capped(res).await.expect("a short body must read normally");
+        let text = read_capped(res)
+            .await
+            .expect("a short body must read normally");
         assert_eq!(text, LINE);
         assert!(is_hex_sha256(text.split_whitespace().next().unwrap()));
     }
@@ -3258,7 +3865,9 @@ mod update_sha256_tests {
         ));
         // Not an installer at all, and the digest file's own name (the caller strips `.sha256`
         // before asking).
-        assert!(!is_pro_installer_asset_name("trusttunnel-v1.0.49-linux-x86_64.tar.gz"));
+        assert!(!is_pro_installer_asset_name(
+            "trusttunnel-v1.0.49-linux-x86_64.tar.gz"
+        ));
         assert!(!is_pro_installer_asset_name(
             "TrustTunnel Client Pro_3.0.0_x64-setup.exe.sha256"
         ));
@@ -3270,9 +3879,8 @@ mod update_sha256_tests {
         // ordinary shape of a Russian release description for this project — mentions the word in
         // a sentence before the line that carries the value, and the old code returned "", which
         // `self_update` turns into UPDATE_CHECKSUM_MISSING and a dead in-app update.
-        let body = format!(
-            "Проверьте контрольную сумму SHA256 перед установкой.\n\nSHA256: {VALID}\n"
-        );
+        let body =
+            format!("Проверьте контрольную сумму SHA256 перед установкой.\n\nSHA256: {VALID}\n");
         assert_eq!(extract_sha256_from_body(&body), VALID);
 
         // Two mentions where neither of the first two is well formed.
@@ -3310,13 +3918,8 @@ mod update_sha256_tests {
 
 #[cfg(test)]
 mod d29_invariant_tests {
-    /// D-29 invariant — check_sidecar_version + check_app_update_info MUST NOT
-    /// call activity_log / emit_log channels.
-    ///
-    /// Rationale: эти команды получают `password: String` parameter (SSH probe)
-    /// и binary paths (ENDPOINT_BINARY). Логирование в activity.log таких
-    /// metadata = D-29 invariant violation. Debug-only `eprintln!` ok (stderr,
-    /// not persisted log file).
+    /// D-29 invariant — check_app_update_info MUST NOT call activity_log / emit_log channels.
+    /// Debug-only `eprintln!` ok (stderr, not persisted log file).
     ///
     /// Static-grep approach — читает source файл и проверяет тело каждой
     /// функции. Aligns с Phase 17.1 surgical invariant test pattern
@@ -3345,20 +3948,6 @@ mod d29_invariant_tests {
             .next()
             .unwrap_or("");
         body_until_next.to_string()
-    }
-
-    #[test]
-    fn check_sidecar_version_does_not_call_activity_log_or_emit_log() {
-        let source = include_str!("./updater.rs");
-        let body = function_body(source, "pub async fn check_sidecar_version");
-        assert!(
-            !body.contains("activity_log"),
-            "D-29: check_sidecar_version must NOT call activity_log"
-        );
-        assert!(
-            !body.contains("emit_log("),
-            "D-29: check_sidecar_version must NOT call emit_log (use eprintln! for debug only)"
-        );
     }
 
     #[test]
@@ -3479,7 +4068,11 @@ mod list_sidecar_versions_tests {
         // honors `cap` it's given, but the wrapping Tauri command must enforce
         // backend cap upstream. Verify the helper respects its own cap.
         let res_capped = parse_releases_to_info(&releases, 10);
-        assert_eq!(res_capped.len(), 10, "cap=10 should clamp result to 10 entries");
+        assert_eq!(
+            res_capped.len(),
+            10,
+            "cap=10 should clamp result to 10 entries"
+        );
     }
 
     /// Test 2 — prerelease entries are filtered out.
@@ -3513,7 +4106,11 @@ mod list_sidecar_versions_tests {
         ];
 
         let res = parse_releases_to_info(&releases, 4);
-        assert_eq!(res.len(), 1, "prerelease should be filtered, only 1 entry remains");
+        assert_eq!(
+            res.len(),
+            1,
+            "prerelease should be filtered, only 1 entry remains"
+        );
         assert_eq!(res[0].version, "1.0.33");
         assert_eq!(res[0].tag, "v1.0.33");
     }
@@ -3552,14 +4149,16 @@ mod list_sidecar_versions_tests {
     /// Test 4 (D-29 invariant) — static-grep the `list_sidecar_versions` function
     /// body in source. NO emit_log / activity_log / vpn-log / log_message_i18n.
     ///
-    /// Pattern reference: Phase 18 `check_sidecar_version_does_not_call_activity_log_or_emit_log`
-    /// (mod d29_invariant_tests above) uses identical body-extraction technique.
+    /// The tests of mod d29_invariant_tests above use the same body-extraction technique.
     #[test]
     fn list_versions_no_emit_log_d29_static_grep() {
         let source = include_str!("./updater.rs");
         // Extract body span: from `pub async fn list_sidecar_versions` to the
         // next `pub fn` / `pub async fn` / `fn ` / `#[cfg(test)]` / EOF.
-        let span = source.split("pub async fn list_sidecar_versions").nth(1).unwrap_or("");
+        let span = source
+            .split("pub async fn list_sidecar_versions")
+            .nth(1)
+            .unwrap_or("");
         let body = span
             .split("\npub async fn ")
             .next()

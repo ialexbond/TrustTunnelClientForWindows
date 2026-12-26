@@ -52,9 +52,9 @@ interface UseVpnEventsParams {
   //
   // Phase 14 (FAB-02): the terminal STATUS (`connected` | `error`) is passed so the App can settle
   // its switch on the REAL terminal edge — performSwitch awaits this edge: `connected` → success
-  // (stamp last-used), `error` → silent revert.
-  onSettled?: (terminalStatus: "connected" | "error") => void;
-  // F-7 (Fable-5): set by App when a switch is SUPERSEDED by a genuine user disconnect. Rust writes
+  // (stamp last-used), `error` → silent revert. An `error` brings its reason as the backend sent it.
+  onSettled?: (terminalStatus: "connected" | "error", error?: string) => void;
+  // F-7: set by App when a switch is SUPERSEDED by a genuine user disconnect. Rust writes
   // a connecting → disconnected edge which the snackbar would otherwise map to the RED «Connection
   // failed» — but this was a user-intended disconnect. The connecting→disconnected arm consults +
   // CONSUMES this ref to show the neutral «VPN отключён» instead. Optional.
@@ -65,7 +65,7 @@ interface UseVpnEventsParams {
   // embedded «…восстановлено» banner). Distinct from switchSupersededRef (a one-shot flag); this
   // spans the whole switch. Optional.
   seamlessSwitchActiveRef?: React.MutableRefObject<boolean>;
-  // BUG-A2 (17-uat, Fable F1): set by App's handleUserCancel when the user cancels an IN-FLIGHT
+  // BUG-A2 (17-uat, F1): set by App's handleUserCancel when the user cancels an IN-FLIGHT
   // connect/recovery. The status reducer reads it as the `connectCancelled` guard to route the
   // «Подключение отменено» toast on the terminal `disconnected` edge (flag-based, NOT prev-based —
   // prev is `disconnecting` by then), and consumes it on any terminal edge. Optional.

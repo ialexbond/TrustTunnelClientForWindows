@@ -93,3 +93,49 @@ describe("plateLifetime", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("plateLifetime — hold plates (Phase 40, S3)", () => {
+  // Owner, 2026-11-14: it stays until closed, like a connection error; the end of the hold hides it.
+  it("the hold plate is sticky", () => {
+    expect(plateLifetime("connectionHeld")).toEqual({ sticky: true });
+  });
+
+  it("the restored plate keeps the ordinary lifetime", () => {
+    expect(plateLifetime("connectionRestored")).toEqual({ sticky: false, autoDismissMs: AUTO_DISMISS_MS });
+    expect(AUTO_DISMISS_MS).toBe(4500);
+  });
+
+  it("the error plate stays sticky and every other kind keeps the ordinary lifetime", () => {
+    expect(plateLifetime("connectionError")).toEqual({ sticky: true });
+    for (const kind of [
+      "connected",
+      "reconnecting",
+      "recovering",
+      "autoSwitched",
+      "autoConnected",
+      "disconnected",
+      "switching",
+      "applyingSettings",
+      "cancelled",
+      "http2Switched",
+    ] as const) {
+      expect(plateLifetime(kind)).toEqual({ sticky: false, autoDismissMs: AUTO_DISMISS_MS });
+    }
+  });
+});
+
+describe("plateLifetime — hotspot plates (Phase 41, D-36)", () => {
+  // The user of a hotspot is often at another device; the backend hides the plate when it is over.
+  it.each([
+    "hotspotDirect",
+    "hotspotBlocked",
+    "hotspotHindered",
+    "hotspotUnable",
+    "hotspotOff",
+  ] as const)(
+    "%s is sticky",
+    (kind) => {
+      expect(plateLifetime(kind)).toEqual({ sticky: true });
+    },
+  );
+});

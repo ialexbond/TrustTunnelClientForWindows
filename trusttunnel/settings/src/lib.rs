@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 pub use trusttunnel_deeplink;
-use trusttunnel_deeplink::DeepLinkConfig;
+use trusttunnel_deeplink::{DeepLinkConfig, Protocol, TlsProfile};
 
 /// Endpoint connection settings. Shared by `setup_wizard` and `deeplink-ffi`.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, PartialEq, Serialize)]
 pub struct Endpoint {
     pub hostname: String,
     pub addresses: Vec<String>,
@@ -14,11 +14,15 @@ pub struct Endpoint {
     #[serde(default)]
     pub client_random: String,
     #[serde(default)]
+    pub client_random_auth_key: String,
+    #[serde(default)]
     pub skip_verification: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate: Option<String>,
     #[serde(default)]
     pub upstream_protocol: String,
+    #[serde(default)]
+    pub tls_profile: String,
     #[serde(default)]
     pub anti_dpi: bool,
     #[serde(default)]
@@ -40,6 +44,20 @@ impl Endpoint {
 
     pub fn default_upstream_protocol() -> String {
         "http2".into()
+    }
+
+    pub fn default_tls_profile() -> String {
+        "chrome".into()
+    }
+
+    /// Map a deprecated profile alias to the value that replaces it.
+    ///
+    /// Keep in sync with `DEPRECATED_TLS_PROFILES` in `trusttunnel/src/config.cpp`.
+    pub fn canonical_tls_profile(profile: &str) -> &str {
+        match profile {
+            "default" => "boringssl",
+            other => other,
+        }
     }
 
     pub fn default_anti_dpi() -> bool {
@@ -76,6 +94,12 @@ impl Endpoint {
         "TLS client random prefix and mask (hex string, format: prefix[/mask])"
     }
 
+    pub fn doc_client_random_auth_key() -> &'static str {
+        "TLS client random auth key (hex string). When set, part of client_random \
+         is derived from this key, the SNI, and other random bytes using \
+         HKDF-SHA256 + AES-128"
+    }
+
     pub fn doc_skip_verification() -> &'static str {
         "Skip the endpoint certificate verification?\n\
          That is, any certificate is accepted with this one set to true."
@@ -90,6 +114,10 @@ impl Endpoint {
         "Protocol to be used to communicate with the endpoint [http2, http3]"
     }
 
+    pub fn doc_tls_profile() -> &'static str {
+        "TLS ClientHello fingerprint to mimic [chrome, chrome_canary, safari, firefox, okhttp, openssl, boringssl]. default is a deprecated alias of boringssl"
+    }
+
     pub fn doc_anti_dpi() -> &'static str {
         "Is anti-DPI measures should be enabled"
     }
@@ -97,6 +125,11 @@ impl Endpoint {
     pub fn doc_custom_sni() -> &'static str {
         "Custom SNI value for TLS handshake.\n\
          If set, this value is used as the TLS SNI instead of the hostname."
+    }
+
+    pub fn doc_name() -> &'static str {
+        "Human-readable server display name.\n\
+         Exported in the deep-link, unused otherwise."
     }
 
     pub fn doc_dns_upstreams() -> &'static str {
@@ -121,16 +154,23 @@ pub fn endpoint_from_deeplink_config(config: DeepLinkConfig) -> Result<Endpoint,
         .transpose()
         .map_err(|e| e.to_string())?;
 
+    let tls_profile = config
+        .tls_profile
+        .map(|profile| profile.to_string())
+        .unwrap_or_else(Endpoint::default_tls_profile);
+
     Ok(Endpoint {
-        hostname: config.hostname,
+        hostname: config.hostname.unwrap_or_default(),
         addresses: config.addresses.iter().map(|a| a.to_string()).collect(),
         has_ipv6: config.has_ipv6,
-        username: config.username,
-        password: config.password,
+        username: config.username.unwrap_or_default(),
+        password: config.password.unwrap_or_default(),
         client_random: config.client_random_prefix.unwrap_or_default(),
+        client_random_auth_key: config.client_random_auth_key.unwrap_or_default(),
         skip_verification: config.skip_verification,
         certificate,
         upstream_protocol: config.upstream_protocol.to_string(),
+        tls_profile,
         anti_dpi: config.anti_dpi,
         custom_sni: config.custom_sni.unwrap_or_default(),
         dns_upstreams: config.dns_upstreams,
@@ -138,19 +178,77 @@ pub fn endpoint_from_deeplink_config(config: DeepLinkConfig) -> Result<Endpoint,
     })
 }
 
+/// Convert an [`Endpoint`] into a [`DeepLinkConfig`] ready for deep-link
+/// encoding.
+///
+/// A missing or empty `certificate` means the endpoint is verified with the
+/// system trust store, so the certificate field is omitted. A configured
+/// certificate is exported as a DER chain.
+///
+/// The deep-link format carries only a client random prefix, not a mask, so
+/// a `prefix/mask` value is exported as its prefix.
+pub fn deeplink_config_from_endpoint(endpoint: &Endpoint) -> Result<DeepLinkConfig, String> {
+    let certificate = match endpoint.certificate.as_deref() {
+        Some(pem) if !pem.is_empty() => {
+            Some(trusttunnel_deeplink::cert::pem_to_der(pem).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+
+    let upstream_protocol = match endpoint.upstream_protocol.as_str() {
+        "http3" => Protocol::Http3,
+        "http2" | "auto" | "" => Protocol::Http2,
+        other => return Err(format!("unsupported upstream protocol: {other}")),
+    };
+
+    let tls_profile = match non_empty(&endpoint.tls_profile) {
+        Some(profile) => {
+            let parsed = Endpoint::canonical_tls_profile(&profile)
+                .parse::<TlsProfile>()
+                .map_err(|_| format!("unsupported tls_profile: {profile}"))?;
+            (parsed != TlsProfile::Chrome).then_some(parsed)
+        }
+        None => None,
+    };
+
+    Ok(DeepLinkConfig {
+        hostname: Some(endpoint.hostname.clone()),
+        addresses: endpoint.addresses.clone(),
+        username: Some(endpoint.username.clone()),
+        password: Some(endpoint.password.clone()),
+        client_random_prefix: endpoint.client_random.split('/').next().and_then(non_empty),
+        client_random_auth_key: non_empty(&endpoint.client_random_auth_key),
+        tls_profile,
+        custom_sni: non_empty(&endpoint.custom_sni),
+        has_ipv6: endpoint.has_ipv6,
+        skip_verification: endpoint.skip_verification,
+        certificate,
+        upstream_protocol,
+        anti_dpi: endpoint.anti_dpi,
+        name: endpoint.name.as_deref().and_then(non_empty),
+        dns_upstreams: endpoint.dns_upstreams.clone(),
+        subscription_url: None,
+    })
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trusttunnel_deeplink::Protocol;
 
     #[test]
     fn test_deeplink_field_mapping() {
         let config = DeepLinkConfig {
-            hostname: "vpn.example.com".to_string(),
+            hostname: Some("vpn.example.com".to_string()),
             addresses: vec!["1.2.3.4:443".parse().unwrap()],
-            username: "alice".to_string(),
-            password: "s3cr3t".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("s3cr3t".to_string()),
             client_random_prefix: Some("aabb".to_string()),
+            client_random_auth_key: Some("aabbccdd".to_string()),
+            tls_profile: Some(TlsProfile::Firefox),
             custom_sni: Some("sni.example.com".to_string()),
             has_ipv6: false,
             skip_verification: true,
@@ -159,6 +257,7 @@ mod tests {
             anti_dpi: false,
             dns_upstreams: vec!["tls://dns.adguard-dns.com".to_string()],
             name: Some("Example VPN".to_string()),
+            subscription_url: None,
         };
 
         let ep = endpoint_from_deeplink_config(config).unwrap();
@@ -167,6 +266,8 @@ mod tests {
         assert_eq!(ep.username, "alice");
         assert_eq!(ep.password, "s3cr3t");
         assert_eq!(ep.client_random, "aabb");
+        assert_eq!(ep.client_random_auth_key, "aabbccdd");
+        assert_eq!(ep.tls_profile, "firefox");
         assert_eq!(ep.custom_sni, "sni.example.com");
         assert!(!ep.has_ipv6);
         assert!(ep.skip_verification);
@@ -180,11 +281,13 @@ mod tests {
     #[test]
     fn test_optional_fields_default_to_empty() {
         let config = DeepLinkConfig {
-            hostname: "h".to_string(),
+            hostname: Some("h".to_string()),
             addresses: vec![],
-            username: "u".to_string(),
-            password: "p".to_string(),
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
             client_random_prefix: None,
+            client_random_auth_key: None,
+            tls_profile: None,
             custom_sni: None,
             has_ipv6: true,
             skip_verification: false,
@@ -193,10 +296,13 @@ mod tests {
             anti_dpi: true,
             dns_upstreams: vec![],
             name: None,
+            subscription_url: None,
         };
 
         let ep = endpoint_from_deeplink_config(config).unwrap();
         assert_eq!(ep.client_random, "");
+        assert_eq!(ep.client_random_auth_key, "");
+        assert_eq!(ep.tls_profile, Endpoint::default_tls_profile());
         assert_eq!(ep.custom_sni, "");
         assert_eq!(ep.upstream_protocol, "http3");
         assert!(ep.anti_dpi);
@@ -205,13 +311,46 @@ mod tests {
     }
 
     #[test]
+    fn test_tls_profile_names_match_client_loader() {
+        // Keep the names in sync with TLS_PROFILE_MAP in trusttunnel/src/config.cpp.
+        for (name, profile) in [
+            ("chrome", TlsProfile::Chrome),
+            ("chrome_canary", TlsProfile::ChromeCanary),
+            ("safari", TlsProfile::Safari),
+            ("firefox", TlsProfile::Firefox),
+            ("okhttp", TlsProfile::OkHttp),
+            ("openssl", TlsProfile::OpenSsl),
+            ("boringssl", TlsProfile::BoringSsl),
+        ] {
+            let config = DeepLinkConfig::builder()
+                .hostname("vpn.example.com".to_string())
+                .addresses(vec!["1.2.3.4:443".to_string()])
+                .username("alice".to_string())
+                .password("secret".to_string())
+                .tls_profile(Some(profile))
+                .build()
+                .unwrap();
+
+            let mut endpoint = endpoint_from_deeplink_config(config).unwrap();
+            assert_eq!(endpoint.tls_profile, name);
+
+            endpoint.tls_profile = name.to_string();
+            let config = deeplink_config_from_endpoint(&endpoint).unwrap();
+            let expected = (profile != TlsProfile::Chrome).then_some(profile);
+            assert_eq!(config.tls_profile, expected);
+        }
+    }
+
+    #[test]
     fn test_roundtrip_with_dns_upstreams_and_name() {
         let config = DeepLinkConfig {
-            hostname: "vpn.example.com".to_string(),
+            hostname: Some("vpn.example.com".to_string()),
             addresses: vec!["1.2.3.4:443".to_string()],
-            username: "alice".to_string(),
-            password: "s3cr3t".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("s3cr3t".to_string()),
             client_random_prefix: None,
+            client_random_auth_key: None,
+            tls_profile: None,
             custom_sni: None,
             has_ipv6: true,
             skip_verification: false,
@@ -220,6 +359,7 @@ mod tests {
             anti_dpi: false,
             dns_upstreams: vec!["tls://dns.adguard-dns.com".to_string()],
             name: Some("Example VPN".to_string()),
+            subscription_url: None,
         };
 
         let uri = trusttunnel_deeplink::encode(&config).unwrap();
@@ -233,11 +373,13 @@ mod tests {
     #[test]
     fn test_roundtrip_without_dns_upstreams() {
         let config = DeepLinkConfig {
-            hostname: "vpn.example.com".to_string(),
+            hostname: Some("vpn.example.com".to_string()),
             addresses: vec!["1.2.3.4:443".to_string()],
-            username: "alice".to_string(),
-            password: "s3cr3t".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("s3cr3t".to_string()),
             client_random_prefix: None,
+            client_random_auth_key: None,
+            tls_profile: None,
             custom_sni: None,
             has_ipv6: true,
             skip_verification: false,
@@ -246,6 +388,7 @@ mod tests {
             anti_dpi: false,
             dns_upstreams: vec![],
             name: None,
+            subscription_url: None,
         };
 
         let uri = trusttunnel_deeplink::encode(&config).unwrap();
@@ -282,5 +425,241 @@ mod tests {
         let ep: Endpoint = toml::from_str(toml_str).unwrap();
         assert_eq!(ep.dns_upstreams, vec!["tls://dns.adguard-dns.com"]);
         assert_eq!(ep.name, Some("Example VPN".to_string()));
+    }
+
+    // Two-certificate PEM chain: leaf (CN=vpn.example.com) + CA (CN=Test CA)
+    const TEST_CERT_CHAIN_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIC/DCCAeSgAwIBAgIUCI9VIilTMYZq4JfFnFjCuQsAiGIwDQYJKoZIhvcNAQEL\n\
+BQAwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjAyMjYxMzEyMDBaFw0yNzAyMjYx\n\
+MzEyMDBaMBoxGDAWBgNVBAMMD3Zwbi5leGFtcGxlLmNvbTCCASIwDQYJKoZIhvcN\n\
+AQEBBQADggEPADCCAQoCggEBAKnrz9FwFq2xRpOu0D+2hFwymMaixPr556MuB4P1\n\
+nLv8vqRQ3MBZn7p48QTywO5OAqIDL27hpigM1e2tc45UuAuaMYoz+Ryty3O75k9X\n\
+sdYaVaupOLNWBtbjNntRzFgMpYwbz+lZYuaKqwdRmCJM71Af2jt7aPGSUXeMMR/A\n\
+QZZNlRfQuA6NdmhzNsXjaA6xLDBYPk1nGYnFpMxOTlOD9jhM/lImrAMDBATEoMXO\n\
+CyhEclgbJtYla6D5Q5Go3NlbMLPr6zOddoL5g7MkQmerODiWlLAlMPIvC33Bz9FU\n\
+Dn5wVJ8G5gSFDjq66cL30a9Gq8lWStuy9d3WeXSY5WcBzoMCAwEAAaNCMEAwHQYD\n\
+VR0OBBYEFB/yEYFRHwyDdA8/EaeiIi/padZgMB8GA1UdIwQYMBaAFGuqVmspjq2L\n\
+h+FhwZJL3VYEm58DMA0GCSqGSIb3DQEBCwUAA4IBAQBqloNE2yxi/6x3KMOVS4bN\n\
++576mpwU+Kx3bDvAvEP8kNtnvOvLKYATaIHsWK+uHvVjYPf7Nw1InUg3GKnE86IH\n\
+mr1PgUri9ECKucg9UkOyzdS2VdeWeL+ME2POpg3ARXici5vUngzcKPQmVBu27PSK\n\
+dUgkNHQPSxWkBytrxLBi3dynL5qnyoOfzmXkl1odV5XPE77NtvoR4LD5z1/Tn4a1\n\
+StvzAN22qiDLkP4MwOir5r21bShJt4otXyNXFZHA0gE19AjLxmknms8D2v3L4ytx\n\
+UGXW9acA8MoG1D+TT6jQjGqupznNL/73xMRYazqFjaVCpmaaSYGP41AkLsHuiMti\n\
+-----END CERTIFICATE-----\n\
+-----BEGIN CERTIFICATE-----\n\
+MIIDBTCCAe2gAwIBAgIUJQlOhwer2yHQbyhVtk86+1587qowDQYJKoZIhvcNAQEL\n\
+BQAwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjAyMjYxMzEyMDBaFw0yNzAyMjYx\n\
+MzEyMDBaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IB\n\
+DwAwggEKAoIBAQCbWJQG4lT5uK571FUQqgZuPcfeCtuvI+WCIfxmGk58zI0wmBDS\n\
+zaZroUVvcEV4qva+03hDENsKNTypDDlMrd83qzc3rEOLBezNrSQVlbiTNG7lYHU1\n\
+3lw9//BlvNmjVBHcQ0643Q+XilG7sDSt3KuqoAT2CiLxm4A/xVN/uzfAoBZhFn5h\n\
+oik448kqXXNh6PsofoZO3jTh+4JZuD++xvj+cVdKzH25UIWWCJxBrNqR9zXo8WO5\n\
+UFcxxVWnHSqpS8dvpFGVj6B7kyjZZb7TSYYuEJoMplN3uR25nMHgrXse0mvatCRi\n\
+uDygNx6Vzg2R7akQXD0bqBVyRmzKY/xAO7CLAgMBAAGjUzBRMB0GA1UdDgQWBBRr\n\
+qlZrKY6ti4fhYcGSS91WBJufAzAfBgNVHSMEGDAWgBRrqlZrKY6ti4fhYcGSS91W\n\
+BJufAzAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCII03BWTUn\n\
+nT2HJrh67ywq34UwWFqqJA0AQIetpS933waW01yr7YJxq3TAznVgsiXKkU/9bFvx\n\
+9u4mnzMHy+LJeGw5TtveDmKz22Jr45KH0ug3kikqdPVqB+ur2Kx73ao0SXFCyeIi\n\
+6E57QnwyAWmSxIKzjIDreMr0Y2tWRfwvgsRkxZZP3Ps+SQakz6yfYoSJesJxJ0o2\n\
+OzTTMTfK4lR2f/QP4MGp8E0dImkfm9eLq6be8VoaNt2nx1MqiD2AxMF3w7FAXmCS\n\
+jhjuhML7Zp8c0/3g+r/60sv/9x4DrPeXTYrGCK+qLgZ1qxpwIARNbl780fGnZCIf\n\
+omxU7kknZApM\n\
+-----END CERTIFICATE-----\n";
+
+    fn sample_endpoint() -> Endpoint {
+        Endpoint {
+            hostname: "vpn.example.com".into(),
+            addresses: vec!["1.2.3.4:443".into(), "[::1]:8443".into()],
+            has_ipv6: false,
+            username: "alice".into(),
+            password: "s3cr3t".into(),
+            client_random: "aabb/ffff".into(),
+            client_random_auth_key: "aabbccdd".into(),
+            skip_verification: true,
+            certificate: Some(TEST_CERT_CHAIN_PEM.into()),
+            upstream_protocol: "http3".into(),
+            tls_profile: "firefox".into(),
+            anti_dpi: true,
+            custom_sni: "sni.example.com".into(),
+            dns_upstreams: vec!["tls://dns.adguard-dns.com".into()],
+            name: Some("Example VPN".into()),
+        }
+    }
+
+    #[test]
+    fn test_deeplink_config_from_endpoint_maps_fields() {
+        let config = deeplink_config_from_endpoint(&sample_endpoint()).unwrap();
+
+        assert_eq!(config.hostname.as_deref(), Some("vpn.example.com"));
+        assert_eq!(config.addresses, vec!["1.2.3.4:443", "[::1]:8443"]);
+        assert_eq!(config.username.as_deref(), Some("alice"));
+        assert_eq!(config.password.as_deref(), Some("s3cr3t"));
+        assert_eq!(config.client_random_prefix.as_deref(), Some("aabb"));
+        assert_eq!(config.client_random_auth_key.as_deref(), Some("aabbccdd"));
+        assert_eq!(config.tls_profile, Some(TlsProfile::Firefox));
+        assert_eq!(config.custom_sni.as_deref(), Some("sni.example.com"));
+        assert!(!config.has_ipv6);
+        assert!(config.skip_verification);
+        assert!(config.anti_dpi);
+        assert_eq!(config.upstream_protocol, Protocol::Http3);
+        assert_eq!(config.name.as_deref(), Some("Example VPN"));
+        assert_eq!(config.dns_upstreams, vec!["tls://dns.adguard-dns.com"]);
+        assert_eq!(config.subscription_url, None);
+
+        let certificate = config.certificate.expect("certificate must be exported");
+        let pem = trusttunnel_deeplink::cert::der_to_pem(&certificate).unwrap();
+        assert_eq!(pem.matches("-----BEGIN CERTIFICATE-----").count(), 2);
+    }
+
+    #[test]
+    fn test_deeplink_config_from_endpoint_omits_empty_optionals() {
+        let endpoint = Endpoint {
+            hostname: "vpn.example.com".into(),
+            addresses: vec!["1.2.3.4:443".into()],
+            has_ipv6: true,
+            username: "alice".into(),
+            password: "s3cr3t".into(),
+            ..Default::default()
+        };
+
+        let config = deeplink_config_from_endpoint(&endpoint).unwrap();
+
+        assert_eq!(config.client_random_prefix, None);
+        assert_eq!(config.client_random_auth_key, None);
+        assert_eq!(config.tls_profile, None);
+        assert_eq!(config.custom_sni, None);
+        assert_eq!(config.certificate, None);
+        assert_eq!(config.name, None);
+        assert!(config.dns_upstreams.is_empty());
+        assert_eq!(config.upstream_protocol, Protocol::Http2);
+        assert!(config.has_ipv6);
+    }
+
+    #[test]
+    fn test_deeplink_config_from_endpoint_omits_default_tls_profile() {
+        let mut endpoint = sample_endpoint();
+        endpoint.tls_profile = Endpoint::default_tls_profile();
+
+        let config = deeplink_config_from_endpoint(&endpoint).unwrap();
+
+        assert_eq!(config.tls_profile, None);
+    }
+
+    #[test]
+    fn test_deeplink_config_from_endpoint_rejects_unknown_tls_profile() {
+        let mut endpoint = sample_endpoint();
+        endpoint.tls_profile = "netscape".into();
+
+        let error = deeplink_config_from_endpoint(&endpoint)
+            .err()
+            .expect("unknown tls_profile must be rejected");
+
+        assert_eq!(error, "unsupported tls_profile: netscape");
+    }
+
+    #[test]
+    fn test_deeplink_config_from_endpoint_canonicalizes_default_tls_profile_alias() {
+        let mut endpoint = sample_endpoint();
+        endpoint.tls_profile = "default".into();
+
+        let config = deeplink_config_from_endpoint(&endpoint).unwrap();
+
+        assert_eq!(config.tls_profile, Some(TlsProfile::BoringSsl));
+    }
+
+    #[test]
+    fn test_deeplink_config_from_endpoint_upstream_protocol() {
+        let mut endpoint = sample_endpoint();
+
+        endpoint.upstream_protocol = "http3".into();
+        assert_eq!(
+            deeplink_config_from_endpoint(&endpoint)
+                .unwrap()
+                .upstream_protocol,
+            Protocol::Http3
+        );
+
+        for value in ["http2", "auto", ""] {
+            endpoint.upstream_protocol = value.into();
+            assert_eq!(
+                deeplink_config_from_endpoint(&endpoint)
+                    .unwrap()
+                    .upstream_protocol,
+                Protocol::Http2
+            );
+        }
+
+        endpoint.upstream_protocol = "http1".into();
+        assert!(deeplink_config_from_endpoint(&endpoint).is_err());
+    }
+
+    #[test]
+    fn test_endpoint_deeplink_roundtrip() {
+        let endpoint = sample_endpoint();
+        let config = deeplink_config_from_endpoint(&endpoint).unwrap();
+        let uri = trusttunnel_deeplink::encode(&config).unwrap();
+        let decoded = trusttunnel_deeplink::decode(&uri).unwrap();
+        let restored = endpoint_from_deeplink_config(decoded).unwrap();
+
+        assert_eq!(restored.hostname, endpoint.hostname);
+        assert_eq!(restored.addresses, endpoint.addresses);
+        assert_eq!(restored.username, endpoint.username);
+        assert_eq!(restored.password, endpoint.password);
+        assert_eq!(restored.client_random, "aabb");
+        assert_eq!(
+            restored.client_random_auth_key,
+            endpoint.client_random_auth_key
+        );
+        assert_eq!(restored.tls_profile, endpoint.tls_profile);
+        assert_eq!(restored.custom_sni, endpoint.custom_sni);
+        assert_eq!(restored.has_ipv6, endpoint.has_ipv6);
+        assert_eq!(restored.skip_verification, endpoint.skip_verification);
+        assert_eq!(restored.upstream_protocol, "http3");
+        assert_eq!(restored.anti_dpi, endpoint.anti_dpi);
+        assert_eq!(restored.name, endpoint.name);
+        assert_eq!(restored.dns_upstreams, endpoint.dns_upstreams);
+        assert!(restored.certificate.is_some());
+    }
+
+    #[test]
+    fn test_endpoint_export_import_roundtrip() {
+        let original = Endpoint {
+            hostname: "vpn.example.com".into(),
+            addresses: vec!["1.2.3.4:443".into(), "[2001:db8::1]:8443".into()],
+            has_ipv6: false,
+            username: "alice".into(),
+            password: "s3cr3t".into(),
+            client_random: "aabbccdd".into(),
+            client_random_auth_key: "aabbccdd".into(),
+            skip_verification: true,
+            certificate: Some(TEST_CERT_CHAIN_PEM.into()),
+            upstream_protocol: "http3".into(),
+            tls_profile: "safari".into(),
+            anti_dpi: true,
+            custom_sni: "sni.example.com".into(),
+            dns_upstreams: vec!["tls://dns.adguard-dns.com".into(), "8.8.8.8:53".into()],
+            name: Some("Example VPN".into()),
+        };
+
+        // Export the settings as a deep-link.
+        let config = deeplink_config_from_endpoint(&original).unwrap();
+        let uri = trusttunnel_deeplink::encode(&config).unwrap();
+
+        // Reset all settings before importing.
+        let mut endpoint = Endpoint::default();
+        assert!(
+            endpoint != original,
+            "reset endpoint must differ from the original"
+        );
+
+        // Import the deep-link back into the settings.
+        let decoded = trusttunnel_deeplink::decode(&uri).unwrap();
+        endpoint = endpoint_from_deeplink_config(decoded).unwrap();
+
+        assert!(
+            endpoint == original,
+            "endpoint restored from a deep-link must match the original"
+        );
     }
 }

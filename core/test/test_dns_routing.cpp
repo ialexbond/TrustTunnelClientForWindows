@@ -1,5 +1,9 @@
 #include <algorithm>
+#include <chrono>
+#include <mutex>
 #include <optional>
+#include <regex>
+#include <thread>
 #include <tuple>
 
 #include <gtest/gtest.h>
@@ -7,6 +11,7 @@
 #include <openssl/rand.h>
 
 #include "common/utils.h"
+#include "dns_handler.h"
 #include "net/dns_utils.h"
 #include "test_mock_vpn_client.h"
 #include "vpn/internal/tunnel.h"
@@ -1122,6 +1127,40 @@ TEST_F(DnsRoutingAllProxies, ExclusionSuspectsGeneral) {
     ASSERT_EQ(DFMS_SUSPECT_EXCLUSION, ret.status);
 }
 
+TEST_F(DnsRoutingAllProxies, ExclusionSuspectsShortTtl) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    TunnelAddress dst = SocketAddress("8.8.8.8:53");
+    SocketAddress src("127.0.0.1:50001");
+    ClientConnectRequest udp_event{
+            .id = this->vpn.listener_conn_id_generator.get(),
+            .protocol = IPPROTO_UDP,
+            .src = &src,
+            .dst = &dst,
+            .app_name = "TestAppName",
+    };
+    ASSERT_NO_FATAL_FAILURE(raise_and_complete(udp_event));
+    ASSERT_NO_FATAL_FAILURE(accept_and_send(udp_event, "example.org.", LDNS_RR_TYPE_A));
+    system_server->expect({
+            .request = MockDnsServer::Request{.tcp = false, .qtype = LDNS_RR_TYPE_A, .qname = "example.org."},
+            .response =
+                    MockDnsServer::Response{
+                            .rcode = LDNS_RCODE_NOERROR,
+                            .answer = {"example.org. 1 IN A 1.2.3.4"},
+                    },
+    });
+    vpn_event_loop_exit(this->ev_loop.get(), DEFAULT_TIMEOUT);
+    vpn_event_loop_run(this->ev_loop.get());
+    vpn_event_loop_finalize_exit(this->ev_loop.get());
+    ASSERT_EQ(1, this->system_complete);
+    ASSERT_EQ(0, this->user_unexpected);
+    ASSERT_EQ(0, this->system_unexpected);
+    ASSERT_EQ(0, this->system_ipv6_unexpected);
+    // EC-21: the 1 s answer TTL must not shorten the direct hint below the 300 s floor.
+    std::this_thread::sleep_for(std::chrono::milliseconds{1500});
+    auto ret = vpn.domain_filter.match_tag({.addr = SocketAddress("1.2.3.4"), .appname = "TestAppName"});
+    ASSERT_EQ(DFMS_SUSPECT_EXCLUSION, ret.status);
+}
+
 TEST_F(DnsRoutingAllProxies, ExclusionSuspectsSelective) {
     vpn.update_exclusions(VPN_MODE_SELECTIVE, "example.org");
     TunnelAddress dst = SocketAddress("8.8.8.8:53");
@@ -1275,4 +1314,542 @@ TEST_F(DnsRoutingAllProxies, RemoveSvcParamsEchConfig) {
     ASSERT_EQ(1, ldns_rr_list_rr_count(ldns_pkt_answer(pkt.get())));
     str.reset(ldns_rr2str(ldns_rr_list_rr(ldns_pkt_answer(pkt.get()), 0)));
     ASSERT_STREQ("1.tls-ech.dev.\t60\tIN\tHTTPS\t1 .\n", str.get());
+}
+
+// ---- Counters of the numbers-only "[DNSSTAT]" line ----
+
+namespace {
+
+constexpr auto STAT_RUN_LIMIT = ag::Millis{5000};
+// A system DNS query that nobody answers ends with the DNS client's own 30 s timeout at the latest.
+constexpr auto STAT_TIMEOUT_RUN_LIMIT = ag::Millis{45000};
+
+// Captures the "[DNSSTAT]" lines the tunnel logs and puts the default stderr sink back on destruction.
+class DnsStatCapture {
+public:
+    DnsStatCapture() {
+        ag::Logger::set_callback([this](ag::LogLevel, std::string_view message) {
+            if (message.find("[DNSSTAT]") == std::string_view::npos) {
+                return;
+            }
+            while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) {
+                message.remove_suffix(1);
+            }
+            std::scoped_lock l(m_mutex);
+            m_lines.emplace_back(message);
+        });
+    }
+    ~DnsStatCapture() {
+        ag::Logger::set_callback(ag::Logger::LOG_TO_STDERR);
+    }
+
+    DnsStatCapture(const DnsStatCapture &) = delete;
+    DnsStatCapture &operator=(const DnsStatCapture &) = delete;
+    DnsStatCapture(DnsStatCapture &&) = delete;
+    DnsStatCapture &operator=(DnsStatCapture &&) = delete;
+
+    std::vector<std::string> take() {
+        std::scoped_lock l(m_mutex);
+        return std::exchange(m_lines, {});
+    }
+
+private:
+    std::mutex m_mutex;
+    std::vector<std::string> m_lines;
+};
+
+// For every class of resolver, every query ends as exactly one of: answered, bad, unsent or lost.
+void expect_dns_stat_invariant(const DnsStats &s) {
+    const std::pair<const char *, const DnsClassCounters *> classes[] = {
+            {"vpn", &s.vpn}, {"sys4", &s.sys4}, {"sys6", &s.sys6}, {"pub", &s.pub}, {"pub_cf", &s.pub_cf},
+            {"res", &s.res}};
+    for (const auto &[name, c] : classes) {
+        EXPECT_EQ(c->q, c->a + c->bad + c->unsent + c->lost) << name;
+    }
+}
+
+} // namespace
+
+// The user DNS, the IPv4 system server and the IPv6 system server of `DnsRoutingAllProxies`, with the counters
+// read straight from the tunnel.
+class DnsStatTest : public DnsRoutingAllProxies {
+public:
+    SocketAddress src4{"127.0.0.1:50001"};
+    SocketAddress src6{"[::1]:50002"};
+    TunnelAddress dst4 = SocketAddress("8.8.8.8:53");
+    TunnelAddress dst6 = SocketAddress("[2001:4860:4860::8888]:53");
+
+    void SetUp() override {
+        DnsRoutingAllProxies::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        // SetUp already started the system proxies (the empty list, then the mock servers) and the change
+        // notification may still be queued: let it run, then count from zero.
+        run_for(ag::Millis{100});
+        vpn.tunnel->dns_stats = {};
+    }
+
+    const DnsStats &stats() const {
+        return vpn.tunnel->dns_stats;
+    }
+
+    void run_for(ag::Millis duration) {
+        vpn_event_loop_exit(this->ev_loop.get(), duration);
+        vpn_event_loop_run(this->ev_loop.get());
+        vpn_event_loop_finalize_exit(this->ev_loop.get());
+    }
+
+    template <typename Pred>
+    bool run_until(Pred pred, ag::Millis limit) {
+        auto deadline = std::chrono::steady_clock::now() + limit;
+        while (!pred() && std::chrono::steady_clock::now() < deadline) {
+            run_for(ag::Millis{20});
+        }
+        return pred();
+    }
+
+    ClientConnectRequest udp_request(bool ipv6) {
+        return {
+                .id = this->vpn.listener_conn_id_generator.get(),
+                .protocol = IPPROTO_UDP,
+                .src = ipv6 ? &src6 : &src4,
+                .dst = ipv6 ? &dst6 : &dst4,
+                .app_name = "TestAppName",
+        };
+    }
+
+    // Opens an application UDP connection, flags it as the core's own pre-resolve when asked, sends one A query.
+    void send_query(std::string_view name, bool ipv6 = false, bool pre_resolve = false) {
+        ClientConnectRequest event = udp_request(ipv6);
+        ASSERT_NO_FATAL_FAILURE(raise_and_complete(event));
+        if (pre_resolve) {
+            khiter_t it = kh_get(connections_by_id, vpn.tunnel->connections.by_client_id, event.id);
+            ASSERT_NE(it, kh_end(vpn.tunnel->connections.by_client_id));
+            VpnConnection *conn = kh_value(vpn.tunnel->connections.by_client_id, it);
+            vpn.tunnel->dns_handler->notify_vpn_resolver_connection(conn->server_id);
+        }
+        ASSERT_NO_FATAL_FAILURE(accept_and_send(event, AG_FMT("{}.", name), LDNS_RR_TYPE_A));
+    }
+
+    static MockDnsServer::Spec answer_a(std::string_view name) {
+        return {
+                .request = MockDnsServer::Request{.tcp = false, .qtype = LDNS_RR_TYPE_A, .qname = AG_FMT("{}.", name)},
+                .response =
+                        MockDnsServer::Response{
+                                .rcode = LDNS_RCODE_NOERROR,
+                                .answer = {AG_FMT("{}. 60 IN A 1.2.3.4", name)},
+                        },
+        };
+    }
+
+    static MockDnsServer::Spec answer_rcode(std::string_view name, int rcode) {
+        return {
+                .request = MockDnsServer::Request{.tcp = false, .qtype = LDNS_RR_TYPE_A, .qname = AG_FMT("{}.", name)},
+                .response = MockDnsServer::Response{.rcode = rcode},
+        };
+    }
+
+    static MockDnsServer::Spec no_answer(std::string_view name) {
+        return {
+                .request = MockDnsServer::Request{.tcp = false, .qtype = LDNS_RR_TYPE_A, .qname = AG_FMT("{}.", name)},
+                .response = std::nullopt,
+        };
+    }
+};
+
+TEST_F(DnsStatTest, DirectNameCountedOnSystemProxy) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    system_server->expect(answer_a("example.org"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4.a == 1;
+            },
+            STAT_RUN_LIMIT));
+
+    EXPECT_EQ(stats().sys4.q, 1u);
+    EXPECT_EQ(stats().sys4.bad, 0u);
+    EXPECT_EQ(stats().dir_q, 1u);
+    EXPECT_EQ(stats().dir_sys4, 1u);
+    EXPECT_EQ(stats().dir_sys6, 0u);
+    EXPECT_EQ(stats().dir_vpn, 0u); // D-01: a direct-list name is never answered by the VPN DNS
+    EXPECT_EQ(stats().vpn.q, 0u);
+    EXPECT_EQ(stats().res.q, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+// The query of an IPv6 application connection goes through the IPv6 system proxy and counts under `sys6`.
+TEST_F(DnsStatTest, DirectNameFromIpv6AppCountedOnSys6) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org", /*ipv6*/ true));
+    system_ipv6_server->expect(answer_a("example.org"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys6.a == 1;
+            },
+            STAT_RUN_LIMIT));
+
+    EXPECT_EQ(stats().sys6.q, 1u);
+    EXPECT_EQ(stats().sys4.q, 0u);
+    EXPECT_EQ(stats().dir_sys6, 1u);
+    EXPECT_EQ(stats().dir_sys4, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+// No answer at all: the DNS client reports the failure after its own timeout (or the DNS proxy turns the silent
+// upstream into SERVFAIL sooner). Either way the query is `bad`, and a direct-list name is `dir_bad`.
+TEST_F(DnsStatTest, EmptyAnswerCountsBad) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    system_server->expect(no_answer("example.org"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4.bad == 1;
+            },
+            STAT_TIMEOUT_RUN_LIMIT));
+
+    EXPECT_EQ(stats().sys4.q, 1u);
+    EXPECT_EQ(stats().sys4.a, 0u);
+    EXPECT_EQ(stats().dir_bad, 1u);
+    EXPECT_EQ(stats().dir_sys4, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+// The DNS proxy turns "the upstream failed" into a SERVFAIL packet, which is data, not an empty result.
+TEST_F(DnsStatTest, ServfailAnswerCountsBad) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    system_server->expect(answer_rcode("example.org", LDNS_RCODE_SERVFAIL));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4.bad == 1;
+            },
+            STAT_RUN_LIMIT));
+
+    EXPECT_EQ(stats().sys4.a, 0u);
+    EXPECT_EQ(stats().dir_bad, 1u);
+    EXPECT_EQ(stats().dir_sys4, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+// "No such domain" is a real answer from a working resolver.
+TEST_F(DnsStatTest, NxdomainIsAnAnswer) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    system_server->expect(answer_rcode("example.org", LDNS_RCODE_NXDOMAIN));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4.a == 1;
+            },
+            STAT_RUN_LIMIT));
+
+    EXPECT_EQ(stats().sys4.bad, 0u);
+    EXPECT_EQ(stats().dir_sys4, 1u);
+    expect_dns_stat_invariant(stats());
+}
+
+// Only IPv6 system servers: no IPv4 system client, so an IPv4 application's query cannot be sent.
+TEST_F(DnsStatTest, UnsentQueryCountsUnsent) {
+    SystemDnsServers servers = dns_manager_get_system_servers(network_manager->dns);
+    std::erase_if(servers.main, [](const SystemDnsServer &server) {
+        return server.address.find('[') == std::string::npos;
+    });
+    ASSERT_FALSE(servers.main.empty());
+    vpn_network_manager_update_system_dns(servers);
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4n == 0 && stats().sys6n == 1;
+            },
+            STAT_RUN_LIMIT));
+
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+
+    EXPECT_EQ(stats().sys4.q, 1u);
+    EXPECT_EQ(stats().sys4.unsent, 1u);
+    EXPECT_EQ(stats().sys4.a, 0u);
+    EXPECT_EQ(stats().dir_q, 1u);
+    EXPECT_EQ(stats().dir_bad, 1u);
+    expect_dns_stat_invariant(stats());
+}
+
+TEST_F(DnsStatTest, InvariantAcrossProxyRestart) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org example.net");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    ASSERT_NO_FATAL_FAILURE(send_query("example.net"));
+    ASSERT_EQ(stats().sys4.q, 2u);
+    ASSERT_EQ(stats().sys4.a + stats().sys4.bad, 0u);
+    uint64_t restarts_before = stats().sysrst;
+
+    // The queries are pending when the proxy is replaced; their answers can no longer arrive.
+    vpn.tunnel->dns_handler->on_network_change();
+
+    EXPECT_EQ(stats().sys4.lost, 2u);
+    EXPECT_EQ(stats().dir_bad, 2u);
+    EXPECT_EQ(stats().sysrst, restarts_before + 1);
+    expect_dns_stat_invariant(stats());
+}
+
+// D-07: names that match no domain rule keep going to the VPN DNS (here the user DNS proxy).
+TEST_F(DnsStatTest, UnlistedNameCountedUnderVpn) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("github.com"));
+    user_server->expect(answer_a("github.com"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().vpn.a == 1;
+            },
+            STAT_RUN_LIMIT));
+
+    EXPECT_EQ(stats().vpn.q, 1u);
+    EXPECT_EQ(stats().dir_q, 0u);
+    EXPECT_EQ(stats().dir_vpn, 0u);
+    EXPECT_EQ(stats().sys4.q, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+TEST_F(DnsStatTest, PreResolveCountedApart) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("github.com", /*ipv6*/ false, /*pre_resolve*/ true));
+    user_server->expect(answer_a("github.com"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().res.a == 1;
+            },
+            STAT_RUN_LIMIT));
+    // The same on the system route, for a direct-list name: counted as `res`, not as `sys4` and not as `dir_*`.
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org", /*ipv6*/ false, /*pre_resolve*/ true));
+    system_server->expect(answer_a("example.org"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().res.a == 2;
+            },
+            STAT_RUN_LIMIT));
+
+    EXPECT_EQ(stats().res.q, 2u);
+    EXPECT_EQ(stats().vpn.q, 0u);
+    EXPECT_EQ(stats().sys4.q, 0u);
+    EXPECT_EQ(stats().sys6.q, 0u);
+    EXPECT_EQ(stats().dir_q, 0u);
+    EXPECT_EQ(stats().dir_sys4, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+// EC-44: the exclusions change after the query was sent. The answer still counts into the class and the direct
+// flag it was sent with, even though the name would now be routed to the VPN.
+TEST_F(DnsStatTest, ClassFixedAtSend) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    ASSERT_EQ(stats().sys4.q, 1u);
+    vpn.update_exclusions(VPN_MODE_GENERAL, "");
+    system_server->expect(answer_a("example.org"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4.a == 1;
+            },
+            STAT_RUN_LIMIT));
+
+    EXPECT_EQ(stats().dir_q, 1u);
+    EXPECT_EQ(stats().dir_sys4, 1u);
+    EXPECT_EQ(stats().vpn.a, 0u);
+    EXPECT_EQ(stats().dir_vpn, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+TEST_F(DnsStatTest, SystemServerFacts) {
+    vpn_network_manager_update_system_dns({.main = {{.address = "127.0.0.1:5301"}, {.address = "127.0.0.2:5302"}}});
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sysrst >= 1 && stats().sys4n == 2;
+            },
+            STAT_RUN_LIMIT));
+    EXPECT_EQ(stats().sys4n, 2u);
+    EXPECT_EQ(stats().sys6n, 0u);
+    EXPECT_EQ(stats().sysfb, 0u);
+
+    // An empty list: the unfiltered public servers replace it.
+    vpn_network_manager_update_system_dns({});
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sysfb == 1;
+            },
+            STAT_RUN_LIMIT));
+    EXPECT_GT(stats().sys4n, 0u);
+}
+
+// The core's own Kill Switch setting is the only Kill Switch fact the line reports (EC-13).
+TEST_F(DnsStatTest, KillSwitchFactFromCoreSettings) {
+    DnsStatCapture capture;
+    for (bool on : {true, false}) {
+        vpn.kill_switch_on = on;
+        capture.take();
+        vpn.tunnel->print_stats(true);
+        std::vector<std::string> lines = capture.take();
+        ASSERT_EQ(lines.size(), 1u);
+        EXPECT_NE(lines.front().find(on ? " ks=1 end=1" : " ks=0 end=1"), std::string::npos) << lines.front();
+    }
+}
+
+// Same as `DnsStatTest`, but the line is checked for names and addresses.
+using DnsStatSpyTest = DnsStatTest;
+
+// D-29: the line carries integers and fixed keys only, also with a user DNS, a name on the direct list and an
+// IPv6 system server in the list.
+TEST_F(DnsStatSpyTest, LineCarriesNoNameOrAddress) {
+    SystemDnsServers servers = dns_manager_get_system_servers(network_manager->dns);
+    servers.main.push_back({.address = "[fd00::1]:53"});
+    vpn_network_manager_update_system_dns(servers);
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys6n == 2;
+            },
+            STAT_RUN_LIMIT));
+
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    ASSERT_NO_FATAL_FAILURE(send_query("github.com"));
+    system_server->expect(answer_a("example.org"));
+    user_server->expect(answer_a("github.com"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4.a == 1 && stats().vpn.a == 1;
+            },
+            STAT_RUN_LIMIT));
+
+    DnsStatCapture capture;
+    vpn.tunnel->print_stats(true);
+    std::vector<std::string> lines = capture.take();
+    ASSERT_EQ(lines.size(), 1u);
+    const std::string &line = lines.front();
+    size_t tag = line.find("[DNSSTAT]");
+    ASSERT_NE(tag, std::string::npos) << line;
+    std::string tail = line.substr(tag + std::string_view("[DNSSTAT]").size());
+
+    static const std::regex FORMAT(R"(^( [a-z0-9_]+=[0-9]+)+$)");
+    EXPECT_TRUE(std::regex_match(tail, FORMAT)) << tail;
+    EXPECT_EQ(tail.find('.'), std::string::npos) << tail;
+    EXPECT_EQ(tail.find(':'), std::string::npos) << tail;
+    EXPECT_EQ(tail.find('['), std::string::npos) << tail;
+
+    std::vector<std::string> forbidden = {"example", "github", "127", "fd00", "TestAppName"};
+    forbidden.emplace_back(std::to_string(SocketAddress(vpn.listener_config.dns_upstreams.data[0]).port()));
+    for (const SystemDnsServer &server : dns_manager_get_system_servers(network_manager->dns).main) {
+        if (SocketAddress address{server.address}; address.valid() && address.port() != 53) {
+            forbidden.emplace_back(std::to_string(address.port()));
+        }
+    }
+    for (const std::string &word : forbidden) {
+        EXPECT_EQ(tail.find(word), std::string::npos) << word << " in " << tail;
+    }
+}
+
+// The listener path (no user DNS): an included name goes to the VPN upstream and its answer comes back through
+// the DNS handler's own client connection.
+class DnsStatListenerTest : public DnsRoutingBase {
+public:
+    void SetUp() override {
+        DnsRoutingBase::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        vpn.tunnel->dns_stats = {};
+    }
+
+    const DnsStats &stats() const {
+        return vpn.tunnel->dns_stats;
+    }
+
+    std::vector<uint8_t> send_query(std::string_view domain) {
+        dns_utils::EncodeResult encode_result = dns_utils::encode_request({dns_utils::RT_A, domain});
+        EXPECT_TRUE(std::holds_alternative<dns_utils::EncodedRequest>(encode_result));
+        auto request = std::get<dns_utils::EncodedRequest>(std::move(encode_result));
+        ClientRead read_event = {client_id, request.data.data(), std::size(request.data), 0};
+        vpn.tunnel->listener_handler(client_listener, CLIENT_EVENT_READ, &read_event);
+        EXPECT_EQ(read_event.result, int(std::size(request.data)));
+        return std::move(request.data);
+    }
+
+    // Delivers the query as an empty response (QR set, rcode `rcode`) from the endpoint upstream.
+    void answer_from_endpoint(std::vector<uint8_t> response, uint8_t rcode) {
+        ASSERT_GE(response.size(), 12u);
+        response[2] |= 0x80;
+        response[3] = (response[3] & 0xf0) | rcode;
+        ASSERT_FALSE(redirect_upstream->connections.empty());
+        uint64_t server_id = redirect_upstream->connections.back();
+        vpn.tunnel->upstream_handler(redirect_upstream, SERVER_EVENT_CONNECTION_OPENED, &server_id);
+        ServerReadEvent event{.id = server_id, .data = response.data(), .length = response.size()};
+        vpn.tunnel->upstream_handler(redirect_upstream, SERVER_EVENT_READ, &event);
+    }
+};
+
+TEST_F(DnsStatListenerTest, UnlistedNameAnsweredThroughListenerCountsUnderVpn) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    std::vector<uint8_t> query = send_query("github.com");
+    run_event_loop_once();
+
+    EXPECT_EQ(stats().vpn.q, 1u);
+    EXPECT_EQ(stats().vpn.a, 0u);
+    ASSERT_NO_FATAL_FAILURE(answer_from_endpoint(query, 0));
+
+    EXPECT_EQ(stats().vpn.a, 1u);
+    EXPECT_EQ(stats().vpn.bad, 0u);
+    EXPECT_EQ(stats().dir_q, 0u);
+    EXPECT_EQ(stats().dir_vpn, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+TEST_F(DnsStatListenerTest, RefusedAnswerThroughListenerCountsBad) {
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    std::vector<uint8_t> query = send_query("github.com");
+    run_event_loop_once();
+    ASSERT_NO_FATAL_FAILURE(answer_from_endpoint(query, 5));
+
+    EXPECT_EQ(stats().vpn.q, 1u);
+    EXPECT_EQ(stats().vpn.a, 0u);
+    EXPECT_EQ(stats().vpn.bad, 1u);
+    expect_dns_stat_invariant(stats());
+}
+
+// A connection that goes away with an unanswered query leaves the query as lost, so the invariant holds.
+TEST_F(DnsStatListenerTest, UnansweredQueryOfClosedConnectionCountsLost) {
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    send_query("github.com");
+    run_event_loop_once();
+    ASSERT_EQ(stats().vpn.q, 1u);
+
+    vpn.tunnel->reset_connection(client_id);
+    run_event_loop_once();
+
+    EXPECT_EQ(stats().vpn.lost, 1u);
+    expect_dns_stat_invariant(stats());
+}
+
+class DnsStatAltTest : public DnsRoutingBase {
+public:
+    void SetUp() override {
+        // The flag must be set before the tunnel (and thus the DNS handler) is initialized in the base `SetUp`.
+        vpn.listener_config.dns_alt_exclusions_route = true;
+        DnsRoutingBase::SetUp();
+        if (HasFatalFailure()) {
+            return;
+        }
+        vpn.tunnel->dns_stats = {};
+    }
+};
+
+// EC-16: the product never sets the flag. A direct-list query that takes the alternative route is counted as
+// `alt_q` and nothing else.
+TEST_F(DnsStatAltTest, AltRouteCountsAltQ) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.com");
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    ASSERT_NO_FATAL_FAILURE(raise_dns_request("example.com"));
+    run_event_loop_once();
+
+    EXPECT_EQ(vpn.tunnel->dns_stats.alt_q, 1u);
+    EXPECT_EQ(vpn.tunnel->dns_stats.dir_q, 0u);
+    EXPECT_EQ(vpn.tunnel->dns_stats.sys4.q, 0u);
+    EXPECT_EQ(vpn.tunnel->dns_stats.vpn.q, 0u);
+    expect_dns_stat_invariant(vpn.tunnel->dns_stats);
 }

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { ConfirmDialog } from "./ConfirmDialog";
 import i18n from "../../shared/i18n";
@@ -63,19 +63,9 @@ describe("ConfirmDialog", () => {
     expect(screen.getByText("Yes, delete")).toBeInTheDocument();
   });
 
-  it("renders custom cancelText", () => {
-    render(<ConfirmDialog {...defaults} cancelText="Keep it" />);
-    expect(screen.getByText("Keep it")).toBeInTheDocument();
-  });
-
   it("renders custom confirmLabel (legacy)", () => {
     render(<ConfirmDialog {...defaults} confirmLabel="Confirm label" />);
     expect(screen.getByText("Confirm label")).toBeInTheDocument();
-  });
-
-  it("renders custom cancelLabel (legacy)", () => {
-    render(<ConfirmDialog {...defaults} cancelLabel="Cancel label" />);
-    expect(screen.getByText("Cancel label")).toBeInTheDocument();
   });
 
   it("calls onConfirm when confirm button clicked", () => {
@@ -164,5 +154,225 @@ describe("ConfirmDialog", () => {
     expect(confirm).toBeDisabled();
     // Button primitive renders Loader2 with animate-spin when loading
     expect(confirm.querySelector("svg.animate-spin")).toBeInTheDocument();
+  });
+
+  // ══════════════════════════════════════════════════════
+  // Phase 37 (UI-19): the footer goes through ActionRow surface dialog
+  // ══════════════════════════════════════════════════════
+
+  describe("footer buttons (UI-19)", () => {
+    let area = 0;
+    let natural = 0;
+
+    beforeEach(() => {
+      area = 0;
+      natural = 0;
+      // jsdom has no layout: the two widths the wrap rule compares are mocked.
+      vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() => area);
+      vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(() => natural);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    // The close cross is on every dialog now; the footer order assertions are about the answers.
+    const buttons = () =>
+      screen.getAllByRole("button").filter((b) => b.getAttribute("aria-label") !== i18n.t("buttons.close"));
+
+    it("lists cancel then confirm: cancel ghost, confirm danger by default", () => {
+      render(<ConfirmDialog {...defaults} />);
+      expect(buttons().map((b) => b.textContent)).toEqual(["Отмена", "Подтвердить"]);
+      expect(buttons()[0]).toHaveAttribute("data-variant", "ghost");
+      expect(buttons()[1]).toHaveAttribute("data-variant", "danger");
+    });
+
+    it("uses a primary confirm for the warning variant", () => {
+      render(<ConfirmDialog {...defaults} variant="warning" />);
+      expect(buttons()[1]).toHaveAttribute("data-variant", "primary");
+    });
+
+    it("disables confirm alone for confirmDisabled", () => {
+      render(<ConfirmDialog {...defaults} confirmDisabled />);
+      expect(buttons()[0]).toBeEnabled();
+      expect(buttons()[1]).toBeDisabled();
+    });
+
+    it("keeps backdrop and Escape from cancelling while loading", () => {
+      render(<ConfirmDialog {...defaults} loading />);
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(onCancel).not.toHaveBeenCalled();
+    });
+
+    it("puts the first focus on the real cancel button, not on the hidden measuring copy", () => {
+      render(<ConfirmDialog {...defaults} />);
+      expect(document.activeElement).toBe(buttons()[0]);
+      expect(document.activeElement).toHaveTextContent("Отмена");
+    });
+
+    it("keeps one right-aligned row while the buttons fit", () => {
+      area = 400;
+      natural = 300;
+      render(<ConfirmDialog {...defaults} />);
+      const group = screen.getByTestId("action-row-actions");
+      expect(group).toHaveAttribute("data-layout", "single");
+      expect(group.className).toContain("justify-end");
+    });
+
+    it("stacks the buttons full width with the primary on top when they do not fit", () => {
+      area = 300;
+      natural = 420;
+      render(<ConfirmDialog {...defaults} />);
+      const group = screen.getByTestId("action-row-actions");
+      expect(group).toHaveAttribute("data-layout", "stack");
+      expect(group.className).toContain("flex-col-reverse");
+      for (const button of buttons()) expect(button.className).toContain("w-full");
+      // DOM and Tab order stay dismissive first
+      expect(buttons().map((b) => b.textContent)).toEqual(["Отмена", "Подтвердить"]);
+    });
+
+    it("lets a long message wrap while the labels stay on one line", () => {
+      render(<ConfirmDialog {...defaults} message={"word ".repeat(80)} confirmText="Закрыть без сохранения" />);
+      const body = screen.getByText(/word/);
+      expect(body.className).toContain("whitespace-pre-line");
+      expect(body.className).not.toContain("truncate");
+      expect(screen.getByRole("button", { name: "Закрыть без сохранения" }).className).toContain("whitespace-nowrap");
+    });
+  });
+
+  // Review 2026-10-28: the three-answer form (the verbose-log question) — Escape and the cross
+  // take nothing, only the third button runs its own answer.
+  describe("three answers with a close cross", () => {
+    function renderThree(onSecondary: () => void) {
+      render(
+        <ConfirmDialog
+          {...defaults}
+          confirmText="Переподключить сейчас"
+          secondaryLabel="При следующем подключении"
+          onSecondary={onSecondary}
+        />,
+      );
+    }
+
+    it("shows all three answers and the cross", () => {
+      renderThree(vi.fn());
+      for (const name of ["Отмена", "При следующем подключении", "Переподключить сейчас"]) {
+        expect(screen.getByRole("button", { name })).toBeVisible();
+      }
+      expect(screen.getByRole("button", { name: i18n.t("buttons.close") })).toBeVisible();
+    });
+
+    it("the cross calls onCancel, never onSecondary", () => {
+      const onSecondary = vi.fn();
+      renderThree(onSecondary);
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("buttons.close") }));
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(onSecondary).not.toHaveBeenCalled();
+      expect(onConfirm).not.toHaveBeenCalled();
+    });
+
+    it("Escape calls onCancel, never onSecondary", () => {
+      const onSecondary = vi.fn();
+      renderThree(onSecondary);
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(onSecondary).not.toHaveBeenCalled();
+    });
+
+    it("the third button runs only its own answer", () => {
+      const onSecondary = vi.fn();
+      renderThree(onSecondary);
+      fireEvent.click(screen.getByRole("button", { name: "При следующем подключении" }));
+      expect(onSecondary).toHaveBeenCalledTimes(1);
+      expect(onCancel).not.toHaveBeenCalled();
+      expect(onConfirm).not.toHaveBeenCalled();
+    });
+  });
+
+  // Owner rule 8 (39-UAT G-39-19): one confirmation rule in the primitive. Every dialog has the
+  // close cross and the decline button «Отмена»; the SSH host-key question is the one marked
+  // exemption because «Отклонить» is a security answer, not a cancel.
+  describe("close cross and decline word (owner rule 8)", () => {
+    const cross = () => screen.getByRole("button", { name: i18n.t("buttons.close") });
+
+    it("shows the close cross and «Отмена» without any prop", () => {
+      render(<ConfirmDialog {...defaults} />);
+      expect(cross()).toBeVisible();
+      expect(screen.getByRole("button", { name: "Отмена" })).toBeVisible();
+    });
+
+    it("the cross declines: onCancel once, never onConfirm", () => {
+      render(<ConfirmDialog {...defaults} />);
+      fireEvent.click(cross());
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(onConfirm).not.toHaveBeenCalled();
+    });
+
+    it("disables the cross and the decline button while loading, and the cross does nothing", () => {
+      render(<ConfirmDialog {...defaults} loading />);
+      expect(cross()).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Отмена" })).toBeDisabled();
+      fireEvent.click(cross());
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(onCancel).not.toHaveBeenCalled();
+    });
+
+    it("keeps the first focus on the decline button, not on the cross", () => {
+      render(<ConfirmDialog {...defaults} />);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Отмена" }));
+    });
+
+    it("host-key exemption: shows the given decline label, and both it and the cross call onCancel", () => {
+      render(<ConfirmDialog {...defaults} cancelLabel="Отклонить" confirmLabel="Доверять" />);
+      expect(screen.queryByRole("button", { name: "Отмена" })).not.toBeInTheDocument();
+      expect(cross()).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Отклонить" }));
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      fireEvent.click(cross());
+      expect(onCancel).toHaveBeenCalledTimes(2);
+      expect(onConfirm).not.toHaveBeenCalled();
+    });
+  });
+
+  // Source guard (T-39-196): the rule erodes if one caller brings its own decline word back.
+  describe("source guard: no per-caller decline words", () => {
+    const sources = import.meta.glob("../../**/*.{ts,tsx}", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+
+    const scanned = Object.entries(sources).filter(([path]) => !path.includes(".test."));
+
+    // The only places the host-key-only decline label may appear: its caller, the primitive that
+    // declares it and the story that shows the exemption.
+    const HOST_KEY_LABEL_FILES = ["/App.tsx", "/ConfirmDialog.tsx", "/ConfirmDialog.stories.tsx"];
+
+    it("scans the sources it is meant to scan", () => {
+      expect(scanned.length).toBeGreaterThan(100);
+      expect(scanned.some(([path]) => path.endsWith("/App.tsx"))).toBe(true);
+    });
+
+    it("no file passes or declares the removed cancelText decline word", () => {
+      const offenders = scanned.filter(([, text]) => /\bcancelText\??\s*[:=]/.test(text)).map(([path]) => path);
+      expect(offenders).toEqual([]);
+    });
+
+    it("only the host-key question (and its story) uses the cancelLabel exemption", () => {
+      const offenders = scanned
+        .filter(([, text]) => /\bcancelLabel\??\s*[:=]/.test(text))
+        .map(([path]) => path)
+        .filter((path) => !HOST_KEY_LABEL_FILES.some((allowed) => path.endsWith(allowed)));
+      expect(offenders).toEqual([]);
+    });
+
+    it("no ConfirmDialog passes the removed cross switch (the cross is always on)", () => {
+      const offenders = scanned
+        .filter(([, text]) =>
+          (text.match(/<ConfirmDialog\b[\s\S]*?\/>/g) ?? []).some((block) => /\bshowCloseButton\b/.test(block)),
+        )
+        .map(([path]) => path);
+      expect(offenders).toEqual([]);
+    });
   });
 });

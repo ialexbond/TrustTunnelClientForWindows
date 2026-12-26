@@ -308,6 +308,133 @@ describe("wizard.integration — WIZARD-05 happy-path + interrupt-then-resume", 
     );
   });
 
+  // R2-CAM-WR-07: the cancel rollback stops with UNINSTALL_SITE_BUSY when a site step of the
+  // app still runs after the 5-minute wait, and with SSH_DPKG_LOCKED when the server goes on
+  // installing its own updates. The server is untouched then. The user must be told to wait and
+  // retry the removal; silently returning to the settings hid that the rollback did not run.
+  it.each(["UNINSTALL_SITE_BUSY", "SSH_DPKG_LOCKED"])("cancel whose rollback stops with %s shows the busy sentence instead of returning silently", async (busy) => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "deploy_server") return new Promise<string>(() => {});
+      if (cmd === "uninstall_server") return Promise.reject(busy);
+      return Promise.resolve(null);
+    });
+
+    const { result } = renderWizard();
+    act(() => {
+      result.current.setHost("10.0.0.1");
+      result.current.setSshPassword("pass");
+      result.current.setVpnUsername("user1");
+      result.current.setVpnPassword("vpnpass");
+    });
+    act(() => {
+      void result.current.handleDeploy();
+    });
+
+    await act(async () => {
+      await result.current.handleCancelDeploy();
+    });
+
+    expect(result.current.step).toBe("error");
+    expect(result.current.errorMessage).toBe(busy);
+    expect(result.current.errorAction).toBe("errors.action.uninstall_server");
+    // The cancel is over: the button state is released and a retry can start a clean run.
+    expect(result.current.cancellingDeploy).toBe(false);
+  });
+
+  it("cancel whose rollback fails for any other reason still returns to the endpoint settings", async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "deploy_server") return new Promise<string>(() => {});
+      if (cmd === "uninstall_server") return Promise.reject("SSH_TIMEOUT|10.0.0.1:22");
+      return Promise.resolve(null);
+    });
+
+    const { result } = renderWizard();
+    act(() => {
+      result.current.setHost("10.0.0.1");
+      result.current.setSshPassword("pass");
+      result.current.setVpnUsername("user1");
+      result.current.setVpnPassword("vpnpass");
+    });
+    act(() => {
+      void result.current.handleDeploy();
+    });
+
+    await act(async () => {
+      await result.current.handleCancelDeploy();
+    });
+
+    expect(result.current.step).toBe("endpoint");
+  });
+
+  // G-39-24 (owner rule 11): after «Отмена установки» the install screen shows a plain
+  // cancelling view, so neither a step event nor a log line may reach it while the rollback
+  // runs. The dying run streams opId-stamped lines; the rollback's own lines carry opId 0
+  // (unstamped), which passed the log listener's op-id gates before the cancelling gate.
+  it("after the cancel press no deploy-step or deploy-log event changes what the install screen holds", async () => {
+    let resolveUninstall: ((v: null) => void) | undefined;
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "deploy_server") return new Promise<string>(() => {});
+      if (cmd === "uninstall_server") {
+        return new Promise<null>((resolve) => {
+          resolveUninstall = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { result } = renderWizard();
+    act(() => {
+      result.current.setHost("10.0.0.1");
+      result.current.setSshPassword("pass");
+      result.current.setVpnUsername("user1");
+      result.current.setVpnPassword("vpnpass");
+    });
+    act(() => {
+      void result.current.handleDeploy();
+    });
+    expect(result.current.step).toBe("deploying");
+
+    // The running install: the first run of the hook is op 1.
+    act(() => {
+      emit("deploy-step", { step: "service", status: "running", message: "service", opId: 1 });
+      emit("deploy-log", { message: "Executing: systemctl start trusttunnel", level: "info", opId: 1 });
+    });
+    const stepsAtPress = JSON.stringify(result.current.deploySteps);
+    const logsAtPress = JSON.stringify(result.current.deployLogs);
+    expect(Object.keys(result.current.deploySteps)).toEqual(["service"]);
+    expect(result.current.deployLogs).toHaveLength(1);
+
+    // Press the button; uninstall_server stays pending (the rollback is running).
+    let cancelDone: Promise<void>;
+    act(() => {
+      cancelDone = result.current.handleCancelDeploy();
+    });
+    expect(result.current.cancellingDeploy).toBe(true);
+
+    act(() => {
+      // The cancelled run's own events (opId 1), then unstamped ones (opId 0 / absent).
+      emit("deploy-step", { step: "security", status: "running", message: "late", opId: 1 });
+      emit("deploy-step", { step: "security", status: "running", message: "late", opId: 0 });
+      emit("deploy-log", { message: "Executing: ufw allow 443", level: "info", opId: 1 });
+      emit("deploy-log", { message: "Executing: rm -rf /opt/trusttunnel", level: "info", opId: 0 });
+      emit("deploy-log", { message: "Executing: apt-get purge", level: "info" });
+    });
+
+    expect(result.current.cancellingDeploy).toBe(true);
+    expect(JSON.stringify(result.current.deploySteps)).toBe(stepsAtPress);
+    expect(JSON.stringify(result.current.deployLogs)).toBe(logsAtPress);
+
+    // The rollback ends: the wizard returns to the endpoint settings as before. The
+    // uninstall call starts only after the awaited cancel_deploy signal, so wait for it.
+    await vi.waitFor(() => expect(resolveUninstall).toBeDefined());
+    await act(async () => {
+      resolveUninstall?.(null);
+      await cancelDone;
+    });
+    expect(result.current.cancellingDeploy).toBe(false);
+    expect(result.current.step).toBe("endpoint");
+  });
+
   // ─── (4) UAT 06-uat fix 10: a failed install must NOT flip to a false «done» ──
   //
   // Root cause: the deploy-step listener's `done` and `error` branches were independent

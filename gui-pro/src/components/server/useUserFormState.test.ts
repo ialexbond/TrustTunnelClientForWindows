@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
 import { renderHook, act, waitFor } from "@testing-library/react";
+import i18n from "../../shared/i18n";
 import { invoke } from "@tauri-apps/api/core";
 import {
   useUserFormState,
@@ -193,6 +194,41 @@ describe("useUserFormState — dirty tracking (Edit)", () => {
   });
 });
 
+describe("useUserFormState — config load failure (FIX-03)", () => {
+  it("sets a presented error: the action sentence for an unknown error, the raw text only as detail", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "server_get_user_config") throw new Error("config load boom");
+      return null;
+    });
+    const { result } = renderHook(() =>
+      useUserFormState(baseArgs({ mode: "edit", editUsername: "bob", _storybook: false })),
+    );
+    await waitFor(() => expect(result.current.configError).not.toBeNull());
+    expect(result.current.configError?.text).toBe(i18n.t("errors.action.load_user_config"));
+    expect(result.current.configError?.text).not.toContain("config load boom");
+    expect(result.current.configError?.detail).toContain("config load boom");
+  });
+
+  it("settings that could not be read are told, and a save cannot write defaults over them", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "server_get_user_config") return { client_random_prefix: null, cidr: null };
+      if (cmd === "server_get_user_advanced") throw new Error("SSH_EXEC_FAILED|no exit status");
+      return null;
+    });
+    const { result } = renderHook(() =>
+      useUserFormState(baseArgs({ mode: "edit", editUsername: "bob", _storybook: false })),
+    );
+    await waitFor(() => expect(result.current.configLoading).toBe(false));
+    expect(result.current.configError).not.toBeNull();
+    act(() => {
+      result.current.setPasswordEditing(true);
+      result.current.setNewPassword("Str0ng-Pass!word");
+    });
+    expect(result.current.isPasswordDirty).toBe(true);
+    expect(result.current.canSubmit).toBe(false);
+  });
+});
+
 describe("useUserFormState — D-29 secret safety", () => {
   it("never logs the password through the activity-log sink", () => {
     const { result } = renderHook(() => useUserFormState(baseArgs()));
@@ -224,7 +260,7 @@ describe("useUserFormState — H-01: stale initialDeeplinkRef on close (dirty le
   // banner that does not correspond to any user edit. The fix resets the snapshot
   // ref in the cleanup so the baseline tracks the visible (reset) deeplink.
   it("resets the snapshot baseline on close so no false dirty survives into reopen", async () => {
-    // Edit load: a server user whose rule has anti-DPI ON (client_random_prefix
+    // Edit load: a server user whose rule has a mark (client_random_prefix
     // present) → the loaded snapshot differs from DEFAULT_DEEPLINK (antiDpi=true
     // vs the post-reset deeplink). This is the exact state that leaks a false
     // dirty if the ref is not reset alongside the deeplink.
@@ -254,8 +290,8 @@ describe("useUserFormState — H-01: stale initialDeeplinkRef on close (dirty le
 
     // After cleanup, the visible deeplink is back to defaults. The dirty baseline
     // MUST track that reset — otherwise isDeeplinkDirty compares bob's stale
-    // (antiDpi=true) snapshot against the default (antiDpi=true ⇒ different cidr)
-    // deeplink and reports a false dirty for a closed, edit-free form.
+    // snapshot (antiDpi=true, a cidr) against the default deeplink and reports a
+    // false dirty for a closed, edit-free form.
     expect(result.current.deeplink).toEqual(DEFAULT_DEEPLINK);
     expect(result.current.isDeeplinkDirty).toBe(false);
   });
@@ -298,5 +334,44 @@ describe("useUserFormState — H-02: refresh baseline on external config change"
       }),
     );
     expect(result.current.isDeeplinkDirty).toBe(false);
+  });
+});
+
+describe("useUserFormState — D-29 log lines and copied detail (plan 35-23)", () => {
+  const SECRETS = ["alice-secret", "Hunter2pw!", "vpn.example.com"];
+
+  it("logs no user name on open and no error text on a config load failure; the detail is scrubbed of the typed values", async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "server_get_user_config") {
+        throw new Error("SSH_EXEC_FAILED|alice-secret Hunter2pw! vpn.example.com leaktail");
+      }
+      return null;
+    });
+    const { result } = renderHook(() =>
+      useUserFormState(
+        baseArgs({
+          mode: "edit",
+          editUsername: "alice-secret",
+          sshParams: { ...sshParams, host: "vpn.example.com", password: "Hunter2pw!" },
+          _storybook: false,
+        }),
+      ),
+    );
+    await waitFor(() => expect(result.current.configError).not.toBeNull());
+
+    const lines = activityLog.mock.calls.flatMap((c: unknown[]) =>
+      c.filter((a): a is string => typeof a === "string"),
+    );
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      for (const secret of [...SECRETS, "leaktail"]) expect(line).not.toContain(secret);
+      expect(line).not.toMatch(/\buser=/);
+    }
+    const failed = lines.filter((l) => l.includes("user.config.load_failed"));
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain("code=SSH_EXEC_FAILED");
+
+    const detail = result.current.configError?.detail ?? "";
+    for (const secret of SECRETS) expect(detail).not.toContain(secret);
   });
 });

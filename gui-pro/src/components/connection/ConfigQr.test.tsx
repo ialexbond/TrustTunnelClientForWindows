@@ -121,6 +121,17 @@ describe("ConfigQr", () => {
   });
 
   // ── B-15: loading / error / retry states ────────────────────────────────────
+  // IN-13 / IN-19 (whole-phase review): a copy that fails says so instead of doing nothing.
+  it("says when copying the link failed", async () => {
+    vi.mocked(invoke).mockResolvedValue(MOCK_DEEPLINK);
+    vi.mocked(navigator.clipboard.writeText).mockRejectedValueOnce(new Error("denied"));
+    render(<ConfigQr isOpen config={CONFIG} onClose={vi.fn()} />);
+    await screen.findByRole("button", { name: QR_ARIA });
+    fireEvent.click(screen.getByRole("button", { name: "Скопировать ссылку" }));
+    expect(await screen.findByText(i18n.t("errors.copy_failed"))).toBeInTheDocument();
+    expect(screen.queryByText(LINK_COPIED)).not.toBeInTheDocument();
+  });
+
   it("shows a skeleton while loading, an ErrorBanner + Retry on failure, and re-invokes on Retry", async () => {
     // 1st invoke: never resolves (pending) → loading affordance.
     let resolveFirst!: (v: string) => void;
@@ -136,6 +147,8 @@ describe("ConfigQr", () => {
 
     // Now drive the error state: re-mount with an invoke that rejects.
     vi.mocked(invoke).mockReset();
+    // The error is presented through the activity-log hook, which also invokes the bridge.
+    vi.mocked(invoke).mockResolvedValue(undefined);
     vi.mocked(invoke).mockRejectedValueOnce(new Error("boom"));
     rerender(<ConfigQr isOpen config={{ ...CONFIG, path: "C:/app/other.toml" }} onClose={vi.fn()} />);
 
@@ -152,6 +165,24 @@ describe("ConfigQr", () => {
         configPath: "C:/app/other.toml",
       });
     });
+  });
+
+  // FIX-03: a failed link build shows one sentence, never the raw backend text; the raw text
+  // (with the user folder redacted) is reachable only through the copy-details button.
+  it("shows a sentence with a copy-details button when the link cannot be built, never raw text", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined); // activity-log writes
+    vi.mocked(invoke).mockRejectedValueOnce(
+      new Error("Failed to parse config at C:/Users/Иван/AppData/x.toml: expected value"),
+    );
+    render(<ConfigQr isOpen config={CONFIG} onClose={vi.fn()} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(i18n.t("errors.action.load_user_link"));
+    expect(screen.queryByText(/Failed to parse/)).toBeNull();
+    expect(document.body.textContent).not.toContain("Иван");
+    expect(
+      screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
+    ).toBeVisible();
   });
 
   // ── G-30.1-01 (30.1 UAT, T-14): the config file is deleted while this window is open ──────────

@@ -1,88 +1,129 @@
+pub(crate) mod camouflage_site;
 pub mod deploy;
+pub(crate) mod endpoint_release;
+pub(crate) mod login_key;
 pub mod pool;
+pub mod process;
+pub(crate) mod restart;
 pub mod sanitize;
 pub mod server;
-pub mod process;
+pub(crate) mod vpn_change;
 
-use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use russh::client;
 use russh::ChannelMsg;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
 use tauri::Emitter;
 use tokio::sync::{oneshot, Semaphore};
 
 // Re-export everything that lib.rs uses
 pub use deploy::{deploy_server, diagnose_server};
+pub use pool::SshPool;
+pub use process::{check_process_conflict, kill_existing_process};
 pub use server::{
-    check_server_installation, uninstall_server, UninstallSelection, fetch_server_config,
-    add_server_user, server_restart_service, server_stop_service,
-    server_start_service, server_reboot, server_get_logs, server_remove_user,
-    server_get_available_versions, server_get_stats,
-    server_get_uptime,
-    get_server_config, get_cert_info, renew_cert, export_config_deeplink,
-    update_config_feature,
-    get_security_status, install_fail2ban, uninstall_fail2ban,
-    start_fail2ban, stop_fail2ban, start_firewall, stop_firewall,
-    fail2ban_unban, fail2ban_ban, fail2ban_set_jail_config, fail2ban_tail_log,
-    install_firewall, uninstall_firewall, firewall_add_rule, firewall_delete_rule,
-    firewall_set_logging, firewall_tail_log, firewall_set_http_port,
-    // Phase 16 — disable PasswordAuthentication + certbot.timer (D-2.2 + D-5.3)
-    disable_password_auth,
-    // Phase 16 P0-3 #E — re-enable PasswordAuthentication (rollback companion)
-    enable_password_auth,
-    get_certbot_timer_status, enable_certbot_timer, verify_certbot_renewal,
-    NewFirewallRule, JailConfigUpdate,
-    mtproto_install, mtproto_get_status, mtproto_uninstall,
-    // UAT 2026-05-21 — pooled toggle verbs for the new Start/Stop buttons.
-    mtproto_start, mtproto_stop,
-    // UAT 2026-05-20 — re-export MtProtoStatus so the manual #[tauri::command]
-    // for `mtproto_install` in commands/ssh_commands.rs can name its return type.
-    MtProtoStatus,
+    add_server_user,
+    check_server_installation,
     // MtProtoInstallStep is internal-only (emitted via app.emit, not used in signatures)
-    detect_bbr_status, enable_bbr, disable_bbr,
-    // Phase 14.1 — advanced user config
-    server_rotate_user_password, server_add_user_advanced, AddUserRequest,
-    server_update_user_config, server_regenerate_client_prefix,
-    server_fetch_endpoint_cert, server_get_user_config,
+    detect_bbr_status,
+    disable_bbr,
+    // Phase 16 — certbot.timer (D-5.3)
+    enable_bbr,
+    enable_certbot_timer,
+    export_config_deeplink,
     export_config_deeplink_advanced,
+    fail2ban_ban,
+    fail2ban_set_jail_config,
+    fail2ban_tail_log,
+    fail2ban_unban,
+    fetch_server_config,
+    firewall_add_rule,
+    firewall_delete_rule,
+    firewall_tail_log,
     // M-01 — Custom SNI autocomplete
-    get_allowed_sni_list, AllowedSniHost,
-    UserRule, EndpointCertInfo,
-    // FIX-NN — server-side TLV persistence
-    users_advanced,
-    UserAdvanced,
+    get_allowed_sni_list,
+    get_cert_info,
+    get_certbot_timer_status,
     // Phase 15 — vpn.toml bundle reader + raw write (Plan 01). The per-field typed
     // setters (update_listen_address / _log_level / _allow_private / _auth_status /
     // _ping_path / _speedtest_path) were REMOVED — superseded by the generic
     // save_config_file path, zero frontend callers remained.
-    get_config_bundle, write_vpn_toml_raw,
-    // Phase 15 — hosts.toml allowed_sni mutation (Plan 02, REQ-15.A)
-    update_hosts_allowed_sni,
+    get_config_bundle,
+    get_security_status,
+    get_server_config,
+    get_server_geoip,
+    install_fail2ban,
+    install_firewall,
+    mtproto_check_domain,
+    mtproto_get_status,
+    mtproto_install,
+    mtproto_probe_foreign,
+    mtproto_reinstall_clean,
+    mtproto_replace_foreign,
+    mtproto_set_fix,
+    // UAT 2026-05-21 — pooled toggle verbs for the new Start/Stop buttons.
+    mtproto_start,
+    mtproto_stop,
+    mtproto_uninstall,
+    mtproto_upgrade,
+    renew_cert,
+    // Phase 17 — Server Benchmark Check.Place (simplified: no parse_signal/BenchmarkProgress)
+    run_benchmark,
     // Phase 15.1 — generic per-file config save (REQ-15.0 + 15.7 + 15.8)
     save_config_file,
-    // Phase 17 — Server Benchmark Check.Place (simplified: no parse_signal/BenchmarkProgress)
-    run_benchmark, BenchmarkResult,
+    server_add_user_advanced,
+    // Phase 40 (CONN-11) — read-only IPv6 detection
+    server_detect_ipv6,
+    server_fetch_endpoint_cert,
+    server_get_logs,
+    server_get_stats,
+    server_get_uptime,
+    server_get_user_config,
+    server_reboot,
+    server_remove_user,
+    server_restart_service,
+    // Phase 14.1 — advanced user config
+    server_rotate_user_password,
+    server_start_service,
+    server_stop_service,
+    server_update_user_config,
+    start_fail2ban,
+    start_firewall,
+    stop_fail2ban,
+    stop_firewall,
+    uninstall_fail2ban,
+    uninstall_server,
+    update_config_feature,
+    // Phase 15 — hosts.toml allowed_sni mutation (Plan 02, REQ-15.A)
+    update_hosts_allowed_sni,
     // Phase 18 — sidecar update flow (Plan 18-05, REQ-18-UPDATE-FLOW-03..07)
-    update_sidecar, update_sidecar_cancel, UpdateStep, BackupStatus,
+    update_sidecar,
+    // FIX-NN — server-side TLV persistence
+    users_advanced,
+    verify_certbot_renewal,
+    write_vpn_toml_raw,
+    AddUserRequest,
+    AllowedSniHost,
+    BenchmarkResult,
+    EndpointCertInfo,
+    JailConfigUpdate,
+    // UAT 2026-05-20 — re-export MtProtoStatus so the manual #[tauri::command]
+    // for `mtproto_install` in commands/ssh_commands.rs can name its return type.
+    MtProtoStatus,
+    NewFirewallRule,
+    UninstallSelection,
+    UserAdvanced,
+    UserRule,
 };
-// Phase 16 — SSH-key feature (D-1.1..D-2.3, REQ-16-SSH-KEY-*).
-// Re-exported under namespaced names so commands::ssh_commands может вызывать
-// `ssh::ssh_key_*` без prefix collision с existing `keyring_save/load/clear`
-// password helpers (различные KEYRING_SERVICE namespaces).
-pub use server::server_ssh_key::{
-    generate_and_deploy as ssh_key_generate_and_deploy,
-    get_ssh_key_status as ssh_key_get_status,
-    import_pem_and_persist as ssh_key_import_pem,
-    keyring_clear_pem as ssh_key_keyring_clear_pem,
-    keyring_load_pem as ssh_key_keyring_load_pem,
-    keyring_save_pem as ssh_key_keyring_save_pem,
-    validate_pem_format as ssh_key_validate_pem,
-};
-pub use pool::SshPool;
-pub use process::{check_process_conflict, kill_existing_process};
+// Phase 39 (D-05): the install command passes its own options (the plain `mtproto_install`
+// keeps the defaults).
+pub use server::server_ssh_key::keyring_clear_pem as ssh_key_keyring_clear_pem;
+pub(crate) use server::{run_telemt_install, InstallOptions, SecretPolicy};
+// Phase 40 (CONN-11, R-08): the panel switch of an existing server to dual-stack.
+pub use server::server_ipv6::server_enable_ipv6;
 
 // ── Server path constants ──
 pub const ENDPOINT_DIR: &str = "/opt/trusttunnel";
@@ -90,9 +131,18 @@ pub const ENDPOINT_BINARY: &str = "/opt/trusttunnel/trusttunnel_endpoint";
 pub const ENDPOINT_CONFIG: &str = "/opt/trusttunnel/vpn.toml";
 pub const ENDPOINT_SERVICE: &str = "trusttunnel_endpoint";
 
+/// The start of a command that runs the server's program as root in its own folder; the arguments
+/// follow, quoted for the shell of the login. The folder may be closed to that login (the umask of
+/// an administrator is enough), so a `cd` in front of `sudo` would fail there.
+pub(crate) fn endpoint_command(sudo: &str) -> String {
+    format!(
+        r#"{sudo}sh -c 'cd "$1" && shift && exec "$@"' sh {ENDPOINT_DIR} ./{ENDPOINT_SERVICE} vpn.toml hosts.toml"#
+    )
+}
+
 // ─── SSH connection parameters ─────────────────────
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SshParams {
     pub host: String,
     pub port: u16,
@@ -107,19 +157,60 @@ pub struct SshParams {
     /// password and a key was the root cause of "key rejected even though the
     /// password works" (the backend silently preferred the key). `#[serde(default)]`
     /// keeps every existing internal caller (which never sets it) backward-compatible:
-    /// `None` ⇒ the legacy try-key-then-password sequence (Codex #2 / Pitfall 2).
+    /// `None` ⇒ the legacy try-key-then-password sequence (Pitfall 2).
     #[serde(default)]
     pub auth_method: Option<String>,
 }
 
+/// LS-P4 (D-29): `{:?}` of the connection parameters names only the port, the auth choice and
+/// whether each secret is present. The password, the key, the key path (a user path) and the user
+/// and host names (typed text) never reach a log through a debug print.
+impl std::fmt::Debug for SshParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshParams")
+            .field("host", &"***")
+            .field("port", &self.port)
+            .field("ssh_user", &"***")
+            .field("ssh_password_set", &!self.ssh_password.is_empty())
+            .field("key_path_set", &self.key_path.is_some())
+            .field("key_data_set", &self.key_data.is_some())
+            .field("auth_method", &self.auth_method)
+            .finish()
+    }
+}
+
 impl SshParams {
-    #[allow(dead_code)]
+    /// A connection with no app window. An unknown server key is rejected here (E-17 / H2): there
+    /// is no user to ask, so nothing can be pinned.
     pub async fn connect(&self) -> Result<client::Handle<SshHandler>, String> {
-        ssh_connect(&self.host, self.port, &self.ssh_user, &self.ssh_password, self.key_path.as_deref(), self.key_data.as_deref(), self.auth_method.as_deref(), None).await
+        ssh_connect(
+            &self.host,
+            self.port,
+            &self.ssh_user,
+            &self.ssh_password,
+            self.key_path.as_deref(),
+            self.key_data.as_deref(),
+            self.auth_method.as_deref(),
+            None,
+        )
+        .await
     }
 
-    pub async fn connect_with_app(&self, app: tauri::AppHandle) -> Result<client::Handle<SshHandler>, String> {
-        ssh_connect(&self.host, self.port, &self.ssh_user, &self.ssh_password, self.key_path.as_deref(), self.key_data.as_deref(), self.auth_method.as_deref(), Some(app)).await
+    pub async fn connect_with_app(
+        &self,
+        app: tauri::AppHandle,
+    ) -> Result<client::Handle<SshHandler>, String> {
+        ssh_connect(
+            &self.host,
+            self.port,
+            &self.ssh_user,
+            &self.ssh_password,
+            self.key_path.as_deref(),
+            self.key_data.as_deref(),
+            self.auth_method.as_deref(),
+            Some(app),
+        )
+        .await
     }
 }
 
@@ -127,10 +218,8 @@ impl SshParams {
 //
 // The PURE decision of which auth method `ssh_connect` should attempt, factored
 // out so the D-06 fix is unit-testable WITHOUT a live SSH server (the live
-// `authenticate_*` calls need a server; the DECISION does not). russh 0.46
-// returns only `Result<bool>` — there is NO server method list — so D-07 steering
-// downstream is a heuristic keyed on WHICH method we attempted, never a read of a
-// permitted-method list (RESEARCH Priority Finding / Pitfall 3).
+// `authenticate_*` calls need a server; the DECISION does not). What a refusal
+// means is decided by `judge_login`, from the methods the server still takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthAttempt {
     /// Attempt publickey ONLY (from key_path or key_data) — never fall through.
@@ -152,6 +241,39 @@ pub fn auth_plan(auth_method: Option<&str>, _has_key: bool, _has_password: bool)
         Some("password") => AuthAttempt::PasswordOnly,
         _ => AuthAttempt::LegacySequence,
     }
+}
+
+/// The server takes no password at all, only a key.
+const PASSWORD_LOGIN_OFF: &str = "SSH_PASSWORD_LOGIN_OFF";
+/// The server took this login and wants another one on top: a key and a password together.
+const ANOTHER_LOGIN_REQUIRED: &str = "SSH_ANOTHER_LOGIN_REQUIRED";
+
+/// What the answer to one login means. `refused` is the code for a login that the server takes in
+/// general and refused this time.
+fn judge_login(
+    answer: russh::client::AuthResult,
+    tried: russh::MethodKind,
+    refused: &str,
+) -> Result<(), String> {
+    use russh::{client::AuthResult, MethodKind};
+    let (left, one_of_several) = match answer {
+        AuthResult::Success => return Ok(()),
+        AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        } => (remaining_methods, partial_success),
+    };
+    if one_of_several {
+        return Err(ANOTHER_LOGIN_REQUIRED.into());
+    }
+    // A server that asks for the password in a dialog of its own takes passwords too.
+    let takes_passwords =
+        left.contains(&MethodKind::Password) || left.contains(&MethodKind::KeyboardInteractive);
+    let only_keys = left.contains(&MethodKind::PublicKey) && !takes_passwords;
+    if tried == MethodKind::Password && only_keys {
+        return Err(PASSWORD_LOGIN_OFF.into());
+    }
+    Err(refused.into())
 }
 
 // ─── The application's data root ──────────────────────────────────────────────
@@ -383,7 +505,11 @@ fn refuse_to_start(why: DataRootRefusal) -> ! {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
         };
-        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
         let body = wide(&text);
         let caption = wide("TrustTunnel Client Pro");
         MessageBoxW(
@@ -501,7 +627,10 @@ pub fn user_data_dir_with_origin() -> (std::path::PathBuf, DataRootOrigin) {
         // directory would write into the user's live data. The sandbox removes both.
         if let Ok(o) = std::env::var("TT_DATA_DIR_OVERRIDE") {
             if !o.is_empty() {
-                return (ensure_dir(std::path::PathBuf::from(o)), DataRootOrigin::TestOverride);
+                return (
+                    ensure_dir(std::path::PathBuf::from(o)),
+                    DataRootOrigin::TestOverride,
+                );
             }
         }
         let sandbox = std::env::temp_dir().join(format!("tt-test-data-{}", std::process::id()));
@@ -566,7 +695,100 @@ pub fn user_data_dir() -> std::path::PathBuf {
 }
 
 // ── TOFU Host Key Verification ───────────────────
-static PENDING_HOST_VERIFY: StdMutex<Option<oneshot::Sender<bool>>> = StdMutex::new(None);
+
+/// The one fingerprint question waiting for the user, with the key it is about (H1).
+///
+/// There is a single global slot, so the answer has to say WHICH question it answers: a stale
+/// answer to a dialog that already timed out, or to a second server asked about at about the same
+/// time, must not decide the pending one. The entry therefore carries the host and the
+/// fingerprint the user was shown, and `answer_pending` applies an answer only when both match.
+struct PendingVerify {
+    host: String,
+    fingerprint: String,
+    /// Everybody who waits for this answer (see [`set_pending`]).
+    answers: Vec<oneshot::Sender<bool>>,
+}
+
+impl PendingVerify {
+    fn is_about(&self, host: &str, fingerprint: &str) -> bool {
+        self.host == host && self.fingerprint == fingerprint
+    }
+}
+
+static PENDING_HOST_VERIFY: StdMutex<Option<PendingVerify>> = StdMutex::new(None);
+
+/// The slot, also after a panic in a thread that held it (WR-05): `.unwrap()` would then take the
+/// whole app down on the next answer.
+fn pending_question() -> std::sync::MutexGuard<'static, Option<PendingVerify>> {
+    PENDING_HOST_VERIFY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Puts a question into the slot. Returns where its answer arrives, and whether a window has to
+/// open for it.
+///
+/// The same question from another connect joins the one on the screen, and one answer is good for
+/// both: at the start of the app the panel and the update check connect to the saved server at the
+/// same moment, and the first of them was refused before the user had read anything. A different
+/// question that still waits there is dropped with its senders, which makes its `check_server_key`
+/// see a closed channel and reject.
+fn set_pending(
+    slot: &mut Option<PendingVerify>,
+    host: &str,
+    fingerprint: &str,
+) -> (oneshot::Receiver<bool>, bool) {
+    let (tx, rx) = oneshot::channel();
+    match slot {
+        Some(entry) if entry.is_about(host, fingerprint) => {
+            entry.answers.push(tx);
+            (rx, false)
+        }
+        _ => {
+            *slot = Some(PendingVerify {
+                host: host.to_string(),
+                fingerprint: fingerprint.to_string(),
+                answers: vec![tx],
+            });
+            (rx, true)
+        }
+    }
+}
+
+/// Takes a question nobody answered in time out of the slot, with everybody who joined it: its
+/// window closes now. A newer question stays.
+fn expire_pending(slot: &mut Option<PendingVerify>, host: &str, fingerprint: &str) {
+    if slot
+        .as_ref()
+        .is_some_and(|entry| entry.is_about(host, fingerprint))
+    {
+        *slot = None;
+    }
+}
+
+/// Delivers `accepted` to the pending question when `host` and `fingerprint` are the ones it
+/// asked about, and reports whether it did. A mismatch changes nothing: the pending question
+/// stays, and if nobody answers it the check times out and rejects. The values are public, so a
+/// plain comparison is enough.
+fn answer_pending(
+    slot: &mut Option<PendingVerify>,
+    accepted: bool,
+    host: &str,
+    fingerprint: &str,
+) -> bool {
+    match slot.take() {
+        Some(entry) if entry.is_about(host, fingerprint) => {
+            for waiting in entry.answers {
+                let _ = waiting.send(accepted);
+            }
+            true
+        }
+        other => {
+            *slot = other;
+            false
+        }
+    }
+}
 
 #[derive(Clone, serde::Serialize)]
 struct HostKeyVerifyPayload {
@@ -653,18 +875,25 @@ pub struct EndpointSettings {
     pub cert_key_path: String,
     // D-10 (06-09): the auth-failure code chooser (top-level, default 407), value-constrained by
     // the EXISTING sanitize::validate_auth_status_code (no duplicate validator). Schema-exact per
-    // CONFIGURATION.md at the pinned tag — v1.1.0 since SRV-01, where the accepted set is
-    // 403|404|405|407 (upstream widened it in v1.0.41). The install wizard still offers only
-    // 407/405: widening the validator matched it to the endpoint, it did not add a setting.
+    // CONFIGURATION.md at the pinned release (`endpoint_release::OFFICIAL_VERSION`), where the
+    // accepted set is 403|404|405|407. The install wizard offers 404/403/405/407
+    // for `non_connect_auth_failure_status_code` below, while this CONNECT code stays fixed at 407.
     #[serde(default = "default_407")]
     pub auth_failure_status_code: u16,
-    // CAMOUFLAGE REMOVED: the reverse-proxy / camouflage fields (reverse_proxy_enable,
-    // reverse_proxy_auto, reverse_proxy_address, reverse_proxy_path_mask,
-    // reverse_proxy_h3_compat) were removed along with the rest of the camouflage feature,
-    // dropped against the then-pinned v1.0.33 — see the CAMOUFLAGE REMOVED record at the top of
-    // `ssh/deploy.rs` for what the v1.1.0 pin does and does not change. build_intended_vpn_toml no longer
-    // emits a `[reverse_proxy]` section. Serde has no deny_unknown_fields, so a frontend
-    // still sending the old `reverseProxy*` keys is harmlessly ignored.
+    // CAM-01: the answer for requests without valid credentials that are NOT VPN CONNECTs
+    // (browsers, scanners). Optional so older callers and exported configs keep working; when
+    // absent no line is written. The CONNECT code above stays 407 so the core still reports a
+    // wrong VPN password (it raises the auth error only on 407). Whitelist-validated by the
+    // same validate_auth_status_code.
+    #[serde(default)]
+    pub non_connect_auth_failure_status_code: Option<u16>,
+    // Site camouflage: the old reverse-proxy fields (reverse_proxy_enable, reverse_proxy_auto,
+    // reverse_proxy_address, reverse_proxy_path_mask, reverse_proxy_h3_compat) are gone for good.
+    // The current mechanism (Phase 39) and the install's own site step (`camouflage_enabled`
+    // below) are described in the SITE CAMOUFLAGE record at the top of `ssh/deploy.rs`.
+    // build_intended_vpn_toml never emits a `[reverse_proxy]` section. Serde has no
+    // deny_unknown_fields, so a frontend still sending the old `reverseProxy*` keys is harmlessly
+    // ignored.
     // Best-effort GeoIP country code (serde camelCase → JS key `countryCode`) used ONLY
     // to brand the LOCAL client-config filename `[<CC>_]TrustTunnel_<login>.toml` in
     // deploy_export_config, matching the Save-As dialog default. Optional/unvalidated
@@ -685,40 +914,166 @@ pub struct EndpointSettings {
     pub enable_firewall: bool,
     #[serde(default = "default_true")]
     pub enable_fail2ban: bool,
+    // Phase 39 / D-14: the wizard's «show a site to strangers» choice. Default OFF so an older
+    // payload installs exactly as before. It only GATES a call (a bool carries no shell text),
+    // and the deploy honours it for a Let's Encrypt install with a domain only (D-25).
+    #[serde(default)]
+    pub camouflage_enabled: bool,
 }
 
-fn default_407() -> u16 { 407 }
-fn default_true() -> bool { true }
+fn default_407() -> u16 {
+    407
+}
+fn default_true() -> bool {
+    true
+}
 
 // ─── Known Hosts (TOFU) ───────────────────────────
 
-fn known_hosts_path() -> std::path::PathBuf {
-    user_data_dir().join("known_hosts.json")
+const KNOWN_HOSTS_FILE: &str = "known_hosts.json";
+
+/// The stable code for a pin store that cannot be trusted as it stands: it is present but cannot
+/// be read or parsed, its folder cannot be made safe, or a new pin cannot be written. The frontend
+/// maps it to a sentence (E-16).
+const KNOWN_HOSTS_UNREADABLE: &str = "SSH_KNOWN_HOSTS_UNREADABLE";
+
+type KnownHosts = std::collections::HashMap<String, String>;
+
+/// One reader-and-writer of the pin store at a time: two connects that waited for the same answer
+/// pin at the same moment, and then one change could undo the other or fail on the file.
+static PIN_STORE_LOCK: StdMutex<()> = StdMutex::new(());
+
+fn lock_pin_store() -> std::sync::MutexGuard<'static, ()> {
+    PIN_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn load_known_hosts() -> std::collections::HashMap<String, String> {
-    std::fs::read_to_string(known_hosts_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// Where the pinned keys live: next to this account's secrets in the protected tree (SEC-BIND-01).
+/// A saved password goes to every server whose key matches its pin, so whoever can write the pins
+/// can have it sent to a server of their own.
+fn known_hosts_path() -> Result<std::path::PathBuf, &'static str> {
+    let dir = crate::protected_dir::secrets_dir().map_err(|_| KNOWN_HOSTS_UNREADABLE)?;
+    pin_store_in(
+        &dir,
+        &user_data_dir().join(KNOWN_HOSTS_FILE),
+        crate::data_adoption::first_launch_offer_pending,
+    )
 }
 
-fn save_known_hosts(hosts: &std::collections::HashMap<String, String>) {
-    if let Ok(json) = serde_json::to_string_pretty(hosts) {
-        let _ = std::fs::write(known_hosts_path(), json);
+/// Builds up to 3.2.0 kept the pins in the data folder (`old`), which any program of the account
+/// can write. They are taken over once. The protected file is made even when there are none: its
+/// presence says that `old` is not to be read again, whatever is planted there later. That holds
+/// for a damaged `old` too: it leaves an empty file, which is no store either, so every connection
+/// is refused until the user forgets the keys (E-16). One that cannot be read at this moment is
+/// asked for again. `old` stays as it is for a step back to such a build.
+///
+/// While the first-launch offer waits for an answer, the pins of the other install may still
+/// arrive in `old`, so that file is used and nothing is taken over yet.
+fn pin_store_in(
+    dir: &std::path::Path,
+    old: &std::path::Path,
+    offer_pending: impl FnOnce() -> bool,
+) -> Result<std::path::PathBuf, &'static str> {
+    let _turn = lock_pin_store();
+    let file = dir.join(KNOWN_HOSTS_FILE);
+    if file.try_exists().map_err(|_| KNOWN_HOSTS_UNREADABLE)? {
+        return Ok(file);
+    }
+    if offer_pending() {
+        return Ok(old.to_path_buf());
+    }
+    match read_known_hosts_at(old)? {
+        Some(hosts) => save_known_hosts_at(&file, &hosts)?,
+        None => write_known_hosts_at(&file, b"")?,
+    }
+    Ok(file)
+}
+
+/// Takes the pins of an earlier build over now and not at the first SSH connection, so that no
+/// program has until then to change them. A failure stops nothing here: the connection meets it
+/// again and reports it.
+pub(crate) fn take_over_pins() {
+    let _ = known_hosts_path();
+}
+
+/// What the file at `path` holds. `Ok(None)`: it is there and is no pin store (cut off by a crash,
+/// damaged). `Err`: it cannot be read at this moment. A MISSING file is an empty store (first run).
+fn read_known_hosts_at(path: &std::path::Path) -> Result<Option<KnownHosts>, &'static str> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(KnownHosts::new())),
+        Err(_) => Err(KNOWN_HOSTS_UNREADABLE),
     }
 }
 
-pub fn forget_known_host(host: &str, port: u16) {
-    let key = format!("{host}:{port}");
-    let mut hosts = load_known_hosts();
-    if hosts.remove(&key).is_some() {
-        save_known_hosts(&hosts);
+/// Reads the pin store. A MISSING file is an empty store (first run); a file that is present but
+/// cannot be read or parsed is an ERROR and never an empty map (E-16, Pitfall 10).
+///
+/// The old code turned every failure into an empty map, so one truncated or locked file quietly
+/// reset every pinned server to "first use": the next connection would show the first-use prompt
+/// for a server that had a pinned key, which is exactly the downgrade a changed-key check exists
+/// to prevent. The caller rejects the connection instead and nothing is rewritten.
+fn load_known_hosts_at(path: &std::path::Path) -> Result<KnownHosts, &'static str> {
+    read_known_hosts_at(path)?.ok_or(KNOWN_HOSTS_UNREADABLE)
+}
+
+/// Writes the store so that a crash leaves either the old file or the new one, never a truncated
+/// mix (E-16).
+fn save_known_hosts_at(path: &std::path::Path, hosts: &KnownHosts) -> Result<(), &'static str> {
+    let json = serde_json::to_string_pretty(hosts).map_err(|_| KNOWN_HOSTS_UNREADABLE)?;
+    write_known_hosts_at(path, json.as_bytes())
+}
+
+fn write_known_hosts_at(path: &std::path::Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(KNOWN_HOSTS_UNREADABLE);
+    };
+    crate::protected_dir::write_atomic_in(folder, name, bytes).map_err(|_| KNOWN_HOSTS_UNREADABLE)
+}
+
+/// Reads the store, lets `change` edit it, and writes it back when `change` says it did.
+fn change_known_hosts_at(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut KnownHosts) -> bool,
+) -> Result<(), &'static str> {
+    let _turn = lock_pin_store();
+    let mut hosts = load_known_hosts_at(path)?;
+    if change(&mut hosts) {
+        save_known_hosts_at(path, &hosts)?;
     }
+    Ok(())
+}
+
+/// Removes one pinned key. No key can be read out of a damaged store, so there this starts an empty
+/// one, and every server asks for its key again. That is the only way out of the refusal to connect,
+/// and only the user takes it, with a button that says so: the app by itself never turns a damaged
+/// store into an empty one (E-16). A store that cannot be read or written stays an error.
+fn forget_known_host_at(path: &std::path::Path, host: &str, port: u16) -> Result<(), &'static str> {
+    let _turn = lock_pin_store();
+    let hosts = match read_known_hosts_at(path)? {
+        Some(mut hosts) => {
+            if hosts.remove(&format!("{host}:{port}")).is_none() {
+                return Ok(());
+            }
+            hosts
+        }
+        None => KnownHosts::new(),
+    };
+    save_known_hosts_at(path, &hosts)
+}
+
+pub fn forget_known_host(host: &str, port: u16) -> Result<(), &'static str> {
+    forget_known_host_at(&known_hosts_path()?, host, port)
+}
+
+/// The pinned fingerprint of `host:port` as the store holds it now. `Ok(None)` = no pin;
+/// `Err` = the store is unreadable. The pool calls this on every reuse (G-38-14).
+pub(crate) fn pinned_fingerprint(host: &str, port: u16) -> Result<Option<String>, &'static str> {
+    Ok(load_known_hosts_at(&known_hosts_path()?)?.remove(&format!("{host}:{port}")))
 }
 
 /// Whether a STORED host fingerprint differs from the LIVE one presented by the
-/// server (D-09, Gemini #11). Pure fn so the changed-key decision is unit-testable
+/// server (D-09). Pure fn so the changed-key decision is unit-testable
 /// under `cargo test --lib` without a live SSH session. A differing fingerprint means
 /// the server's host key changed (reinstall — or, in the worst case, a MITM), which
 /// `check_server_key` records on the SshHandler flag so `ssh_connect` can surface
@@ -727,24 +1082,229 @@ pub(crate) fn fingerprints_differ(stored: &str, live: &str) -> bool {
     stored != live
 }
 
+/// The user's answer to the fingerprint dialog.
+///
+/// H1: the answer is bound to its question. There is one global pending slot, and `host` and
+/// `fingerprint` are the ones the dialog showed; an answer for any other question is ignored
+/// and the pending check then times out and rejects.
 #[tauri::command]
-pub fn confirm_host_key(accepted: bool) {
-    // WR-05 fix: tolerate poisoned Mutex. If a prior thread panicked while
-    // holding this lock, `.unwrap()` would panic again (process crash triggered
-    // by frontend IPC input). Recover the inner value as other call sites do
-    // (see lib.rs:225, logging.rs:156, commands/activity_log.rs:66).
-    let mut pending = PENDING_HOST_VERIFY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = pending.take() {
-        let _ = tx.send(accepted);
-    }
+pub fn confirm_host_key(accepted: bool, host: String, fingerprint: String) {
+    answer_pending(&mut pending_question(), accepted, &host, &fingerprint);
 }
 
 // ─── SSH Handler ───────────────────────────────────
 
+/// What `check_server_key` does with a server key it has never seen (E-17 / H2).
+///
+/// A first-use trust decision belongs to the user. Without an app window there is nobody to ask,
+/// and "nobody to ask" is a rejection, never an acceptance: the old `None` arm pinned the key
+/// silently, so a connection opened without the UI was exactly the one an attacker could answer.
+/// `AcceptForTest` exists only in a test build, so the production binary has no accepting branch
+/// that skips the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnknownKeyPolicy {
+    /// Show the fingerprint dialog and wait for the user (needs the app window).
+    AskUser,
+    /// No user to ask: refuse the connection and write nothing.
+    Reject,
+    /// Test builds only: take the key as the user's accepted answer.
+    #[cfg(test)]
+    AcceptForTest,
+}
+
+/// Opens the first-use fingerprint window.
+const HOST_KEY_ASK_EVENT: &str = "ssh-host-key-verify";
+/// Closes it again: the time to answer is over, so a click there would decide nothing.
+const HOST_KEY_EXPIRED_EVENT: &str = "ssh-host-key-verify-expired";
+
+/// Carries one of the two events above to the app window. A closure and not the app handle, so a
+/// test can stand in for the window.
+type HostKeyWindow = Box<dyn Fn(&'static str, HostKeyVerifyPayload) + Send + Sync>;
+
+/// The stable code for a new server key that nobody confirmed: declined, no answer in time, or no
+/// window to ask through. Nothing was trusted and the key did not change, so it must not read like
+/// `SSH_HOST_KEY_CHANGED`, whose sentence warns of an interception.
+const HOST_KEY_NOT_ACCEPTED: &str = "SSH_HOST_KEY_NOT_ACCEPTED";
+
+/// The waits of one connect, and how long a server may be silent after it. A value and not
+/// constants, so a test can shorten them.
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectLimits {
+    /// The network part, the key exchange included.
+    network: Duration,
+    /// The user's answer to the first-use window. Long enough to look the fingerprint up in the
+    /// panel of the hosting provider. The server may hang up meanwhile: see `connect_checked`.
+    answer: Duration,
+    /// The login. A server that looks up the name of the client first, in vain, takes half a minute.
+    login: Duration,
+    /// The pause between two signs of life. After three of them without an answer the connection
+    /// ends, and with it every command that waits for something over it.
+    keepalive: Duration,
+}
+
+/// For work that takes minutes: a small server that installs something can be slow to answer.
+const CONNECT_LIMITS: ConnectLimits = ConnectLimits {
+    network: Duration::from_secs(15),
+    answer: Duration::from_secs(180),
+    login: Duration::from_secs(45),
+    keepalive: Duration::from_secs(30),
+};
+
+/// For the panel: the user looks at a card that is being read, and a connection that was cut on the
+/// way must not keep it for two minutes.
+pub(crate) const PANEL_LIMITS: ConnectLimits = ConnectLimits {
+    keepalive: Duration::from_secs(10),
+    ..CONNECT_LIMITS
+};
+
+/// The first-use question as the connect around it sees it. `check_server_key` waits for the user
+/// inside the key exchange, so the connect has to know when a person is reading the window, and
+/// the error it reports has to say when that person did not confirm the key.
+#[derive(Default)]
+struct FirstUseQuestion {
+    window: StdMutex<QuestionWindow>,
+    /// The user confirmed the key, and it is pinned.
+    confirmed: AtomicBool,
+    /// Nobody confirmed the key.
+    refused: AtomicBool,
+}
+
+#[derive(Clone, Copy, Default)]
+enum QuestionWindow {
+    #[default]
+    NotOpened,
+    Open,
+    ClosedAt(Instant),
+    /// The connect ran out of time. russh runs its session in a task of its own, so the key can
+    /// still arrive after that; a window would then ask about a connection nobody waits for.
+    TooLate,
+}
+
+impl FirstUseQuestion {
+    fn window(&self) -> std::sync::MutexGuard<'_, QuestionWindow> {
+        self.window.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// False when it is too late to ask.
+    fn open(&self) -> bool {
+        let mut window = self.window();
+        if matches!(*window, QuestionWindow::TooLate) {
+            return false;
+        }
+        *window = QuestionWindow::Open;
+        true
+    }
+
+    fn close(&self) {
+        *self.window() = QuestionWindow::ClosedAt(Instant::now());
+    }
+
+    /// How much longer the connect may run when a wait has just passed: a whole `limit` while the
+    /// window is open, and a whole `limit` from the moment it closed. `None`: the time is up, and
+    /// no window opens any more.
+    fn time_left(&self, limit: Duration) -> Option<Duration> {
+        let mut window = self.window();
+        let left = match *window {
+            QuestionWindow::Open => Some(limit),
+            QuestionWindow::ClosedAt(at) => limit
+                .checked_sub(at.elapsed())
+                .filter(|left| !left.is_zero()),
+            QuestionWindow::NotOpened | QuestionWindow::TooLate => None,
+        };
+        if left.is_none() {
+            *window = QuestionWindow::TooLate;
+        }
+        left
+    }
+
+    /// Nobody waits for the connect any more: no window opens for it from now on.
+    fn give_up(&self) {
+        let mut window = self.window();
+        if matches!(*window, QuestionWindow::NotOpened) {
+            *window = QuestionWindow::TooLate;
+        }
+    }
+}
+
+/// The one who waits for a connect. It can go away in the middle of it, when the panel is left.
+struct Waiting<'a>(&'a FirstUseQuestion);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.give_up();
+    }
+}
+
+/// Runs `connect` for at most `limit`, without counting the time the first-use window is open.
+/// `None` when the time is up.
+///
+/// The limit used to cover the window as well: a user who read the fingerprint for longer than
+/// 15 seconds got «the server did not answer» with the question still on the screen.
+async fn within_connect_limit<T>(
+    connect: impl std::future::Future<Output = T>,
+    limit: Duration,
+    question: &FirstUseQuestion,
+) -> Option<T> {
+    let _waiting = Waiting(question);
+    tokio::pin!(connect);
+    let mut wait = limit;
+    loop {
+        match tokio::time::timeout(wait, &mut connect).await {
+            Ok(done) => return Some(done),
+            Err(_) => wait = question.time_left(limit)?,
+        }
+    }
+}
+
+/// What the unknown-key arm does for a policy. A pure fn so the table is unit-testable without a
+/// live SSH session.
+#[derive(Debug, PartialEq, Eq)]
+enum UnknownKeyAction {
+    Ask,
+    Reject,
+    #[cfg(test)]
+    AcceptAndRecord,
+}
+
+impl UnknownKeyPolicy {
+    /// The policy a connection gets from the app: a window to ask through means ask, anything
+    /// else means reject (E-17).
+    fn for_app_presence(has_app: bool) -> Self {
+        if has_app {
+            Self::AskUser
+        } else {
+            Self::Reject
+        }
+    }
+
+    fn action(self) -> UnknownKeyAction {
+        match self {
+            Self::AskUser => UnknownKeyAction::Ask,
+            Self::Reject => UnknownKeyAction::Reject,
+            #[cfg(test)]
+            Self::AcceptForTest => UnknownKeyAction::AcceptAndRecord,
+        }
+    }
+}
+
 pub struct SshHandler {
     host_key: String,
-    app: Option<tauri::AppHandle>,
-    // D-09 / Gemini #11: `check_server_key` is a russh trait method that can only
+    /// The way to the app window. `None`: there is nobody to ask.
+    window: Option<HostKeyWindow>,
+    /// How long the user has to answer in that window (`ConnectLimits::answer`).
+    answer_limit: Duration,
+    /// Shared with the connect: the handler moves into russh and can only return a bool.
+    first_use: Arc<FirstUseQuestion>,
+    /// Decided once, from the app window, when the connection is built (E-17 / H2).
+    unknown_key: UnknownKeyPolicy,
+    /// Where the pinned keys live. A field, not a call to `known_hosts_path()` inside the check,
+    /// so a test can point a handler at its own file instead of the shared one (E-16).
+    known_hosts_file: std::path::PathBuf,
+    // E-16: set when the pin store cannot be read, parsed or written, so `ssh_connect` can report
+    // `SSH_KNOWN_HOSTS_UNREADABLE` (same mechanism and reason as `host_key_changed` below: the
+    // trait method can only return a bool).
+    known_hosts_unreadable: Arc<AtomicBool>,
+    // D-09 / `check_server_key` is a russh trait method that can only
     // return a bool — when it detects a CHANGED host key it returns Ok(false) but the
     // "why" never reaches `ssh_connect`. This shared flag carries that signal out: the
     // changed-key arm sets it true before returning Ok(false), and `ssh_connect` reads
@@ -753,12 +1313,17 @@ pub struct SshHandler {
     // RESEARCH Pitfall 5). An Arc<AtomicBool> so it survives the move into russh and is
     // readable from the connecting task after the handler is consumed.
     host_key_changed: Arc<AtomicBool>,
+    /// The fingerprint this connection was verified with (a pin that matched, or a key the user
+    /// just accepted). The pool keeps it next to the connection and compares it with the pin on
+    /// every reuse, so a pin that changed or was removed afterwards is never skipped (G-38-14).
+    verified_fingerprint: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 fn bare_host_key_fingerprint(key: &russh::keys::PublicKeyOrCertificate) -> Option<String> {
     match key {
         russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } => Some(
-            key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256).to_string(),
+            key.fingerprint(russh::keys::ssh_key::HashAlg::Sha256)
+                .to_string(),
         ),
         // Host-certificate authorities are not configured by this application.
         // Never silently treat a certificate as a trusted bare host key.
@@ -775,7 +1340,43 @@ async fn signing_key<H: client::Handler>(
     } else {
         None
     };
-    Ok(russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
+    Ok(russh::keys::PrivateKeyWithHashAlg::new(
+        Arc::new(key),
+        hash_alg,
+    ))
+}
+
+impl SshHandler {
+    fn record_verified(&self, fingerprint: &str) {
+        *self
+            .verified_fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(fingerprint.to_string());
+    }
+
+    /// Pins the key the user has just confirmed. The store is read again: the answer can take
+    /// minutes, and what was written there meanwhile must not be undone. A pin that appeared for
+    /// this very server is not replaced either (D-12): when it names another key, this key counts
+    /// as a changed one. False, with the reason in the flags of this handler, when nothing was
+    /// pinned.
+    fn pin_confirmed(&self, fingerprint: &str) -> bool {
+        let mut another_key = false;
+        let written = change_known_hosts_at(&self.known_hosts_file, |hosts| {
+            if let Some(stored) = hosts.get(&self.host_key) {
+                another_key = fingerprints_differ(stored, fingerprint);
+                return false;
+            }
+            hosts.insert(self.host_key.clone(), fingerprint.to_string());
+            true
+        });
+        if written.is_err() {
+            self.known_hosts_unreadable.store(true, Ordering::SeqCst);
+        }
+        if another_key {
+            self.host_key_changed.store(true, Ordering::SeqCst);
+        }
+        written.is_ok() && !another_key
+    }
 }
 
 impl client::Handler for SshHandler {
@@ -789,60 +1390,93 @@ impl client::Handler for SshHandler {
         let Some(fingerprint) = bare_host_key_fingerprint(server_public_key) else {
             return Ok(false);
         };
-        let mut hosts = load_known_hosts();
+        // E-16: an unreadable pin store is not an empty one. Reject and say why; nothing is
+        // written, so the damaged file stays as it is for the user to deal with.
+        let Ok(hosts) = load_known_hosts_at(&self.known_hosts_file) else {
+            self.known_hosts_unreadable.store(true, Ordering::SeqCst);
+            return Ok(false);
+        };
 
         match hosts.get(&self.host_key) {
-            None => {
-                if let Some(ref app) = self.app {
-                    // Create oneshot channel for user response
-                    let (tx, rx) = oneshot::channel();
-                    {
-                        // WR-05 fix: tolerate poisoned Mutex (see confirm_host_key).
-                        let mut pending = PENDING_HOST_VERIFY.lock().unwrap_or_else(|e| e.into_inner());
-                        *pending = Some(tx);
+            None => match self.unknown_key.action() {
+                UnknownKeyAction::Ask => {
+                    // AskUser is only built from a present app window; a missing one is still a
+                    // rejection rather than a panic or an acceptance.
+                    let Some(ref window) = self.window else {
+                        self.first_use.refused.store(true, Ordering::SeqCst);
+                        return Ok(false);
+                    };
+                    if !self.first_use.open() {
+                        return Ok(false);
                     }
-
-                    // Emit event to frontend
-                    app.emit("ssh-host-key-verify", HostKeyVerifyPayload {
+                    let question = HostKeyVerifyPayload {
                         host: self.host_key.clone(),
                         fingerprint: fingerprint.clone(),
-                    }).ok();
-
-                    // Wait for user response with 60-second timeout
-                    let accepted = tokio::time::timeout(
-                        std::time::Duration::from_secs(60),
-                        rx,
-                    ).await
-                        .unwrap_or(Ok(false))   // timeout -> reject
-                        .unwrap_or(false);       // channel dropped -> reject
-
-                    if accepted {
-                        hosts.insert(self.host_key.clone(), fingerprint);
-                        save_known_hosts(&hosts);
+                    };
+                    let (answer, is_new) = set_pending(
+                        &mut pending_question(),
+                        &question.host,
+                        &question.fingerprint,
+                    );
+                    if is_new {
+                        window(HOST_KEY_ASK_EVENT, question.clone());
                     }
-                    Ok(accepted)
-                } else {
-                    // No AppHandle (e.g. test context) — auto-accept
-                    eprintln!("[SSH] New host {}: fingerprint {fingerprint} (auto-accepted, no UI)", self.host_key);
-                    hosts.insert(self.host_key.clone(), fingerprint);
-                    save_known_hosts(&hosts);
+
+                    // No answer in time and a dropped channel (a newer question took the slot)
+                    // are both a rejection.
+                    let answer = tokio::time::timeout(self.answer_limit, answer).await;
+                    self.first_use.close();
+                    if answer.is_err() {
+                        expire_pending(
+                            &mut pending_question(),
+                            &question.host,
+                            &question.fingerprint,
+                        );
+                        window(HOST_KEY_EXPIRED_EVENT, question);
+                    }
+                    if !matches!(answer, Ok(Ok(true))) {
+                        self.first_use.refused.store(true, Ordering::SeqCst);
+                        return Ok(false);
+                    }
+                    // A key the user accepted but that could not be pinned is not a success:
+                    // connecting unpinned would ask again next time and hide the failure.
+                    if !self.pin_confirmed(&fingerprint) {
+                        return Ok(false);
+                    }
+                    self.first_use.confirmed.store(true, Ordering::SeqCst);
+                    self.record_verified(&fingerprint);
                     Ok(true)
                 }
-            }
+                // E-17 / H2: a trust decision with no user is a rejection. Nothing is written and
+                // nothing is logged (no host, no fingerprint: E-10 / D-29).
+                UnknownKeyAction::Reject => {
+                    self.first_use.refused.store(true, Ordering::SeqCst);
+                    Ok(false)
+                }
+                #[cfg(test)]
+                UnknownKeyAction::AcceptAndRecord => {
+                    if !self.pin_confirmed(&fingerprint) {
+                        return Ok(false);
+                    }
+                    self.record_verified(&fingerprint);
+                    Ok(true)
+                }
+            },
             Some(stored) if stored == &fingerprint => {
                 eprintln!("[SSH] Host {} fingerprint verified", self.host_key);
+                self.record_verified(&fingerprint);
                 Ok(true)
             }
             // A stored fingerprint that DIFFERS from the live one → CHANGED host key
             // (the equal case is handled above). fingerprints_differ is the pure,
-            // unit-tested predicate (D-09 / Gemini #11).
+            // unit-tested predicate (D-09).
             Some(stored) if fingerprints_differ(stored, &fingerprint) => {
                 eprintln!(
                     "[SSH] WARNING: Host key for {} has CHANGED!\n  Expected: {stored}\n  Got:      {fingerprint}\n  \
                      Connection rejected. If the server was reinstalled, trust the new key via the recovery screen.",
                     self.host_key
                 );
-                // D-09 / Gemini #11: record the CHANGED-key signal so ssh_connect can
+                // D-09 / record the CHANGED-key signal so ssh_connect can
                 // surface SSH_HOST_KEY_CHANGED after the connection aborts. We return
                 // Ok(false) (reject) — trust is NEVER granted silently here; it happens
                 // only via the explicit RecoveryStep "trust the new key" action
@@ -861,19 +1495,56 @@ impl client::Handler for SshHandler {
 // ─── Shared SSH helpers ──────────────────────────────
 
 /// Detect whether the SSH session is root. Returns "" if root, "sudo " otherwise.
+///
+/// LS-11 (D-29): the probe is quiet. `whoami` prints the SSH account name, which the user typed;
+/// the echoing exec copied it to stderr, the `deploy-log` event and app.log on every call. The
+/// `app` parameter stays so the many callers keep their shape.
 pub async fn detect_sudo(
     handle: &client::Handle<SshHandler>,
-    app: &tauri::AppHandle,
+    _app: &tauri::AppHandle,
 ) -> &'static str {
-    let (whoami, _) = exec_command(handle, app, "whoami")
-        .await
-        .unwrap_or_default();
-    if whoami.trim() == "root" { "" } else { "sudo " }
+    quiet_sudo(handle).await
+}
+
+/// "Are we root?" without echoing the answer anywhere. Returns "" if root, "sudo " otherwise.
+pub(crate) async fn quiet_sudo<H: client::Handler>(handle: &client::Handle<H>) -> &'static str {
+    match exec_command_quiet(handle, "whoami").await {
+        Ok((whoami, _)) if whoami.trim() == "root" => "",
+        _ => "sudo ",
+    }
+}
+
+/// A login other than root works only with a sudo that asks for no password: there is nobody on the
+/// server to type one. Asked before the first step, which would otherwise fail for a reason of its
+/// own.
+pub(crate) async fn require_sudo<H: client::Handler>(
+    handle: &client::Handle<H>,
+    sudo: &str,
+) -> Result<(), String> {
+    if sudo.is_empty() {
+        return Ok(());
+    }
+    // A connection that broke before the answer says nothing about the login.
+    match ended(exec_command_quiet(handle, "sudo -n true 2>/dev/null").await?)? {
+        (_, 0) => Ok(()),
+        _ => Err("SSH_ROOT_REQUIRED".into()),
+    }
+}
+
+/// For a command whose text is the answer. A connection that is cut ends it without an exit code,
+/// and what came until then would read as an answer too: «not installed», «no users».
+pub(crate) fn ended((text, code): (String, i32)) -> Result<(String, i32), String> {
+    if code == -1 {
+        return Err("SSH_EXEC_FAILED|no exit status".into());
+    }
+    Ok((text, code))
 }
 
 /// Build a complete client TOML config wrapping an endpoint section.
 /// `source_comment` is embedded in the file header (e.g. "Setup Wizard", "server 1.2.3.4").
-/// Applies anti_dpi=true normalization automatically.
+/// Applies anti_dpi=true normalization automatically: in this app the flag only allows a second
+/// form of the TLS hello when the server gives no answer to the usual one, so every connection may
+/// have it, whatever the server's program or a link says.
 pub fn build_client_config(endpoint_section: &str, source_comment: &str) -> String {
     let config = format!(
         r#"# TrustTunnel Client Configuration
@@ -990,6 +1661,158 @@ pub async fn ssh_connect(
     auth_method: Option<&str>,
     app: Option<tauri::AppHandle>,
 ) -> Result<client::Handle<SshHandler>, String> {
+    ssh_connect_verified(
+        host,
+        port,
+        ssh_user,
+        ssh_password,
+        key_path,
+        key_data,
+        auth_method,
+        app,
+        CONNECT_LIMITS,
+    )
+    .await
+    .map(|(handle, _)| handle)
+}
+
+/// An open connection before the login, with the fingerprint its key was verified with.
+type CheckedConnection = (client::Handle<SshHandler>, Arc<StdMutex<Option<String>>>);
+
+/// Opens the connection and has the server key judged; the login comes after it.
+///
+/// The user answers the first-use question inside the key exchange, and the server counts that time
+/// as part of the login: OpenSSH hangs up after `LoginGraceTime`, two minutes by default and often
+/// 30 seconds on a hardened server. russh notices that only at the login, where a correct password
+/// then reads as a refused one. So the connection a key was confirmed over is never used: the login
+/// goes over a second one, which is judged by the pin the answer left and has nothing to ask.
+async fn connect_checked(
+    host: &str,
+    port: u16,
+    window: Option<HostKeyWindow>,
+    known_hosts_file: std::path::PathBuf,
+    limits: ConnectLimits,
+) -> Result<CheckedConnection, String> {
+    let first_use = Arc::new(FirstUseQuestion::default());
+    let first = connect_once(host, port, window, &known_hosts_file, limits, &first_use).await;
+    if !first_use.confirmed.load(Ordering::SeqCst) {
+        return first;
+    }
+    // Also after an error: a server that hung up during the answer can end the first one with it.
+    if let Ok((handle, _)) = first {
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await
+            .ok();
+    }
+    connect_once(host, port, None, &known_hosts_file, limits, &Arc::default()).await
+}
+
+/// One connection for [`connect_checked`]. The reason of a refused key is mapped here, because
+/// russh only learns that the handler said no.
+async fn connect_once(
+    host: &str,
+    port: u16,
+    window: Option<HostKeyWindow>,
+    known_hosts_file: &std::path::Path,
+    limits: ConnectLimits,
+    first_use: &Arc<FirstUseQuestion>,
+) -> Result<CheckedConnection, String> {
+    // A command that prints nothing for five minutes (a large system upgrade) used to end the whole
+    // connection, and the step after it failed. The answer of the server to a keepalive counts as
+    // activity, so only a server that is gone runs into the limit.
+    let config = Arc::new(client::Config {
+        inactivity_timeout: Some(Duration::from_secs(300)),
+        keepalive_interval: Some(limits.keepalive),
+        ..Default::default()
+    });
+
+    // D-09 / share a host_key_changed flag with the handler so we can read
+    // it AFTER the connection aborts and surface SSH_HOST_KEY_CHANGED authoritatively
+    // (the russh error string does not cleanly separate changed-vs-unknown keys —
+    // RESEARCH Pitfall 5). The Arc lets the flag outlive the handler's move into russh.
+    let host_key_changed = Arc::new(AtomicBool::new(false));
+    let known_hosts_unreadable = Arc::new(AtomicBool::new(false));
+    let verified_fingerprint = Arc::new(std::sync::Mutex::new(None));
+    let connect_fut = client::connect(
+        config,
+        (host, port),
+        SshHandler {
+            host_key: format!("{host}:{port}"),
+            unknown_key: UnknownKeyPolicy::for_app_presence(window.is_some()),
+            window,
+            answer_limit: limits.answer,
+            first_use: first_use.clone(),
+            known_hosts_file: known_hosts_file.to_path_buf(),
+            known_hosts_unreadable: known_hosts_unreadable.clone(),
+            host_key_changed: host_key_changed.clone(),
+            verified_fingerprint: verified_fingerprint.clone(),
+        },
+    );
+    let handle = within_connect_limit(connect_fut, limits.network, first_use)
+        .await
+        .ok_or_else(|| format!("SSH_TIMEOUT|{host}:{port}"))?
+        .map_err(|e| {
+            // AUTHORITATIVE changed-key signal: if check_server_key recorded a
+            // CHANGED host key, the connection aborts here — read the flag first and map to
+            // SSH_HOST_KEY_CHANGED regardless of what the russh error string says. The
+            // UnknownKey string match below stays only as a best-effort fallback.
+            if host_key_changed.load(Ordering::SeqCst) {
+                return "SSH_HOST_KEY_CHANGED".to_string();
+            }
+            // E-16: the pin store could not be read or written; the key was never judged.
+            if known_hosts_unreadable.load(Ordering::SeqCst) {
+                return KNOWN_HOSTS_UNREADABLE.to_string();
+            }
+            // A new key that nobody confirmed. russh words it like every key it was told to
+            // refuse, and that wording is shown as a changed key.
+            if first_use.refused.load(Ordering::SeqCst) {
+                return HOST_KEY_NOT_ACCEPTED.to_string();
+            }
+            let msg = e.to_string();
+            let lower = msg.to_lowercase();
+            if msg.contains("UnknownKey") || msg.contains("unknown key") {
+                "SSH_HOST_KEY_CHANGED".to_string()
+            } else if lower.contains("failed to lookup address")
+                || lower.contains("dns error")
+                || lower.contains("name or service not known")
+                || lower.contains("no such host is known")
+            {
+                format!("SSH_DNS_FAILED|{host}")
+            } else if lower.contains("network is unreachable") || lower.contains("enetunreach") {
+                format!("SSH_NETWORK_UNREACHABLE|{host}")
+            } else if lower.contains("connection refused")
+                || lower.contains("econnrefused")
+                || lower.contains("actively refused")
+            {
+                format!("SSH_CONNECTION_REFUSED|{host}|{port}")
+            } else if lower.contains("handshake")
+                || lower.contains("key exchange")
+                || lower.contains("kex")
+                || lower.contains("negotiate")
+            {
+                format!("SSH_TLS_HANDSHAKE_FAILED|{host}")
+            } else {
+                format!("SSH_CONNECT_FAILED|{e}")
+            }
+        })?;
+    Ok((handle, verified_fingerprint))
+}
+
+/// `ssh_connect` that also returns the fingerprint the server key was verified with. The pool
+/// stores it with the connection to re-check the pin on reuse (G-38-14).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ssh_connect_verified(
+    host: &str,
+    port: u16,
+    ssh_user: &str,
+    ssh_password: &str,
+    key_path: Option<&str>,
+    key_data: Option<&str>,
+    auth_method: Option<&str>,
+    app: Option<tauri::AppHandle>,
+    limits: ConnectLimits,
+) -> Result<(client::Handle<SshHandler>, Option<String>), String> {
     // SAFETY-01 (S-04) — validate the operator-typed connect inputs at the IPC
     // boundary BEFORE they are used. `host` reaches a remote shell command later
     // (the `-a {addr}` export, deploy.rs) and `ssh_user` crosses into russh's native
@@ -1000,165 +1823,126 @@ pub async fn ssh_connect(
     // legacy/internal Option<String> back-compat path, round-3 LOW E).
     sanitize::validate_ssh_host(host).map_err(|e| format!("SSH_INVALID_HOST|{e}"))?;
     sanitize::validate_ssh_user(ssh_user).map_err(|e| format!("SSH_INVALID_USER|{e}"))?;
-    sanitize::validate_auth_method(auth_method).map_err(|e| format!("SSH_INVALID_AUTH_METHOD|{e}"))?;
-
-    let config = Arc::new(client::Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(300)),
-        ..Default::default()
-    });
-
-    // D-09 / Gemini #11: share a host_key_changed flag with the handler so we can read
-    // it AFTER the connection aborts and surface SSH_HOST_KEY_CHANGED authoritatively
-    // (the russh error string does not cleanly separate changed-vs-unknown keys —
-    // RESEARCH Pitfall 5). The Arc lets the flag outlive the handler's move into russh.
-    let host_key_changed = Arc::new(AtomicBool::new(false));
-    let connect_fut = client::connect(config, (host, port), SshHandler {
-        host_key: format!("{host}:{port}"),
-        app,
-        host_key_changed: host_key_changed.clone(),
-    });
-    let mut handle = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        connect_fut,
-    )
-    .await
-    .map_err(|_| format!("SSH_TIMEOUT|{host}:{port}"))?
-    .map_err(|e| {
-        // AUTHORITATIVE changed-key signal (Gemini #11): if check_server_key recorded a
-        // CHANGED host key, the connection aborts here — read the flag first and map to
-        // SSH_HOST_KEY_CHANGED regardless of what the russh error string says. The
-        // UnknownKey string match below stays only as a best-effort fallback.
-        if host_key_changed.load(Ordering::SeqCst) {
-            return "SSH_HOST_KEY_CHANGED".to_string();
-        }
-        let msg = e.to_string();
-        let lower = msg.to_lowercase();
-        if msg.contains("UnknownKey") || msg.contains("unknown key") {
-            "SSH_HOST_KEY_CHANGED".to_string()
-        } else if lower.contains("failed to lookup address")
-            || lower.contains("dns error")
-            || lower.contains("name or service not known")
-            || lower.contains("no such host is known")
-        {
-            format!("SSH_DNS_FAILED|{host}")
-        } else if lower.contains("network is unreachable")
-            || lower.contains("enetunreach")
-        {
-            format!("SSH_NETWORK_UNREACHABLE|{host}")
-        } else if lower.contains("connection refused")
-            || lower.contains("econnrefused")
-            || lower.contains("actively refused")
-        {
-            format!("SSH_CONNECTION_REFUSED|{host}|{port}")
-        } else if lower.contains("handshake")
-            || lower.contains("key exchange")
-            || lower.contains("kex")
-            || lower.contains("negotiate")
-        {
-            format!("SSH_TLS_HANDSHAKE_FAILED|{host}")
-        } else {
-            format!("SSH_CONNECT_FAILED|{e}")
-        }
-    })?;
+    sanitize::validate_auth_method(auth_method)
+        .map_err(|e| format!("SSH_INVALID_AUTH_METHOD|{e}"))?;
 
     // D-06: send ONLY the chosen auth method. Sending both a password AND a key
     // (the legacy sequence below) was the root cause of "key rejected even though
     // the password works" — the backend tried the key first and reported its
     // rejection. The wizard now passes an explicit `auth_method`; internal callers
-    // pass None and keep the legacy sequence (back-compat). russh 0.46 returns only
-    // `Ok(bool)` from `authenticate_*`, so D-07 steering downstream is a HEURISTIC
-    // on which method we attempted, never a read of a server method list (Pitfall 3).
+    // pass None and keep the legacy sequence (back-compat).
     let has_key = key_path.map(|k| !k.is_empty()).unwrap_or(false)
         || key_data.map(|k| !k.is_empty()).unwrap_or(false);
     let has_password = !ssh_password.is_empty();
     let plan = auth_plan(auth_method, has_key, has_password);
+    // The key is read before the network: a file that is gone or a key with a passphrase needs no
+    // server to be told so.
+    let key = match plan {
+        AuthAttempt::PasswordOnly => None,
+        // The user chose "key" but no usable key material reached us — ask
+        // them to re-select/re-paste rather than silently using a password.
+        AuthAttempt::KeyOnly => Some(
+            login_key::load(key_path, key_data)?
+                .ok_or_else(|| login_key::provide_again("missing"))?,
+        ),
+        AuthAttempt::LegacySequence => login_key::load(key_path, key_data)?,
+    };
 
-    // D-08: a missing key file / undecodable pasted key returns an ACTIONABLE
-    // re-enter signal (`SSH_KEY_REENTER_REQUIRED`) instead of the opaque
-    // `SSH_KEY_LOAD_FAILED` dead end. Never interpolate the key material itself into
-    // the error (D-29/D-10) — only a stable code (the path/`pasted` tag is safe).
-    async fn try_key_auth(
-        handle: &mut client::Handle<SshHandler>,
-        ssh_user: &str,
-        key_path: Option<&str>,
-        key_data: Option<&str>,
-    ) -> Result<Option<bool>, String> {
-        if let Some(kp) = key_path {
-            if !kp.is_empty() {
-                let key = russh::keys::load_secret_key(kp, None)
-                    .map_err(|_| "SSH_KEY_REENTER_REQUIRED|file".to_string())?;
-                // Negotiate SHA-2 for existing RSA keys when the server supports it.
-                let key = signing_key(handle, key).await
-                    .map_err(|e| format!("SSH_KEY_AUTH_ERROR|{e}"))?;
-                let result = handle
-                    .authenticate_publickey(ssh_user, key)
-                    .await
-                    .map_err(|e| format!("SSH_KEY_AUTH_ERROR|{e}"))?;
-                let ok = matches!(result, russh::client::AuthResult::Success);
-                return Ok(Some(ok));
-            }
-        }
-        if let Some(kd) = key_data {
-            if !kd.is_empty() {
-                let key = russh::keys::decode_secret_key(kd, None)
-                    .map_err(|_| "SSH_KEY_REENTER_REQUIRED|pasted".to_string())?;
-                let key = signing_key(handle, key).await
-                    .map_err(|e| format!("SSH_KEY_AUTH_ERROR|{e}"))?;
-                let result = handle
-                    .authenticate_publickey(ssh_user, key)
-                    .await
-                    .map_err(|e| format!("SSH_KEY_AUTH_ERROR|{e}"))?;
-                let ok = matches!(result, russh::client::AuthResult::Success);
-                return Ok(Some(ok));
-            }
-        }
-        Ok(None) // no key material present
-    }
+    let known_hosts = known_hosts_path()?;
+    let (mut handle, verified_fingerprint) = restart::reach(|| {
+        let window = app.clone().map(|app| -> HostKeyWindow {
+            Box::new(move |event, question| {
+                app.emit(event, question).ok();
+            })
+        });
+        connect_checked(host, port, window, known_hosts.clone(), limits)
+    })
+    .await?;
 
-    match plan {
-        AuthAttempt::KeyOnly => {
-            // Explicit "key" choice: attempt ONLY publickey, NEVER fall through to
-            // password. Absent/undecodable key ⇒ re-enter (D-08), not a password try.
-            match try_key_auth(&mut handle, ssh_user, key_path, key_data).await? {
-                Some(true) => Ok(handle),
-                Some(false) => Err("SSH_KEY_REJECTED".into()),
-                // The user chose "key" but no usable key material reached us — ask
-                // them to re-select/re-paste rather than silently using a password.
-                None => Err("SSH_KEY_REENTER_REQUIRED|missing".into()),
-            }
-        }
-        AuthAttempt::PasswordOnly => {
-            // Explicit "password" choice: attempt ONLY the password, NEVER the key.
-            // russh 0.60: authenticate_password returns `AuthResult` not `bool`.
-            let result = handle
-                .authenticate_password(ssh_user, ssh_password)
+    // The handshake is over and the key was judged: read what it was verified with.
+    let verified = || {
+        verified_fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
+
+    log_in(
+        &mut handle,
+        &format!("{host}:{port}"),
+        ssh_user,
+        ssh_password,
+        key,
+        plan,
+        limits.login,
+    )
+    .await?;
+    Ok((handle, verified()))
+}
+
+/// Whether the connection broke while the login was under way. russh tells that like a refusal, only
+/// without the logins that are left. A server that hangs up because of the login says goodbye first:
+/// that one stays a refusal.
+async fn broke_off(
+    answer: &russh::client::AuthResult,
+    handle: &mut client::Handle<SshHandler>,
+) -> bool {
+    let nothing_left = matches!(
+        answer,
+        russh::client::AuthResult::Failure { remaining_methods, .. } if remaining_methods.is_empty()
+    );
+    nothing_left
+        && matches!(
+            tokio::time::timeout(Duration::from_secs(1), handle).await,
+            Ok(Err(_))
+        )
+}
+
+/// Before the login SSH sends no signs of life, so a connection that is cut at this point would be
+/// waited for until its inactivity limit of five minutes.
+async fn log_in(
+    handle: &mut client::Handle<SshHandler>,
+    target: &str,
+    user: &str,
+    password: &str,
+    key: Option<russh::keys::PrivateKey>,
+    plan: AuthAttempt,
+    limit: Duration,
+) -> Result<(), String> {
+    let login = async {
+        // With a key ONLY publickey is attempted, NEVER a fall through to the password; the
+        // internal callers' sequence tries the password only when the login names no key.
+        if let Some(key) = key {
+            // Negotiate SHA-2 for existing RSA keys when the server supports it.
+            let key = signing_key(handle, key)
                 .await
-                .map_err(|e| format!("SSH_AUTH_ERROR|{e}"))?;
-            if !matches!(result, russh::client::AuthResult::Success) {
-                // DISTINCT from SSH_KEY_REJECTED so D-07 can steer toward the key.
-                return Err("SSH_PASSWORD_REJECTED".into());
-            }
-            Ok(handle)
-        }
-        AuthAttempt::LegacySequence => {
-            // Back-compat for internal (non-wizard) callers: key (path/data) then
-            // password in sequence. Preserved verbatim so existing flows are unchanged.
-            match try_key_auth(&mut handle, ssh_user, key_path, key_data).await? {
-                Some(true) => return Ok(handle),
-                Some(false) => return Err("SSH_KEY_REJECTED".into()),
-                None => { /* no key material — fall through to password */ }
-            }
-            // russh 0.60: authenticate_password returns `AuthResult` not `bool`.
-            let result = handle
-                .authenticate_password(ssh_user, ssh_password)
+                .map_err(|e| format!("SSH_KEY_AUTH_ERROR|{e}"))?;
+            let answer = handle
+                .authenticate_publickey(user, key)
                 .await
-                .map_err(|e| format!("SSH_AUTH_ERROR|{e}"))?;
-            if !matches!(result, russh::client::AuthResult::Success) {
-                return Err("SSH_AUTH_FAILED".into());
+                .map_err(|e| format!("SSH_KEY_AUTH_ERROR|{e}"))?;
+            if broke_off(&answer, handle).await {
+                return Err("SSH_KEY_AUTH_ERROR|connection lost".into());
             }
-            Ok(handle)
+            return judge_login(answer, russh::MethodKind::PublicKey, "SSH_KEY_REJECTED");
         }
-    }
+        let answer = handle
+            .authenticate_password(user, password)
+            .await
+            .map_err(|e| format!("SSH_AUTH_ERROR|{e}"))?;
+        if broke_off(&answer, handle).await {
+            return Err("SSH_AUTH_ERROR|connection lost".into());
+        }
+        let refused = match plan {
+            // DISTINCT from SSH_KEY_REJECTED so D-07 can steer toward the key.
+            AuthAttempt::PasswordOnly => "SSH_PASSWORD_REJECTED",
+            AuthAttempt::KeyOnly | AuthAttempt::LegacySequence => "SSH_AUTH_FAILED",
+        };
+        judge_login(answer, russh::MethodKind::Password, refused)
+    };
+    tokio::time::timeout(limit, login)
+        .await
+        .unwrap_or_else(|_| Err(format!("SSH_TIMEOUT|{target}")))
 }
 
 // ─── Command Execution ─────────────────────────────
@@ -1202,7 +1986,9 @@ pub(crate) async fn open_session_with_retry<H: client::Handler>(
     // Acquire permit ДО попытки. Если gate закрыт — ждём пока освободится
     // слот. Permit дропается при return (через RAII) => следующая команда
     // сможет войти.
-    let _permit = CHANNEL_OPEN_GATE.acquire().await
+    let _permit = CHANNEL_OPEN_GATE
+        .acquire()
+        .await
         .expect("CHANNEL_OPEN_GATE never closed");
 
     let mut attempt: u32 = 0;
@@ -1230,6 +2016,17 @@ pub(crate) async fn open_session_with_retry<H: client::Handler>(
     }
 }
 
+/// Debian gives a login that is not root a path without the system folders: `ufw`, `iptables`,
+/// `sysctl` and `nginx` look as if they were not installed.
+const SYSTEM_PATH: &str = r#"export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; "#;
+
+async fn start_command(channel: &russh::Channel<client::Msg>, command: &str) -> Result<(), String> {
+    channel
+        .exec(true, format!("{SYSTEM_PATH}{command}"))
+        .await
+        .map_err(|e| format!("SSH_EXEC_FAILED|{e}"))
+}
+
 pub(crate) async fn exec_command(
     handle: &client::Handle<SshHandler>,
     app: &tauri::AppHandle,
@@ -1239,12 +2036,9 @@ pub(crate) async fn exec_command(
         .await
         .map_err(|e| format!("SSH_CHANNEL_FAILED|{e}"))?;
 
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .map_err(|e| format!("SSH_EXEC_FAILED|{e}"))?;
+    start_command(&channel, command).await?;
 
-    let mut stdout = String::new();
+    let mut answer = Answer::default();
     let mut exit_code: i32 = -1;
 
     while let Some(msg) = channel.wait().await {
@@ -1257,7 +2051,7 @@ pub(crate) async fn exec_command(
                         emit_log(app, "info", trimmed);
                     }
                 }
-                stdout.push_str(&text);
+                answer.add(data)?;
             }
             ChannelMsg::ExtendedData { ref data, .. } => {
                 let text = String::from_utf8_lossy(data);
@@ -1267,7 +2061,7 @@ pub(crate) async fn exec_command(
                         emit_log(app, "warn", trimmed);
                     }
                 }
-                stdout.push_str(&text);
+                answer.add(data)?;
             }
             ChannelMsg::ExitStatus { exit_status } => {
                 exit_code = exit_status as i32;
@@ -1276,7 +2070,30 @@ pub(crate) async fn exec_command(
         }
     }
 
-    Ok((stdout, exit_code))
+    Ok((answer.text(), exit_code))
+}
+
+/// The longest answer of one command. What the app reads is far below it; a server that never
+/// stops talking must not fill the memory of this computer.
+const LONGEST_ANSWER: usize = 64 * 1024 * 1024;
+
+/// What a command has printed. It becomes text only as a whole: a packet may end in the middle of
+/// a letter, and some of these texts are written back to the server.
+#[derive(Default)]
+struct Answer(Vec<u8>);
+
+impl Answer {
+    fn add(&mut self, piece: &[u8]) -> Result<(), String> {
+        if self.0.len() + piece.len() > LONGEST_ANSWER {
+            return Err("SSH_EXEC_FAILED|the answer does not end".into());
+        }
+        self.0.extend_from_slice(piece);
+        Ok(())
+    }
+
+    fn text(self) -> String {
+        String::from_utf8_lossy(&self.0).into_owned()
+    }
 }
 
 /// Like [`exec_command`], but NEVER echoes the command's stdout/stderr to the log
@@ -1287,27 +2104,50 @@ pub(crate) async fn exec_command(
 /// secret-bearing read that echo is a leak, even though `logging::sanitize` now
 /// redacts the known key shapes as belt-and-suspenders. The transport path is
 /// identical to `exec_command`; only the per-line `emit_log` is dropped.
+///
+/// Returns stdout only (LS-P2). The callers parse what they read: a whole-output
+/// equality (`active`), a first line (the relay-chain exit host) or a TOML body. A
+/// server whose `sudo` cannot resolve its own host name prints a warning on stderr and
+/// still exits 0, so merged stderr made those parsers fail on a healthy server. A
+/// command that wants its diagnostics in the text says so with an explicit `2>&1`
+/// (the config exports do); stderr is otherwise dropped without being read.
 pub(crate) async fn exec_command_quiet<H: client::Handler>(
     handle: &client::Handle<H>,
     command: &str,
+) -> Result<(String, i32), String> {
+    exec_command_watched(handle, command, &|_| {}).await
+}
+
+/// [`exec_command_quiet`] that hands every line on as soon as it is there, so that a long script
+/// can show where it is. The lines reach nobody but the caller.
+pub(crate) async fn exec_command_watched<H: client::Handler>(
+    handle: &client::Handle<H>,
+    command: &str,
+    seen: &(dyn Fn(&str) + Sync),
 ) -> Result<(String, i32), String> {
     let mut channel = open_session_with_retry(handle)
         .await
         .map_err(|e| format!("SSH_CHANNEL_FAILED|{e}"))?;
 
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .map_err(|e| format!("SSH_EXEC_FAILED|{e}"))?;
+    start_command(&channel, command).await?;
 
-    let mut stdout = String::new();
+    let mut answer = Answer::default();
+    let mut handed_on = 0;
     let mut exit_code: i32 = -1;
 
     while let Some(msg) = channel.wait().await {
         match msg {
-            ChannelMsg::Data { ref data } | ChannelMsg::ExtendedData { ref data, .. } => {
+            ChannelMsg::Data { ref data } => {
                 // NO emit_log here — the whole point of the quiet variant.
-                stdout.push_str(&String::from_utf8_lossy(data));
+                let before = answer.0.len();
+                answer.add(data)?;
+                if let Some(at) = data.iter().rposition(|byte| *byte == b'\n') {
+                    let end = before + at;
+                    String::from_utf8_lossy(&answer.0[handed_on..end])
+                        .lines()
+                        .for_each(seen);
+                    handed_on = end + 1;
+                }
             }
             ChannelMsg::ExitStatus { exit_status } => {
                 exit_code = exit_status as i32;
@@ -1316,7 +2156,66 @@ pub(crate) async fn exec_command_quiet<H: client::Handler>(
         }
     }
 
-    Ok((stdout, exit_code))
+    Ok((answer.text(), exit_code))
+}
+
+/// Run `command` on an exec channel and feed `data` to its stdin, then close stdin. This is how
+/// the app puts file bytes on a server (the site upload): the bytes never ride in a command line
+/// and the command is never echoed. Like [`exec_command_quiet`] it writes nothing to the log
+/// channel (D-29): a file name or a file body is user content.
+///
+/// Returns stdout and the exit code. The caller decides what a non-zero code means.
+pub(crate) async fn exec_with_stdin_quiet<H: client::Handler>(
+    handle: &client::Handle<H>,
+    command: &str,
+    data: &[u8],
+) -> Result<(String, i32), String> {
+    exec_with_stdin_watched(handle, command, data, &|_| {}).await
+}
+
+/// [`exec_with_stdin_quiet`] that says after every piece how many bytes are on their way.
+pub(crate) async fn exec_with_stdin_watched<H: client::Handler>(
+    handle: &client::Handle<H>,
+    command: &str,
+    data: &[u8],
+    sent: &(dyn Fn(usize) + Sync),
+) -> Result<(String, i32), String> {
+    let mut channel = open_session_with_retry(handle)
+        .await
+        .map_err(|e| format!("SSH_CHANNEL_FAILED|{e}"))?;
+
+    start_command(&channel, command).await?;
+
+    // The server reads stdin only after the command started; the data is queued on the channel.
+    let mut on_the_way = 0;
+    for piece in data.chunks(64 * 1024) {
+        channel
+            .data(piece)
+            .await
+            .map_err(|e| format!("SSH_EXEC_FAILED|{e}"))?;
+        on_the_way += piece.len();
+        sent(on_the_way);
+    }
+    channel
+        .eof()
+        .await
+        .map_err(|e| format!("SSH_EXEC_FAILED|{e}"))?;
+
+    let mut answer = Answer::default();
+    let mut exit_code: i32 = -1;
+
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            // NO emit_log here, the same as the quiet exec.
+            ChannelMsg::Data { ref data } => answer.add(data)?,
+            ChannelMsg::ExitStatus { exit_status } => {
+                exit_code = exit_status as i32;
+            }
+            _ => {}
+        }
+    }
+
+    Ok((answer.text(), exit_code))
 }
 
 /// True when the active deploy generation no longer matches `expected` — the run was
@@ -1353,12 +2252,9 @@ pub(crate) async fn exec_command_cancellable(
         .await
         .map_err(|e| format!("SSH_CHANNEL_FAILED|{e}"))?;
 
-    channel
-        .exec(true, command.as_bytes())
-        .await
-        .map_err(|e| format!("SSH_EXEC_FAILED|{e}"))?;
+    start_command(&channel, command).await?;
 
-    let mut stdout = String::new();
+    let mut answer = Answer::default();
     let mut exit_code: i32 = -1;
 
     // A short cancellation poll. The first tick fires immediately, so consume it before
@@ -1376,7 +2272,7 @@ pub(crate) async fn exec_command_cancellable(
                             let trimmed = line.trim();
                             if !trimmed.is_empty() { emit_log(app, "info", trimmed); }
                         }
-                        stdout.push_str(&text);
+                        answer.add(data)?;
                     }
                     Some(ChannelMsg::ExtendedData { ref data, .. }) => {
                         let text = String::from_utf8_lossy(data);
@@ -1384,7 +2280,7 @@ pub(crate) async fn exec_command_cancellable(
                             let trimmed = line.trim();
                             if !trimmed.is_empty() { emit_log(app, "warn", trimmed); }
                         }
-                        stdout.push_str(&text);
+                        answer.add(data)?;
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => { exit_code = exit_status as i32; }
                     Some(_) => {}
@@ -1402,7 +2298,7 @@ pub(crate) async fn exec_command_cancellable(
         }
     }
 
-    Ok((stdout, exit_code))
+    Ok((answer.text(), exit_code))
 }
 
 #[cfg(test)]
@@ -1413,6 +2309,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_answer_is_read_whole_and_ends_somewhere() {
+        // The first packet ends inside a two-byte letter.
+        let text = "# User: Иван\n".as_bytes();
+        let mut answer = Answer::default();
+        answer.add(&text[..9]).unwrap();
+        answer.add(&text[9..]).unwrap();
+        assert_eq!(answer.text(), "# User: Иван\n");
+
+        let mut endless = Answer(vec![b'.'; LONGEST_ANSWER]);
+        assert!(endless
+            .add(b".")
+            .unwrap_err()
+            .starts_with("SSH_EXEC_FAILED|"));
+    }
+
+    #[test]
+    fn a_debug_print_of_the_ssh_params_carries_no_secret_or_typed_text() {
+        let params = SshParams {
+            host: "vpn.example.com".to_string(),
+            port: 2222,
+            ssh_user: "alice".to_string(),
+            ssh_password: "hunter2".to_string(),
+            key_path: Some(r"C:\Users\Alice\.ssh\id_ed25519".to_string()),
+            key_data: Some("-----BEGIN OPENSSH PRIVATE KEY-----AAAA".to_string()),
+            auth_method: Some("password".to_string()),
+        };
+        let printed = format!("{params:?} {params:#?}");
+        for leaked in [
+            "vpn.example.com",
+            "alice",
+            "Alice",
+            "hunter2",
+            "id_ed25519",
+            "AAAA",
+        ] {
+            assert!(!printed.contains(leaked), "{leaked} leaked: {printed}");
+        }
+        assert!(printed.contains("2222"));
+        assert!(printed.contains("ssh_password_set: true"));
+    }
+
+    #[test]
     fn build_client_config_uses_upstream_mtu_default() {
         let config = build_client_config(
             "hostname = \"vpn.example.com\"\naddresses = [\"192.0.2.1:443\"]\nanti_dpi = false",
@@ -1420,8 +2358,14 @@ mod tests {
         );
         let parsed: toml::Value = toml::from_str(&config).expect("generated config must parse");
 
-        assert_eq!(parsed["listener"]["tun"]["mtu_size"].as_integer(), Some(1350));
-        assert_eq!(parsed["endpoint"]["hostname"].as_str(), Some("vpn.example.com"));
+        assert_eq!(
+            parsed["listener"]["tun"]["mtu_size"].as_integer(),
+            Some(1350)
+        );
+        assert_eq!(
+            parsed["endpoint"]["hostname"].as_str(),
+            Some("vpn.example.com")
+        );
         assert_eq!(parsed["endpoint"]["anti_dpi"].as_bool(), Some(true));
     }
 
@@ -1544,8 +2488,10 @@ mod tests {
 
         // The positive control. Without it every assertion above would still pass if the rule
         // simply refused everything, which would be a different bug wearing this fix's clothes.
-        let (root, origin) = data_root_from(Some(std::path::PathBuf::from("C:\\Users\\bob\\AppData\\Local")))
-            .expect("an absolute local-app-data location must still resolve");
+        let (root, origin) = data_root_from(Some(std::path::PathBuf::from(
+            "C:\\Users\\bob\\AppData\\Local",
+        )))
+        .expect("an absolute local-app-data location must still resolve");
         assert!(
             root.is_absolute(),
             "the resolved data root must itself be absolute: {}",
@@ -1591,7 +2537,11 @@ mod tests {
     #[test]
     fn the_data_root_exists_after_resolution() {
         let root = user_data_dir();
-        assert!(root.is_dir(), "the data root must exist and be a directory: {}", root.display());
+        assert!(
+            root.is_dir(),
+            "the data root must exist and be a directory: {}",
+            root.display()
+        );
     }
 
     /// Pro and Light still never share a data root — but what separates them has CHANGED, and
@@ -1635,7 +2585,7 @@ mod tests {
         );
     }
 
-    // ── host-key-changed detection (D-09, Gemini #11) ──
+    // ── host-key-changed detection (D-09) ──
 
     /// A DIFFERENT stored vs live fingerprint is a CHANGED host key (the reinstalled-
     /// server / MITM case) — fingerprints_differ returns true, which check_server_key
@@ -1662,13 +2612,25 @@ mod tests {
     #[test]
     fn deploy_superseded_tracks_generation_changes() {
         set_deploy_op_id(7);
-        assert!(!deploy_superseded(7), "matching generation is not superseded");
-        assert!(deploy_superseded(6), "an older captured generation is superseded");
+        assert!(
+            !deploy_superseded(7),
+            "matching generation is not superseded"
+        );
+        assert!(
+            deploy_superseded(6),
+            "an older captured generation is superseded"
+        );
         // cancel_deploy bumps the active generation → the in-flight exec (captured 7) aborts.
         CURRENT_DEPLOY_OP_ID.fetch_add(1, Ordering::SeqCst);
-        assert!(deploy_superseded(7), "after a cancel bump, the captured run is superseded");
+        assert!(
+            deploy_superseded(7),
+            "after a cancel bump, the captured run is superseded"
+        );
         // expected == 0 is the unstamped sentinel — never cancellable.
-        assert!(!deploy_superseded(0), "unstamped (0) exec is never superseded");
+        assert!(
+            !deploy_superseded(0),
+            "unstamped (0) exec is never superseded"
+        );
     }
 
     /// S-3 / SAFETY-02 / D-29 regression: a `password = "…"` line streamed from
@@ -1702,7 +2664,10 @@ mod tests {
         let (stderr_line, event_message) =
             format_deploy_log_line("info", "Installing systemd unit 60%");
 
-        assert_eq!(stderr_line, "[deploy-log] [info] Installing systemd unit 60%");
+        assert_eq!(
+            stderr_line,
+            "[deploy-log] [info] Installing systemd unit 60%"
+        );
         assert_eq!(event_message, "Installing systemd unit 60%");
     }
 
@@ -1723,9 +2688,16 @@ mod tests {
             "certType": "letsencrypt",
             "domain": "vpn.example.com"
         }"#;
-        let s: EndpointSettings = serde_json::from_str(omitted).expect("omitted payload deserializes");
-        assert!(s.enable_firewall, "omitted enable_firewall must default to true (D-01)");
-        assert!(s.enable_fail2ban, "omitted enable_fail2ban must default to true (D-01)");
+        let s: EndpointSettings =
+            serde_json::from_str(omitted).expect("omitted payload deserializes");
+        assert!(
+            s.enable_firewall,
+            "omitted enable_firewall must default to true (D-01)"
+        );
+        assert!(
+            s.enable_fail2ban,
+            "omitted enable_fail2ban must default to true (D-01)"
+        );
 
         // Payload that explicitly opts OUT → both false (operator's choice honoured).
         let disabled = r#"{
@@ -1737,9 +2709,16 @@ mod tests {
             "enableFirewall": false,
             "enableFail2ban": false
         }"#;
-        let s: EndpointSettings = serde_json::from_str(disabled).expect("disabled payload deserializes");
-        assert!(!s.enable_firewall, "explicit enableFirewall=false must be honoured");
-        assert!(!s.enable_fail2ban, "explicit enableFail2ban=false must be honoured");
+        let s: EndpointSettings =
+            serde_json::from_str(disabled).expect("disabled payload deserializes");
+        assert!(
+            !s.enable_firewall,
+            "explicit enableFirewall=false must be honoured"
+        );
+        assert!(
+            !s.enable_fail2ban,
+            "explicit enableFail2ban=false must be honoured"
+        );
     }
 
     // ── single-auth-method decision (D-06 — the auth-bleed root fix) ──
@@ -1751,7 +2730,11 @@ mod tests {
     #[test]
     fn auth_plan_password_attempts_password_only_even_with_key_present() {
         assert_eq!(
-            auth_plan(Some("password"), /*has_key=*/ true, /*has_password=*/ true),
+            auth_plan(
+                Some("password"),
+                /*has_key=*/ true,
+                /*has_password=*/ true
+            ),
             AuthAttempt::PasswordOnly
         );
     }
@@ -1761,23 +2744,1164 @@ mod tests {
     #[test]
     fn auth_plan_key_attempts_key_only_even_with_password_present() {
         assert_eq!(
-            auth_plan(Some("key"), /*has_key=*/ true, /*has_password=*/ true),
+            auth_plan(
+                Some("key"),
+                /*has_key=*/ true,
+                /*has_password=*/ true
+            ),
             AuthAttempt::KeyOnly
         );
+    }
+
+    #[test]
+    fn a_refused_login_says_what_the_server_takes_instead() {
+        use russh::client::AuthResult;
+        use russh::MethodKind::{KeyboardInteractive, Password, PublicKey};
+        let refusal = |left: &[russh::MethodKind], partial_success, tried| {
+            let answer = AuthResult::Failure {
+                remaining_methods: left.into(),
+                partial_success,
+            };
+            judge_login(answer, tried, "REFUSED").unwrap_err()
+        };
+        assert_eq!(
+            judge_login(AuthResult::Success, Password, "REFUSED"),
+            Ok(())
+        );
+        for left in [
+            &[PublicKey, Password][..],
+            &[PublicKey, KeyboardInteractive],
+            &[],
+        ] {
+            assert_eq!(refusal(left, false, Password), "REFUSED", "{left:?}");
+            assert_eq!(refusal(left, false, PublicKey), "REFUSED", "{left:?}");
+        }
+        assert_eq!(refusal(&[PublicKey], false, Password), PASSWORD_LOGIN_OFF);
+        assert_eq!(refusal(&[PublicKey], false, PublicKey), "REFUSED");
+        // The first half of a login that takes a key and a password.
+        for (left, tried) in [(Password, PublicKey), (PublicKey, Password)] {
+            assert_eq!(refusal(&[left], true, tried), ANOTHER_LOGIN_REQUIRED);
+        }
+    }
+
+    /// Port 1 of this PC answers nothing: whatever is wrong with the key is said before that.
+    #[tokio::test]
+    async fn a_key_that_cannot_be_used_is_refused_before_the_network() {
+        let gone = "stored-key:0123456789abcdef0123456789abcdef";
+        for (path, data, method, code) in [
+            (Some("C:/no/such/key.pem"), None, None, "file"),
+            (Some(gone), None, Some("key"), "stored"),
+            (None, Some("ssh-ed25519 AAAA"), None, "public"),
+            (None, None, Some("key"), "missing"),
+        ] {
+            let user = "operator";
+            let (host, limits) = ("127.0.0.1", CONNECT_LIMITS);
+            let answer = ssh_connect_verified(host, 1, user, "", path, data, method, None, limits);
+            let error = answer.await.err().expect("no login");
+            assert_eq!(error, format!("SSH_KEY_REENTER_REQUIRED|{code}"));
+        }
     }
 
     /// Back-compat: an internal caller passing no auth_method keeps the legacy
     /// try-key-then-password sequence (so existing non-wizard flows are unchanged).
     #[test]
     fn auth_plan_none_is_legacy_sequence() {
-        assert_eq!(
-            auth_plan(None, true, true),
-            AuthAttempt::LegacySequence
-        );
+        assert_eq!(auth_plan(None, true, true), AuthAttempt::LegacySequence);
         // An unrecognized value is treated conservatively as legacy, not a panic.
         assert_eq!(
             auth_plan(Some("bogus"), true, true),
             AuthAttempt::LegacySequence
+        );
+    }
+}
+
+#[cfg(test)]
+mod host_key_trust_tests {
+    //! SEC-09 regression tests for the host-key approval paths (see 38-SSH-AUDIT.md).
+    use super::compatibility_tests::{generated_key, LoopbackServer, WayToServer};
+    use super::server::server_ssh_key::generate_ssh_keypair;
+    use super::*;
+
+    const HOST: &str = "server.example.test:22";
+
+    /// A server key as the handshake would offer it, plus its fingerprint.
+    fn offered_key() -> (russh::keys::PublicKeyOrCertificate, String) {
+        let generated = generate_ssh_keypair("host-key-trust-test").expect("generate server key");
+        let parsed = russh::keys::decode_secret_key(&generated.private_pem, None)
+            .expect("parse generated key");
+        (
+            russh::keys::PublicKeyOrCertificate::from(parsed.public_key().clone()),
+            generated.fingerprint,
+        )
+    }
+
+    /// A pin-store path in a temp folder of its own. The folder is removed when the value is
+    /// dropped, so no run leaves a folder per test behind.
+    struct PinStore {
+        dir: std::path::PathBuf,
+        file: std::path::PathBuf,
+    }
+
+    impl std::ops::Deref for PinStore {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &std::path::Path {
+            &self.file
+        }
+    }
+
+    impl AsRef<std::path::Path> for PinStore {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.file
+        }
+    }
+
+    impl Drop for PinStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A pin-store path no other test shares (one folder per test, in the temp folder).
+    fn store_path(tag: &str) -> PinStore {
+        let dir = std::env::temp_dir().join(format!("tt-hostkey-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test folder");
+        let file = dir.join("known_hosts.json");
+        PinStore { dir, file }
+    }
+
+    fn handler(file: &std::path::Path, policy: UnknownKeyPolicy) -> SshHandler {
+        SshHandler {
+            host_key: HOST.to_string(),
+            window: None,
+            answer_limit: CONNECT_LIMITS.answer,
+            first_use: Arc::default(),
+            unknown_key: policy,
+            known_hosts_file: file.to_path_buf(),
+            known_hosts_unreadable: Arc::new(AtomicBool::new(false)),
+            host_key_changed: Arc::new(AtomicBool::new(false)),
+            verified_fingerprint: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    fn pinned(file: &std::path::Path) -> Option<String> {
+        load_known_hosts_at(file).ok()?.get(HOST).cloned()
+    }
+
+    #[test]
+    fn a_connection_without_an_app_window_gets_the_reject_policy() {
+        assert_eq!(
+            UnknownKeyPolicy::for_app_presence(false),
+            UnknownKeyPolicy::Reject
+        );
+        assert_eq!(
+            UnknownKeyPolicy::for_app_presence(true),
+            UnknownKeyPolicy::AskUser
+        );
+    }
+
+    #[test]
+    fn each_policy_maps_to_its_own_unknown_key_action() {
+        assert_eq!(UnknownKeyPolicy::Reject.action(), UnknownKeyAction::Reject);
+        assert_eq!(UnknownKeyPolicy::AskUser.action(), UnknownKeyAction::Ask);
+        assert_eq!(
+            UnknownKeyPolicy::AcceptForTest.action(),
+            UnknownKeyAction::AcceptAndRecord
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_key_with_no_user_to_ask_is_rejected_and_not_pinned() {
+        let file = store_path("reject");
+        let (key, _fingerprint) = offered_key();
+        let mut h = handler(&file, UnknownKeyPolicy::Reject);
+        let accepted = client::Handler::check_server_key(&mut h, &key)
+            .await
+            .expect("the check itself does not fail");
+        assert!(!accepted, "a key nobody approved must not be trusted");
+        assert!(!file.exists(), "a rejected key must not create a pin store");
+        assert!(
+            !h.host_key_changed.load(Ordering::SeqCst),
+            "an unknown key is not a changed key"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_test_only_policy_accepts_and_records_an_unknown_key() {
+        let file = store_path("accept");
+        let (key, fingerprint) = offered_key();
+        let mut h = handler(&file, UnknownKeyPolicy::AcceptForTest);
+        let accepted = client::Handler::check_server_key(&mut h, &key)
+            .await
+            .expect("the check itself does not fail");
+        assert!(accepted);
+        assert_eq!(pinned(&file), Some(fingerprint));
+    }
+
+    #[tokio::test]
+    async fn a_judged_key_records_the_fingerprint_the_pool_re_checks() {
+        // G-38-14: the pool compares this value with the pin on every reuse.
+        let file = store_path("verified-record");
+        let (key, fingerprint) = offered_key();
+        let mut h = handler(&file, UnknownKeyPolicy::AcceptForTest);
+        assert!(client::Handler::check_server_key(&mut h, &key)
+            .await
+            .unwrap());
+        let seen = h.verified_fingerprint.lock().unwrap().clone();
+        assert_eq!(seen, Some(fingerprint.clone()), "accepted key is recorded");
+
+        let mut again = handler(&file, UnknownKeyPolicy::Reject);
+        assert!(client::Handler::check_server_key(&mut again, &key)
+            .await
+            .unwrap());
+        let seen = again.verified_fingerprint.lock().unwrap().clone();
+        assert_eq!(seen, Some(fingerprint), "a matching pin is recorded");
+
+        let (other, _) = offered_key();
+        let mut changed = handler(&file, UnknownKeyPolicy::Reject);
+        assert!(!client::Handler::check_server_key(&mut changed, &other)
+            .await
+            .unwrap());
+        assert_eq!(
+            *changed.verified_fingerprint.lock().unwrap(),
+            None,
+            "a rejected key is never recorded as verified"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_key_is_still_rejected_under_every_policy() {
+        // D-12: no policy accepts a key that differs from the pinned one.
+        let file = store_path("changed");
+        let (first, fingerprint) = offered_key();
+        let (second, _) = offered_key();
+        let mut h = handler(&file, UnknownKeyPolicy::AcceptForTest);
+        assert!(client::Handler::check_server_key(&mut h, &first)
+            .await
+            .unwrap());
+        let mut h = handler(&file, UnknownKeyPolicy::AcceptForTest);
+        assert!(!client::Handler::check_server_key(&mut h, &second)
+            .await
+            .unwrap());
+        assert!(h.host_key_changed.load(Ordering::SeqCst));
+        assert_eq!(
+            pinned(&file),
+            Some(fingerprint),
+            "the pin keeps the first key"
+        );
+    }
+
+    #[test]
+    fn the_cancel_benchmark_connection_asks_the_user_like_every_other_door() {
+        // H2: the one production caller that used to pass `None`.
+        // A CRLF working copy (core.autocrlf) must not break the "\n}\n" end marker.
+        let source = include_str!("../commands/ssh_commands.rs").replace("\r\n", "\n");
+        let start = source
+            .find("pub async fn server_cancel_benchmark")
+            .expect("the command exists");
+        let end = source[start..].find("\n}\n").expect("end of fn") + start;
+        let body = &source[start..end];
+        assert!(body.contains("app: tauri::AppHandle"));
+        assert!(body.contains(".acquire(&params, Some(app.clone()))"));
+        assert!(!body.contains(".acquire(&params, None)"));
+    }
+
+    #[test]
+    fn the_unknown_key_arm_has_no_log_line_naming_the_host_or_fingerprint() {
+        // E-10 / D-29: the old auto-accept line printed both.
+        let source = include_str!("mod.rs");
+        let start = source
+            .find("impl client::Handler for SshHandler")
+            .expect("handler impl");
+        let end = source[start..]
+            .find("// \u{2500}\u{2500}\u{2500} Shared SSH helpers")
+            .unwrap()
+            + start;
+        let arm = &source[start..end];
+        assert!(!arm.contains("auto-accepted"));
+        assert!(!arm.contains("New host"));
+    }
+
+    // ── E-16 / H8: the pin store survives a crash and a damaged file never resets it ──
+
+    fn put(file: &std::path::Path, text: &str) {
+        std::fs::write(file, text).expect("write fixture");
+    }
+
+    fn leftover_temp_files(file: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn a_missing_pin_store_reads_as_empty_a_truncated_one_is_an_error() {
+        let file = store_path("load");
+        assert_eq!(load_known_hosts_at(&file), Ok(KnownHosts::new()));
+
+        put(&file, "{");
+        assert_eq!(
+            load_known_hosts_at(&file),
+            Err("SSH_KNOWN_HOSTS_UNREADABLE")
+        );
+
+        put(&file, "");
+        assert_eq!(
+            load_known_hosts_at(&file),
+            Err("SSH_KNOWN_HOSTS_UNREADABLE"),
+            "an empty file is a crash remnant, not a store with no pins"
+        );
+
+        put(&file, r#"{"a.example.test:22":"SHA256:abc"}"#);
+        let loaded = load_known_hosts_at(&file).expect("valid store");
+        assert_eq!(
+            loaded.get("a.example.test:22").map(String::as_str),
+            Some("SHA256:abc")
+        );
+    }
+
+    #[test]
+    fn a_pin_store_that_cannot_be_opened_as_a_file_is_an_error_not_an_empty_map() {
+        // A folder where the file should be: present, but not readable as the store.
+        let file = store_path("load-dir");
+        std::fs::create_dir(&file).expect("folder in place of the file");
+        assert_eq!(
+            load_known_hosts_at(&file),
+            Err("SSH_KNOWN_HOSTS_UNREADABLE")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_pin_store_rejects_the_connection_and_stays_byte_identical() {
+        for policy in [UnknownKeyPolicy::Reject, UnknownKeyPolicy::AcceptForTest] {
+            let file = store_path("corrupt-check");
+            put(&file, "{\"server.example.test:22\": \"SHA256:pinned");
+            let before = std::fs::read(&file).unwrap();
+            let (key, _) = offered_key();
+            let mut h = handler(&file, policy);
+            let accepted = client::Handler::check_server_key(&mut h, &key)
+                .await
+                .unwrap();
+            assert!(
+                !accepted,
+                "a key must not be judged against a damaged store"
+            );
+            assert!(h.known_hosts_unreadable.load(Ordering::SeqCst));
+            assert!(!h.host_key_changed.load(Ordering::SeqCst));
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            assert!(leftover_temp_files(&file).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_key_that_cannot_be_pinned_still_rejects_the_connection() {
+        // The folder does not exist, so the pin cannot be written: no unpinned success.
+        let store = store_path("unwritable");
+        let file = store
+            .parent()
+            .unwrap()
+            .join("missing-folder")
+            .join("known_hosts.json");
+        let (key, _) = offered_key();
+        let mut h = handler(&file, UnknownKeyPolicy::AcceptForTest);
+        let accepted = client::Handler::check_server_key(&mut h, &key)
+            .await
+            .unwrap();
+        assert!(!accepted);
+        assert!(h.known_hosts_unreadable.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_saved_pin_store_round_trips_and_leaves_no_temp_file() {
+        let file = store_path("save");
+        let mut hosts = KnownHosts::new();
+        hosts.insert(HOST.to_string(), "SHA256:one".to_string());
+        save_known_hosts_at(&file, &hosts).expect("save");
+        assert_eq!(load_known_hosts_at(&file), Ok(hosts.clone()));
+        hosts.insert("b.example.test:22".to_string(), "SHA256:two".to_string());
+        save_known_hosts_at(&file, &hosts).expect("overwrite");
+        assert_eq!(load_known_hosts_at(&file), Ok(hosts));
+        assert!(leftover_temp_files(&file).is_empty());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_previous_pin_store_intact_and_no_temp_file() {
+        let file = store_path("save-fails");
+        let mut old = KnownHosts::new();
+        old.insert(HOST.to_string(), "SHA256:old".to_string());
+        save_known_hosts_at(&file, &old).expect("first save");
+        let before = std::fs::read(&file).unwrap();
+
+        let mut new = KnownHosts::new();
+        new.insert(HOST.to_string(), "SHA256:new".to_string());
+        // Somebody holds the file and shares neither writing nor deleting, so it cannot be replaced.
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(
+            std::fs::OpenOptions::new().read(true),
+            1,
+        )
+        .open(&*file)
+        .expect("hold the file");
+        assert_eq!(
+            save_known_hosts_at(&file, &new),
+            Err("SSH_KNOWN_HOSTS_UNREADABLE")
+        );
+        drop(held);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(leftover_temp_files(&file).is_empty());
+    }
+
+    // ── SEC-BIND-01: the pins lie in the protected tree ──
+
+    /// The place of an earlier build and the protected folder of one test.
+    fn two_places(tag: &str) -> (PinStore, std::path::PathBuf) {
+        let old = store_path(tag);
+        let dir = old.dir.join("protected");
+        std::fs::create_dir(&dir).expect("the protected folder");
+        (old, dir)
+    }
+
+    const PIN: &str = r#"{"server.example.test:22":"SHA256:pinned"}"#;
+    const PLANTED: &str = r#"{"server.example.test:22":"SHA256:planted"}"#;
+
+    #[test]
+    fn the_pins_of_an_earlier_build_are_taken_over_once() {
+        let (old, dir) = two_places("takeover");
+        put(&old, PIN);
+        let file = pin_store_in(&dir, &old, || false).expect("taken over");
+        assert_eq!(file, dir.join("known_hosts.json"));
+        assert_eq!(pinned(&file).as_deref(), Some("SHA256:pinned"));
+        assert_eq!(std::fs::read_to_string(&*old).unwrap(), PIN, "left alone");
+
+        put(&old, PLANTED);
+        let again = pin_store_in(&dir, &old, || panic!("asked for nothing")).expect("the store");
+        assert_eq!(pinned(&again).as_deref(), Some("SHA256:pinned"));
+        assert!(leftover_temp_files(&file).is_empty());
+    }
+
+    #[test]
+    fn a_file_planted_after_a_start_without_pins_hands_in_no_key() {
+        let (old, dir) = two_places("takeover-none");
+        let file = pin_store_in(&dir, &old, || false).expect("an empty store");
+        assert_eq!(load_known_hosts_at(&file), Ok(KnownHosts::new()));
+        assert!(file.exists() && !old.exists());
+
+        put(&old, PLANTED);
+        assert_eq!(pin_store_in(&dir, &old, || false).as_ref(), Ok(&file));
+        assert_eq!(pinned(&file), None);
+    }
+
+    #[test]
+    fn a_damaged_old_store_is_never_an_empty_one_and_is_not_read_again() {
+        let (old, dir) = two_places("takeover-damaged");
+        put(&old, "{ not json");
+        let file = pin_store_in(&dir, &old, || false).expect("the protected file");
+        let refused = Err("SSH_KNOWN_HOSTS_UNREADABLE");
+        assert_eq!(load_known_hosts_at(&file), refused);
+
+        put(&old, PLANTED);
+        assert_eq!(pin_store_in(&dir, &old, || false).as_ref(), Ok(&file));
+        assert_eq!(load_known_hosts_at(&file), refused, "the old place is read");
+        // The way out is the user's: every server asks for its key again.
+        assert_eq!(
+            forget_known_host_at(&file, "server.example.test", 22),
+            Ok(())
+        );
+        assert_eq!(load_known_hosts_at(&file), Ok(KnownHosts::new()));
+    }
+
+    #[test]
+    fn an_old_store_somebody_holds_is_taken_over_later() {
+        let (old, dir) = two_places("takeover-held");
+        put(&old, PIN);
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(
+            std::fs::OpenOptions::new().read(true),
+            0,
+        )
+        .open(&*old)
+        .expect("hold the file");
+        assert_eq!(
+            pin_store_in(&dir, &old, || false),
+            Err("SSH_KNOWN_HOSTS_UNREADABLE")
+        );
+        assert!(!dir.join("known_hosts.json").exists(), "asked again later");
+        drop(held);
+        let file = pin_store_in(&dir, &old, || false).expect("taken over");
+        assert_eq!(pinned(&file).as_deref(), Some("SHA256:pinned"));
+    }
+
+    #[test]
+    fn while_the_first_launch_offer_waits_the_old_store_is_used_and_not_taken_over() {
+        let (old, dir) = two_places("takeover-offer");
+        assert_eq!(pin_store_in(&dir, &old, || true), Ok(old.file.clone()));
+        assert!(!dir.join("known_hosts.json").exists());
+        // The answer brings the pins of the other install.
+        put(&old, PIN);
+        let file = pin_store_in(&dir, &old, || false).expect("taken over");
+        assert_eq!(pinned(&file).as_deref(), Some("SHA256:pinned"));
+    }
+
+    #[test]
+    fn without_a_safe_folder_nothing_is_trusted() {
+        crate::protected_dir::force_failure_for_test(Some("acl"));
+        let answers = (
+            known_hosts_path().err(),
+            pinned_fingerprint("server.example.test", 22).err(),
+            forget_known_host("server.example.test", 22).err(),
+        );
+        crate::protected_dir::force_failure_for_test(None);
+        let refused = Some("SSH_KNOWN_HOSTS_UNREADABLE");
+        assert_eq!(answers, (refused, refused, refused));
+    }
+
+    #[test]
+    fn forgetting_a_key_in_a_damaged_store_starts_an_empty_one() {
+        for damaged in ["{ not json", ""] {
+            let file = store_path("forget-corrupt");
+            put(&file, damaged);
+            assert_eq!(
+                forget_known_host_at(&file, "server.example.test", 22),
+                Ok(())
+            );
+            assert_eq!(load_known_hosts_at(&file), Ok(KnownHosts::new()));
+            assert!(leftover_temp_files(&file).is_empty());
+        }
+
+        // A store that cannot be read is not a damaged one: it may still hold every pin.
+        let folder = store_path("forget-dir");
+        std::fs::create_dir(&*folder).expect("folder in place of the file");
+        assert_eq!(
+            forget_known_host_at(&folder, "server.example.test", 22),
+            Err("SSH_KNOWN_HOSTS_UNREADABLE")
+        );
+        assert!(folder.is_dir());
+    }
+
+    #[test]
+    fn forgetting_a_key_removes_only_that_entry() {
+        let file = store_path("forget-ok");
+        let mut hosts = KnownHosts::new();
+        hosts.insert(HOST.to_string(), "SHA256:one".to_string());
+        hosts.insert(
+            "other.example.test:22".to_string(),
+            "SHA256:two".to_string(),
+        );
+        save_known_hosts_at(&file, &hosts).unwrap();
+
+        assert_eq!(
+            forget_known_host_at(&file, "server.example.test", 22),
+            Ok(())
+        );
+        let left = load_known_hosts_at(&file).unwrap();
+        assert!(!left.contains_key(HOST));
+        assert!(left.contains_key("other.example.test:22"));
+
+        // Nothing pinned, no file at all: nothing to forget, and no file is created.
+        let none = store_path("forget-missing");
+        assert_eq!(
+            forget_known_host_at(&none, "server.example.test", 22),
+            Ok(())
+        );
+        assert!(!none.exists());
+    }
+
+    #[test]
+    fn the_forget_command_reports_a_failure_to_the_frontend() {
+        // Line-ending agnostic: the literal below is LF, a CRLF working copy is not.
+        let source = include_str!("../commands/ssh_commands.rs").replace("\r\n", "\n");
+        assert!(source.contains(
+            "host: String,
+    port: u16,
+) -> Result<(), String> {
+    // E-16"
+        ));
+    }
+
+    // ── The connect around the check: what it waits for and what it reports ──
+
+    /// The slot for the pending question is one for the whole process, so the tests that open a
+    /// window take turns.
+    static ONE_WINDOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    type Shown = Arc<StdMutex<Vec<(&'static str, String, String)>>>;
+
+    /// Stands in for the app window: keeps every event with its host and fingerprint, and gives
+    /// the answer after the pause. `None`: nobody answers.
+    fn window_that_answers(answer: Option<(Duration, bool)>) -> (HostKeyWindow, Shown) {
+        let shown = Shown::default();
+        let seen = shown.clone();
+        let window: HostKeyWindow = Box::new(move |event, question| {
+            seen.lock()
+                .unwrap()
+                .push((event, question.host.clone(), question.fingerprint.clone()));
+            if event != HOST_KEY_ASK_EVENT {
+                return;
+            }
+            if let Some((pause, accepted)) = answer {
+                tokio::spawn(async move {
+                    tokio::time::sleep(pause).await;
+                    confirm_host_key(accepted, question.host, question.fingerprint);
+                });
+            }
+        });
+        (window, shown)
+    }
+
+    /// Enough for a key exchange on this machine under load, short enough to outwait.
+    const TEST_LIMITS: ConnectLimits = ConnectLimits {
+        network: Duration::from_secs(2),
+        answer: Duration::from_secs(20),
+        ..CONNECT_LIMITS
+    };
+
+    async fn connect_to(
+        server: &LoopbackServer,
+        window: Option<HostKeyWindow>,
+        file: &std::path::Path,
+        limits: ConnectLimits,
+    ) -> Result<Option<String>, String> {
+        let host = server.address.ip().to_string();
+        connect_checked(
+            &host,
+            server.address.port(),
+            window,
+            file.to_path_buf(),
+            limits,
+        )
+        .await
+        .map(|(_, verified)| verified.lock().unwrap().clone())
+    }
+
+    fn pin_of(server: &LoopbackServer, file: &std::path::Path) -> Option<String> {
+        load_known_hosts_at(file)
+            .ok()?
+            .remove(&server.address.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_user_who_reads_longer_than_the_connect_limit_still_connects() {
+        let _turn = ONE_WINDOW.lock().await;
+        let server = LoopbackServer::start(&generated_key()).await;
+        let file = store_path("slow-reader");
+        let pause = TEST_LIMITS.network + Duration::from_secs(1);
+        let (window, shown) = window_that_answers(Some((pause, true)));
+
+        let verified = connect_to(&server, Some(window), &file, TEST_LIMITS).await;
+
+        assert_eq!(verified, Ok(Some(server.fingerprint.clone())));
+        assert_eq!(pin_of(&server, &file), Some(server.fingerprint.clone()));
+        assert_eq!(
+            *shown.lock().unwrap(),
+            [(
+                HOST_KEY_ASK_EVENT,
+                server.address.to_string(),
+                server.fingerprint.clone()
+            )],
+            "an answered window is not closed a second time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declined_key_is_not_reported_as_a_changed_one() {
+        let _turn = ONE_WINDOW.lock().await;
+        let server = LoopbackServer::start(&generated_key()).await;
+        let file = store_path("declined");
+        let (window, shown) = window_that_answers(Some((Duration::ZERO, false)));
+
+        let refused = connect_to(&server, Some(window), &file, TEST_LIMITS).await;
+
+        assert_eq!(refused, Err("SSH_HOST_KEY_NOT_ACCEPTED".to_string()));
+        assert!(!file.exists(), "a declined key is not pinned");
+        assert_eq!(shown.lock().unwrap().len(), 1);
+        assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_window_nobody_answered_is_closed_and_its_late_answer_pins_nothing() {
+        let _turn = ONE_WINDOW.lock().await;
+        let server = LoopbackServer::start(&generated_key()).await;
+        let file = store_path("unanswered");
+        let (window, shown) = window_that_answers(None);
+        let limits = ConnectLimits {
+            answer: Duration::from_millis(100),
+            ..TEST_LIMITS
+        };
+
+        let refused = connect_to(&server, Some(window), &file, limits).await;
+
+        assert_eq!(refused, Err("SSH_HOST_KEY_NOT_ACCEPTED".to_string()));
+        let question = |event| {
+            (
+                event,
+                server.address.to_string(),
+                server.fingerprint.clone(),
+            )
+        };
+        assert_eq!(
+            *shown.lock().unwrap(),
+            [
+                question(HOST_KEY_ASK_EVENT),
+                question(HOST_KEY_EXPIRED_EVENT)
+            ],
+            "the window closes with the question it asked"
+        );
+        confirm_host_key(true, server.address.to_string(), server.fingerprint.clone());
+        assert!(!file.exists(), "a late answer pins nothing");
+    }
+
+    #[tokio::test]
+    async fn a_new_key_with_no_window_to_ask_through_is_not_reported_as_a_changed_one() {
+        let server = LoopbackServer::start(&generated_key()).await;
+        let file = store_path("no-window");
+        assert_eq!(
+            connect_to(&server, None, &file, TEST_LIMITS).await,
+            Err("SSH_HOST_KEY_NOT_ACCEPTED".to_string())
+        );
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn a_changed_key_keeps_its_own_code_and_opens_no_window() {
+        let server = LoopbackServer::start(&generated_key()).await;
+        let file = store_path("changed-connect");
+        let pinned = KnownHosts::from([(server.address.to_string(), "SHA256:old".to_string())]);
+        save_known_hosts_at(&file, &pinned).expect("save");
+        let (window, shown) = window_that_answers(Some((Duration::ZERO, true)));
+
+        let refused = connect_to(&server, Some(window), &file, TEST_LIMITS).await;
+
+        assert_eq!(refused, Err("SSH_HOST_KEY_CHANGED".to_string()));
+        assert!(shown.lock().unwrap().is_empty());
+        assert_eq!(load_known_hosts_at(&file), Ok(pinned));
+        assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_connect_names_the_unreadable_store_code() {
+        // The check itself returns a bool, so the connect maps the handler flag to the code.
+        let server = LoopbackServer::start(&generated_key()).await;
+        let file = store_path("damaged-connect");
+        put(&file, "{ damaged");
+        let (window, shown) = window_that_answers(Some((Duration::ZERO, true)));
+
+        let refused = connect_to(&server, Some(window), &file, TEST_LIMITS).await;
+
+        assert_eq!(refused, Err("SSH_KNOWN_HOSTS_UNREADABLE".to_string()));
+        assert!(shown.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_says_nothing_still_ends_at_the_connect_limit() {
+        let silent = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let port = silent.local_addr().unwrap().port();
+        let limits = ConnectLimits {
+            network: Duration::from_millis(100),
+            ..TEST_LIMITS
+        };
+        let result = connect_checked(
+            "127.0.0.1",
+            port,
+            None,
+            store_path("silent").to_path_buf(),
+            limits,
+        )
+        .await;
+        assert_eq!(
+            result.map(|_| ()),
+            Err(format!("SSH_TIMEOUT|127.0.0.1:{port}"))
+        );
+    }
+
+    /// A connection whose key is known, up to the login, over a way that can be cut.
+    async fn connection_over(
+        way: &WayToServer,
+        server: &LoopbackServer,
+        limits: ConnectLimits,
+    ) -> client::Handle<SshHandler> {
+        // Several tests come here at the same time, and each way has a port of its own.
+        let file = store_path(&format!("cut-on-the-way-{}", way.address.port()));
+        let pinned = KnownHosts::from([(way.address.to_string(), server.fingerprint.clone())]);
+        save_known_hosts_at(&file, &pinned).expect("save");
+        let (host, port) = (way.address.ip().to_string(), way.address.port());
+        let connected = connect_checked(&host, port, None, file.to_path_buf(), limits).await;
+        connected.map_err(|code| panic!("{code}")).unwrap().0
+    }
+
+    async fn password_login(
+        handle: &mut client::Handle<SshHandler>,
+        server: &LoopbackServer,
+        limit: Duration,
+    ) -> Result<(), String> {
+        let (target, user, plan) = ("host:22", "operator", AuthAttempt::PasswordOnly);
+        log_in(handle, target, user, &server.password, None, plan, limit).await
+    }
+
+    #[tokio::test]
+    async fn a_login_that_is_cut_on_the_way_ends_at_its_limit() {
+        let server = LoopbackServer::start(&generated_key()).await;
+        let way = WayToServer::to(server.address).await;
+        let mut handle = connection_over(&way, &server, TEST_LIMITS).await;
+        way.cut();
+
+        let limit = Duration::from_millis(200);
+        let login = password_login(&mut handle, &server, limit).await;
+
+        assert_eq!(login, Err("SSH_TIMEOUT|host:22".to_string()));
+        assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
+    }
+
+    /// Told to every card that waits, a wrong password would send the user looking for another one.
+    #[tokio::test]
+    async fn a_login_that_breaks_off_is_no_wrong_password() {
+        let server = LoopbackServer::start(&generated_key()).await;
+        let way = WayToServer::to(server.address).await;
+        let mut handle = connection_over(&way, &server, TEST_LIMITS).await;
+        way.cut();
+
+        let (login, ()) = tokio::join!(
+            password_login(&mut handle, &server, TEST_LIMITS.login),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(way);
+            }
+        );
+
+        assert_eq!(login, Err("SSH_AUTH_ERROR|connection lost".to_string()));
+        assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_hangs_up_on_a_wrong_password_has_refused_it() {
+        let server = LoopbackServer::start_with_attempts(&generated_key(), 1).await;
+        let way = WayToServer::to(server.address).await;
+        let mut handle = connection_over(&way, &server, TEST_LIMITS).await;
+        let refused = Err("SSH_PASSWORD_REJECTED".to_string());
+
+        for _ in 0..2 {
+            let plan = AuthAttempt::PasswordOnly;
+            let login = log_in(
+                &mut handle,
+                "host:22",
+                "operator",
+                "wrong",
+                None,
+                plan,
+                TEST_LIMITS.login,
+            );
+            assert_eq!(login.await, refused);
+        }
+        assert!(handle.is_closed(), "the second one came after the goodbye");
+        assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_without_a_free_session_is_alive() {
+        let server = LoopbackServer::start(&generated_key()).await;
+        let way = WayToServer::to(server.address).await;
+        let mut handle = connection_over(&way, &server, TEST_LIMITS).await;
+        let login = password_login(&mut handle, &server, TEST_LIMITS.login).await;
+        assert_eq!(login, Ok(()));
+
+        server.no_free_session.store(true, Ordering::SeqCst);
+
+        assert!(restart::still_answers(&handle).await);
+    }
+
+    #[tokio::test]
+    async fn a_command_over_a_connection_that_is_cut_ends_with_the_signs_of_life() {
+        let server = LoopbackServer::start(&generated_key()).await;
+        let way = WayToServer::to(server.address).await;
+        let limits = ConnectLimits {
+            keepalive: Duration::from_millis(100),
+            ..TEST_LIMITS
+        };
+        let mut handle = connection_over(&way, &server, limits).await;
+        let login = password_login(&mut handle, &server, TEST_LIMITS.login).await;
+        assert_eq!(login, Ok(()));
+        // The answers count: a server that is there keeps its connection.
+        tokio::time::sleep(limits.keepalive * 8).await;
+        let answer = exec_command_quiet(&handle, "read-panel-status").await;
+        assert_eq!(answer, Ok(("panel-output\n".to_string(), 7)));
+
+        way.cut();
+        let command = exec_command_quiet(&handle, "read-panel-status");
+        let ended = tokio::time::timeout(Duration::from_secs(5), command).await;
+
+        let error = ended.expect("the command ends").expect_err("no answer");
+        assert!(error.starts_with("SSH_CHANNEL_FAILED|"), "{error}");
+        assert!(handle.is_closed(), "the pool makes a new one");
+    }
+
+    #[tokio::test]
+    async fn after_the_answer_the_connect_gets_one_whole_limit_and_no_more() {
+        let limit = Duration::from_millis(60);
+        let question = FirstUseQuestion::default();
+        let closed = StdMutex::new(None);
+        let hangs_after_the_answer = async {
+            assert!(question.open());
+            tokio::time::sleep(limit * 4).await;
+            question.close();
+            *closed.lock().unwrap() = Some(Instant::now());
+            std::future::pending::<()>().await
+        };
+
+        let done = within_connect_limit(hangs_after_the_answer, limit, &question).await;
+
+        assert!(done.is_none(), "a connect that hangs is given up");
+        let since_the_answer = closed.lock().unwrap().expect("the window was answered");
+        assert!(since_the_answer.elapsed() >= limit);
+    }
+
+    /// russh goes on without the one who asked: the key can arrive after the panel was left.
+    #[tokio::test]
+    async fn a_connect_that_nobody_waits_for_any_more_opens_no_window() {
+        let question = FirstUseQuestion::default();
+        let hangs = std::future::pending::<()>();
+        let left = tokio::time::timeout(
+            Duration::from_millis(20),
+            within_connect_limit(hangs, Duration::from_secs(60), &question),
+        );
+        assert!(left.await.is_err());
+        assert!(!question.open());
+    }
+
+    #[tokio::test]
+    async fn a_correct_password_works_after_the_server_hung_up_during_the_answer() {
+        let _turn = ONE_WINDOW.lock().await;
+        // Stands for a short `LoginGraceTime`: the server closes a connection it hears nothing on.
+        let patience = Duration::from_secs(1);
+        let server = LoopbackServer::start_with_patience(&generated_key(), patience).await;
+        let file = store_path("server-hung-up");
+        let (window, shown) = window_that_answers(Some((patience * 2, true)));
+
+        let (mut handle, _) = connect_checked(
+            &server.address.ip().to_string(),
+            server.address.port(),
+            Some(window),
+            file.to_path_buf(),
+            TEST_LIMITS,
+        )
+        .await
+        .map_err(|code| panic!("{code}"))
+        .unwrap();
+        let login = handle
+            .authenticate_password("operator", server.password.as_str())
+            .await;
+
+        assert!(
+            matches!(login, Ok(client::AuthResult::Success)),
+            "{login:?}"
+        );
+        assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            shown.lock().unwrap().len(),
+            1,
+            "the key is asked about once"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_connects_to_one_new_server_share_the_question_and_the_answer() {
+        let _turn = ONE_WINDOW.lock().await;
+        let server = LoopbackServer::start(&generated_key()).await;
+        let file = store_path("two-connects");
+        let answer = Some((Duration::from_millis(500), true));
+        let (one_window, one_shown) = window_that_answers(answer);
+        let (other_window, other_shown) = window_that_answers(answer);
+
+        let (one, other) = tokio::join!(
+            connect_to(&server, Some(one_window), &file, TEST_LIMITS),
+            connect_to(&server, Some(other_window), &file, TEST_LIMITS),
+        );
+
+        assert_eq!(one, Ok(Some(server.fingerprint.clone())));
+        assert_eq!(other, Ok(Some(server.fingerprint.clone())));
+        let windows = one_shown.lock().unwrap().len() + other_shown.lock().unwrap().len();
+        assert_eq!(windows, 1, "one window for both");
+        assert!(pending_question().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_gave_up_opens_no_window_and_pins_nothing() {
+        let _turn = ONE_WINDOW.lock().await;
+        let file = store_path("gave-up");
+        let (window, shown) = window_that_answers(Some((Duration::ZERO, true)));
+        let (key, _) = offered_key();
+        let mut late = SshHandler {
+            window: Some(window),
+            ..handler(&file, UnknownKeyPolicy::AskUser)
+        };
+        assert_eq!(late.first_use.time_left(TEST_LIMITS.network), None);
+
+        let accepted = client::Handler::check_server_key(&mut late, &key).await;
+
+        assert!(matches!(accepted, Ok(false)));
+        assert!(shown.lock().unwrap().is_empty());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn keys_confirmed_at_the_same_moment_are_all_pinned() {
+        let file = store_path("same-moment");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for n in 0..8 {
+                let (file, start) = (&file, &start);
+                threads.spawn(move || {
+                    // Every key twice: two connects to one server share the answer.
+                    let mut h = handler(file, UnknownKeyPolicy::AskUser);
+                    h.host_key = format!("server-{}.example.test:22", n / 2);
+                    start.wait();
+                    assert!(h.pin_confirmed("SHA256:new"));
+                });
+            }
+        });
+        assert_eq!(load_known_hosts_at(&file).map(|hosts| hosts.len()), Ok(4));
+    }
+
+    #[test]
+    fn a_confirmed_key_leaves_the_pins_written_meanwhile_alone() {
+        let file = store_path("confirmed-late");
+        let h = handler(&file, UnknownKeyPolicy::AskUser);
+        let other = "other.example.test:22".to_string();
+        let written_meanwhile = KnownHosts::from([(other.clone(), "SHA256:other".to_string())]);
+        save_known_hosts_at(&file, &written_meanwhile).expect("save");
+        assert!(h.pin_confirmed("SHA256:new"));
+        let both = KnownHosts::from([
+            (other, "SHA256:other".to_string()),
+            (HOST.to_string(), "SHA256:new".to_string()),
+        ]);
+        assert_eq!(load_known_hosts_at(&file), Ok(both.clone()));
+
+        // Another key was pinned for this server meanwhile: it is a changed key now (D-12).
+        assert!(!h.pin_confirmed("SHA256:third"));
+        assert!(h.host_key_changed.load(Ordering::SeqCst));
+        assert_eq!(load_known_hosts_at(&file), Ok(both));
+    }
+
+    // ── H1: an answer applies only to the question it was given for ──
+
+    fn pending_for(
+        host: &str,
+        fingerprint: &str,
+    ) -> (Option<PendingVerify>, oneshot::Receiver<bool>) {
+        let mut slot = None;
+        let (rx, is_new) = set_pending(&mut slot, host, fingerprint);
+        assert!(is_new);
+        (slot, rx)
+    }
+
+    #[test]
+    fn an_answer_for_the_same_host_and_fingerprint_is_delivered() {
+        let (mut slot, mut rx) = pending_for("a.example.test:22", "SHA256:x");
+        assert!(answer_pending(
+            &mut slot,
+            true,
+            "a.example.test:22",
+            "SHA256:x"
+        ));
+        assert_eq!(rx.try_recv(), Ok(true));
+        assert!(slot.is_none(), "an answered question is taken");
+    }
+
+    #[test]
+    fn a_decline_for_the_same_question_is_delivered_as_false() {
+        let (mut slot, mut rx) = pending_for("a.example.test:22", "SHA256:x");
+        assert!(answer_pending(
+            &mut slot,
+            false,
+            "a.example.test:22",
+            "SHA256:x"
+        ));
+        assert_eq!(rx.try_recv(), Ok(false));
+    }
+
+    #[test]
+    fn a_mismatched_host_or_fingerprint_delivers_nothing_and_keeps_the_question() {
+        for (host, fingerprint) in [
+            ("b.example.test:22", "SHA256:x"),
+            ("a.example.test:22", "SHA256:y"),
+            ("", ""),
+        ] {
+            let (mut slot, mut rx) = pending_for("a.example.test:22", "SHA256:x");
+            assert!(!answer_pending(&mut slot, true, host, fingerprint));
+            assert!(slot.is_some(), "the pending question stays");
+            assert_eq!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty),
+                "nothing was delivered, so the check will time out and reject"
+            );
+        }
+    }
+
+    #[test]
+    fn answering_with_nothing_pending_does_nothing() {
+        let mut slot = None;
+        assert!(!answer_pending(
+            &mut slot,
+            true,
+            "a.example.test:22",
+            "SHA256:x"
+        ));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_second_question_replaces_the_first_and_the_first_check_rejects() {
+        let (mut slot, mut first_rx) = pending_for("a.example.test:22", "SHA256:x");
+        let (mut second_rx, is_new) = set_pending(&mut slot, "b.example.test:22", "SHA256:y");
+        assert!(is_new);
+        assert_eq!(
+            first_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed),
+            "the dropped sender closes the first channel, which check_server_key reads as reject"
+        );
+        // The first dialog's late answer must not decide the second question.
+        assert!(!answer_pending(
+            &mut slot,
+            true,
+            "a.example.test:22",
+            "SHA256:x"
+        ));
+        assert_eq!(
+            second_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        assert!(answer_pending(
+            &mut slot,
+            true,
+            "b.example.test:22",
+            "SHA256:y"
+        ));
+        assert_eq!(second_rx.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn a_question_that_ran_out_of_time_goes_with_everybody_who_joined_it() {
+        let (mut slot, _first_rx) = pending_for("a.example.test:22", "SHA256:x");
+        let (mut joined, is_new) = set_pending(&mut slot, "a.example.test:22", "SHA256:x");
+        assert!(!is_new, "its window is open already");
+        assert_eq!(
+            joined.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty),
+            "the same question waits with the first one"
+        );
+
+        // The time of an older question ran out: the one on the screen stays.
+        expire_pending(&mut slot, "b.example.test:22", "SHA256:x");
+        assert!(slot.is_some());
+
+        expire_pending(&mut slot, "a.example.test:22", "SHA256:x");
+        assert!(slot.is_none());
+        assert_eq!(
+            joined.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed),
+            "nobody waits for a window that is gone"
         );
     }
 }

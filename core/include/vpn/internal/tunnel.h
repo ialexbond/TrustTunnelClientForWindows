@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -11,6 +13,7 @@
 #include "common/cache.h"
 #include "common/logger.h"
 #include "vpn/internal/client_listener.h"
+#include "vpn/internal/direct_stats.h"
 #include "vpn/internal/icmp_manager.h"
 #include "vpn/internal/server_upstream.h"
 #include "vpn/internal/utils.h"
@@ -37,6 +40,17 @@ struct DnsResolveWaiter {
 
 struct Tunnel {
     static constexpr std::chrono::seconds EXCLUSIONS_RESOLVE_PERIOD{60 * 60};
+    static constexpr std::chrono::seconds STATS_PERIOD{60};
+    /** How long the IPv6 loop probe stays open. The capture saw a looped SYN come back within 1 ms. */
+    static constexpr std::chrono::milliseconds DIRECT_PROBE_WINDOW{1000};
+    /**
+     * How long after a loop verdict the core puts direct IPv6 back and probes again: the first, the second, then
+     * every third delay. A loop that comes from a setting Windows switched back on can clear on its own.
+     */
+    static constexpr std::array<std::chrono::milliseconds, 3> DIRECT_REPROBE_DELAYS{
+            std::chrono::seconds(30), std::chrono::seconds(120), std::chrono::seconds(300)};
+    /** Direct IPv6 that lasted this long after it was put back was no mistake: the next loop starts the delays anew. */
+    static constexpr std::chrono::milliseconds DIRECT_IPV6_HELD{std::chrono::seconds(300)};
 
     VpnConnections connections = {};
     VpnClient *vpn = nullptr;
@@ -65,10 +79,43 @@ struct Tunnel {
     std::shared_ptr<VpnDnsResolver> dns_resolver;
     std::unordered_map<VpnDnsResolveId, DnsResolveWaiter> dns_resolve_waiters;
     event_loop::AutoTaskId repeat_exclusions_resolve_task;
+    event_loop::AutoTaskId stats_task;
     std::shared_ptr<ServerUpstream> fake_upstream;
     std::shared_ptr<DnsHandler> dns_handler;
     std::unique_ptr<ConnectionStatisticsMonitor> statistics_monitor;
     std::shared_ptr<WithMtx<LruTimeoutCache<TunnelAddressPair, DomainExtractorResult>>> udp_close_wait_hostname_cache;
+
+    /** Session totals of the numbers-only "[DNSSTAT]" and "[DIRSTAT]" log lines. */
+    DnsStats dns_stats{};
+    /** Mutable because `finalize_connect_action` is const and still counts routing outcomes. */
+    mutable DirectRouteStats direct_stats{};
+    /** The last periodic pair of lines, so an unchanged interval prints nothing. */
+    std::string last_printed_stats;
+    /** True once a loop of the core's own direct IPv6 socket switched direct IPv6 off for this session. */
+    bool direct_ipv6_looped = false;
+    /** The one loop probe in flight (a bypass connection owned by no client flow), or `NON_ID`. */
+    uint64_t direct_probe_id = NON_ID;
+    /** The probe closed last. A late callback for it is ignored instead of tripping the unknown-id checks. */
+    uint64_t direct_probe_retired_id = NON_ID;
+    event_loop::AutoTaskId direct_probe_task;
+    /** A test seam: tests shorten the window instead of sleeping. */
+    std::chrono::milliseconds direct_probe_window{DIRECT_PROBE_WINDOW};
+    /** The pending re-probe after a loop verdict, if any. */
+    event_loop::AutoTaskId direct_reprobe_task;
+    /**
+     * The delay the next verdict will use; reset by a network change, a recompute and a loop that comes only after
+     * direct IPv6 has held. A clean re-probe alone does not reset it: the probe does not find every loop, and each
+     * one it misses costs a program a connection.
+     */
+    size_t direct_reprobe_step = 0;
+    /** When a clean re-probe put direct IPv6 back; empty while it was never switched off, or is off. */
+    std::optional<std::chrono::steady_clock::time_point> direct_ipv6_back_at;
+    /** A test seam: tests shorten it instead of sleeping. */
+    std::chrono::milliseconds direct_ipv6_held{DIRECT_IPV6_HELD};
+    /** True while the probe in flight is a re-probe that has not looped, so its clean end counts `v6_back`. */
+    bool direct_probe_is_reprobe = false;
+    /** A test seam: tests shorten the delays instead of sleeping. */
+    std::array<std::chrono::milliseconds, 3> direct_reprobe_delays{DIRECT_REPROBE_DELAYS};
 
     Tunnel();
     ~Tunnel();
@@ -95,6 +142,13 @@ struct Tunnel {
     void on_exclusions_updated();
 
     /**
+     * Log the counter lines "[DNSSTAT]" and "[DIRSTAT]". A periodic call (`end == false`) prints
+     * only when a value changed since the previous print; the final call (`end == true`) always
+     * prints, with `end=1`.
+     */
+    void print_stats(bool end);
+
+    /**
      * Return `true` if connection request `client_id` should be completed immediately
      * (i.e. should not be postponed until recovery ends).
      */
@@ -114,6 +168,13 @@ struct Tunnel {
     bool update_dns_handler_parameters();
 
     void on_network_change();
+
+    /**
+     * The direct path's IP availability was recomputed, or the listener started: forget a loop verdict and,
+     * while the direct path claims IPv6, open one protected probe that shows a loop before the first browser
+     * flow does (EC-74). Does nothing without a listener, as the listener's TUN is what loops the probe.
+     */
+    void on_bypass_availability_recomputed();
 
     /**
      * If a health check can be issued at this time or `force` is `true`,

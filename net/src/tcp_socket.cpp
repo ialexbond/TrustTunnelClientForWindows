@@ -17,11 +17,13 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include "client_hello.h"
 #include "common/logger.h"
 #include "common/net_utils.h"
 #include "common/socket_address.h"
 #include "net/socket_manager.h"
 #include "net/tcp_socket.h"
+#include "net/utils.h"
 #include "vpn/utils.h"
 
 namespace ag {
@@ -44,6 +46,9 @@ static constexpr size_t MAX_READ_SIZE = 128 * 1024;
 
 static constexpr size_t SSL_READ_SIZE = 4096;
 
+// Enough for an answer on a slow line, even if the ClientHello is lost once or twice
+static constexpr Millis CLIENT_HELLO_ANSWER_TIMEOUT{1500};
+
 static std::atomic_int g_next_id = 0; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
 
 extern "C" {
@@ -51,6 +56,8 @@ int socket_manager_timer_subscribe(SocketManager *manager, VpnEventLoop *loop, u
         void (*tick_handler)(void *arg, struct timeval now), void *arg);
 
 void socket_manager_timer_unsubscribe(SocketManager *manager, int id);
+
+ClientHelloForm *socket_manager_get_client_hello_form(SocketManager *manager);
 }
 
 enum SocketFlags : uint32_t {
@@ -66,6 +73,16 @@ enum SocketFlags : uint32_t {
     SF_GOT_EOF = 1 << 2,
     /** Pause TLS handshake on receipt of the first data chunk from the server */
     SF_PAUSE_TLS = 1 << 3,
+    /** Send the ClientHello that gets an answer (see `ClientHelloForm`) */
+    SF_ANTI_DPI = 1 << 4,
+    /** The ClientHello is in two TLS records */
+    SF_CLIENT_HELLO_SPLIT = 1 << 5,
+    /** The ClientHello was sent, and the peer still has time to answer it */
+    SF_CLIENT_HELLO_WAITS = 1 << 6,
+    /** The peer has not answered the ClientHello in time */
+    SF_CLIENT_HELLO_LATE = 1 << 7,
+    /** The peer does not accept the ClientHello in two TLS records */
+    SF_CLIENT_HELLO_REFUSED = 1 << 8,
 };
 
 struct SslBuf {
@@ -79,6 +96,7 @@ struct TcpSocket {
     char log_id[LOG_ID_PREFIX_SIZE + SOCKADDR_STR_BUF_SIZE]{};
     int id = 0;
     event_loop::AutoTaskId complete_read_task_id;
+    event_loop::AutoTaskId no_answer_task_id; // see `SF_CLIENT_HELLO_WAITS`
     uint32_t flags; // see `SocketFlags`
     DeclPtr<SSL, &SSL_free> ssl;
     std::list<SslBuf> ssl_pending;
@@ -94,8 +112,9 @@ static void on_read(struct bufferevent *, void *);
 static void on_write_flush(struct bufferevent *, TcpSocket *ctx);
 static void on_event(struct bufferevent *, short, void *);
 static void on_sent_event(struct evbuffer *buf, const struct evbuffer_cb_info *info, void *arg);
-static struct bufferevent *create_bufferevent(TcpSocket *sock, const SocketAddress &dst, bool anti_dpi);
+static struct bufferevent *create_bufferevent(TcpSocket *sock, const SocketAddress &dst);
 static VpnError do_handshake(TcpSocket *socket);
+static void on_no_answer(TcpSocket *socket, bool is_closed);
 static void tcp_socket_update_timeout(TcpSocket *sock);
 
 #ifdef _WIN32
@@ -155,6 +174,7 @@ TcpSocket *tcp_socket_create(const TcpSocketParameters *parameters) {
 
 static void socket_clean_up(TcpSocket *socket) {
     socket->complete_read_task_id.reset();
+    socket->no_answer_task_id.reset();
 
     if (socket->bev != nullptr) {
         shutdown(bufferevent_getfd(socket->bev), AG_SHUT_RDWR);
@@ -401,6 +421,7 @@ static void on_event(struct bufferevent *bev, short what, void *ctx) {
     if (what & BEV_EVENT_EOF) {
         log_sock(socket, trace, "Eof event");
         socket->flags |= SF_GOT_EOF;
+        on_no_answer(socket, /*is_closed*/ true);
 
         // We don't need to check for EV_READ here because it is unset inside libevent
         // just before firing this callback, and BEV_EVENT_EOF can only be raised when EV_READ is set.
@@ -414,6 +435,9 @@ static void on_event(struct bufferevent *bev, short what, void *ctx) {
     } else if (what & BEV_EVENT_ERROR) {
         log_sock(socket, dbg, "Error event");
         VpnError e = get_error(socket);
+        if (e.code == utils::AG_ECONNRESET) { // the others come from this side
+            on_no_answer(socket, /*is_closed*/ true);
+        }
         callbacks->handler(callbacks->arg, TCP_SOCKET_EVENT_ERROR, &e);
     } else {
         log_sock(socket, dbg, "Unknown event: {}", (int) what);
@@ -459,7 +483,8 @@ static void on_connect_event(struct bufferevent *, short what, TcpSocket *ctx) {
 #endif // _WIN32
 
         if (socket->ssl) {
-            log_sock(socket, dbg, "Starting TLS handshake...");
+            log_sock(socket, dbg, "Starting TLS handshake (profile={})...",
+                    ssl_get_tls_client_profile_name(socket->ssl.get()));
             SSL_set_connect_state(socket->ssl.get());
             SSL_set0_rbio(socket->ssl.get(), BIO_new(BIO_s_mem()));
             SSL_set0_wbio(socket->ssl.get(), BIO_new(BIO_s_mem()));
@@ -519,28 +544,7 @@ static struct bufferevent *wrap_fd(TcpSocket *socket, evutil_socket_t fd) {
     return bev;
 }
 
-static const std::unique_ptr<ev_token_bucket_cfg, ag::Ftor<&ev_token_bucket_cfg_free>> RATE_LIMIT_ANTIDPI{
-        ev_token_bucket_cfg_new(EV_RATE_LIMIT_MAX, EV_RATE_LIMIT_MAX, DPI_SPLIT_SIZE, DPI_SPLIT_SIZE,
-                std::array<timeval, 1>{ms_to_timeval(DPI_COOLDOWN_TIME.count())}.data())};
-
-static const std::unique_ptr<ev_token_bucket_cfg, ag::Ftor<&ev_token_bucket_cfg_free>> RATE_LIMIT_UNLIMITED{
-        ev_token_bucket_cfg_new(EV_RATE_LIMIT_MAX, EV_RATE_LIMIT_MAX, EV_RATE_LIMIT_MAX, EV_RATE_LIMIT_MAX,
-                std::array<timeval, 1>{ms_to_timeval(DPI_COOLDOWN_TIME.count())}.data())};
-
-static void on_rate_limited_write(struct evbuffer *, const struct evbuffer_cb_info *info, void *arg) {
-    if (info->n_deleted > 0) {
-        auto bev = (bufferevent *) arg;
-        // If rate limiter is nullptr, buckets are immediately flushed.
-        // To keep next bucket, set unlimited rate limiter, not nullptr
-        bufferevent_set_rate_limit(bev, RATE_LIMIT_UNLIMITED.get());
-        if (info->orig_size == info->n_deleted) {
-            bufferevent_set_rate_limit(bev, nullptr);
-            evbuffer_remove_cb(bufferevent_get_output(bev), on_rate_limited_write, (void *) bev);
-        }
-    }
-}
-
-static struct bufferevent *create_bufferevent(TcpSocket *sock, const SocketAddress &dst, bool anti_dpi) {
+static struct bufferevent *create_bufferevent(TcpSocket *sock, const SocketAddress &dst) {
     struct bufferevent *bev = nullptr;
     SocketProtectEvent event;
     const TcpSocketHandler *callbacks = &sock->parameters.handler;
@@ -587,11 +591,6 @@ static struct bufferevent *create_bufferevent(TcpSocket *sock, const SocketAddre
         goto fail;
     }
 
-    if (anti_dpi) {
-        bufferevent_set_rate_limit(bev, RATE_LIMIT_ANTIDPI.get());
-        evbuffer_add_cb(bufferevent_get_output(bev), on_rate_limited_write, (void *) bev);
-    }
-
     tcp_socket_update_timeout(sock);
 
     bufferevent_setcb(bev, nullptr, nullptr, (bufferevent_event_cb) &on_connect_event, sock);
@@ -619,7 +618,7 @@ VpnError tcp_socket_connect(TcpSocket *socket, const TcpSocketConnectParameters 
         addr = SocketAddress(*param->peer);
         snprintf(socket->log_id, sizeof(socket->log_id), LOG_ID_PREADDR_FMT "%s", socket->id, addr.str().c_str());
 
-        socket->bev = create_bufferevent(socket, addr, (param->ssl && param->anti_dpi));
+        socket->bev = create_bufferevent(socket, addr);
         if (socket->bev == nullptr) {
             goto fail;
         }
@@ -654,6 +653,9 @@ exit:
         socket->ssl.reset(param->ssl);
         if (param->pause_tls) {
             socket->flags |= SF_PAUSE_TLS;
+        }
+        if (param->anti_dpi) {
+            socket->flags |= SF_ANTI_DPI;
         }
     }
     socket->flags &= ~SF_CONNECT_CALLED;
@@ -1149,10 +1151,97 @@ done:
 
 #endif // _WIN32
 
+static void choose_client_hello(TcpSocket *socket, bool is_split) {
+    if (socket->parameters.socket_manager != nullptr) {
+        socket_manager_get_client_hello_form(socket->parameters.socket_manager)->choose(is_split, SteadyClock::now());
+    }
+}
+
+// An endpoint up to 1.3.1 with a rule on the client random reads it from the first record only, and closes the connection.
+// Whoever chooses a server by the name may have not found it, and then the certificate is another one.
+static void on_client_hello_refused(TcpSocket *socket) {
+    if ((socket->flags & SF_CLIENT_HELLO_SPLIT) && !(socket->flags & SF_CLIENT_HELLO_REFUSED)
+            && socket->parameters.socket_manager != nullptr) {
+        log_sock(socket, info, "The split ClientHello is refused");
+        socket->flags |= SF_CLIENT_HELLO_REFUSED;
+        socket_manager_get_client_hello_form(socket->parameters.socket_manager)->refuse_split(SteadyClock::now());
+    }
+}
+
+// Something on the way may have dropped the ClientHello for the server name in it
+void on_no_answer(TcpSocket *socket, bool is_closed) {
+    if (!(socket->flags & SF_CLIENT_HELLO_WAITS)) {
+        return;
+    }
+    socket->flags &= ~SF_CLIENT_HELLO_WAITS;
+    socket->flags |= SF_CLIENT_HELLO_LATE;
+    socket->no_answer_task_id.reset();
+
+    bool is_split = socket->flags & SF_CLIENT_HELLO_SPLIT;
+    log_sock(socket, info, "The {} ClientHello is not answered", is_split ? "split" : "usual");
+    choose_client_hello(socket, !is_split);
+    if (is_closed) {
+        on_client_hello_refused(socket);
+    }
+
+    const TcpSocketHandler &handler = socket->parameters.handler;
+    handler.handler(handler.arg, TCP_SOCKET_EVENT_NO_ANSWER, nullptr);
+}
+
+static void on_answer(TcpSocket *socket, uint8_t record_type) {
+    if (!(socket->flags & (SF_CLIENT_HELLO_WAITS | SF_CLIENT_HELLO_LATE))) {
+        return;
+    }
+    if (record_type != SSL3_RT_HANDSHAKE) {
+        on_client_hello_refused(socket);
+    } else if (socket->flags & SF_CLIENT_HELLO_LATE) {
+        choose_client_hello(socket, socket->flags & SF_CLIENT_HELLO_SPLIT); // it gets through after all
+    }
+    socket->flags &= ~(SF_CLIENT_HELLO_WAITS | SF_CLIENT_HELLO_LATE);
+    socket->no_answer_task_id.reset();
+}
+
+// The ClientHello is ready, but not sent yet
+static void prepare_client_hello(TcpSocket *socket) {
+    std::string_view server_name =
+            safe_to_string_view(SSL_get_servername(socket->ssl.get(), TLSEXT_NAMETYPE_host_name));
+    if (server_name.empty() || socket->parameters.socket_manager == nullptr) {
+        return;
+    }
+
+    const ClientHelloForm *form = socket_manager_get_client_hello_form(socket->parameters.socket_manager);
+    BIO *bio = SSL_get_wbio(socket->ssl.get());
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+    if (form->is_split(SteadyClock::now()) && BIO_mem_contents(bio, &data, &size)) {
+        std::vector<uint8_t> split = split_client_hello({data, size}, server_name);
+        if (!split.empty()) {
+            BIO_reset(bio);
+            BIO_write(bio, split.data(), int(split.size()));
+            socket->flags |= SF_CLIENT_HELLO_SPLIT;
+            log_sock(socket, dbg, "The ClientHello is split");
+        }
+    }
+
+    socket->flags |= SF_CLIENT_HELLO_WAITS;
+    socket->no_answer_task_id = event_loop::schedule(socket->parameters.ev_loop,
+            {
+                    .arg = socket,
+                    .action =
+                            [](void *arg, TaskId) {
+                                auto *socket = (TcpSocket *) arg;
+                                socket->no_answer_task_id.release();
+                                on_no_answer(socket, /*is_closed*/ false);
+                            },
+            },
+            CLIENT_HELLO_ANSWER_TIMEOUT);
+}
+
 VpnError do_handshake(TcpSocket *socket) {
     auto err_log_wrapper = [socket](const int code, const char *text) -> VpnError {
         if (code != 0) {
             log_sock(socket, dbg, "SSL handshake completed with error: {}", text);
+            on_client_hello_refused(socket);
         }
 
         return {.code = code, .text = text};
@@ -1169,6 +1258,7 @@ VpnError do_handshake(TcpSocket *socket) {
         }
         assert(std::holds_alternative<tcp_socket::Chunk>(result));
         auto chunk = std::get<tcp_socket::Chunk>(result);
+        on_answer(socket, chunk.front());
 
         int ret = BIO_write(SSL_get_rbio(socket->ssl.get()), chunk.data(), static_cast<int>(chunk.size()));
         if (ret < 0) {
@@ -1183,6 +1273,7 @@ VpnError do_handshake(TcpSocket *socket) {
 
         if (socket->parameters.socket_manager && socket->subscribe_id.has_value()) {
             socket_manager_timer_unsubscribe(socket->parameters.socket_manager, *socket->subscribe_id);
+            socket->subscribe_id.reset();
         }
         socket->parameters.socket_manager = nullptr;
 
@@ -1208,6 +1299,11 @@ VpnError do_handshake(TcpSocket *socket) {
                     socket);
             return err_log_wrapper(-1, "Error in TLS handshake");
         }
+    }
+
+    if (socket->flags & SF_ANTI_DPI) {
+        socket->flags &= ~SF_ANTI_DPI;
+        prepare_client_hello(socket);
     }
 
     for (;;) {
@@ -1237,6 +1333,8 @@ void tcp_socket_update_timeout(TcpSocket *sock) {
     }
     if (sock->subscribe_id.has_value()) {
         socket_manager_timer_unsubscribe(sock->parameters.socket_manager, *sock->subscribe_id);
+        // The id may be given to another socket, whose timeout would be lost if this one unsubscribed again
+        sock->subscribe_id.reset();
     }
     if (sock->parameters.timeout.count()) {
         sock->timeout_ts = get_next_timeout_ts(sock);
@@ -1288,6 +1386,10 @@ std::string_view tcp_socket_get_selected_alpn(TcpSocket *socket) {
 
 int tcp_socket_get_id(const TcpSocket *socket) {
     return socket->id;
+}
+
+bool tcp_socket_is_client_hello_refused(const TcpSocket *socket) {
+    return socket->flags & SF_CLIENT_HELLO_REFUSED;
 }
 
 int tcp_socket_get_kex_group_nid(const TcpSocket *socket) {

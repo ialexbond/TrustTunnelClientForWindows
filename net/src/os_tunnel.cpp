@@ -247,6 +247,7 @@ const ag::VpnWinTunnelSettings *ag::vpn_win_tunnel_settings_defaults() {
             .block_ipv6 = false,
             .block_untunneled = false,
             .zerocopy = false,
+            .block_outside_dns = false,
     };
     return &win_settings;
 }

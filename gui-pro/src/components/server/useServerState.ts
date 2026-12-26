@@ -1,17 +1,19 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { translateSshError } from "../../shared/utils/translateSshError";
+import { useLeftRef } from "../../shared/hooks/useLeftRef";
+import { errorLogCode, presentError, usePresentError } from "../../shared/utils/presentError";
 import { formatError } from "../../shared/utils/formatError";
-import { retryOnSshTransport, sshErrorCode } from "../../shared/utils/sshRetry";
 import {
-  redactCredentialShapes,
-  redactSecretValue,
-} from "../../shared/utils/sanitizeLogMessage";
+  classifySshFailure,
+  hostKeyProblem,
+  retryOnSshTransport,
+  sshErrorCode,
+  type HostKeyProblem,
+} from "../../shared/utils/sshRetry";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
 import { useUsersState, type UsersState } from "./useUsersState";
-import { useVersionsState, type VersionsState } from "./useVersionsState";
 import { useLogsState, type LogsState } from "./useLogsState";
 import { useDangerZoneState, type DangerZoneState } from "./useDangerZoneState";
 
@@ -31,13 +33,30 @@ export interface ServerPanelProps {
   onConfigExported: (configPath: string) => void;
 }
 
+/** What a relay says about itself: does it run, and which addresses of the main server answer it. */
+export interface RelaySelf {
+  active: boolean;
+  port: number;
+  targets: { address: string; answers: boolean }[];
+}
+
 export interface ServerInfo {
   installed: boolean;
   version: string;
   serviceActive: boolean;
   users: string[];
   protocol?: string;
-  listenPort?: number;
+  /** The port the VPN listens on; absent when it could not be read. */
+  listenPort?: number | null;
+  /** True when the app-installed MTProto proxy needs the connection fix (MTP-03). Absent on older probes. */
+  mtprotoFixAvailable?: boolean;
+  /**
+   * Server versions the app can install here without asking GitHub: the pinned official release
+   * and, where it runs, our own build.
+   */
+  shippedVersions?: string[];
+  /** Set when this server is the relay of another one. The panel then shows the relay only. */
+  relay?: RelaySelf | null;
 }
 
 export type ActionResult = { type: "ok" | "error"; message: string } | null;
@@ -54,7 +73,6 @@ export type ActionResult = { type: "ok" | "error"; message: string } | null;
  * Domain slices moved to dedicated hooks and re-exposed on the returned
  * ServerState so existing sections continue to read via `state.X`:
  *   - useUsersState      (selectedUser, newUsername, newPassword, etc.)
- *   - useVersionsState   (availableVersions, selectedVersion, ...)
  *   - useLogsState       (serverLogs, showLogs, logsLoading)
  *   - useDangerZoneState (rebooting, uninstallLoading)
  *
@@ -106,10 +124,16 @@ export function useServerState(props: ServerPanelProps) {
   const usersConfirmTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  // D-12: set when the load stopped at the server key. The panel then names the key (and offers the
+  // deliberate «Забыть ключ сервера» button where it helps) instead of an unreachable server.
+  const [keyProblem, setKeyProblem] = useState<HostKeyProblem | null>(null);
+  // Set when the server answered and refused the login: the sentence that says why.
+  const [loginRefusal, setLoginRefusal] = useState("");
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [actionResult, setActionResult] = useState<ActionResult>(null);
   const pushSuccess = useSnackBar();
   const { log: activityLog } = useActivityLog();
+  const presentErr = usePresentError();
 
   // ─── Panel data (config + cert) ───
   const [configRaw, setConfigRaw] = useState<string | null>(null);
@@ -125,7 +149,6 @@ export function useServerState(props: ServerPanelProps) {
 
   // ─── Domain slices ───
   const users = useUsersState();
-  const versions = useVersionsState(serverInfo);
   const logs = useLogsState();
   const dangerZone = useDangerZoneState();
 
@@ -146,14 +169,26 @@ export function useServerState(props: ServerPanelProps) {
   );
 
   // ─── Load server info + panel data ───
+  const leftRef = useLeftRef();
   const loadServerInfo = useCallback(async (silent = false) => {
     if (!host || (!sshPassword && !sshKeyPath)) return;
+    // A retry can come after the panel was left.
+    const ask = <T,>(command: string): Promise<T> =>
+      leftRef.current
+        ? Promise.reject(new Error("SSH_CONNECTION_CLOSED"))
+        : invoke<T>(command, sshParams);
+    // What ends after the panel was left is no failure of the server.
+    const note = (tag: "STATE" | "ERROR", line: string) => {
+      if (!leftRef.current) activityLog(tag, line, "useServerState.loadServerInfo");
+    };
     if (!silent) {
       setLoading(true);
       setError("");
+      setKeyProblem(null);
+      setLoginRefusal("");
       // Phase 13.UAT G-07: log panel load start для трассировки "skeleton hangs"
-      // и "неверный пароль" edge cases. Включает host для мульти-сервера.
-      activityLog("STATE", `panel.load.start host=${host}`, "useServerState.loadServerInfo");
+      // и "неверный пароль" edge cases. Хост вводит пользователь, в журнал он не пишется (D-29).
+      note("STATE", "panel.load.start");
     }
     const loadStartMs = Date.now();
     try {
@@ -167,9 +202,10 @@ export function useServerState(props: ServerPanelProps) {
       // broken pipe, timeouts), and translateSshError reclassifies several of them as
       // «Неверный SSH логин или пароль» (G-07) — so the narrow test let a SPURIOUS auth-error
       // screen through on cold start. Retry ONCE on ANY first-probe failure EXCEPT a changed
-      // host key (deterministic + security-sensitive — it has its own reset flow in the outer
-      // catch and must never be silently retried). A genuine auth failure simply fails the
-      // retry too and surfaces normally (~400ms later), so broadening costs nothing real.
+      // host key (deterministic + security-sensitive — it goes to the outer catch, which only
+      // reports it (D-12), and must never be silently retried). A genuine auth
+      // failure simply fails the retry too and surfaces normally (~400ms later), so
+      // broadening costs nothing real.
       // R-6: retry the probe up to RETRY_ATTEMPTS times with RETRY_DELAY_MS between
       // attempts BEFORE surfacing the «Сервер недоступен» stub. On launch the panel
       // auto-connects and races the sidecar-version probe (two fresh SSH handshakes at
@@ -178,7 +214,7 @@ export function useServerState(props: ServerPanelProps) {
       // prematurely (owner report). `loading` stays true across the attempts, so the panel
       // shows the connecting skeleton, not the stub, until ALL attempts fail. A changed
       // host key is deterministic + security-sensitive → thrown immediately to the outer
-      // catch's reset flow, NEVER retried.
+      // catch, which only reports it and never forgets the key (D-12); NEVER retried.
       //
       // G-32-12 (UAT 2026-09-08, build h2vn6t): the retry budget above is now spent
       // ONLY on failures whose transport broke. Two things forced the change.
@@ -214,24 +250,16 @@ export function useServerState(props: ServerPanelProps) {
       const RETRY_ATTEMPTS = 3;
       const RETRY_DELAY_MS = 1500;
       const info = await retryOnSshTransport<ServerInfo>(
-        () => invoke<ServerInfo>("check_server_installation", sshParams),
+        () => ask<ServerInfo>("check_server_installation"),
         {
           attempts: RETRY_ATTEMPTS,
           delayMs: RETRY_DELAY_MS,
           retryUnknown: true,
           onTransientFailure: ({ attempt, attempts, code }) => {
-            activityLog(
-              "STATE",
-              `panel.load.retry attempt=${attempt}/${attempts} code=${code}`,
-              "useServerState.loadServerInfo",
-            );
+            note("STATE", `panel.load.retry attempt=${attempt}/${attempts} code=${code}`);
           },
           onRefusal: ({ code, failureClass }) => {
-            activityLog(
-              "ERROR",
-              `panel.load.refused class=${failureClass} code=${code}`,
-              "useServerState.loadServerInfo",
-            );
+            note("ERROR", `panel.load.refused class=${failureClass} code=${code}`);
           },
         },
       );
@@ -239,7 +267,7 @@ export function useServerState(props: ServerPanelProps) {
       // R2-F08 (Plan 09-37, REVISED): authoritative-read producer for usersKnown.
       // The defect was `|| !silent`, which flipped true on the racy NON-SILENT mount
       // load (where the creds grep fail-softs to []). Corrected rules:
-      if (!info.installed) {
+      if (!info.installed || info.relay) {
         // Users card is not shown on a non-installed server — never strand the
         // sentinel; resolve immediately so the install screen isn't blocked.
         setUsersKnownSynced(true);
@@ -267,10 +295,14 @@ export function useServerState(props: ServerPanelProps) {
           }, 1200);
         }
       }
-      if (!silent) setError("");
+      if (!silent) {
+        setError("");
+        setKeyProblem(null);
+        setLoginRefusal("");
+      }
 
       // If installed, load config + cert in parallel
-      if (info.installed && !silent) {
+      if (info.installed && !info.relay && !silent) {
         // G-32-12: these two ride the POOLED connection and run immediately after the
         // probe — inside the very window auto-connect rewrites the routing table in.
         // Their rejections used to be dropped on the floor by the allSettled, so a flip
@@ -292,20 +324,16 @@ export function useServerState(props: ServerPanelProps) {
           delayMs: PART_DELAY_MS,
           retryUnknown: false,
           onTransientFailure: ({ attempt, attempts, code }: { attempt: number; attempts: number; code: string }) => {
-            activityLog(
-              "STATE",
-              `panel.data.retry part=${part} attempt=${attempt}/${attempts} code=${code}`,
-              "useServerState.loadServerInfo",
-            );
+            note("STATE", `panel.data.retry part=${part} attempt=${attempt}/${attempts} code=${code}`);
           },
         });
         const [cfgResult, certResult] = await Promise.allSettled([
           retryOnSshTransport(
-            () => invoke<string>("server_get_config", sshParams),
+            () => ask<string>("server_get_config"),
             partOptions("config"),
           ),
           retryOnSshTransport(
-            () => invoke<unknown>("server_get_cert_info", sshParams),
+            () => ask<unknown>("server_get_cert_info"),
             partOptions("cert"),
           ),
         ]);
@@ -315,20 +343,12 @@ export function useServerState(props: ServerPanelProps) {
         } else {
           // Still non-fatal — a missing config must not blank a panel whose probe
           // succeeded — but no longer silent. Code only: D-29 (see sshErrorCode).
-          activityLog(
-            "ERROR",
-            `panel.data.failed part=config code=${sshErrorCode(cfgResult.reason)}`,
-            "useServerState.loadServerInfo",
-          );
+          note("ERROR", `panel.data.failed part=config code=${sshErrorCode(cfgResult.reason)}`);
         }
         if (certResult.status === "fulfilled") {
           setCertRaw(certResult.value);
         } else {
-          activityLog(
-            "ERROR",
-            `panel.data.failed part=cert code=${sshErrorCode(certResult.reason)}`,
-            "useServerState.loadServerInfo",
-          );
+          note("ERROR", `panel.data.failed part=cert code=${sshErrorCode(certResult.reason)}`);
         }
       }
       // Phase 13.UAT G-02: panelDataLoaded=true даже если server NOT installed.
@@ -337,41 +357,31 @@ export function useServerState(props: ServerPanelProps) {
       if (!silent) {
         setPanelDataLoaded(true);
         const dur = Date.now() - loadStartMs;
-        activityLog(
-          "STATE",
-          `panel.load.completed installed=${info.installed} version=${info.version || "-"} dur=${dur}ms`,
-          "useServerState.loadServerInfo",
-        );
+        note("STATE", `panel.load.completed installed=${info.installed} version=${info.version || "-"} dur=${dur}ms`);
       }
     } catch (e) {
+      // D-29, no exception: an activity-log line never carries backend text. G-07 wanted
+      // the real cause in the log when the screen says «неверный пароль» (translateSshError
+      // words several transport failures that way). The backend code plus the failure class
+      // taken from the RAW text give exactly that: `class=transport` next to a wrong-password
+      // sentence is the signal. The raw text itself is not recorded; the panel has no copy
+      // button, so there is no channel for it.
+      const dur = Date.now() - loadStartMs;
+      note(
+        "ERROR",
+        `panel.load.failed ${silent ? "silent=true " : ""}dur=${dur}ms code=${errorLogCode(e)} class=${classifySshFailure(e)}`,
+      );
       if (!silent) {
         const errStr = formatError(e);
-        // G-07: log RAW error до translateSshError — чтобы видеть настоящую причину
-        // даже если UI показывает "неверный пароль" (translateSshError может
-        // переклассифицировать SSH timeout / network / broken pipe как auth fail).
-        const dur = Date.now() - loadStartMs;
-        // D-29 (G-32-12): this line writes a RAW backend string into the log channel,
-        // which SAFETY-02 requires be scrubbed first — it never was. Two passes,
-        // because one is not enough: `redactCredentialShapes` catches the
-        // `password = "..."` / `{"password":"..."}` shapes the backend is known to
-        // produce, and `redactSecretValue` catches free prose that has no `=` or `:`
-        // at all (`authentication with password hunter2 failed`) by scrubbing the
-        // value this hook already holds. The 300-char budget is kept rather than
-        // adopting `sanitizeLogMessage`'s 80: G-07 added this line precisely because
-        // translateSshError renders transport failures as «неверный пароль», so the
-        // raw text is the only honest record, and 80 chars would gut it.
-        const safeRaw = redactSecretValue(redactCredentialShapes(errStr), sshPassword);
-        activityLog(
-          "ERROR",
-          `panel.load.failed dur=${dur}ms raw="${safeRaw.replace(/"/g, "'").slice(0, 300)}"`,
-          "useServerState.loadServerInfo",
-        );
-        if (errStr.includes("HOST_KEY_CHANGED") || errStr.includes("Unknown server key")) {
-          await invoke("forget_ssh_host_key", { host, port: parseInt(port) || 22 }).catch(() => {});
-          setError(t("sshErrors.hostKeyReset", "Host key was reset. Please retry."));
-        } else {
-          setError(translateSshError(errStr, t));
-        }
+        // D-12 (owner, 2026-11-05): the panel never drops a pin. A changed key can be an
+        // interception, so the user decides with the button; this only says what happened.
+        setKeyProblem(hostKeyProblem(e));
+        // The panel only needs a flag plus a Russian sentence here, so the pure presenter is
+        // used (no second log line). Only `.text` is kept, which never quotes the raw error,
+        // so no scrub is needed here (IN-21).
+        const { text } = presentError(new Error(errStr), t, "errors.action.ssh_connect");
+        setError(text);
+        setLoginRefusal(classifySshFailure(e) === "refusal" && !hostKeyProblem(e) ? text : "");
         setServerInfo(null);
         // Также при ошибке — снимаем skeleton, ServerPanel покажет error UI с retry.
         setPanelDataLoaded(true);
@@ -425,14 +435,17 @@ export function useServerState(props: ServerPanelProps) {
         // invisible («нажимаю сервис — ничего не происходит»). Surface the translated
         // error in the shared snackbar (same channel as the success message) so a failed
         // action is never silent. actionResult is kept for stories/back-compat.
-        const message = translateSshError(formatError(e), t);
-        setActionResult({ type: "error", message });
-        pushSuccess(message, "error");
+        const presented = presentErr(e, "errors.action.server_action", {
+          secrets: [sshPassword, host, sshUser],
+        });
+        setActionResult({ type: "error", message: presented.text });
+        if (presented.detail) pushSuccess(presented.text, "error", { detail: presented.detail });
+        else pushSuccess(presented.text, "error");
       } finally {
         setActionLoading(null);
       }
     },
-    [loadServerInfo, t, pushSuccess]
+    [loadServerInfo, t, pushSuccess, presentErr, sshPassword, host, sshUser]
   );
 
   // ─── Auto-dismiss action result after 5 seconds (errors only) ───
@@ -473,6 +486,8 @@ export function useServerState(props: ServerPanelProps) {
     usersKnown,
     loading,
     error,
+    hostKeyProblem: keyProblem,
+    loginRefusal,
     actionLoading,
     actionResult,
     setActionResult,
@@ -487,7 +502,6 @@ export function useServerState(props: ServerPanelProps) {
 
     // Domain slices — flattened onto ServerState for backward compat (D-06).
     ...users,
-    ...versions,
     ...logs,
     ...dangerZone,
 
@@ -520,4 +534,4 @@ export function useServerState(props: ServerPanelProps) {
 export type ServerState = ReturnType<typeof useServerState>;
 
 // Re-export domain state types for consumers that want to depend on slices.
-export type { UsersState, VersionsState, LogsState, DangerZoneState };
+export type { UsersState, LogsState, DangerZoneState };

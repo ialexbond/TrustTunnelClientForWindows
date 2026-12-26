@@ -19,7 +19,7 @@ export interface PlateLifetime {
 }
 
 /** Auto-dismiss duration for the non-sticky kinds (D-02: "success/neutral ~4–5s"). 4500 ms sits in
- *  the middle of the 4–5s band (Claude's Discretion within the plan's stated range). */
+ *  the middle of the 4–5s band (implementation-choice within the plan's stated range). */
 export const AUTO_DISMISS_MS = 4500;
 
 /** Pure D-02 timer policy: `connectionError` is sticky (an error the user must acknowledge — no
@@ -31,7 +31,20 @@ export const AUTO_DISMISS_MS = 4500;
  *  if the switch is slow, the «Переключение…» start plate fades and the terminal «Переключено
  *  автоматически» replaces it via the latest-wins staging (D-03) rather than lingering forever. */
 export function plateLifetime(kind: NotifyKind): PlateLifetime {
-  if (kind === "connectionError") {
+  // Owner, 2026-11-14: the hold plate «Нет связи с сервером» stays too. A user who stepped away
+  // must still find it, as with a connection error; the Rust end of the hold hides it when the hold
+  // ends without a plate of its own (`notify::dismiss_held_plate`).
+  // Phase 41: the same for a hotspot that does not share the VPN: its user is often at another
+  // device. The backend hides the plate when the fact is no longer true.
+  if (
+    kind === "connectionError" ||
+    kind === "connectionHeld" ||
+    kind === "hotspotDirect" ||
+    kind === "hotspotBlocked" ||
+    kind === "hotspotHindered" ||
+    kind === "hotspotUnable" ||
+    kind === "hotspotOff"
+  ) {
     return { sticky: true };
   }
   return { sticky: false, autoDismissMs: AUTO_DISMISS_MS };

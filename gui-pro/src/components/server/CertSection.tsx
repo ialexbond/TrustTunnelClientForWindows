@@ -6,10 +6,10 @@ import { Card } from "../../shared/ui/Card";
 import { Button } from "../../shared/ui/Button";
 import { StatusIndicator } from "../../shared/ui/StatusIndicator";
 import { Skeleton } from "../../shared/ui/Skeleton";
-import { formatError } from "../../shared/utils/formatError";
+import { presentError } from "../../shared/utils/presentError";
 import type { ServerState } from "./useServerState";
 import { useSecurityState } from "./useSecurityState";
-import { parseCertInfo, daysUntil } from "./certUtils";
+import { certExpiryTone, parseCertInfo, daysUntil } from "./certUtils";
 import { pluralRu } from "../../shared/lib/pluralRu";
 import { CertModal } from "./CertModal";
 
@@ -20,7 +20,7 @@ import { CertModal } from "./CertModal";
  * Firewall/Fail2Ban/SSH-key cards). Теперь рендерит compact summary:
  *
  *   ┌──────────────────────────────────────────────────────────┐
- *   │  🛡 TLS Сертификат  ● Действителен 67 дней     [Подробнее]│
+ *   │  🛡 TLS-сертификат  ● Действителен 67 дней     [Подробнее]│
  *   │     Let's Encrypt R3 • *.example.com                     │
  *   └──────────────────────────────────────────────────────────┘
  *
@@ -111,7 +111,14 @@ export function CertSection({ state, security }: Props) {
         if (!signal.cancelled) setPreloadedCert(raw);
       })
       .catch((e) => {
-        if (!signal.cancelled) state.pushSuccess(formatError(e), "error");
+        if (signal.cancelled) return;
+        // D-09: the user sees the action sentence; the redacted raw text (typed SSH
+        // password, host and user scrubbed by value before the shape passes) is only
+        // reachable through «Скопировать подробности».
+        const p = presentError(e, t, "errors.action.check_cert", {
+          secrets: [sshParams.password, sshParams.host, sshParams.user],
+        });
+        state.pushSuccess(p.text, "error", p.detail ? { detail: p.detail } : undefined);
       })
       .finally(() => {
         if (!signal.cancelled) setCertFetched(true);
@@ -190,9 +197,8 @@ export function CertSection({ state, security }: Props) {
     // a missing cert is not "expiring soon", it is simply absent.
     if (!hasReadableCert) return "neutral";
     if (daysLeft === null) return "warning";
-    if (daysLeft <= 7) return "danger";
-    if (daysLeft <= 30) return "warning";
-    return "success";
+    const tone = certExpiryTone(daysLeft);
+    return tone === "ok" ? "success" : tone;
   }, [hasReadableCert, daysLeft]);
 
   const statusLabel = useMemo(() => {

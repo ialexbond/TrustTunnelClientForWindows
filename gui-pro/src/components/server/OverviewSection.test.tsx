@@ -13,6 +13,11 @@ import type { ServerState } from "./useServerState";
 // gui-pro/src/test/fixtures/index.ts + .planning/milestones/v3.0-phases/03-…/03-RESEARCH.md §3.
 import { makeState, makeCertRaw } from "../../test/fixtures";
 
+// 40-17 (E-06, E-08): the hold flag is flipped per test. The panel is expected not to read it at
+// all: its health poll already turns a failure into the truthful "unavailable" state.
+const heldState = vi.hoisted(() => ({ held: false }));
+vi.mock("../../shared/hooks/useVpnHeld", () => ({ useVpnHeld: () => ({ held: heldState.held }) }));
+
 // OverviewSection was redesigned in Phase 11 to a 10-card flex-wrap layout.
 // Phase 12.5-followup: all user-facing strings moved from hardcoded Russian
 // literals to i18n keys under server.overview.* and server.status.*. Tests
@@ -48,6 +53,7 @@ function cardOf(titleKey: string): HTMLElement {
 describe("OverviewSection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    heldState.held = false;
     i18n.changeLanguage("ru");
     localStorage.clear();
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
@@ -61,6 +67,7 @@ describe("OverviewSection", () => {
         disk_used: 20_000_000_000,
         unique_ips: 3,
         total_connections: 5,
+        endpoint_running: true,
         uptime_seconds: 90061, // 1д 1ч
       };
       if (cmd === "get_server_geoip") return {
@@ -114,6 +121,63 @@ describe("OverviewSection", () => {
     for (const key of keys) {
       expect(screen.getByText(i18n.t(key))).toBeInTheDocument();
     }
+  });
+
+  describe("on a relay", () => {
+    const relayState = (active = true) =>
+      makeState({
+        serverInfo: {
+          installed: true,
+          version: "1.0.20",
+          serviceActive: false,
+          users: ["user1"],
+          mtprotoFixAvailable: true,
+          relay: {
+            active,
+            port: 8443,
+            targets: [
+              { address: "2001:db8::5", answers: true },
+              { address: "203.0.113.5", answers: false },
+            ],
+          },
+        } as ServerState["serverInfo"],
+      });
+
+    it("shows the relay and its main server instead of the VPN that is not in use", async () => {
+      render(<OverviewSection state={relayState()} />);
+      expect(await screen.findByText(i18n.t("server.status.running"))).toBeVisible();
+      for (const card of ["relayStatus", "ping", "mainServer", "ip", "country", "uptime", "security", "load"]) {
+        expect(screen.getByText(i18n.t(`server.overview.cards.${card}`))).toBeVisible();
+      }
+      for (const card of ["status", "speed", "userCount", "protocolVersion"]) {
+        expect(screen.queryByText(i18n.t(`server.overview.cards.${card}`))).not.toBeInTheDocument();
+      }
+      expect(screen.queryByTestId("tls-tile")).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("server.overview.mtproto_fix_strip"))).not.toBeInTheDocument();
+      expect(screen.getByText(i18n.t("server.stats.clients", { count: 3 }))).toBeVisible();
+      // The port the clients of the relay come to.
+      expect(invoke).toHaveBeenCalledWith("ping_endpoint", { host: "10.0.0.1", port: 8443 });
+    });
+
+    it("says by which address the main server answers, and keeps the addresses covered", async () => {
+      render(<OverviewSection state={relayState()} />);
+      const card = within(await screen.findByTestId("relay-main-server-card"));
+      const rowOf = (address: string) => within(card.getByText(address).closest("div")!);
+      expect(rowOf("2001:db8::5").getByText("Отвечает")).toBeVisible();
+      expect(rowOf("203.0.113.5").getByText("Не отвечает")).toBeVisible();
+      expect(card.getByText("203.0.113.5")).toHaveStyle({ opacity: "0" });
+      fireEvent.click(card.getByRole("button", { name: "Показать адреса" }));
+      expect(card.getByText("203.0.113.5")).toHaveStyle({ opacity: "1" });
+      // The address of the relay itself has a button of its own.
+      expect(screen.getByText("10.0.0.1")).toHaveStyle({ opacity: "0" });
+    });
+
+    it("a stopped relay says where to start it", async () => {
+      render(<OverviewSection state={relayState(false)} />);
+      expect(await screen.findByText(i18n.t("server.status.stopped"))).toBeVisible();
+      expect(screen.getByText(i18n.t("server.overview.relay.hint_stopped"))).toBeVisible();
+      expect(invoke).not.toHaveBeenCalledWith("ping_endpoint", expect.anything());
+    });
   });
 
   it("does NOT render danger/action buttons (stop, reboot, restart) — UAT 2026-05-20: restart removed entirely", () => {
@@ -183,6 +247,9 @@ describe("OverviewSection", () => {
     await waitFor(() => {
       expect(screen.getByText("42")).toBeInTheDocument();
     });
+    expect(screen.getByText("42").nextElementSibling).toHaveTextContent(
+      i18n.t("connection.ping.unit"),
+    );
   });
 
   it("shows rebooting countdown label when rebooting", async () => {
@@ -254,7 +321,7 @@ describe("OverviewSection", () => {
           serviceActive: true,
           users: [],
           protocol: "WireGuard",
-          listenPort: 51820,
+          listenPort: 443,
         } as ServerState["serverInfo"],
         usersKnown: false,
       } as Partial<ServerState>);
@@ -277,7 +344,7 @@ describe("OverviewSection", () => {
           serviceActive: true,
           users: [],
           protocol: "WireGuard",
-          listenPort: 51820,
+          listenPort: 443,
         } as ServerState["serverInfo"],
         usersKnown: true,
       } as Partial<ServerState>);
@@ -296,7 +363,7 @@ describe("OverviewSection", () => {
           serviceActive: true,
           users: ["a", "b", "c"],
           protocol: "WireGuard",
-          listenPort: 51820,
+          listenPort: 443,
         } as ServerState["serverInfo"],
         usersKnown: true,
       } as Partial<ServerState>);
@@ -500,6 +567,40 @@ describe("OverviewSection", () => {
     });
   });
 
+  describe("Endpoint state and client counts (FIX-01, E-10)", () => {
+    it("shows client and TCP connection counts for a running endpoint", async () => {
+      render(<OverviewSection state={makeState()} />);
+      await waitFor(() => {
+        expect(screen.getByText("Клиенты: 3")).toBeVisible();
+        expect(screen.getByText("TCP-соединения: 5")).toBeVisible();
+      }, { timeout: 15_000 });
+      expect(screen.queryByText("Сервер TrustTunnel не запущен")).not.toBeInTheDocument();
+    }, 20_000);
+
+    it("says the endpoint is not running instead of showing zero clients", async () => {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "ping_endpoint") return 42;
+        if (cmd === "server_get_stats") return {
+          cpu_percent: 12, load_1m: 0, load_5m: 0, load_15m: 0,
+          mem_total: 1000, mem_used: 300,
+          disk_total: 1, disk_used: 0,
+          unique_ips: 0, total_connections: 0,
+          endpoint_running: false,
+          uptime_seconds: 3600,
+        };
+        if (cmd === "get_server_geoip") return { country: "X", country_code: "X", flag_emoji: "🏳" };
+        return null;
+      });
+      render(<OverviewSection state={makeState()} />);
+      await waitFor(() => {
+        expect(screen.getByText("Сервер TrustTunnel не запущен")).toBeVisible();
+      }, { timeout: 15_000 });
+      expect(screen.queryByText(/Клиенты:/)).not.toBeInTheDocument();
+      // CPU stays a real number while the endpoint is down
+      expect(screen.getByText("12%")).toBeVisible();
+    }, 20_000);
+  });
+
   describe("Partial data (D-14)", () => {
     it("stats resolves but geo rejects: CPU visible, Country is '—'", async () => {
       vi.mocked(invoke).mockImplementation(async (cmd: string) => {
@@ -664,7 +765,7 @@ describe("OverviewSection", () => {
           serviceActive: true,
           users: ["u1"],
           protocol: "WireGuard",
-          listenPort: 51820,
+          listenPort: 443,
         } as ServerState["serverInfo"],
       });
       const { rerender } = render(
@@ -688,7 +789,7 @@ describe("OverviewSection", () => {
           serviceActive: true,
           users: ["u1"],
           protocol: "WireGuard",
-          listenPort: 51820,
+          listenPort: 443,
         } as ServerState["serverInfo"],
       });
       rerender(
@@ -839,6 +940,58 @@ describe("OverviewSection", () => {
         expect(logged.some((e) => e.tag === "USER" && e.message.includes("overview.speedtest.started"))).toBe(true);
         expect(logged.some((e) => e.tag === "STATE" && e.message.includes("overview.speedtest.completed"))).toBe(true);
       }, { timeout: 5_000 });
+    });
+
+    // D-29: a failure line carries a code only, never the backend text with host and user.
+    describe("failure lines hold a code, not the raw error", () => {
+      const RAW = "SSH_CONNECT_FAILED|admin@vpn.example.com";
+
+      function failing(cmds: string[], logged: Array<{ tag: string; message: string }>) {
+        vi.mocked(invoke).mockImplementation(async (cmd: string, params?: unknown) => {
+          if (cmds.includes(cmd)) throw new Error(RAW);
+          if (cmd === "ping_endpoint") return 42;
+          if (cmd === "server_get_stats") return null;
+          if (cmd === "get_server_geoip") return { country: "X", country_code: "X", flag_emoji: "X" };
+          if (cmd === "write_activity_log") {
+            const p = params as { tag: string; message: string };
+            logged.push({ tag: p.tag, message: p.message });
+          }
+          return null;
+        });
+      }
+
+      function expectCodeOnly(logged: Array<{ tag: string; message: string }>, event: string) {
+        const line = logged.find((e) => e.tag === "ERROR" && e.message.includes(event));
+        expect(line).toBeDefined();
+        expect(line!.message).toContain("code=SSH_CONNECT_FAILED");
+        expect(line!.message).not.toContain("admin");
+        expect(line!.message).not.toContain("vpn.example.com");
+      }
+
+      it("speed test", async () => {
+        const logged: Array<{ tag: string; message: string }> = [];
+        failing(["speedtest_run"], logged);
+        render(<OverviewSection state={makeState()} />);
+        const refreshButtons = await screen.findAllByLabelText(i18n.t("server.overview.refreshAria"));
+        fireEvent.click(refreshButtons[1]);
+        await waitFor(() => expectCodeOnly(logged, "overview.speedtest.failed"), { timeout: 2_000 });
+      });
+
+      it("security status", async () => {
+        const logged: Array<{ tag: string; message: string }> = [];
+        failing(["security_get_status"], logged);
+        render(<OverviewSection state={makeState()} />);
+        await waitFor(() => expectCodeOnly(logged, "overview.security.failed"), { timeout: 2_000 });
+      });
+
+      it("ping", async () => {
+        const logged: Array<{ tag: string; message: string }> = [];
+        failing(["ping_endpoint"], logged);
+        render(<OverviewSection state={makeState()} />);
+        const refreshButtons = await screen.findAllByLabelText(i18n.t("server.overview.refreshAria"));
+        fireEvent.click(refreshButtons[0]);
+        await waitFor(() => expectCodeOnly(logged, "overview.ping.failed"), { timeout: 2_000 });
+      });
     });
 
     it("logs security_get_status loaded with firewall + fail2ban states", async () => {
@@ -1091,7 +1244,7 @@ describe("OverviewSection", () => {
   });
 
   describe("Ping card render states + G-08 guard (RESEARCH §3 stream 1)", () => {
-    it("unavailable: shows '—' + dataUnavailable subtitle when ping rejects (M-07)", async () => {
+    it("unavailable: shows '—' + a subtitle when ping rejects (M-07)", async () => {
       vi.mocked(invoke).mockImplementation(async (cmd: string) => {
         if (cmd === "ping_endpoint") throw new Error("PING_TIMEOUT");
         if (cmd === "server_get_stats") return null;
@@ -1100,15 +1253,116 @@ describe("OverviewSection", () => {
       });
       const state = makeState();
       render(<OverviewSection state={state} />);
-      // D-07 (Plan 07-06): ping=-1 is a SETTLED (failed) signal, so the all-cards
+      // D-07 (Plan 07-06): no ping is a SETTLED (failed) signal, so the all-cards
       // gate opens and the real grid renders. Re-resolve the card inside waitFor
       // (the gate paints the skeleton first; that card node is then detached).
       await waitFor(() => {
         expect(
-          within(cardOf("server.overview.cards.ping")).getByText(i18n.t("server.overview.dataUnavailable")),
+          within(cardOf("server.overview.cards.ping")).getByText(i18n.t("server.overview.pingSilent")),
         ).toBeInTheDocument();
       });
       expect(within(cardOf("server.overview.cards.ping")).getByText("—")).toBeInTheDocument();
+    });
+
+    /** Answers the ping by port; the other cards get what they need to settle. */
+    function pingByPort(answers: Record<number, number>) {
+      const asked: number[] = [];
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === "ping_endpoint") {
+          const { port } = args as { port: number };
+          asked.push(port);
+          return answers[port] ?? -1;
+        }
+        if (cmd === "get_server_geoip") return { country: "X", country_code: "X", flag_emoji: "🏳" };
+        return null;
+      });
+      return asked;
+    }
+
+    it("asks SSH only when the VPN port stays silent, and says so next to the number", async () => {
+      const asked = pingByPort({ 22: 66 });
+      render(<OverviewSection state={makeState()} />);
+      await waitFor(() => {
+        expect(within(cardOf("server.overview.cards.ping")).getByText("66")).toBeVisible();
+      });
+      expect(asked).toEqual([443, 22]);
+      expect(
+        within(cardOf("server.overview.cards.ping")).getByText(
+          "Порт 443 не ответил: подключение по HTTP/2 может не работать.",
+        ),
+      ).toBeVisible();
+    });
+
+    it("a VPN port that answers is the only one asked, and the number stands alone", async () => {
+      const asked = pingByPort({ 443: 42, 22: 66 });
+      render(<OverviewSection state={makeState()} />);
+      await waitFor(() => {
+        expect(within(cardOf("server.overview.cards.ping")).getByText("42")).toBeVisible();
+      });
+      expect(asked).toEqual([443]);
+      expect(within(cardOf("server.overview.cards.ping")).queryByText(/не ответил/)).toBeNull();
+    });
+
+    const listensOn = (listenPort: number | null) => {
+      const state = makeState();
+      return makeState({ serverInfo: { ...state.serverInfo!, listenPort } });
+    };
+
+    it("asks the port the VPN of this server listens on", async () => {
+      const asked = pingByPort({ 22: 66 });
+      render(<OverviewSection state={listensOn(8443)} />);
+      await waitFor(() => {
+        expect(
+          within(cardOf("server.overview.cards.ping")).getByText(/^Порт 8443 не ответил/),
+        ).toBeVisible();
+      });
+      expect(asked).toEqual([8443, 22]);
+    });
+
+    it.each([
+      ["the port of the VPN is not known", listensOn(null), { 22: 66 }, "66"],
+      ["the port could not be asked", makeState(), { 443: -2, 22: 66 }, "66"],
+      ["the server stands in the same network", makeState(), { 443: 0, 22: 0 }, "1"],
+    ])("no port is blamed when %s", async (_when, state, answers, shown) => {
+      pingByPort(answers as Record<number, number>);
+      render(<OverviewSection state={state} />);
+      await waitFor(() => {
+        expect(within(cardOf("server.overview.cards.ping")).getByText(shown)).toBeVisible();
+      });
+      expect(within(cardOf("server.overview.cards.ping")).queryByText(/не ответил/)).toBeNull();
+    });
+
+    it("an answer that comes after the VPN was stopped is not shown", async () => {
+      let answer: (ms: number) => void = () => {};
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "ping_endpoint") return new Promise<number>((resolve) => { answer = resolve; });
+        if (cmd === "get_server_geoip") return { country: "X", country_code: "X", flag_emoji: "🏳" };
+        return null;
+      });
+      const running = makeState();
+      const { rerender } = render(<OverviewSection state={running} />);
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith("ping_endpoint", expect.any(Object)));
+      rerender(
+        <OverviewSection
+          state={makeState({ serverInfo: { ...running.serverInfo!, serviceActive: false } })}
+        />,
+      );
+      await act(async () => { answer(42); });
+      const card = within(cardOf("server.overview.cards.ping"));
+      expect(await card.findByText("—")).toBeVisible();
+      expect(card.queryByText("42")).toBeNull();
+    });
+
+    it("a server that answers nowhere gets a dash and an offer to try again", async () => {
+      const asked = pingByPort({});
+      render(<OverviewSection state={makeState()} />);
+      await waitFor(() => {
+        expect(
+          within(cardOf("server.overview.cards.ping")).getByText(i18n.t("server.overview.pingSilent")),
+        ).toBeVisible();
+      });
+      expect(within(cardOf("server.overview.cards.ping")).getByText("—")).toBeVisible();
+      expect(asked).toEqual([443, 22]);
     });
 
     it("D-07 (Plan 07-06): a never-settling initial ping holds the all-cards skeleton (was: per-card pending dash)", async () => {
@@ -1139,9 +1393,7 @@ describe("OverviewSection", () => {
       // The skeleton still shows the Ping card title (placeholder), but NOT the
       // live unavailable subtitle (that is a failed-ping signal, not pending).
       expect(screen.getByText(i18n.t("server.overview.cards.ping"))).toBeInTheDocument();
-      expect(
-        screen.queryByText(i18n.t("server.overview.dataUnavailable")),
-      ).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("server.overview.pingSilent"))).not.toBeInTheDocument();
     });
 
     it("G-08 guard: refresh disabled while a manual ping is in flight (rapid-fire is a no-op)", async () => {
@@ -1778,13 +2030,13 @@ describe("OverviewSection", () => {
       });
       const state = makeState();
       render(<OverviewSection state={state} />);
-      // Error caption rule (owner UAT): the full «Не удалось получить данные…»
+      // Error caption rule (owner UAT): the full
       // text wraps FREELY — centered, NO line cap (no line-clamp), NO truncation
       // (no whitespace-nowrap, no text-ellipsis). The card is wide enough in the
       // error state (ERROR_CARD_MIN_BASIS) to land it in ~2 lines, but a narrower
       // window just wraps it taller; nothing is ever clipped.
       await waitFor(() => {
-        const caption = within(cardOf("server.overview.cards.ping")).getByText(i18n.t("server.overview.dataUnavailable"));
+        const caption = within(cardOf("server.overview.cards.ping")).getByText(i18n.t("server.overview.pingSilent"));
         expect(caption.className).toContain("text-center");
         // No hard line cap and no truncation — the caption must be free to wrap.
         expect(caption.className).not.toContain("line-clamp");
@@ -2023,6 +2275,15 @@ describe("OverviewSection", () => {
       expect(within(tile).getByText(i18n.t("server.overview.security.tlsExpired"))).toBeInTheDocument();
     });
 
+    // IN-15 (whole-phase review): one threshold everywhere (owner, 2026-10-25: 30 days), so a
+    // certificate with 20 days left is a warning here as on the Security card and in its modal.
+    it("a cert with 20 days left renders the warning tone", async () => {
+      const state = makeState({ certRaw: makeCertRaw(20) } as Partial<ServerState>);
+      render(<OverviewSection state={state} />);
+      const tile = await tlsTile();
+      expect(tile).toHaveAttribute("data-tone", "warning");
+    });
+
     it("positive control: a healthy cert (>14d) renders the ok tone", async () => {
       const state = makeState({ certRaw: makeCertRaw(40) } as Partial<ServerState>);
       render(<OverviewSection state={state} />);
@@ -2057,7 +2318,7 @@ describe("OverviewSection", () => {
           serviceActive: false,
           users: ["user1", "user2"],
           protocol: "WireGuard",
-          listenPort: 51820,
+          listenPort: 443,
         } as ServerState["serverInfo"],
       });
       rerender(<OverviewSection state={stoppedState} />);
@@ -2105,7 +2366,8 @@ describe("OverviewSection", () => {
       }
     });
 
-    it("does NOT fire the 30s background ping while hidden", async () => {
+    // Every 30 seconds a bare connection to the VPN port gave the program away on the line.
+    it("asks the server for its ping once and not again by itself", async () => {
       vi.useFakeTimers();
       try {
         let pingCalls = 0;
@@ -2118,13 +2380,8 @@ describe("OverviewSection", () => {
           return null;
         });
         render(<OverviewSection state={makeState()} activeServerTab="overview" />);
-        // Let the initial ping settle, then go hidden.
-        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
-        const afterMount = pingCalls;
-        setHidden(true);
-        // Advance past two 30s background-ping windows — none must fire while hidden.
-        await act(async () => { await vi.advanceTimersByTimeAsync(70_000); });
-        expect(pingCalls).toBe(afterMount);
+        await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
+        expect(pingCalls).toBe(1);
       } finally {
         vi.useRealTimers();
       }
@@ -2243,6 +2500,95 @@ describe("OverviewSection", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  // MTP-03 / D-07: a pending MTProto fix is marked on the main screen. The strip only points to
+  // the «Сервис» tab; the upgrade itself stays behind «Обновить прокси» there.
+  describe("MTProto fix strip (Phase 39, D-07)", () => {
+    const withFix = (mtprotoFixAvailable?: boolean) =>
+      makeState({
+        serverInfo: {
+          installed: true,
+          version: "1.0.34",
+          serviceActive: true,
+          users: ["u1"],
+          mtprotoFixAvailable,
+        } as ServerState["serverInfo"],
+      });
+
+    it("shows the status strip and one click on «Открыть «Сервис»» navigates to the service tab", async () => {
+      const onNavigate = vi.fn();
+      render(<OverviewSection state={withFix(true)} onNavigate={onNavigate} />);
+      await screen.findByRole("button", { name: i18n.t("server.overview.ip.show") });
+
+      const strip = screen.getByRole("status");
+      expect(strip).toBeVisible();
+      expect(strip).toHaveTextContent("MTProto: доступно обновление прокси");
+
+      fireEvent.click(within(strip).getByRole("button", { name: "Открыть «Сервис»" }));
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      expect(onNavigate).toHaveBeenCalledWith("service");
+    });
+
+    it("renders no strip when the field is false", async () => {
+      render(<OverviewSection state={withFix(false)} onNavigate={vi.fn()} />);
+      await screen.findByRole("button", { name: i18n.t("server.overview.ip.show") });
+      expect(screen.queryByTestId("mtproto-upgrade-strip")).toBeNull();
+    });
+
+    it("renders no strip when the field is missing", async () => {
+      render(<OverviewSection state={withFix(undefined)} onNavigate={vi.fn()} />);
+      await screen.findByRole("button", { name: i18n.t("server.overview.ip.show") });
+      expect(screen.queryByTestId("mtproto-upgrade-strip")).toBeNull();
+    });
+
+    it("renders no strip and no error while the server info is not loaded", () => {
+      render(<OverviewSection state={makeState({ serverInfo: null })} onNavigate={vi.fn()} />);
+      expect(screen.queryByTestId("mtproto-upgrade-strip")).toBeNull();
+    });
+  });
+
+  describe("while the Kill Switch hold is on (E-06, E-08)", () => {
+    // An earlier QE-05 test leaves `document.hidden` true, and a hidden panel asks for nothing.
+    beforeEach(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    });
+
+    function driveInvoke(pingResult: () => Promise<number>) {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "ping_endpoint") return pingResult();
+        if (cmd === "server_get_stats") return null;
+        if (cmd === "server_get_uptime") return { uptime_seconds: 1 };
+        if (cmd === "security_get_status") return { firewall: { installed: true, active: true }, fail2ban: { installed: true, active: true } };
+        if (cmd === "get_server_geoip") return { country: "X", country_code: "X", flag_emoji: "🏳" };
+        return null;
+      });
+    }
+
+    it("a failing ping shows the unreachable state and raises no error message", async () => {
+      heldState.held = true;
+      driveInvoke(async () => { throw new Error("PING_TIMEOUT"); });
+      const state = makeState();
+      render(<OverviewSection state={state} activeServerTab="overview" />);
+      // The card of the loading state is another element, so the card is looked up again.
+      await waitFor(() =>
+        expect(
+          within(cardOf("server.overview.cards.ping")).getByText(i18n.t("server.overview.pingSilent")),
+        ).toBeInTheDocument(),
+      );
+      expect(
+        vi.mocked(state.pushSuccess).mock.calls.some(([, kind]) => kind === "error"),
+      ).toBe(false);
+    });
+
+    it("a successful ping still shows the number (the panel works during a hold)", async () => {
+      heldState.held = true;
+      driveInvoke(async () => 42);
+      render(<OverviewSection state={makeState()} activeServerTab="overview" />);
+      await waitFor(() => {
+        expect(within(cardOf("server.overview.cards.ping")).getByText("42")).toBeInTheDocument();
+      });
     });
   });
 });

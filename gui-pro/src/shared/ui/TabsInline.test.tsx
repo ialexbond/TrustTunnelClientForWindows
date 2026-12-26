@@ -41,6 +41,27 @@ describe("TabsInline", () => {
     expect(screen.queryByText("http1 panel")).not.toBeInTheDocument();
   });
 
+  it("keepMounted keeps every panel mounted and hides the inactive ones", () => {
+    function Draft() {
+      return <input aria-label="draft" defaultValue="" />;
+    }
+    const tabs = [
+      { id: "a", label: "A", content: <Draft /> },
+      { id: "b", label: "B", content: <div>b panel</div> },
+    ];
+    render(<TabsInline tabs={tabs} keepMounted />);
+    fireEvent.change(screen.getByLabelText("draft"), { target: { value: "typed" } });
+
+    fireEvent.click(screen.getByRole("tab", { name: "B" }));
+    expect(screen.getByText("b panel")).toBeVisible();
+    expect(screen.getByLabelText("draft", { selector: "input" })).not.toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: "A" }));
+    expect((screen.getByLabelText("draft") as HTMLInputElement).value).toBe("typed");
+    expect(screen.getByText("b panel")).not.toBeVisible();
+    expect(screen.getAllByRole("tabpanel")).toHaveLength(1);
+  });
+
   it("ArrowRight moves focus to the next tab without activating", () => {
     render(<TabsInline tabs={TABS} defaultTab="http1" />);
     const tab1 = screen.getByRole("tab", { name: "HTTP/1" });

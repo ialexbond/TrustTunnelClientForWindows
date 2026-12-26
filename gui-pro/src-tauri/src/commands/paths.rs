@@ -13,6 +13,27 @@ use std::path::{Path, PathBuf};
 
 use crate::ssh::user_data_dir;
 
+/// [`std::fs::canonicalize`] for a file that another part of the app may be replacing right now.
+///
+/// Windows opens the file and then names what it has opened. A file replaced in between is named by
+/// its place among the deleted files of the drive (`C:\$Extend\$Deleted\…`), outside of every root:
+/// a connect would be refused and a profile get a second lock. The next look finds the new file.
+pub(crate) fn canonical_file(path: &Path) -> std::io::Result<PathBuf> {
+    let mut found = std::fs::canonicalize(path);
+    for _ in 0..20 {
+        let deleted = |p: &PathBuf| {
+            p.components()
+                .nth(2)
+                .is_some_and(|c| c.as_os_str() == "$Extend")
+        };
+        if !found.as_ref().is_ok_and(deleted) {
+            break;
+        }
+        found = std::fs::canonicalize(path);
+    }
+    found
+}
+
 /// Validate that a path lives inside the app's per-user data root (`ssh::user_data_dir`).
 ///
 /// D-03 C: the root MOVED out of the install directory. This guard derives from the same helper
@@ -23,7 +44,7 @@ pub fn validate_app_path(path: &str) -> Result<(), String> {
     validate_path_in_dir(path, &user_data_dir())
 }
 
-/// F16 (Fable-5 review): the canonical-output variant of `validate_app_path`. Returns the
+/// F16 (review): the canonical-output variant of `validate_app_path`. Returns the
 /// SAME canonical `PathBuf` the confinement check ran against, so a caller can spawn/open
 /// exactly that path instead of re-canonicalizing the raw string — closing the CA-2 guard's
 /// check-then-use (TOCTOU) window where validate and spawn resolved the string twice. Same
@@ -71,30 +92,26 @@ pub fn validate_path_in_dir_canonical(path: &str, allowed_dir: &Path) -> Result<
         return Err("Access denied: path is outside the application data directory".into());
     }
 
-    let allowed =
-        std::fs::canonicalize(allowed_dir).unwrap_or_else(|_| allowed_dir.to_path_buf());
+    let allowed = std::fs::canonicalize(allowed_dir).unwrap_or_else(|_| allowed_dir.to_path_buf());
 
-    let canonical = std::fs::canonicalize(path)
-        .or_else(|_| {
-            // File may not exist yet (e.g. copy destination) — canonicalize the parent and
-            // re-append the file name.
-            let p = Path::new(path);
-            if let Some(parent) = p.parent() {
-                std::fs::canonicalize(parent).map(|cp| cp.join(p.file_name().unwrap_or_default()))
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Invalid path",
-                ))
-            }
-        });
+    let canonical = canonical_file(Path::new(path)).or_else(|_| {
+        // File may not exist yet (e.g. copy destination) — canonicalize the parent and
+        // re-append the file name.
+        let p = Path::new(path);
+        if let Some(parent) = p.parent() {
+            std::fs::canonicalize(parent).map(|cp| cp.join(p.file_name().unwrap_or_default()))
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Invalid path",
+            ))
+        }
+    });
 
     match canonical {
         Ok(c) => {
             if !c.starts_with(&allowed) {
-                return Err(
-                    "Access denied: path is outside the application data directory".into(),
-                );
+                return Err("Access denied: path is outside the application data directory".into());
             }
             Ok(c)
         }
@@ -141,11 +158,14 @@ pub const COPY_SOURCE_UNRESOLVABLE: &str = "COPY_SOURCE_UNRESOLVABLE";
 /// the caller copies from THIS buffer, so validate and copy cannot resolve the raw string to
 /// two different targets).
 ///
-/// Allow-list: `user_data_dir()` + `std::env::temp_dir()`. Two roots, and only two.
-/// The temp root is what makes the Users-tab «Скачать конфиг» download work at all —
-/// `ssh/server/server_config.rs:524` stages the exported config there on purpose (Phase-19
-/// UAT fix, D-01), and the old `validate_app_path` source check rejected the very file the
-/// app had just written.
+/// Allow-list: `user_data_dir()` + `std::env::temp_dir()` + `protected_dir::staging_dir()` (E-08:
+/// where the Users-tab download stages its export since 38-11; the temp root stays for exports
+/// staged by earlier builds). Three roots, and only three.
+/// A staging root is what makes the Users-tab «Скачать конфиг» download work at all —
+/// `ssh/server/server_config.rs` stages the exported config outside the data dir on purpose
+/// (Phase-19 UAT fix, D-01; in the protected staging folder since 38-11, in the temp root
+/// before), and the old `validate_app_path` source check rejected the very file the app had
+/// just written. The temp root is accepted only for exports staged by earlier builds.
 ///
 /// **This is deliberately NOT `config.rs::validate_save_destination`, and the asymmetry must
 /// not be "unified" away (D-02).** The destination validator also allows `%USERPROFILE%`,
@@ -201,18 +221,23 @@ pub fn validate_copy_source(path: &str) -> Result<PathBuf, String> {
     };
     push_root(user_data_dir());
     push_root(std::env::temp_dir());
+    // E-08: a staging folder that cannot be made safe is simply not a source root.
+    if let Ok(staging) = crate::protected_dir::staging_dir() {
+        push_root(staging);
+    }
 
     // 3. The PARENT directory, same reparse-point test — but ONLY when the parent is not one
     //    of our own roots.
     //
-    //    WR-02: for a file staged directly in the OS temp dir — which is precisely what
-    //    «Скачать конфиг» produces (`ssh/server/server_config.rs:524`) — `p.parent()` IS the
-    //    temp dir. Relocating %TEMP% or the whole AppData tree behind a junction is an
-    //    ordinary configuration (corporate roaming profiles, `mklink /J`), and Rust reports a
-    //    junction as a symlink, so an unconditional check failed EVERY download on such a
-    //    machine with COPY_SOURCE_REPARSE_POINT — the same blocker this phase exists to
-    //    remove, wearing a different hat. The same applies to `user_data_dir()` when the
-    //    install path is reached through a junction.
+    //    WR-02: for a file staged directly in a staging root — which is precisely what
+    //    «Скачать конфиг» produces (`ssh/server/server_config.rs`: the protected staging folder
+    //    since 38-11, the OS temp dir before) — `p.parent()` IS that root. Relocating %TEMP% or
+    //    the whole AppData tree behind a junction is an ordinary configuration (corporate
+    //    roaming profiles, `mklink /J`), and Rust reports a junction as a symlink, so an
+    //    unconditional check failed EVERY download on such a machine with
+    //    COPY_SOURCE_REPARSE_POINT — the same blocker this phase exists to remove, wearing a
+    //    different hat. The same applies to `user_data_dir()` when the install path is reached
+    //    through a junction.
     //
     //    The exemption costs no confinement. It compares CANONICAL parent against CANONICAL
     //    roots, so a junction is waved through only when it resolves to exactly a root this
@@ -235,8 +260,7 @@ pub fn validate_copy_source(path: &str) -> Result<PathBuf, String> {
     // 4. Canonicalize the FULL path. A copy source must already exist, so — unlike the
     //    destination case — there is no canonicalize-the-parent-and-re-append dance and no
     //    fail-open branch to reason about: if it does not resolve, it is rejected.
-    let canonical = std::fs::canonicalize(p)
-        .map_err(|e| format!("{COPY_SOURCE_UNRESOLVABLE}|{e}"))?;
+    let canonical = canonical_file(p).map_err(|e| format!("{COPY_SOURCE_UNRESOLVABLE}|{e}"))?;
 
     // 5. Accept only inside an allowed root. Together with step 4 this is THE control that
     //    enforces confinement (see the WR-03 note at step 1).
@@ -274,7 +298,8 @@ pub const TEMP_CLEANUP_NOT_A_FILE: &str = "TEMP_CLEANUP_NOT_A_FILE";
 /// the decision was made against, so the delete cannot be redirected between check and use.
 ///
 /// **Why a DELETE validator exists at all.** `fetch_server_config(stageToTemp: true)` stages the
-/// Users-tab download in `std::env::temp_dir()`, and that file carries the endpoint PASSWORD
+/// Users-tab download in a staging folder (the OS temp dir before 38-11, the protected staging
+/// folder since, E-08), and that file carries the endpoint PASSWORD
 /// (`ssh/server/server_config.rs`, PP-1). Nothing removed it, so every «Скачать конфиг» left a
 /// plaintext VPN credential in `%TEMP%` under a predictable name, readable by any process
 /// running as that user, for as long as the profile lived (Windows does not clear `%TEMP%` on
@@ -284,8 +309,8 @@ pub const TEMP_CLEANUP_NOT_A_FILE: &str = "TEMP_CLEANUP_NOT_A_FILE";
 /// Save-As (`components/wizard/useWizardState.ts`) — whose source is the app's LIVE config in
 /// the data dir. A `copy_file` that deleted its own source would destroy it. So deletion is a
 /// separate, explicitly named command with a strictly narrower allow-list than the copy source:
-/// **temp only, and never the app data dir**, checked in that order. `validate_copy_source`
-/// accepts two roots; this accepts one, minus one.
+/// **the two staging roots only (temp and the protected staging folder), and never the app data
+/// dir**, checked in that order. `validate_copy_source` accepts those plus the data dir.
 ///
 /// **Why there is no parent reparse-point check** (unlike `validate_copy_source`): the parent of
 /// a directly-staged file IS the temp root, and relocating `%TEMP%` behind a junction is an
@@ -308,12 +333,15 @@ pub fn validate_temp_staged_path(path: &str) -> Result<PathBuf, String> {
 
     // 2. The file must exist to be deleted, so there is no canonicalize-the-parent fallback and
     //    no fail-open branch: unresolvable → refused.
-    let canonical = std::fs::canonicalize(p)
-        .map_err(|e| format!("{TEMP_CLEANUP_UNRESOLVABLE}|{e}"))?;
+    let canonical = canonical_file(p).map_err(|e| format!("{TEMP_CLEANUP_UNRESOLVABLE}|{e}"))?;
 
     let canonicalize_root = |r: PathBuf| std::fs::canonicalize(&r).unwrap_or(r);
     let app_data_root = canonicalize_root(user_data_dir());
     let temp_root = canonicalize_root(std::env::temp_dir());
+    // E-08: the protected staging folder is the second staging root. Unavailable means no root.
+    let staging_root = crate::protected_dir::staging_dir()
+        .ok()
+        .map(canonicalize_root);
 
     // 3. Refuse the app data dir. Correctness here does NOT rest on this running before the temp
     //    test: every step of this validator is a guard-clause REFUSAL, never an accept-and-return,
@@ -325,8 +353,11 @@ pub fn validate_temp_staged_path(path: &str) -> Result<PathBuf, String> {
         return Err(TEMP_CLEANUP_APP_DATA_DIR.into());
     }
 
-    // 4. Confinement: canonical-vs-canonical prefix test against the single allowed root.
-    if !canonical.starts_with(&temp_root) {
+    // 4. Confinement: canonical-vs-canonical prefix test against the allowed staging roots.
+    let in_staging = staging_root
+        .as_ref()
+        .is_some_and(|root| canonical.starts_with(root));
+    if !canonical.starts_with(&temp_root) && !in_staging {
         return Err(TEMP_CLEANUP_OUTSIDE_TEMP.into());
     }
 
@@ -501,8 +532,8 @@ mod tests {
     /// accepted on a lexical prefix match (the naive check D-03 forbids).
     #[test]
     fn copy_source_refuses_a_path_that_does_not_exist() {
-        let missing = std::env::temp_dir()
-            .join(format!("tt_test_never_created_{}.toml", std::process::id()));
+        let missing =
+            std::env::temp_dir().join(format!("tt_test_never_created_{}.toml", std::process::id()));
         assert!(!missing.exists(), "the fixture must genuinely not exist");
 
         let err = validate_copy_source(&missing.to_string_lossy())
@@ -564,8 +595,8 @@ mod tests {
     /// `copy_file` read from the exact path the confinement decision was made against.
     #[test]
     fn copy_source_accepts_a_file_in_the_user_data_dir() {
-        let src = user_data_dir()
-            .join(format!("tt_test_source_appdir_{}.toml", std::process::id()));
+        let src =
+            user_data_dir().join(format!("tt_test_source_appdir_{}.toml", std::process::id()));
         std::fs::write(&src, "loglevel = \"info\"\n").expect("app-dir write must succeed");
 
         let result = validate_copy_source(&src.to_string_lossy());
@@ -585,8 +616,10 @@ mod tests {
     /// root, and every temp-rooted test was a rejection.
     #[test]
     fn copy_source_accepts_a_file_staged_directly_in_the_temp_dir() {
-        let src = std::env::temp_dir()
-            .join(format!("tt_test_source_tempdir_{}.toml", std::process::id()));
+        let src = std::env::temp_dir().join(format!(
+            "tt_test_source_tempdir_{}.toml",
+            std::process::id()
+        ));
         std::fs::write(&src, "loglevel = \"info\"\n").expect("temp write must succeed");
 
         let result = validate_copy_source(&src.to_string_lossy());
@@ -657,7 +690,8 @@ mod tests {
 
         let source = junction.join(&file_name);
         let result = validate_copy_source(&source.to_string_lossy());
-        let expected = std::fs::canonicalize(&physical_file).expect("the fixture must canonicalize");
+        let expected =
+            std::fs::canonicalize(&physical_file).expect("the fixture must canonicalize");
 
         // Remove the junction ENTRY only. `remove_dir_all` here would descend into %TEMP%.
         let _ = std::fs::remove_dir(&junction);
@@ -688,8 +722,8 @@ mod tests {
     /// path cannot be re-resolved to a different target between check and `remove_file`.
     #[test]
     fn temp_cleanup_accepts_a_file_staged_directly_in_the_temp_dir() {
-        let staged = std::env::temp_dir()
-            .join(format!("tt_test_cleanup_ok_{}.toml", std::process::id()));
+        let staged =
+            std::env::temp_dir().join(format!("tt_test_cleanup_ok_{}.toml", std::process::id()));
         std::fs::write(&staged, "loglevel = \"info\"\n").expect("temp write must succeed");
         let expected = std::fs::canonicalize(&staged).expect("the fixture must canonicalize");
 
@@ -709,8 +743,10 @@ mod tests {
     /// FIRST, so it holds even for a portable install unpacked inside `%TEMP%`.
     #[test]
     fn temp_cleanup_refuses_a_file_in_the_app_data_dir_and_leaves_it_on_disk() {
-        let live = user_data_dir()
-            .join(format!("tt_test_cleanup_appdir_{}.toml", std::process::id()));
+        let live = user_data_dir().join(format!(
+            "tt_test_cleanup_appdir_{}.toml",
+            std::process::id()
+        ));
         std::fs::write(&live, "loglevel = \"info\"\n").expect("app-dir write must succeed");
 
         let err = validate_temp_staged_path(&live.to_string_lossy())
@@ -754,8 +790,10 @@ mod tests {
     /// canonicalized is refused rather than accepted on a lexical prefix match.
     #[test]
     fn temp_cleanup_refuses_a_path_that_does_not_exist() {
-        let missing = std::env::temp_dir()
-            .join(format!("tt_test_cleanup_missing_{}.toml", std::process::id()));
+        let missing = std::env::temp_dir().join(format!(
+            "tt_test_cleanup_missing_{}.toml",
+            std::process::id()
+        ));
         assert!(!missing.exists(), "the fixture must genuinely not exist");
 
         let err = validate_temp_staged_path(&missing.to_string_lossy())
@@ -770,8 +808,7 @@ mod tests {
     /// to "one regular file" instead of relying on `remove_file`'s io error to say no.
     #[test]
     fn temp_cleanup_refuses_a_directory_inside_the_temp_root() {
-        let dir = std::env::temp_dir()
-            .join(format!("tt_test_cleanup_dir_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tt_test_cleanup_dir_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp mkdir must succeed");
 
         let err = validate_temp_staged_path(&dir.to_string_lossy())
@@ -780,7 +817,10 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
 
         assert_eq!(err, TEMP_CLEANUP_NOT_A_FILE, "got: {err}");
-        assert!(survived, "a refused cleanup must not have touched the directory");
+        assert!(
+            survived,
+            "a refused cleanup must not have touched the directory"
+        );
     }
 
     /// A link inside temp is refused BEFORE canonicalization, so a delete can never travel
@@ -789,7 +829,10 @@ mod tests {
     #[test]
     fn temp_cleanup_refuses_a_symlink_planted_in_the_temp_dir() {
         let dir = std::env::temp_dir();
-        let target = dir.join(format!("tt_test_cleanup_target_{}.toml", std::process::id()));
+        let target = dir.join(format!(
+            "tt_test_cleanup_target_{}.toml",
+            std::process::id()
+        ));
         let link = dir.join(format!("tt_test_cleanup_link_{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&link);
         std::fs::write(&target, "loglevel = \"info\"\n").expect("target write must succeed");

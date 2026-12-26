@@ -20,7 +20,8 @@ on:
 jobs:
   rust-lint:
     runs-on: ubuntu-latest
-    if: "!startsWith(github.event.head_commit.message, 'skipci:')"
+    # Private repository: manual runs only (saves Actions minutes); public repository runs as before.
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.repository.private == false) && !startsWith(github.event.head_commit.message, 'skipci:') }}
     steps:
       - name: Checkout source code
         uses: actions/checkout@v6

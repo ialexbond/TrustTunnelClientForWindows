@@ -119,6 +119,7 @@ export const ActionInput = forwardRef<HTMLInputElement, ActionInputProps>(
               paddingRight: rightPadding,
               ...style,
             }}
+            aria-invalid={error ? true : undefined}
             {...rest}
           />
           {(actionCount > 0 || showClear) && (

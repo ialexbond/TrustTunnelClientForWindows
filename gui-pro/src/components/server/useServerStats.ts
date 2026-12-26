@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { formatError } from "../../shared/utils/formatError";
-import { translateSshError } from "../../shared/utils/translateSshError";
+import { useTranslation } from "react-i18next";
+import { presentError, usePresentError } from "../../shared/utils/presentError";
 
 // ═══════════════════════════════════════════════════════
 // Types mirroring Rust server_monitoring::server_get_stats JSON shape.
@@ -20,6 +19,10 @@ export interface ServerStats {
   disk_used: number; // bytes
   unique_ips: number;
   total_connections: number;
+  /** IN-06: false when the server could not list its sockets; absent from an older reply. */
+  connections_known?: boolean;
+  /** false when the endpoint process was not found: counts are then not real zeros (E-10) */
+  endpoint_running: boolean;
   uptime_seconds: number;
 }
 
@@ -60,7 +63,6 @@ const BACKOFF_SEQUENCE = [10_000, 30_000, 60_000] as const;
  * (избегает лавины вызовов из-за immediate-fire на каждом перезапуске эффекта).
  */
 export function useServerStats(sshParams: SshParams, options: Options) {
-  const { t } = useTranslation();
   const { enabled, intervalMs = 10_000 } = options;
 
   const [stats, setStats] = useState<ServerStats | null>(null);
@@ -74,11 +76,17 @@ export function useServerStats(sshParams: SshParams, options: Options) {
   // Destructure primitives for стабильных deps (pattern: useSecurityState.ts:147-162).
   const { host, port, user, password, keyPath } = sshParams;
 
-  // WR-02 fix: `t` from useTranslation changes reference on language switch.
+  // WR-02 fix: the presenter changes reference on language switch.
   // If we include it in fetchStats deps, the polling effect tears down mid-flight
   // and fires a new immediate fetch → doubles SSH channel pressure on the pool
   // (single-handle per server, MaxSessions ~10). Use a ref so translation stays
   // current for error messages WITHOUT retriggering the effect.
+  const presentErr = usePresentError();
+  const presentErrRef = useRef(presentErr);
+  presentErrRef.current = presentErr;
+  // Same reason for the translator: later failures of a run use the pure presenter, which
+  // needs `t` but must not retrigger the polling effect when the language changes.
+  const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -101,7 +109,16 @@ export function useServerStats(sshParams: SshParams, options: Options) {
       if (signal?.cancelled) return;
       failureRef.current += 1;
       setFailureCount(failureRef.current);
-      setError(translateSshError(formatError(e), tRef.current));
+      // Presented text only (FIX-03): a known SSH code reads as its sentence, anything else as
+      // the action sentence. No snackbar here: the overview keeps the inline state (E-09).
+      // The logging presenter runs for the first failure of a run only (one `ui.error` line,
+      // code only, D-29); a poll every 10-60 s must not flood the activity log. The visible
+      // text is set on every failure.
+      const presented =
+        failureRef.current === 1
+          ? presentErrRef.current(e, "errors.action.load_server_stats")
+          : presentError(e, tRef.current, "errors.action.load_server_stats");
+      setError(presented.text);
     } finally {
       // Guard unmounted setState (WR-02b): consumer may have navigated away
       // during the ~2s server_get_stats (sleep 1 for CPU sampling). Without this
@@ -109,6 +126,21 @@ export function useServerStats(sshParams: SshParams, options: Options) {
       if (!signal?.cancelled) setLoading(false);
     }
   }, [host, port, user, password, keyPath]);
+
+  // IN-22: the failure run and the numbers belong to one server. A new server starts its own
+  // run (its first failure is counted as 1 and logged) and shows none of the old numbers.
+  const serverKey = `${host}|${port}|${user}`;
+  // Declared before the polling effect, so the reset runs before the new server's first fetch;
+  // the mount itself has nothing to reset.
+  const lastServerKeyRef = useRef(serverKey);
+  useEffect(() => {
+    if (lastServerKeyRef.current === serverKey) return;
+    lastServerKeyRef.current = serverKey;
+    failureRef.current = 0;
+    setFailureCount(0);
+    setError(null);
+    setStats(null);
+  }, [serverKey]);
 
   useEffect(() => {
     if (!enabled) return;

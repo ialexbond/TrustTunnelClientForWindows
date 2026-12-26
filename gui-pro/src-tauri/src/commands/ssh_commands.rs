@@ -25,7 +25,7 @@ macro_rules! ssh_command {
             password: String,
             key_path: Option<String>,
             key_data: Option<String>,
-            // D-06 (Codex #2): the wizard's explicit single auth choice. Threading it
+            // D-06: the wizard's explicit single auth choice. Threading it
             // through the macro is the load-bearing fix — without it the frontend can
             // never deliver auth_method to SshParams. `#[serde(default)]` on the struct
             // field keeps callers that omit it (non-wizard) working with None ⇒ legacy.
@@ -55,7 +55,7 @@ macro_rules! ssh_pool_command {
             password: String,
             key_path: Option<String>,
             key_data: Option<String>,
-            // D-06 (Codex #2): explicit single auth choice threaded through the pooled
+            // D-06: explicit single auth choice threaded through the pooled
             // macro too, so wizard-facing pooled commands deliver it to SshParams.
             auth_method: Option<String>,
             $($extra_param: $extra_type,)*
@@ -64,6 +64,74 @@ macro_rules! ssh_pool_command {
             let handle = pool.acquire(&params, Some(app.clone())).await?;
             let result = $method(&app, &*handle $(, $extra_param)*).await?;
             serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
+        }
+    };
+}
+
+/// Like `ssh_pool_command!`, for a command that only reads: one that was cut by a change of the VPN
+/// is done once more.
+macro_rules! ssh_pool_read {
+    ($name:ident, $method:path) => {
+        #[tauri::command]
+        pub async fn $name(
+            app: tauri::AppHandle,
+            pool: tauri::State<'_, crate::ssh::SshPool>,
+            host: String,
+            port: u16,
+            user: String,
+            password: String,
+            key_path: Option<String>,
+            key_data: Option<String>,
+            auth_method: Option<String>,
+        ) -> Result<serde_json::Value, String> {
+            let params = ssh::SshParams {
+                host,
+                port,
+                ssh_user: user,
+                ssh_password: password,
+                key_path,
+                key_data,
+                auth_method,
+            };
+            let result = ssh::vpn_change::read_again(|| async {
+                let handle = pool.acquire(&params, Some(app.clone())).await?;
+                $method(&app, &*handle).await
+            })
+            .await?;
+            serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
+        }
+    };
+}
+
+/// Like `ssh_pool_command!`, over a connection of its own: for what installs or removes packages or
+/// waits for a certificate. The pooled connection is given up after 40 seconds without an answer,
+/// and closed when the user leaves the panel; either would stop the work on the server halfway.
+macro_rules! ssh_own_command {
+    ($name:ident, $method:path) => {
+        #[tauri::command]
+        pub async fn $name(
+            app: tauri::AppHandle,
+            host: String,
+            port: u16,
+            user: String,
+            password: String,
+            key_path: Option<String>,
+            key_data: Option<String>,
+            auth_method: Option<String>,
+        ) -> Result<serde_json::Value, String> {
+            let params = ssh::SshParams {
+                host,
+                port,
+                ssh_user: user,
+                ssh_password: password,
+                key_path,
+                key_data,
+                auth_method,
+            };
+            let handle = params.connect_with_app(app.clone()).await?;
+            let result = $method(&app, &handle).await;
+            ssh::pool::close(&handle).await;
+            serde_json::to_value(result?).map_err(|e| format!("Serialize error: {e}"))
         }
     };
 }
@@ -155,11 +223,20 @@ pub async fn read_server_snapshot(
     key_path: Option<String>,
     key_data: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let params = ssh::SshParams { host, port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method: None };
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
     let handle = pool.acquire(&params, Some(app.clone())).await?;
     let sudo = ssh::detect_sudo(&handle, &app).await;
     // Option<PreInstallSnapshot>: None (legacy server) → serde_json null (D-06); Some → object.
-    let snapshot = crate::ssh::server::snapshot::read_preinstall_snapshot(&app, &handle, sudo).await?;
+    let snapshot =
+        crate::ssh::server::snapshot::read_preinstall_snapshot(&app, &handle, sudo).await?;
     serde_json::to_value(&snapshot).map_err(|e| format!("Serialize error: {e}"))
 }
 
@@ -187,7 +264,15 @@ pub async fn read_server_ownership_markers(
     key_path: Option<String>,
     key_data: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let params = ssh::SshParams { host, port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method: None };
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
     let handle = pool.acquire(&params, Some(app.clone())).await?;
     let sudo = ssh::detect_sudo(&handle, &app).await;
     let markers = crate::ssh::server::snapshot::read_ownership_markers(&app, &handle, sudo).await?;
@@ -202,23 +287,88 @@ ssh_command!(fetch_server_config, ssh::fetch_server_config, client_name: String,
 
 // ─── Pooled server management commands ────────────────────────────
 
-ssh_pool_command!(server_get_stats, ssh::server_get_stats);
-ssh_pool_command!(server_get_uptime, ssh::server_get_uptime);
-ssh_pool_command!(server_get_config, ssh::get_server_config);
-ssh_pool_command!(server_get_cert_info, ssh::get_cert_info);
+ssh_pool_read!(server_get_stats, ssh::server_get_stats);
+ssh_pool_read!(server_get_uptime, ssh::server_get_uptime);
+ssh_pool_command!(get_server_geoip, ssh::get_server_geoip);
+ssh_pool_read!(server_get_config, ssh::get_server_config);
+ssh_pool_read!(server_get_cert_info, ssh::get_cert_info);
 ssh_pool_command!(server_get_logs, ssh::server_get_logs);
-ssh_pool_command!(server_renew_cert, ssh::renew_cert);
+ssh_own_command!(server_renew_cert, ssh::renew_cert);
 ssh_pool_command!(server_update_config_feature, ssh::update_config_feature, feature: String, enabled: bool);
 ssh_pool_command!(server_export_config_deeplink, ssh::export_config_deeplink, client_name: String);
+// Phase 37.1 (D-11): the endpoint journal of a time window, in the PC's time, masked.
+ssh_pool_command!(
+    server_get_journal_window,
+    ssh::server::server_journal::get_journal_window,
+    since_epoch: i64,
+    until_epoch: i64
+);
+// Phase 37.1 (D-18, E-02, E-13): the endpoint verbose journal. The level is read from the
+// server each time; the switch is the only edit path (the Configuration tab is read-only).
+ssh_pool_command!(
+    server_get_journal_status,
+    ssh::server::server_journal::read_journal_status
+);
+// Manual (not the macro): the switch restarts the endpoint and may need a new connection after that.
+#[tauri::command]
+pub async fn server_set_endpoint_loglevel(
+    app: tauri::AppHandle,
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+    auth_method: Option<String>,
+    verbose: bool,
+) -> Result<bool, String> {
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method,
+    };
+    let handle = pool.acquire(&params, Some(app.clone())).await?;
+    ssh::server::server_journal::set_endpoint_loglevel(&app, &handle, &params, verbose).await
+}
 ssh_pool_command!(server_restart_service, ssh::server_restart_service);
-ssh_pool_command!(server_stop_service, ssh::server_stop_service);
+// Manual (not the macro): the stop asks whether the app reaches the server through its own VPN.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn server_stop_service(
+    app: tauri::AppHandle,
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+    auth_method: Option<String>,
+) -> Result<(), String> {
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method,
+    };
+    let handle = pool.acquire(&params, Some(app.clone())).await?;
+    ssh::server_stop_service(&app, &handle, &params).await
+}
 ssh_pool_command!(server_start_service, ssh::server_start_service);
 ssh_pool_command!(server_reboot, ssh::server_reboot);
 ssh_pool_command!(server_remove_user, ssh::server_remove_user, vpn_username: String);
 ssh_pool_command!(add_server_user, ssh::add_server_user, vpn_username: String, vpn_password: String);
 
 // ─── Phase 15: vpn.toml Quick Settings + Bundle reader (REQ-15.0, 15.2) ───
-ssh_pool_command!(server_get_config_bundle, ssh::get_config_bundle);
+ssh_pool_read!(server_get_config_bundle, ssh::get_config_bundle);
 // The per-field vpn.toml setter commands (server_update_listen_address /
 // _log_level / _allow_private / _auth_status / _ping_path / _speedtest_path) were
 // REMOVED — the Configuration tab now persists vpn.toml exclusively via the generic
@@ -260,16 +410,26 @@ pub async fn security_get_status(
     key_path: Option<String>,
     key_data: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let params = ssh::SshParams { host, port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method: None };
-    let handle = pool.acquire(&params, Some(app.clone())).await?;
-    let result = ssh::get_security_status(&app, &handle, port).await?;
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    let result = ssh::vpn_change::read_again(|| async {
+        let handle = pool.acquire(&params, Some(app.clone())).await?;
+        ssh::get_security_status(&app, &handle, port).await
+    })
+    .await?;
     serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
 }
 
 #[tauri::command]
 pub async fn security_install_firewall(
     app: tauri::AppHandle,
-    pool: tauri::State<'_, crate::ssh::SshPool>,
     host: String,
     port: u16,
     user: String,
@@ -278,10 +438,20 @@ pub async fn security_install_firewall(
     key_data: Option<String>,
     keep_http_open: bool,
 ) -> Result<serde_json::Value, String> {
-    let params = ssh::SshParams { host, port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method: None };
-    let handle = pool.acquire(&params, Some(app.clone())).await?;
-    ssh::install_firewall(&app, &handle, port, keep_http_open).await?;
-    Ok(serde_json::Value::Null)
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    // A connection of its own, for the reason given at `ssh_own_command!`.
+    let handle = params.connect_with_app(app.clone()).await?;
+    let installed = ssh::install_firewall(&app, &handle, port, keep_http_open).await;
+    ssh::pool::close(&handle).await;
+    installed.map(|()| serde_json::Value::Null)
 }
 
 // Blocker 3 (30.1 milestone review): security_install_fail2ban — manual (extra ssh_port
@@ -293,7 +463,6 @@ pub async fn security_install_firewall(
 #[tauri::command]
 pub async fn security_install_fail2ban(
     app: tauri::AppHandle,
-    pool: tauri::State<'_, crate::ssh::SshPool>,
     host: String,
     port: u16,
     user: String,
@@ -301,12 +470,22 @@ pub async fn security_install_fail2ban(
     key_path: Option<String>,
     key_data: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let params = ssh::SshParams { host, port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method: None };
-    let handle = pool.acquire(&params, Some(app.clone())).await?;
-    ssh::install_fail2ban(&app, &handle, port).await?;
-    Ok(serde_json::Value::Null)
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    // A connection of its own, for the reason given at `ssh_own_command!`.
+    let handle = params.connect_with_app(app.clone()).await?;
+    let installed = ssh::install_fail2ban(&app, &handle, port).await;
+    ssh::pool::close(&handle).await;
+    installed.map(|settings_kept| serde_json::json!({ "settingsKept": settings_kept }))
 }
-ssh_pool_command!(security_uninstall_fail2ban, ssh::uninstall_fail2ban);
+ssh_own_command!(security_uninstall_fail2ban, ssh::uninstall_fail2ban);
 ssh_pool_command!(security_start_fail2ban, ssh::start_fail2ban);
 ssh_pool_command!(security_stop_fail2ban, ssh::stop_fail2ban);
 // P UAT 2026-05-04: security_start_firewall — manual (extra ssh_port param).
@@ -341,7 +520,6 @@ ssh_pool_command!(security_fail2ban_unban, ssh::fail2ban_unban, jail: String, ip
 ssh_pool_command!(security_fail2ban_ban, ssh::fail2ban_ban, jail: String, ip: String);
 ssh_pool_command!(security_fail2ban_set_jail, ssh::fail2ban_set_jail_config, jail: String, config: ssh::JailConfigUpdate);
 ssh_pool_command!(security_fail2ban_tail_log, ssh::fail2ban_tail_log, lines: u32);
-ssh_pool_command!(security_uninstall_firewall, ssh::uninstall_firewall);
 ssh_pool_command!(security_firewall_add_rule, ssh::firewall_add_rule, rule: ssh::NewFirewallRule);
 // SACRED SSH PORT (post-UAT brick fix): manual (not macro) so the connected SSH `port`
 // is threaded to firewall_delete_rule, which refuses to delete the active SSH port's
@@ -356,20 +534,26 @@ pub async fn security_firewall_delete_rule(
     password: String,
     key_path: Option<String>,
     key_data: Option<String>,
-    // D-06 parity (Fable LOW-7): thread auth_method exactly like the ssh_pool_command!
+    // D-06 parity (LOW-7): thread auth_method exactly like the ssh_pool_command!
     // macro so this command shares the SAME pooled connection key as the other security_*
     // commands — the pool fingerprint hashes auth_method, so hardcoding None here would
     // fork a second connection if the security tab ever starts sending it.
     auth_method: Option<String>,
     number: u32,
 ) -> Result<(), String> {
-    let params = ssh::SshParams { host, port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method };
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method,
+    };
     let handle = pool.acquire(&params, Some(app.clone())).await?;
     ssh::firewall_delete_rule(&app, &handle, number, port).await
 }
-ssh_pool_command!(security_firewall_set_logging, ssh::firewall_set_logging, level: String);
 ssh_pool_command!(security_firewall_tail_log, ssh::firewall_tail_log, lines: u32);
-ssh_pool_command!(security_firewall_set_http_port, ssh::firewall_set_http_port, open: bool);
 
 // ─── MTProto proxy commands ──────────────────────────────────────
 
@@ -387,6 +571,9 @@ pub async fn mtproto_install(
     key_path: Option<String>,
     key_data: Option<String>,
     mtproto_port: u16,
+    // Phase 39 (D-05): a Fake-TLS domain chosen by the user (JS `tlsDomain`). `None` keeps the
+    // hostname-derived default. The value is validated inside the install, before any change.
+    tls_domain: Option<String>,
 ) -> Result<crate::ssh::MtProtoStatus, String> {
     use std::sync::atomic::Ordering;
     let params = ssh::SshParams {
@@ -402,12 +589,122 @@ pub async fn mtproto_install(
     };
     // Reset cancel flag at start (in case it was left set by a previous cancel
     // before this install kicked off). The reset gives a clean slate per-attempt.
-    cancel_state.mtproto_install_cancel.store(false, Ordering::SeqCst);
+    cancel_state
+        .mtproto_install_cancel
+        .store(false, Ordering::SeqCst);
     let flag = cancel_state.mtproto_install_cancel.clone();
-    let result = ssh::mtproto_install(&app, params, mtproto_port, flag).await;
+    let options = ssh::InstallOptions {
+        tls_domain,
+        secret: ssh::SecretPolicy::ReuseIfValid,
+        // The plain install never replaces a proxy it did not install (D-09).
+        ..ssh::InstallOptions::default()
+    };
+    let result = ssh::run_telemt_install(&app, params, mtproto_port, options, flag).await;
     // Cleanup on every exit path (success / cancel / error) so a subsequent
     // install isn't pre-cancelled by stale state.
-    cancel_state.mtproto_install_cancel.store(false, Ordering::SeqCst);
+    cancel_state
+        .mtproto_install_cancel
+        .store(false, Ordering::SeqCst);
+    result
+}
+
+// Phase 39 (D-24, D-05) -- the confirmed clean reinstall: a new secret (every shared link stops
+// working), the given port and an optional chosen domain. It shares the install's cancel flag and
+// resets it on every exit path. The UI calls it only after the user confirmed the warning.
+#[tauri::command]
+pub async fn mtproto_reinstall_clean(
+    app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, crate::AppState>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+    mtproto_port: u16,
+    tls_domain: Option<String>,
+) -> Result<crate::ssh::MtProtoStatus, String> {
+    use std::sync::atomic::Ordering;
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    cancel_state
+        .mtproto_install_cancel
+        .store(false, Ordering::SeqCst);
+    let flag = cancel_state.mtproto_install_cancel.clone();
+    let result = ssh::mtproto_reinstall_clean(&app, params, mtproto_port, tls_domain, flag).await;
+    cancel_state
+        .mtproto_install_cancel
+        .store(false, Ordering::SeqCst);
+    result
+}
+
+// Phase 39 (D-09) -- what the confirmation dialog shows before a proxy the app did not install is
+// replaced. Read only and pooled like `mtproto_get_status`; the result holds counts, flags and the
+// port, never a secret.
+#[tauri::command]
+pub async fn mtproto_probe_foreign(
+    app: tauri::AppHandle,
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    let handle = pool.acquire(&params, Some(app.clone())).await?;
+    let result = ssh::mtproto_probe_foreign(&app, &handle).await?;
+    serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
+}
+
+// Phase 39 (D-09) -- replace a proxy the app did not install. It shares the install's cancel flag
+// and resets it on every exit path. The UI calls it only after the user confirmed the dialog; no
+// other command or flow passes the replace flag.
+#[tauri::command]
+pub async fn mtproto_replace_foreign(
+    app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, crate::AppState>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+) -> Result<crate::ssh::MtProtoStatus, String> {
+    use std::sync::atomic::Ordering;
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    cancel_state
+        .mtproto_install_cancel
+        .store(false, Ordering::SeqCst);
+    let flag = cancel_state.mtproto_install_cancel.clone();
+    let result = ssh::mtproto_replace_foreign(&app, params, flag).await;
+    cancel_state
+        .mtproto_install_cancel
+        .store(false, Ordering::SeqCst);
     result
 }
 
@@ -422,27 +719,30 @@ pub async fn mtproto_cancel_install(
     cancel_state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    cancel_state.mtproto_install_cancel.store(true, Ordering::SeqCst);
+    cancel_state
+        .mtproto_install_cancel
+        .store(true, Ordering::SeqCst);
     Ok(())
 }
 
 ssh_command!(mtproto_uninstall, ssh::mtproto_uninstall);
 
-// ─── Phase 18 — sidecar update commands (Plan 18-05) ──────────────
+// Phase 39 (MTP-03, D-07) -- user-triggered upgrade of an app-installed proxy. Direct connect
+// like `mtproto_install`; no cancel flag: the window is short and the UI locks close while
+// it runs. Nothing else calls it.
+ssh_command!(mtproto_upgrade, ssh::mtproto_upgrade);
 
-/// Phase 18 — atomic-swap sidecar update entry point (REQ-18-UPDATE-FLOW-03..07).
-///
-/// Mirrors Phase 17.1 `mtproto_install` cancel-flag wiring: AppState owns
-/// `update_sidecar_cancel: Arc<AtomicBool>`; reset to `false` на start, передаётся
-/// в `ssh::update_sidecar`, и обязательно reset обратно на каждом exit path
-/// (success / cancel / error) чтобы следующий update не получил stale `true`.
-///
-/// **Single-flight guard:** check current flag value перед reset. Если flag уже `true`,
-/// значит кто-то отменил previous update которая ещё не cleaned up — допускаем
-/// fresh run (reset cleans). Если concurrent invocation реально нужна — этот
-/// guard расширится в Plan 18-06 frontend через UI disable button-while-running.
+// ─── Phase 39 — site camouflage (CAM-02) ──────────────────────────
+//
+// Direct connect like the other long server operations: the change restarts the endpoint, which
+// can drop a pooled session, so the pipeline owns its connection and may reconnect once.
+// Progress reaches the window through `camouflage-step` events (step keys and a status only).
+// The switch-on and the replacement of a hand-made site are cancellable (G-39-9): the macro
+// cannot reach AppState, so they pass the shared `camouflage_cancel` flag to the run, which resets
+// it once it holds the site lock and on every exit path. The last cancel boundary is before the
+// endpoint restart.
 #[tauri::command]
-pub async fn update_sidecar(
+pub async fn camouflage_enable(
     app: tauri::AppHandle,
     cancel_state: tauri::State<'_, crate::AppState>,
     host: String,
@@ -451,9 +751,8 @@ pub async fn update_sidecar(
     password: String,
     key_path: Option<String>,
     key_data: Option<String>,
-    target_version: String,
-) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
+    auth_method: Option<String>,
+) -> Result<ssh::server::server_camouflage::CamouflageStatus, String> {
     let params = ssh::SshParams {
         host,
         port,
@@ -461,35 +760,96 @@ pub async fn update_sidecar(
         ssh_password: password,
         key_path,
         key_data,
-        // Internal (non-wizard) caller — keep the legacy try-key-then-password
-        // sequence; the D-06 single-method choice only flows from the wizard.
-        auth_method: None,
+        auth_method,
     };
-    // Reset cancel flag at start (in case it was left set by a previous cancel
-    // before this update kicked off). The reset gives a clean slate per-attempt.
-    cancel_state.update_sidecar_cancel.store(false, Ordering::SeqCst);
-    let flag = cancel_state.update_sidecar_cancel.clone();
-    let result = ssh::update_sidecar(&app, params, target_version, flag).await;
-    // Cleanup on every exit path (success / cancel / error) so a subsequent
-    // update isn't pre-cancelled by stale state.
-    cancel_state.update_sidecar_cancel.store(false, Ordering::SeqCst);
-    result
+    // The run resets the flag itself once it holds the site lock and on every exit (R4-2).
+    let flag = cancel_state.camouflage_cancel.clone();
+    ssh::server::server_camouflage::camouflage_enable(&app, params, flag).await
+}
+ssh_command!(
+    camouflage_disable,
+    ssh::server::server_camouflage::camouflage_disable
+);
+#[tauri::command]
+pub async fn camouflage_replace_manual(
+    app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, crate::AppState>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+    auth_method: Option<String>,
+) -> Result<ssh::server::server_camouflage::CamouflageStatus, String> {
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method,
+    };
+    let flag = cancel_state.camouflage_cancel.clone();
+    ssh::server::server_camouflage::camouflage_replace_manual(&app, params, flag).await
 }
 
-/// Phase 18 — request cancellation of an in-progress sidecar update (REQ-18-UPDATE-FLOW-07).
-///
-/// Sets the shared AppState flag; the update pipeline checks it between each
-/// step AND inside `restart_trusttunnel_and_wait` 12s verify retry loop (PLAN-REVIEW
-/// Blocker #4 fix). Returns `"UPDATE_CANCELLED"` at the next checkpoint.
-///
-/// Safe to call when no update is running — the flag will be reset by the next update start.
+/// Ask the running site switch-on or replacement to stop at its next step boundary (G-39-9).
+/// Sets the shared AppState flag only: no SSH arguments, nothing logged. Safe to call when
+/// nothing runs; the next start resets the flag.
 #[tauri::command]
-pub async fn cancel_update_sidecar(
+pub async fn camouflage_cancel(
     cancel_state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
-    ssh::update_sidecar_cancel(&cancel_state.update_sidecar_cancel);
+    use std::sync::atomic::Ordering;
+    cancel_state.camouflage_cancel.store(true, Ordering::SeqCst);
     Ok(())
 }
+// Pooled and read-only: the site row polls it with the other panel reads.
+ssh_pool_command!(
+    camouflage_get_status,
+    ssh::server::server_camouflage::camouflage_get_status
+);
+
+// Phase 39 (CAM-03, D-16) -- the user's own site. Inspecting a chosen file needs no server: the
+// size is read from the file's metadata first, the content goes through the same allow-list as
+// the publish, and only a count, a size and a preview come back (no name or path).
+#[tauri::command]
+pub async fn camouflage_inspect_site(
+    path: String,
+) -> Result<ssh::server::server_camouflage::SiteInspection, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ssh::server::server_camouflage::inspect_site_file(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|_| "SITE_UNREADABLE".to_string())?
+}
+// Publishing re-reads and re-validates the file, so a file that changed after the inspection is
+// never trusted. Direct connect like the other site operations; the endpoint is not restarted.
+ssh_command!(
+    camouflage_publish_custom,
+    ssh::server::server_camouflage::camouflage_publish_custom,
+    path: String
+);
+// Back to the built-in page, regenerated from the seed the server's state keeps.
+ssh_command!(
+    camouflage_restore_builtin,
+    ssh::server::server_camouflage::camouflage_restore_builtin
+);
+// The explicit way back after CAMOUFLAGE_ROLLBACK_FAILED: it runs the same idempotent restore as
+// the rollback and changes nothing on a server that has no unfinished change.
+ssh_command!(
+    camouflage_retry_restore,
+    ssh::server::server_camouflage::camouflage_retry_restore
+);
+
+// The server program: another official release, the app's own build, and back (Phase 43).
+ssh_command!(
+    update_sidecar,
+    ssh::update_sidecar,
+    target_version: String
+);
 
 // mtproto_get_status needs host for proxy link construction -- manual command like security_get_status
 #[tauri::command]
@@ -503,7 +863,15 @@ pub async fn mtproto_get_status(
     key_path: Option<String>,
     key_data: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let params = ssh::SshParams { host: host.clone(), port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method: None };
+    let params = ssh::SshParams {
+        host: host.clone(),
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
     let handle = pool.acquire(&params, Some(app.clone())).await?;
     let result = ssh::mtproto_get_status(&app, &handle, &host).await?;
     serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
@@ -523,7 +891,15 @@ pub async fn mtproto_start(
     key_path: Option<String>,
     key_data: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let params = ssh::SshParams { host: host.clone(), port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method: None };
+    let params = ssh::SshParams {
+        host: host.clone(),
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
     let handle = pool.acquire(&params, Some(app.clone())).await?;
     let result = ssh::mtproto_start(&app, &handle, &host).await?;
     serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
@@ -540,17 +916,115 @@ pub async fn mtproto_stop(
     key_path: Option<String>,
     key_data: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let params = ssh::SshParams { host: host.clone(), port, ssh_user: user, ssh_password: password, key_path, key_data, auth_method: None };
+    let params = ssh::SshParams {
+        host: host.clone(),
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
     let handle = pool.acquire(&params, Some(app.clone())).await?;
     let result = ssh::mtproto_stop(&app, &handle, &host).await?;
     serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
 }
 
+// Phase 39 (D-06) — switch the MTProto connection fix off or on. Pooled like the other
+// MTProto verbs; `port` is the SSH port of this session (the apply script refuses it).
+#[tauri::command]
+pub async fn mtproto_set_fix(
+    app: tauri::AppHandle,
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let params = ssh::SshParams {
+        host: host.clone(),
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    let handle = pool.acquire(&params, Some(app.clone())).await?;
+    let result = ssh::mtproto_set_fix(&app, &handle, &host, port, enabled).await?;
+    serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
+}
+
+// Phase 39 (D-05) -- does the proxy's Fake-TLS domain work for iPhone (X25519MLKEM768)? Pooled
+// and read-only: it reads the proxy's domain (or the install default) and probes it from the
+// app; nothing on the server changes. `host` is the install default's fallback.
+#[tauri::command]
+pub async fn mtproto_check_domain(
+    app: tauri::AppHandle,
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let params = ssh::SshParams {
+        host: host.clone(),
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    let handle = pool.acquire(&params, Some(app.clone())).await?;
+    let result = ssh::mtproto_check_domain(&app, &handle, &host).await?;
+    serde_json::to_value(&result).map_err(|e| format!("Serialize error: {e}"))
+}
+
 // ─── BBR optimization commands ───────────────────────────────────────
 
-ssh_pool_command!(detect_bbr_status, ssh::detect_bbr_status);
+ssh_pool_read!(detect_bbr_status, ssh::detect_bbr_status);
 ssh_pool_command!(enable_bbr, ssh::enable_bbr);
 ssh_pool_command!(disable_bbr, ssh::disable_bbr);
+
+// Phase 40 (CONN-11, D-23a): read-only IPv6 detection; the answer carries a state word only.
+ssh_pool_read!(server_detect_ipv6, ssh::server_detect_ipv6);
+
+// Phase 40 (CONN-11, R-08): switch an existing server to dual-stack
+// Manual (not the macro) because the SSH host and port name the per-server lock and the profile
+// match, and the restart may need a new connection. The answer is two counts; the IPv6 address
+// never leaves the Rust side (D-29).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn server_enable_ipv6(
+    app: tauri::AppHandle,
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+    auth_method: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method,
+    };
+    let handle = pool.acquire(&params, Some(app.clone())).await?;
+    let outcome = ssh::server_enable_ipv6(&app, &handle, &params).await?;
+    serde_json::to_value(&outcome).map_err(|e| format!("Serialize error: {e}"))
+}
 
 // ─── Server Benchmark (Phase 17) — streaming SSH execution ──────────
 
@@ -669,6 +1143,7 @@ pub async fn server_run_benchmark(
 /// Safe to call when no benchmark is running — `guard.take()` on `None` is a no-op.
 #[tauri::command]
 pub async fn server_cancel_benchmark(
+    app: tauri::AppHandle,
     pool: tauri::State<'_, crate::ssh::SshPool>,
     cancel_state: tauri::State<'_, crate::AppState>,
     host: String,
@@ -701,9 +1176,14 @@ pub async fn server_cancel_benchmark(
     };
 
     let kill_result: Result<(), String> = async {
-        let handle = pool.acquire(&params, None).await
+        let handle = pool
+            // E-17 / H2: this connection asks the user like every other door; with no app handle
+            // an unknown server key would be rejected, never pinned silently.
+            .acquire(&params, Some(app.clone()))
+            .await
             .map_err(|e| format!("kill_channel_acquire: {e}"))?;
-        let mut kill_chan = crate::ssh::open_session_with_retry(&handle).await
+        let mut kill_chan = crate::ssh::open_session_with_retry(&handle)
+            .await
             .map_err(|e| format!("kill_channel_open: {e}"))?;
         // Read PID from file, send SIGTERM to process group (-PGID), wait 1s,
         // then SIGKILL the group, and clean up the PID file.
@@ -717,14 +1197,11 @@ pub async fn server_cancel_benchmark(
             .await
             .map_err(|e| format!("kill_exec: {e}"))?;
         // Drain channel to completion (best-effort, 3s timeout).
-        let _ = tokio::time::timeout(
-            tokio::time::Duration::from_secs(3),
-            async {
-                while kill_chan.wait().await.is_some() {
-                    // drain
-                }
-            },
-        )
+        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(3), async {
+            while kill_chan.wait().await.is_some() {
+                // drain
+            }
+        })
         .await;
         Ok(())
     }
@@ -741,23 +1218,66 @@ pub async fn server_cancel_benchmark(
 // ─── Non-macro SSH commands ────────────────────────────────────────
 
 #[tauri::command]
-pub async fn server_get_available_versions() -> Result<Vec<String>, String> {
-    ssh::server_get_available_versions().await
+pub async fn forget_ssh_host_key(
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+    host: String,
+    port: u16,
+) -> Result<(), String> {
+    // E-16: a pin store that cannot be read or written is reported (`SSH_KNOWN_HOSTS_UNREADABLE`).
+    ssh::forget_known_host(&host, port).map_err(str::to_string)?;
+    // G-38-14: a connection verified with the forgotten pin must not outlive it.
+    pool.invalidate().await;
+    Ok(())
 }
 
+/// «Отключиться от сервера»: closes the pooled SSH connection so the next connect makes a new
+/// handshake and the server key is checked again (G-38-14). Plain command: no SSH, no arguments,
+/// nothing that could reach a log (D-29).
 #[tauri::command]
-pub fn forget_ssh_host_key(host: String, port: u16) {
-    ssh::forget_known_host(&host, port);
+pub async fn ssh_disconnect_server(
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+) -> Result<(), String> {
+    crate::ssh::restart::forget_restart();
+    crate::ssh::vpn_change::forget();
+    pool.invalidate().await;
+    Ok(())
 }
 
-// ─── SSH Credential Storage (keyring + JSON metadata) ────────────
+/// The panel stays, but its connection may be dead: the next command makes a new one.
+#[tauri::command]
+pub async fn ssh_drop_connection(
+    pool: tauri::State<'_, crate::ssh::SshPool>,
+) -> Result<(), String> {
+    pool.renew().await;
+    Ok(())
+}
+
+// ─── SSH Credential Storage (protected store + JSON metadata) ────
 
 use base64::Engine;
-use keyring::Entry;
+use std::collections::BTreeSet;
 
+use crate::secret_store::{self, MigrationKind, SecretKind};
+use crate::ssh::login_key;
+
+// D-02 (SEC-07): SSH passwords live in the protected secret store, not in Windows Credential
+// Manager. Credential Manager entries are readable by every process of the same account; the
+// store's folder is limited to administrators. The helpers below keep their old `keyring_*` names
+// so their callers did not change.
+//
+// Entries written by 3.2.0 and earlier are still in Credential Manager under this service. They
+// are read through into the store on first use and moved at startup
+// ([`migrate_legacy_ssh_secrets`]); nothing is ever written there again. The test build uses a
+// service of its own (still legacy-shaped, so the verified delete accepts it) and unique users, so
+// a test never touches a saved credential of the developer account.
+
+/// The `keyring` service of the old SSH password entries (target `{key}.TrustTunnel`).
+#[cfg(not(test))]
 const KEYRING_SERVICE: &str = "TrustTunnel";
+#[cfg(test)]
+const KEYRING_SERVICE: &str = "tt-test.TrustTunnel";
 
-fn ssh_creds_path() -> std::path::PathBuf {
+pub(super) fn ssh_creds_path() -> std::path::PathBuf {
     ssh::user_data_dir().join("ssh_credentials.json")
 }
 
@@ -778,8 +1298,8 @@ fn ssh_creds_path() -> std::path::PathBuf {
 /// the OLD key unreadable — the user is re-prompted ONCE for the password, which
 /// is then written under the new key (recoverable; documented in 09-18-SUMMARY).
 /// We deliberately add NO old-key fallback (accepting the one-time re-prompt is
-/// simpler than carrying legacy-key migration logic). The separate SSH-KEY keyring
-/// service is keyed by a single bare-host field and is unaffected.
+/// simpler than carrying legacy-key migration logic). The SSH-KEY entries are keyed by a
+/// single bare-host field and are unaffected. The same string is now the store key.
 fn keyring_key(host: &str, port: &str, user: &str) -> String {
     format!("ssh|h={host}|p={port}|u={user}")
 }
@@ -795,11 +1315,19 @@ fn keyring_key(host: &str, port: &str, user: &str) -> String {
 // v2 shape:
 //   { "version": 2,
 //     "last_active": "<id>" | null,
-//     "records": { "<id>": { "host", "port", "user", "keyPath" } } }
+//     "records": { "<id>": { "host", "port", "user", "keyPath" } },
+//     "relays": { "<main host>": ... } }   (Phase 42, `relay.rs`; absent without a relay)
 // where `<id>` = record_id(host,port,user) and uses the SAME identity shape as
 // `keyring_key` so the JSON record id and the per-host keyring entry stay aligned.
-// The password is NEVER stored on disk — the Windows keyring (DPAPI) remains the
-// only at-rest secret store (D-29 / T-06-19-2).
+// The password is NEVER stored in this file — the protected secret store is the only at-rest
+// secret store (D-02, D-29 / T-06-19-2). The one exception is a legacy v1 password the store
+// could not take yet: it stays on its record as `PENDING_PASSWORD` until a read moves it (D-04).
+
+/// Field of a record that still holds its legacy v1 password, as the v1 file wrote it, while the
+/// protected store cannot take it. Every read retries the move and drops the field only after the
+/// store wrote and read the password back; writers carry the field along, so a rewrite never
+/// drops the only copy (D-04). Forgetting the record removes it with the record.
+const PENDING_PASSWORD: &str = "pendingPassword";
 
 /// Stable per-record identity. MUST mirror `keyring_key`'s identity shape so the
 /// JSON record id and the keyring entry refer to the same host:port:user.
@@ -808,9 +1336,10 @@ fn record_id(host: &str, port: &str, user: &str) -> String {
 }
 
 /// Read and parse the v2 store at `path`. Migrates a legacy v1 single-object
-/// file (top-level `host`, no `version`/`records`) into a v2 records map first.
+/// file (top-level `host`, no `version`/`records`) into a v2 records map first,
+/// and moves any record's pending legacy password into the protected store.
 /// Returns an empty v2 store if the file is missing or unparseable.
-fn read_store_at(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
+pub(super) fn read_store_at(path: &std::path::Path) -> serde_json::Map<String, serde_json::Value> {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(_) => return empty_store(),
@@ -819,60 +1348,137 @@ fn read_store_at(path: &std::path::Path) -> serde_json::Map<String, serde_json::
         Ok(m) => m,
         Err(_) => return empty_store(),
     };
-    // Already v2?
-    if parsed.contains_key("records") || parsed.contains_key("version") {
-        return parsed;
+    let is_v2 = parsed.contains_key("records") || parsed.contains_key("version");
+    let mut store = if is_v2 { parsed } else { legacy_to_v2(parsed) };
+    let (moved, pending) = lift_pending_passwords(&mut store);
+    // A read rewrites the file only once no password is left waiting: until the store holds it,
+    // the file is its only copy, and a v1 file then stays exactly as it was (D-04). A writer that
+    // rewrites the file earlier keeps the password on its record (`PENDING_PASSWORD`).
+    if !pending && (moved || !is_v2) {
+        let _ = write_store_at(path, &store);
     }
-    // Legacy v1 single-object file — migrate it (lossless, one-shot).
-    migrate_legacy_store(path, parsed)
+    store
 }
 
 fn empty_store() -> serde_json::Map<String, serde_json::Value> {
     let mut m = serde_json::Map::new();
     m.insert("version".into(), serde_json::Value::from(2));
     m.insert("last_active".into(), serde_json::Value::Null);
-    m.insert("records".into(), serde_json::Value::Object(serde_json::Map::new()));
+    m.insert(
+        "records".into(),
+        serde_json::Value::Object(serde_json::Map::new()),
+    );
     m
 }
 
 /// Serialize-or-error write. Carries the WR-06 fix forward: on a serialization
 /// error we return Err and do NOT clobber the file with an empty string.
-fn write_store_at(
+///
+/// The file is replaced whole (temp file, flush, rename): while a record holds a pending v1
+/// password, this file is that password's only copy (D-04), and a truncate-then-write cut short by
+/// a crash or power loss would lose it.
+pub(super) fn write_store_at(
     path: &std::path::Path,
     store: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
     let s = serde_json::to_string_pretty(&serde_json::Value::Object(store.clone()))
         .map_err(|e| format!("Failed to serialize credentials: {e}"))?;
-    std::fs::write(path, s).map_err(|e| format!("Failed to save credentials: {e}"))
+    crate::commands::manifest::write_bytes_atomic(path, s.as_bytes())
+        .map_err(|e| format!("Failed to save credentials: {e}"))
+}
+
+/// Delete what a hard crash inside [`write_store_at`] left beside the credentials file:
+/// `ssh_credentials.json.<pid>.<n>.tmp`, the temp `manifest::atomic_write` fills before its
+/// rename. It holds the whole store, a pending v1 password included, in plain text (D-04), and
+/// `atomic_write` never sweeps its own temps. Returns how many files were removed; logs nothing
+/// (D-29).
+///
+/// Runs at startup before anything can rewrite the store. A temp whose pid is a running process
+/// is kept: a second instance can get this far too (started at the same moment, or in another
+/// Windows session), and the first one may be in the middle of a rewrite.
+pub fn sweep_stale_credentials_temps() -> usize {
+    sweep_stale_credentials_temps_in(&ssh::user_data_dir(), crate::sidecar::process_is_alive)
+}
+
+/// Removes only regular files named exactly `ssh_credentials.json.<digits>.<digits>.tmp`. A link
+/// or any other reparse point is neither followed nor removed.
+fn sweep_stale_credentials_temps_in(
+    dir: &std::path::Path,
+    is_running: impl Fn(u32) -> bool,
+) -> usize {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(credentials_temp_pid) else {
+            continue;
+        };
+        // On Windows a directory entry's metadata describes the entry itself, never a target.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        if is_running(pid) {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The writer pid in an `ssh_credentials.json.<pid>.<n>.tmp` name; `None` for any other name.
+fn credentials_temp_pid(name: &str) -> Option<u32> {
+    let middle = name
+        .strip_prefix("ssh_credentials.json.")?
+        .strip_suffix(".tmp")?;
+    let (pid, seq) = middle.split_once('.')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(seq) {
+        return None;
+    }
+    pid.parse().ok()
 }
 
 /// Lift a legacy v1 single-object `{host,port,user,keyPath[,password]}` into a v2
-/// records map. Any stranded `password` (`b64:`-prefixed or plaintext) is moved
-/// into the keyring and DROPPED before the v2 file is written — no secret on disk.
-fn migrate_legacy_store(
-    path: &std::path::Path,
-    mut legacy: serde_json::Map<String, serde_json::Value>,
+/// records map. A stranded `password` (`b64:`-prefixed or plaintext) goes onto the
+/// record as `PENDING_PASSWORD`, for [`lift_pending_passwords`] to move into the
+/// protected store. A v1 file without a host yields an empty store: there is no
+/// record a password could be loaded for.
+fn legacy_to_v2(
+    legacy: serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let host = legacy.get("host").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    let port = legacy.get("port").and_then(|v| v.as_str()).unwrap_or("22").to_string();
-    let user = legacy.get("user").and_then(|v| v.as_str()).unwrap_or("root").to_string();
+    let host = legacy
+        .get("host")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let port = legacy
+        .get("port")
+        .and_then(|v| v.as_str())
+        .unwrap_or("22")
+        .to_string();
+    let user = legacy
+        .get("user")
+        .and_then(|v| v.as_str())
+        .unwrap_or("root")
+        .to_string();
     let key_path = legacy
         .get("keyPath")
         .cloned()
         .unwrap_or(serde_json::Value::String(String::new()));
-
-    // Lift any at-rest password into the keyring, then drop it (no secret on disk).
-    if let Some(pwd_val) = legacy.remove("password") {
-        if let Some(pwd_str) = pwd_val.as_str() {
-            if !pwd_str.is_empty() {
-                let decoded = decode_legacy_password(pwd_str);
-                let _ = keyring_save(&host, &port, &user, &decoded);
-            }
-        }
-    }
+    let password = legacy
+        .get("password")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.is_empty());
 
     let mut store = empty_store();
-    // An empty legacy file (no host) yields an empty v2 store.
     if !host.is_empty() {
         let id = record_id(&host, &port, &user);
         let mut record = serde_json::Map::new();
@@ -880,16 +1486,61 @@ fn migrate_legacy_store(
         record.insert("port".into(), serde_json::Value::String(port));
         record.insert("user".into(), serde_json::Value::String(user));
         record.insert("keyPath".into(), key_path);
+        if let Some(password) = password {
+            record.insert(
+                PENDING_PASSWORD.into(),
+                serde_json::Value::String(password.to_string()),
+            );
+        }
         if let Some(records) = store.get_mut("records").and_then(|v| v.as_object_mut()) {
             records.insert(id.clone(), serde_json::Value::Object(record));
         }
         store.insert("last_active".into(), serde_json::Value::String(id));
     }
-
-    // Best-effort rewrite to the v2 shape (drops the stranded password). On a
-    // serialization failure we leave the legacy file alone; the next read retries.
-    let _ = write_store_at(path, &store);
     store
+}
+
+/// Move every record's `PENDING_PASSWORD` into the protected store and drop the field, but only
+/// after the store wrote the password and read it back (D-04). A failed move keeps the field and
+/// is noted for the D-05 warning; the next read tries again. Returns whether a field was dropped
+/// and whether one is still waiting.
+fn lift_pending_passwords(store: &mut serde_json::Map<String, serde_json::Value>) -> (bool, bool) {
+    let mut moved = false;
+    let mut pending = false;
+    let Some(records) = store.get_mut("records").and_then(|v| v.as_object_mut()) else {
+        return (moved, pending);
+    };
+    for record in records.values_mut() {
+        let Some(record) = record.as_object_mut() else {
+            continue;
+        };
+        let Some(raw) = record.get(PENDING_PASSWORD) else {
+            continue;
+        };
+        if let Some(raw) = raw.as_str().filter(|p| !p.is_empty()) {
+            let text = |key: &str, default: &'static str| {
+                record
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default)
+                    .to_string()
+            };
+            let key = keyring_key(
+                &text("host", ""),
+                &text("port", "22"),
+                &text("user", "root"),
+            );
+            let decoded = decode_legacy_password(raw);
+            if let Err(code) = secret_store::put_verified(SecretKind::SshPassword, &key, &decoded) {
+                pending = true;
+                secret_store::note_migration_failure(MigrationKind::Ssh, &code);
+                continue;
+            }
+        }
+        record.remove(PENDING_PASSWORD);
+        moved = true;
+    }
+    (moved, pending)
 }
 
 /// Decode a legacy stored password: `b64:`-prefixed → base64-decoded, else plaintext.
@@ -906,16 +1557,27 @@ fn decode_legacy_password(pwd_str: &str) -> String {
 }
 
 /// Build the combined frontend-facing bundle (host/port/user/password/keyPath)
-/// for a single v2 record, pulling the password from that record's keyring entry.
+/// for a single v2 record, pulling the password from that record's store entry.
 fn record_to_bundle(record: &serde_json::Value) -> Option<serde_json::Value> {
     let host = record.get("host").and_then(|v| v.as_str())?.to_string();
-    let port = record.get("port").and_then(|v| v.as_str()).unwrap_or("22").to_string();
-    let user = record.get("user").and_then(|v| v.as_str()).unwrap_or("root").to_string();
+    let port = record
+        .get("port")
+        .and_then(|v| v.as_str())
+        .unwrap_or("22")
+        .to_string();
+    let user = record
+        .get("user")
+        .and_then(|v| v.as_str())
+        .unwrap_or("root")
+        .to_string();
     let key_path = record
         .get("keyPath")
         .cloned()
         .unwrap_or(serde_json::Value::String(String::new()));
-    let password = keyring_load(&host, &port, &user).ok().flatten().unwrap_or_default();
+    let password = keyring_load(&host, &port, &user)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
 
     let mut result = serde_json::Map::new();
     result.insert("host".into(), serde_json::Value::String(host));
@@ -926,10 +1588,53 @@ fn record_to_bundle(record: &serde_json::Value) -> Option<serde_json::Value> {
     Some(serde_json::Value::Object(result))
 }
 
+/// The pasted keys this file refers to by their marker: those of the records and those of the
+/// relays.
+pub(super) fn stored_keys(store: &serde_json::Map<String, serde_json::Value>) -> BTreeSet<String> {
+    ["records", super::relay::RELAYS]
+        .into_iter()
+        .filter_map(|section| store.get(section)?.as_object())
+        .flat_map(serde_json::Map::values)
+        .filter_map(|entry| entry.get("keyPath")?.as_str())
+        .filter(|path| login_key::is_marker(path))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Remove the pasted keys that were in use `before` and that nothing in `store` refers to any more.
+/// Two records can share one: the wizard takes the login of the panel over to another server.
+pub(super) fn forget_unused_keys(
+    before: &BTreeSet<String>,
+    store: &serde_json::Map<String, serde_json::Value>,
+) {
+    for marker in before.difference(&stored_keys(store)) {
+        login_key::forget(marker);
+    }
+}
+
+/// Save a login that passed the check. A pasted key goes to the protected store; the answer is the
+/// `keyPath` to use from now on, the marker of that key or the path that came in.
+fn save_login_at(
+    path: &std::path::Path,
+    (host, port, user): (&str, &str, &str),
+    password: &str,
+    key_path: Option<String>,
+    key_data: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(pasted) = key_data.filter(|text| !text.trim().is_empty()) else {
+        save_creds_at(path, host, port, user, password, key_path.clone())?;
+        return Ok(key_path);
+    };
+    let marker = login_key::store(pasted)?;
+    save_creds_at(path, host, port, user, password, Some(marker.clone()))
+        .inspect_err(|_| login_key::forget(&marker))?;
+    Ok(Some(marker))
+}
+
 /// Upsert a record into the store at `path` and mark it `last_active`. Other
 /// records are untouched (per-host isolation — T-06-19-4). Password goes to the
-/// keyring (when non-empty); only metadata is written to disk.
-fn save_creds_at(
+/// protected store (when non-empty); only metadata is written to disk.
+pub(super) fn save_creds_at(
     path: &std::path::Path,
     host: &str,
     port: &str,
@@ -937,10 +1642,13 @@ fn save_creds_at(
     password: &str,
     key_path: Option<String>,
 ) -> Result<(), String> {
+    // Read first: reading lifts a legacy v1 password into the store, and that older password
+    // must not land over the one saved here.
+    let mut store = read_store_at(path);
+    let keys_before = stored_keys(&store);
     if !password.is_empty() {
         keyring_save(host, port, user, password)?;
     }
-    let mut store = read_store_at(path);
     let id = record_id(host, port, user);
     let mut record = serde_json::Map::new();
     record.insert("host".into(), serde_json::Value::String(host.to_string()));
@@ -950,11 +1658,26 @@ fn save_creds_at(
         "keyPath".into(),
         serde_json::Value::String(key_path.unwrap_or_default()),
     );
+    // Saved without a password, a record keeps the one it has. A legacy password the store has not
+    // taken yet goes along, or this write would drop its only copy (D-04); a new password
+    // replaces it.
+    if password.is_empty() {
+        let pending = store
+            .get("records")
+            .and_then(|r| r.get(&id))
+            .and_then(|r| r.get(PENDING_PASSWORD))
+            .cloned();
+        if let Some(pending) = pending {
+            record.insert(PENDING_PASSWORD.into(), pending);
+        }
+    }
     if let Some(records) = store.get_mut("records").and_then(|v| v.as_object_mut()) {
         records.insert(id.clone(), serde_json::Value::Object(record));
     }
     store.insert("last_active".into(), serde_json::Value::String(id));
-    write_store_at(path, &store)
+    write_store_at(path, &store)?;
+    forget_unused_keys(&keys_before, &store);
+    Ok(())
 }
 
 /// Load the `last_active` record's bundle from the store at `path`.
@@ -978,29 +1701,73 @@ fn load_for_at(
     record_to_bundle(record)
 }
 
+/// A server key that an earlier version kept in the app belongs to the server and not to one login:
+/// it goes with the last record of that server.
+fn forget_key_without_record(store: &serde_json::Map<String, serde_json::Value>, host: &str) {
+    let known = store
+        .get("records")
+        .and_then(|v| v.as_object())
+        .is_some_and(|records| {
+            records
+                .values()
+                .filter_map(|record| record.get("host").and_then(|v| v.as_str()))
+                .any(|other| normalize_host(other) == normalize_host(host))
+        });
+    if !known {
+        let _ = crate::ssh::ssh_key_keyring_clear_pem(host);
+    }
+}
+
 /// Clear the active record (+ its keyring entry) from the store at `path`,
 /// leaving other hosts' records intact. The file is removed only when the store
 /// becomes empty (T-06-19-4: no global clobber).
-fn clear_active_at(path: &std::path::Path) {
+pub(super) fn clear_active_at(path: &std::path::Path) {
+    // Removing the record also removes a legacy password still waiting for the store: the user
+    // asked for it to be gone. Other records keep theirs (D-04).
     let mut store = read_store_at(path);
-    let active_id = store.get("last_active").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let keys_before = stored_keys(&store);
+    let active_id = store
+        .get("last_active")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let Some(id) = active_id else {
+        forget_unused_keys(&keys_before, &serde_json::Map::new());
         let _ = std::fs::remove_file(path);
         return;
     };
+    let host = store
+        .get("records")
+        .and_then(|v| v.get(&id)?.get("host")?.as_str())
+        .map(str::to_string);
     // Pull host/port/user from the record to clear its keyring entry.
-    if let Some(record) = store.get("records").and_then(|v| v.as_object()).and_then(|r| r.get(&id)) {
-        let host = record.get("host").and_then(|v| v.as_str()).unwrap_or_default();
+    if let Some(record) = store
+        .get("records")
+        .and_then(|v| v.as_object())
+        .and_then(|r| r.get(&id))
+    {
+        let host = record
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         let port = record.get("port").and_then(|v| v.as_str()).unwrap_or("22");
-        let user = record.get("user").and_then(|v| v.as_str()).unwrap_or("root");
+        let user = record
+            .get("user")
+            .and_then(|v| v.as_str())
+            .unwrap_or("root");
         let _ = keyring_clear(host, port, user);
     }
-    let remaining = if let Some(records) = store.get_mut("records").and_then(|v| v.as_object_mut()) {
+    let remaining = if let Some(records) = store.get_mut("records").and_then(|v| v.as_object_mut())
+    {
         records.remove(&id);
         records.len()
     } else {
         0
     };
+    if let Some(host) = &host {
+        forget_key_without_record(&store, host);
+    }
+    super::relay::forget_orphans(&mut store);
+    forget_unused_keys(&keys_before, &store);
     if remaining == 0 {
         // Nothing left — remove the file entirely.
         let _ = std::fs::remove_file(path);
@@ -1013,7 +1780,8 @@ fn clear_active_at(path: &std::path::Path) {
         .and_then(|r| r.keys().next().cloned());
     store.insert(
         "last_active".into(),
-        next.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
+        next.map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
     );
     let _ = write_store_at(path, &store);
 }
@@ -1022,8 +1790,10 @@ fn clear_active_at(path: &std::path::Path) {
 /// at `path`, leaving every other record — including `last_active` when it is a
 /// different record — intact (WR-04). The file is removed only when the store
 /// becomes empty. No-op when the target record does not exist.
-fn clear_for_at(path: &std::path::Path, host: &str, port: &str, user: &str) {
+pub(super) fn clear_for_at(path: &std::path::Path, host: &str, port: &str, user: &str) {
     let id = record_id(host, port, user);
+    // Removing the record also removes a legacy password still waiting for the store: the user
+    // asked for it to be gone. Other records keep theirs (D-04).
     let mut store = read_store_at(path);
     // Nothing to do if the target record is absent.
     let present = store
@@ -1033,14 +1803,19 @@ fn clear_for_at(path: &std::path::Path, host: &str, port: &str, user: &str) {
     if !present {
         return;
     }
+    let keys_before = stored_keys(&store);
     // Drop the keyring entry for the targeted identity (best-effort).
     let _ = keyring_clear(host, port, user);
-    let remaining = if let Some(records) = store.get_mut("records").and_then(|v| v.as_object_mut()) {
+    let remaining = if let Some(records) = store.get_mut("records").and_then(|v| v.as_object_mut())
+    {
         records.remove(&id);
         records.len()
     } else {
         0
     };
+    forget_key_without_record(&store, host);
+    super::relay::forget_orphans(&mut store);
+    forget_unused_keys(&keys_before, &store);
     if remaining == 0 {
         let _ = std::fs::remove_file(path);
         return;
@@ -1058,38 +1833,82 @@ fn clear_for_at(path: &std::path::Path, host: &str, port: &str, user: &str) {
             .and_then(|r| r.keys().next().cloned());
         store.insert(
             "last_active".into(),
-            next.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
+            next.map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
         );
     }
     let _ = write_store_at(path, &store);
 }
 
+/// Store the SSH password of one (host, port, user). The error is a stable code, never the host,
+/// user or password (E-10, D-29).
 fn keyring_save(host: &str, port: &str, user: &str, password: &str) -> Result<(), String> {
-    let key = keyring_key(host, port, user);
-    let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| format!("Keyring error: {e}"))?;
-    entry.set_password(password).map_err(|e| format!("Cannot store password: {e}"))?;
-    Ok(())
+    secret_store::put_verified(
+        SecretKind::SshPassword,
+        &keyring_key(host, port, user),
+        password,
+    )
+    .map_err(|_| "SSH_SECRET_SAVE_FAILED".to_string())
 }
 
+/// The stored SSH password, `None` when there is none. A password that only exists in the old
+/// Credential Manager entry is moved into the store here (read-through, D-02, E-05). With the store
+/// unreadable, the old entry's value is returned without being moved (the entry stays); only when
+/// there is no old entry does it load as "no password" like a missing one (D-06), and the caller
+/// then asks again.
 fn keyring_load(host: &str, port: &str, user: &str) -> Result<Option<String>, String> {
-    let key = keyring_key(host, port, user);
-    let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| format!("Keyring error: {e}"))?;
-    match entry.get_password() {
-        Ok(pw) => Ok(Some(pw)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(format!("Cannot load password: {e}")),
-    }
+    secret_store::load_through_legacy(
+        SecretKind::SshPassword,
+        &keyring_key(host, port, user),
+        KEYRING_SERVICE,
+    )
+    .map_err(|_| "SSH_SECRET_LOAD_FAILED".to_string())
 }
 
+/// Remove the stored password and any old Credential Manager entry, so it cannot come back
+/// through the read-through.
 fn keyring_clear(host: &str, port: &str, user: &str) -> Result<(), String> {
-    let key = keyring_key(host, port, user);
-    let entry = Entry::new(KEYRING_SERVICE, &key).map_err(|e| format!("Keyring error: {e}"))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("Cannot clear password: {e}")),
+    secret_store::delete_with_legacy(
+        SecretKind::SshPassword,
+        &keyring_key(host, port, user),
+        KEYRING_SERVICE,
+    )
+    .map_err(|_| "SSH_SECRET_CLEAR_FAILED".to_string())
+}
+
+/// The old Credential Manager entries a list of targets stands for. The service is the part of
+/// the target after the user, as `keyring` wrote it; targets of anything else are left out.
+fn legacy_entries_from_targets(targets: &[String]) -> Vec<secret_store::LegacyEntry> {
+    targets
+        .iter()
+        .filter_map(|target| {
+            let (kind, user) = secret_store::legacy_target_kind(target)?;
+            let service = target.get(user.len() + 1..)?.to_string();
+            Some(secret_store::LegacyEntry {
+                kind,
+                user,
+                service,
+            })
+        })
+        .collect()
+}
+
+/// Startup migration of every saved SSH password and SSH key out of Windows Credential Manager
+/// into the protected store (D-02). Each old entry is deleted only after its own verified copy; a
+/// failure keeps that entry and is noted for the D-05 warning. Returns the number of failures.
+/// Logs nothing (D-29).
+pub fn migrate_legacy_ssh_secrets() -> usize {
+    match secret_store::legacy_credentials() {
+        Ok(targets) => secret_store::migrate_legacy_entries(&legacy_entries_from_targets(&targets)),
+        Err(code) => {
+            secret_store::note_migration_failure(MigrationKind::Ssh, &code);
+            1
+        }
     }
 }
 
+/// Returns the `keyPath` the window uses from now on: for a pasted key (`key_data`) that is the
+/// marker it lies under in the protected store, so the key itself never goes back to the window.
 #[tauri::command]
 pub fn save_ssh_credentials(
     host: String,
@@ -1097,11 +1916,18 @@ pub fn save_ssh_credentials(
     user: String,
     password: String,
     key_path: Option<String>,
-) -> Result<(), String> {
+    key_data: Option<String>,
+) -> Result<Option<String>, String> {
     // Per-host upsert: writing server B never clobbers server A's record
-    // (06-19 / D-15 / T-06-19-4). Password goes to the keyring; only metadata
+    // (06-19 / D-15 / T-06-19-4). Password goes to the protected store; only metadata
     // is written to disk (D-29 / T-06-19-2). Note: no secret is ever logged.
-    save_creds_at(&ssh_creds_path(), &host, &port, &user, &password, key_path)
+    save_login_at(
+        &ssh_creds_path(),
+        (&host, &port, &user),
+        &password,
+        key_path,
+        key_data.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -1115,21 +1941,25 @@ pub fn load_ssh_credentials() -> Option<serde_json::Value> {
 /// caller that knows its host:port:user never receives a different server's
 /// last-saved credentials. Returns None when no record exists for the target.
 #[tauri::command]
-pub fn load_ssh_credentials_for(host: String, port: String, user: String) -> Option<serde_json::Value> {
+pub fn load_ssh_credentials_for(
+    host: String,
+    port: String,
+    user: String,
+) -> Option<serde_json::Value> {
     load_for_at(&ssh_creds_path(), &host, &port, &user)
 }
 
 #[tauri::command]
 pub fn clear_ssh_credentials() {
-    // Clears only the active record (+ its keyring entry); other hosts' records
+    // Clears only the active record (+ its stored password); other hosts' records
     // survive. The file is removed only when the store becomes empty.
     clear_active_at(&ssh_creds_path());
 }
 
-/// Clear a SPECIFIC host:port:user record (+ its keyring entry) (WR-04). Used
+/// Clear a SPECIFIC host:port:user record (+ its stored password) (WR-04). Used
 /// when the SSH port changes: the orchestrator saves the NEW host:port:user
 /// record and then clears the OLD one so the per-host store does not accumulate
-/// orphaned old-port records / keyring entries. No-op when the record is absent.
+/// orphaned old-port records / stored passwords. No-op when the record is absent.
 #[tauri::command]
 pub fn clear_ssh_credentials_for(host: String, port: String, user: String) {
     clear_for_at(&ssh_creds_path(), &host, &port, &user);
@@ -1145,158 +1975,17 @@ pub fn kill_existing_process() -> Result<(), String> {
     ssh::kill_existing_process()
 }
 
-// ─── Phase 16 — SSH-key feature commands (D-1.1..D-2.3) ──────────
-//
-// Two-tier shape:
-//   1. SSH-using commands (ssh_pool_command!) — pool ensures `CHANNEL_OPEN_GATE`
-//      semaphore + retry. host_arg duplicates SshParams.host because the
-//      orchestrator function `generate_and_deploy` нужен host для keyring
-//      target name (frontend передаёт тот же host обоим путям).
-//   2. Local-only commands (manual #[tauri::command]) — DPAPI / fs ops без SSH.
-
-// security_generate_ssh_key — generate Ed25519 + persist в keyring + upload pub.
-// Returns: { fingerprint, publicKey, generated }
-ssh_pool_command!(
-    security_generate_ssh_key,
-    ssh::ssh_key_generate_and_deploy,
-    host_arg: String
-);
-
-// security_get_ssh_key_status — check keyring entry + authorized_keys + sshd_config state.
-// Returns: { generated, authorized_on_server, pubkey_fingerprint, password_auth_disabled }
-ssh_pool_command!(
-    security_get_ssh_key_status,
-    ssh::ssh_key_get_status,
-    host_arg: String
-);
-
-/// security_export_ssh_key_backup — read keyring → write PEM to user-selected dest_path.
-/// Per D-2.1 forced backup export flow. NO SSH required (local-only operation).
-#[tauri::command]
-pub async fn security_export_ssh_key_backup(host: String, dest_path: String) -> Result<(), String> {
-    let pem = ssh::ssh_key_keyring_load_pem(&host)?
-        .ok_or_else(|| "KEY_NOT_FOUND".to_string())?;
-
-    // Write PEM bytes to user-chosen path (LF line endings preserved)
-    std::fs::write(&dest_path, pem.as_bytes())
-        .map_err(|e| format!("KEY_BACKUP_WRITE_FAILED|{e}"))?;
-
-    Ok(())
-}
-
-/// security_import_ssh_key — validate user-provided .pem + persist в keyring.
-/// Per D-2.3 recovery flow (SshConnectForm "Загрузить SSH-ключ" button).
-/// NO SSH required.
-#[tauri::command]
-pub async fn security_import_ssh_key(host: String, pem_path: String) -> Result<(), String> {
-    let pem = std::fs::read_to_string(&pem_path)
-        .map_err(|e| format!("KEY_IMPORT_READ_FAILED|{e}"))?;
-    ssh::ssh_key_import_pem(&host, &pem)
-}
-
-/// load_ssh_key_for_host — read keyring entry → return plaintext PEM in-memory.
-/// Frontend uses this to pass keyData to connect_ssh (per D-1.4 — frontend
-/// does NOT persist plaintext to disk, just hold in JS memory briefly).
-#[tauri::command]
-pub async fn load_ssh_key_for_host(host: String) -> Result<String, String> {
-    ssh::ssh_key_keyring_load_pem(&host)?.ok_or_else(|| "KEY_NOT_FOUND".to_string())
-}
-
-/// P UAT 2026-05-04 — extract OpenSSH public key from keyring's stored
-/// private PEM. Used для recovery UX: пользователь копирует pubkey текст
-/// и manually добавляет в `~/.ssh/authorized_keys` через VPS web console
-/// если pubkey upload silently failed на server-side.
-///
-/// Returns Err("KEY_NOT_FOUND") если keyring entry missing.
-/// Returns Err("PUBKEY_DERIVE_FAILED|...") если PEM corrupted.
-#[tauri::command]
-pub async fn security_get_pubkey_for_recovery(host: String) -> Result<String, String> {
-    crate::ssh::server::server_ssh_key::keyring_extract_pubkey(&host)?
-        .ok_or_else(|| "KEY_NOT_FOUND".to_string())
-}
-
-// ─── Phase 16 — Disable PasswordAuth, Certbot Timer (D-2.2 + D-5.3) ─
-
-/// security_disable_password_auth — sshd_config edit + restart с rollback.
-///
-/// MANUAL command (NOT macro) because needs `pool.invalidate()` after success — restarting sshd
-/// drops every session it was serving, so the pooled handles are dead and the next security action
-/// would fail on a stale one. The `ssh_pool_command!` macro has no post-call hook, hence the manual
-/// body. Any future command that restarts the SSH daemon needs the same treatment for the same
-/// reason — the rule follows the restart, not this particular command.
-#[tauri::command]
-pub async fn security_disable_password_auth(
-    app: tauri::AppHandle,
-    pool: tauri::State<'_, crate::ssh::SshPool>,
-    host: String,
-    port: u16,
-    user: String,
-    password: String,
-    key_path: Option<String>,
-    key_data: Option<String>,
-) -> Result<(), String> {
-    let params = ssh::SshParams {
-        host,
-        port,
-        ssh_user: user,
-        ssh_password: password,
-        key_path,
-        key_data,
-        // Internal (non-wizard) caller — keep the legacy try-key-then-password
-        // sequence; the D-06 single-method choice only flows from the wizard.
-        auth_method: None,
-    };
-    let handle = pool.acquire(&params, Some(app.clone())).await?;
-    ssh::disable_password_auth(&app, &handle).await?;
-    // sshd restarted — all pool handles stale, force re-acquire on next call.
-    drop(handle);
-    pool.invalidate().await;
-    Ok(())
-}
-
-/// security_enable_password_auth — sshd_config edit + restart с rollback.
-///
-/// P0-3 #E rollback companion для disable_password_auth. MANUAL command (NOT macro)
-/// because needs `pool.invalidate()` after success — sshd restart kills existing
-/// pool handles.
-#[tauri::command]
-pub async fn security_enable_password_auth(
-    app: tauri::AppHandle,
-    pool: tauri::State<'_, crate::ssh::SshPool>,
-    host: String,
-    port: u16,
-    user: String,
-    password: String,
-    key_path: Option<String>,
-    key_data: Option<String>,
-) -> Result<(), String> {
-    let params = ssh::SshParams {
-        host,
-        port,
-        ssh_user: user,
-        ssh_password: password,
-        key_path,
-        key_data,
-        // Internal (non-wizard) caller — keep the legacy try-key-then-password
-        // sequence; the D-06 single-method choice only flows from the wizard.
-        auth_method: None,
-    };
-    let handle = pool.acquire(&params, Some(app.clone())).await?;
-    ssh::enable_password_auth(&app, &handle).await?;
-    // sshd restarted — all pool handles stale, force re-acquire on next call.
-    drop(handle);
-    pool.invalidate().await;
-    Ok(())
-}
-
 // server_get_certbot_timer_status — read systemctl + cron file state (D-5.3).
-ssh_pool_command!(server_get_certbot_timer_status, ssh::get_certbot_timer_status);
+ssh_pool_command!(
+    server_get_certbot_timer_status,
+    ssh::get_certbot_timer_status
+);
 
 // server_enable_certbot_timer — systemctl enable --now + fallback к cron file.
 ssh_pool_command!(server_enable_certbot_timer, ssh::enable_certbot_timer);
 
 // P UAT 2026-05-04 — verify auto-renewal works (certbot renew --dry-run, no rate limit hit).
-ssh_pool_command!(server_verify_certbot_renewal, ssh::verify_certbot_renewal);
+ssh_own_command!(server_verify_certbot_renewal, ssh::verify_certbot_renewal);
 
 // ─── Phase 14.1 — advanced user config commands ──────────────────
 
@@ -1326,14 +2015,6 @@ ssh_pool_command!(
 );
 
 ssh_pool_command!(
-    server_regenerate_client_prefix,
-    ssh::server_regenerate_client_prefix,
-    vpn_username: String,
-    prefix_length: u32,
-    prefix_percent: u32
-);
-
-ssh_pool_command!(
     server_fetch_endpoint_cert,
     ssh::server_fetch_endpoint_cert,
     hostname: String,
@@ -1351,7 +2032,6 @@ ssh_pool_command!(
     custom_sni: Option<String>,
     name: Option<String>,
     upstream_protocol: Option<String>,
-    anti_dpi: bool,
     skip_verification: bool,
     // CR-01: Base64-encoded DER bytes (string).
     pin_certificate_der: Option<String>,
@@ -1367,10 +2047,7 @@ ssh_pool_command!(
 // M-01 — Custom SNI autocomplete: feed the Add/Edit modal with the server's
 // actual allowed_sni whitelist so the user doesn't have to guess what
 // hosts.toml accepts before the FIX-OO-14 rollback trips.
-ssh_pool_command!(
-    server_get_allowed_sni_list,
-    ssh::get_allowed_sni_list
-);
+ssh_pool_command!(server_get_allowed_sni_list, ssh::get_allowed_sni_list);
 
 // FIX-NN — server-side TLV persistence (/opt/trusttunnel/users-advanced.toml)
 // The upstream protocol doesn't store display_name / SNI / skip_verify /
@@ -1385,7 +2062,7 @@ ssh_pool_command!(
 
 // A: batch read of users-advanced.toml for the Users tab list view
 // (renders display_name next to the username, one SSH roundtrip for all).
-ssh_pool_command!(
+ssh_pool_read!(
     server_list_user_advanced,
     ssh::users_advanced::list_user_advanced
 );
@@ -1403,12 +2080,6 @@ ssh_pool_command!(
     params: ssh::UserAdvanced
 );
 
-ssh_pool_command!(
-    server_delete_user_advanced,
-    ssh::users_advanced::delete_user_advanced,
-    username: String
-);
-
 // ─── Per-host credential store tests (06-19 / D-15 / C-23) ───────
 //
 // These exercise the path-based store helpers directly with a temp file, so they
@@ -1417,6 +2088,244 @@ ssh_pool_command!(
 // ON-DISK JSON (no `password` field, per-host isolation, lossless migration) and
 // on store routing (records map / last_active). The keyring round-trip itself is
 // covered by manual multi-server UAT (see plan <verification>).
+// ─── Saved SSH access for a VPN profile (Phase 37.1, D-22, E-06) ──────────────
+//
+// The incident report and the server panel need the SSH access the owner already saved for the
+// server a VPN profile points at. The lookup stays in Rust: the password never passes through
+// the webview and is never formatted into a log line or an error (D-29).
+
+/// Lowercase, without IPv6 brackets: the spelling used to compare a profile host with a saved one.
+pub(super) fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase()
+}
+
+/// SSH parameters of one stored record: the password comes from the keyring, the key by path.
+fn record_to_params(record: &serde_json::Value) -> Option<ssh::SshParams> {
+    let bundle = record_to_bundle(record)?;
+    let text = |key: &str| {
+        bundle
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let key_path = Some(text("keyPath")).filter(|p| !p.is_empty());
+    Some(ssh::SshParams {
+        host: text("host"),
+        port: text("port").parse().unwrap_or(22),
+        ssh_user: text("user"),
+        ssh_password: text("password"),
+        key_path,
+        key_data: None,
+        auth_method: None,
+    })
+}
+
+/// The saved SSH access for `host` in the store at `store_path`, whatever its port and user. A
+/// host differing only in case matches. The `last_active` record wins when several match.
+pub(crate) fn find_saved_ssh_for_host_at(
+    store_path: &std::path::Path,
+    host: &str,
+) -> Option<ssh::SshParams> {
+    let want = normalize_host(host);
+    if want.is_empty() {
+        return None;
+    }
+    let store = read_store_at(store_path);
+    let records = store.get("records")?.as_object()?;
+    let matches = |record: &serde_json::Value| {
+        record
+            .get("host")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| normalize_host(h) == want)
+    };
+    let active = store
+        .get("last_active")
+        .and_then(|v| v.as_str())
+        .and_then(|id| records.get(id))
+        .filter(|record| matches(record));
+    let record = active.or_else(|| records.values().find(|record| matches(record)))?;
+    record_to_params(record)
+}
+
+/// The saved SSH access for `host` in the app's credential store (the incident report reads a
+/// relay chain's exit server through it).
+pub(crate) fn find_saved_ssh_for_host(host: &str) -> Option<ssh::SshParams> {
+    find_saved_ssh_for_host_at(&ssh_creds_path(), host)
+}
+
+/// The saved SSH access for a profile's text, matched through any of its endpoint hosts.
+fn saved_ssh_for_config_at(
+    store_path: &std::path::Path,
+    profile_text: &str,
+) -> Option<ssh::SshParams> {
+    crate::commands::ping::profile_endpoint_hosts(profile_text)
+        .iter()
+        .find_map(|host| find_saved_ssh_for_host_at(store_path, host))
+}
+
+/// The saved SSH access for the VPN profile at `config_path`, if one is saved (the incident report
+/// reads the journal of the servers a period involves through it).
+pub(crate) fn saved_ssh_for_config(config_path: &str) -> Option<ssh::SshParams> {
+    let text = crate::profile_store::read_text(std::path::Path::new(config_path)).ok()?;
+    saved_ssh_for_config_at(&ssh_creds_path(), &text)
+}
+
+/// True when the live profile's endpoint is `host`.
+pub(crate) fn session_uses_host(live_profile_text: &str, host: &str) -> bool {
+    let want = normalize_host(host);
+    !want.is_empty()
+        && crate::commands::ping::profile_endpoint_hosts(live_profile_text).contains(&want)
+}
+
+/// True while a session exists or is being re-established: restarting that server would cut it.
+pub(crate) fn status_is_live(status: crate::commands::vpn::VpnStatus) -> bool {
+    use crate::commands::vpn::VpnStatus;
+    matches!(
+        status,
+        VpnStatus::Connected
+            | VpnStatus::Connecting
+            | VpnStatus::Reconnecting
+            | VpnStatus::Recovering
+    )
+}
+
+/// Tell the server panel whether the live VPN session uses `host`, so it can warn before a
+/// restart that would cut the owner's own connection (E-06). The host is checked against the SSH
+/// host whitelist first (SAFETY-01); anything else answers false. Reads only the live status and
+/// the live profile's endpoint hosts; nothing is logged.
+#[tauri::command]
+pub fn server_session_is_live_on(
+    host: String,
+    state: tauri::State<'_, crate::commands::vpn::AppState>,
+) -> bool {
+    if crate::ssh::sanitize::validate_ssh_host(&host).is_err() {
+        return false;
+    }
+    let status = *state.vpn_status.lock().unwrap_or_else(|e| e.into_inner());
+    if !status_is_live(status) {
+        return false;
+    }
+    let Some(config_path) = state.config_path.lock().ok().and_then(|g| g.clone()) else {
+        return false;
+    };
+    crate::profile_store::read_text(std::path::Path::new(&config_path))
+        .map(|text| session_uses_host(&text, &host))
+        .unwrap_or(false)
+}
+
+/// The longest the chain read may take: connect, sudo probe, one `sed`, disconnect.
+const CHAIN_ENTRY_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// E-13: is the relay-chain exit the entry's config names the server `host` (same comparison as the
+/// live-session check: case and brackets ignored)? Nothing read, or an empty value, is no.
+pub(crate) fn chain_exit_is(exit: Option<&str>, host: &str) -> bool {
+    let want = normalize_host(host);
+    !want.is_empty() && exit.is_some_and(|exit| normalize_host(exit) == want)
+}
+
+/// Relay chain (E-13): when the live session enters a chain through another server and `host` is
+/// that chain's exit, answer the SSH host of the entry the session runs through; otherwise `None`.
+/// The server panel announces a restart of the exit with the entry's host, so the planned-restart
+/// window covers the chain session (the entry's tunnel stays up but passes nothing while the exit
+/// is away). Best effort: it needs saved SSH access to the entry, and anything missing, slow or
+/// refused answers `None`, which announces nothing. The read uses its own connection, never the
+/// pooled one the panel works on, and bounds itself. It asks the user nothing: a window about the
+/// key of another server than the one on the screen would come out of nowhere, so an entry whose key
+/// is not pinned answers `None` too. The host is checked against the SSH host whitelist first
+/// (SAFETY-01); no credential, host or path is logged.
+#[tauri::command]
+pub async fn server_live_chain_entry_of(
+    host: String,
+    state: tauri::State<'_, crate::commands::vpn::AppState>,
+) -> Result<Option<String>, ()> {
+    if crate::ssh::sanitize::validate_ssh_host(&host).is_err() {
+        return Ok(None);
+    }
+    let status = *state.vpn_status.lock().unwrap_or_else(|e| e.into_inner());
+    if !status_is_live(status) {
+        return Ok(None);
+    }
+    let Some(config_path) = state.config_path.lock().ok().and_then(|g| g.clone()) else {
+        return Ok(None);
+    };
+    let Ok(profile) = crate::profile_store::read_text(std::path::Path::new(&config_path)) else {
+        return Ok(None);
+    };
+    // The session runs through this very server: the direct case, not a chain.
+    if session_uses_host(&profile, &host) {
+        return Ok(None);
+    }
+    // A relay the app set up is known here, without asking its server.
+    let hosts = crate::commands::ping::profile_endpoint_hosts(&profile);
+    if let Some(domain) = super::relay::relay_in_use(&ssh_creds_path(), &host, &hosts) {
+        return Ok(Some(domain));
+    }
+    let Some(entry) = saved_ssh_for_config_at(&ssh_creds_path(), &profile) else {
+        return Ok(None);
+    };
+    let read = async {
+        let handle = ssh::ssh_connect(
+            &entry.host,
+            entry.port,
+            &entry.ssh_user,
+            &entry.ssh_password,
+            entry.key_path.as_deref(),
+            entry.key_data.as_deref(),
+            entry.auth_method.as_deref(),
+            None,
+        )
+        .await
+        .ok()?;
+        let sudo = ssh::quiet_sudo(&handle).await;
+        let exit = ssh::server::server_journal::read_chain_exit_host(&handle, sudo).await;
+        handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await
+            .ok();
+        exit
+    };
+    let exit = tokio::time::timeout(CHAIN_ENTRY_READ_BOUND, read)
+        .await
+        .ok()
+        .flatten();
+    Ok(chain_exit_is(exit.as_deref(), &host).then_some(entry.host))
+}
+
+#[cfg(test)]
+mod chain_entry_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exit_the_entry_names_is_the_chain_exit() {
+        assert!(chain_exit_is(Some("203.0.113.9"), "203.0.113.9"));
+        assert!(chain_exit_is(Some("Exit.Example.com"), "exit.example.com"));
+        assert!(chain_exit_is(Some("2001:db8::9"), "[2001:db8::9]"));
+        assert!(!chain_exit_is(Some("203.0.113.9"), "203.0.113.10"));
+        assert!(!chain_exit_is(None, "203.0.113.9"));
+        assert!(!chain_exit_is(Some(""), ""));
+        assert!(!chain_exit_is(Some("203.0.113.9"), ""));
+    }
+
+    #[test]
+    fn the_chain_read_uses_its_own_connection_and_a_bound() {
+        // The pooled connection belongs to the panel the user is working in: a read of another
+        // server through it would drop that session. A source guard on this command only.
+        let source = include_str!("ssh_commands.rs");
+        let start = source
+            .find("pub async fn server_live_chain_entry_of")
+            .unwrap();
+        let end = source[start..].find("#[cfg(test)]").unwrap() + start;
+        let body = &source[start..end];
+        assert!(body.contains("ssh::ssh_connect("));
+        assert!(!body.contains("SshPool"));
+        assert!(!body.contains(".acquire("));
+        assert!(body.contains("CHAIN_ENTRY_READ_BOUND"));
+    }
+}
+
 #[cfg(test)]
 mod cred_store_tests {
     use super::*;
@@ -1429,14 +2338,21 @@ mod cred_store_tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let mut p = std::env::temp_dir();
-        p.push(format!("tt_creds_test_{tag}_{nanos}_{:?}.json", std::thread::current().id()));
+        p.push(format!(
+            "tt_creds_test_{tag}_{nanos}_{:?}.json",
+            std::thread::current().id()
+        ));
         let _ = std::fs::remove_file(&p);
         p
     }
 
     fn records_count(path: &std::path::Path) -> usize {
         let store = read_store_at(path);
-        store.get("records").and_then(|v| v.as_object()).map(|r| r.len()).unwrap_or(0)
+        store
+            .get("records")
+            .and_then(|v| v.as_object())
+            .map(|r| r.len())
+            .unwrap_or(0)
     }
 
     fn disk_json(path: &std::path::Path) -> String {
@@ -1505,11 +2421,17 @@ mod cred_store_tests {
             .and_then(|v| v.as_object())
             .and_then(|r| r.get(&id))
             .expect("migrated record present");
-        assert_eq!(rec.get("keyPath").and_then(|v| v.as_str()), Some("/home/admin/key.pem"));
+        assert_eq!(
+            rec.get("keyPath").and_then(|v| v.as_str()),
+            Some("/home/admin/key.pem")
+        );
 
         // No-arg load returns the migrated record (back-compat).
         let active = load_active_at(&path).expect("active bundle present");
-        assert_eq!(active.get("host").and_then(|v| v.as_str()), Some("203.0.113.5"));
+        assert_eq!(
+            active.get("host").and_then(|v| v.as_str()),
+            Some("203.0.113.5")
+        );
         assert_eq!(active.get("user").and_then(|v| v.as_str()), Some("admin"));
 
         let _ = std::fs::remove_file(&path);
@@ -1528,8 +2450,8 @@ mod cred_store_tests {
         });
         std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
 
-        // Migration runs on read (keyring_save may fail headlessly — that's fine,
-        // the security claim is that the password is NOT on disk afterwards).
+        // Migration runs on read into the sandbox store; the security claim is that the
+        // password is NOT on disk afterwards.
         let _ = read_store_at(&path);
 
         let on_disk = disk_json(&path);
@@ -1544,6 +2466,7 @@ mod cred_store_tests {
         // The record itself survived (lossless metadata migration).
         assert!(on_disk.contains("198.51.100.7"));
 
+        let _ = keyring_clear("198.51.100.7", "22", "root");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1564,24 +2487,775 @@ mod cred_store_tests {
 
         let on_disk = disk_json(&path);
         assert!(!on_disk.contains("password"), "no password field on disk");
-        assert!(!on_disk.contains(&encoded), "encoded secret must not be on disk");
+        assert!(
+            !on_disk.contains(&encoded),
+            "encoded secret must not be on disk"
+        );
 
         // decode_legacy_password correctly decodes the b64 form (unit check).
-        assert_eq!(decode_legacy_password(&format!("b64:{encoded}")), "b64-secret");
+        assert_eq!(
+            decode_legacy_password(&format!("b64:{encoded}")),
+            "b64-secret"
+        );
 
+        let _ = keyring_clear("198.51.100.8", "22", "root");
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ─── Temp files a crashed rewrite left behind ────────────────────
+
+    /// A private folder that stands in for the data folder; removed on every exit path.
+    struct TempDataDir(PathBuf);
+
+    impl TempDataDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "tt_creds_sweep_{tag}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDataDir(dir)
+        }
+    }
+
+    impl Drop for TempDataDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_startup_sweep_removes_only_crash_leftovers_of_the_credentials_file() {
+        // A crash between create and rename inside `atomic_write` leaves
+        // `ssh_credentials.json.<pid>.<n>.tmp`, which can hold a pending v1 password in plain text.
+        assert!(
+            include_str!("manifest.rs").contains("\"{name}.{}.{}.tmp\""),
+            "the sweep matches the temp name `atomic_write` uses"
+        );
+        let data = TempDataDir::new("names");
+        let leftovers = [
+            "ssh_credentials.json.4321.0.tmp",
+            "ssh_credentials.json.4321.17.tmp",
+        ];
+        let kept = [
+            "ssh_credentials.json",
+            "ssh_credentials.json.tmp",
+            "ssh_credentials.json.4321.tmp",
+            "ssh_credentials.json.4321.0.1.tmp",
+            "ssh_credentials.json.4321.0.tmp.bak",
+            "ssh_credentials.json..0.tmp",
+            "ssh_credentials.json.+1.0.tmp",
+            "ssh_credentials.json.a1.0.tmp",
+            "ssh_credentials.json.99999999999.0.tmp",
+            "known_hosts.json.4321.0.tmp",
+            "configs.json.4321.0.tmp",
+            // A process that is still running may be writing it right now (a second instance that
+            // was started at the same moment, or in another Windows session).
+            "ssh_credentials.json.777.3.tmp",
+        ];
+        for name in leftovers.iter().chain(kept.iter()) {
+            std::fs::write(data.0.join(name), "{\"pendingPassword\":\"pw\"}").unwrap();
+        }
+        // Only regular files: a folder with a matching name stays.
+        std::fs::create_dir(data.0.join("ssh_credentials.json.4321.5.tmp")).unwrap();
+
+        let removed = sweep_stale_credentials_temps_in(&data.0, |pid| pid == 777);
+
+        assert_eq!(removed, leftovers.len());
+        for name in leftovers {
+            assert!(!data.0.join(name).exists(), "{name} is removed");
+        }
+        for name in kept {
+            assert!(data.0.join(name).is_file(), "{name} is kept");
+        }
+        assert!(data.0.join("ssh_credentials.json.4321.5.tmp").is_dir());
+    }
+
+    #[test]
+    fn the_startup_sweep_never_follows_a_link() {
+        let data = TempDataDir::new("link");
+        let outside = TempDataDir::new("target");
+        let target = outside.0.join("keep.json");
+        std::fs::write(&target, "{}").unwrap();
+        let link = data.0.join("ssh_credentials.json.4321.0.tmp");
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            eprintln!("SKIP: creating a symlink needs Developer Mode or elevation");
+            return;
+        }
+
+        assert_eq!(sweep_stale_credentials_temps_in(&data.0, |_| false), 0);
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the link stays");
+        assert!(target.is_file(), "its target is untouched");
+    }
+
+    #[test]
+    fn a_missing_data_folder_sweeps_nothing() {
+        let data = TempDataDir::new("missing");
+        assert_eq!(
+            sweep_stale_credentials_temps_in(&data.0.join("absent"), |_| false),
+            0
+        );
+    }
+
+    #[test]
+    fn setup_sweeps_credentials_temps_before_the_ssh_migration() {
+        let lib = include_str!("../lib.rs").replace("\r\n", "\n");
+        let call = "commands::ssh_commands::sweep_stale_credentials_temps()";
+        assert_eq!(lib.matches(call).count(), 1);
+        let at = lib.find(call).unwrap();
+        let adoption = lib
+            .find("data_adoption::run_first_launch_adoption()")
+            .unwrap();
+        let migration = lib
+            .find("commands::ssh_commands::migrate_legacy_ssh_secrets()")
+            .unwrap();
+        assert!(adoption < at && at < migration);
+    }
+
+    // ─── D-02: SSH passwords live in the protected store ─────────────
+    //
+    // The tests run against the cfg(test) sandbox store. Hosts are unique per test so parallel
+    // tests never share an entry.
+
+    use crate::secret_store::{self, Lookup, SecretKind};
+
+    fn unique_host() -> String {
+        format!("tt-test-{}.example", uuid::Uuid::new_v4().simple())
+    }
+
+    fn stored_password(host: &str, port: &str, user: &str) -> Lookup {
+        secret_store::get(SecretKind::SshPassword, &keyring_key(host, port, user))
+    }
+
+    fn migration_lock() -> std::sync::MutexGuard<'static, ()> {
+        secret_store::MIGRATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Makes every store call on this thread fail with `SECRET_FOLDER_UNSAFE`.
+    struct StoreDown;
+
+    impl StoreDown {
+        fn new() -> Self {
+            crate::protected_dir::force_failure_for_test(Some("acl"));
+            StoreDown
+        }
+    }
+
+    impl Drop for StoreDown {
+        fn drop(&mut self) {
+            crate::protected_dir::force_failure_for_test(None);
+        }
+    }
+
+    #[test]
+    fn a_saved_password_goes_to_the_store_and_loads_back_from_it() {
+        let path = temp_store("store_roundtrip");
+        let host = unique_host();
+        save_creds_at(&path, &host, "22", "root", "pw", None).unwrap();
+
+        let bundle = load_for_at(&path, &host, "22", "root").expect("record present");
+        assert_eq!(bundle.get("password").and_then(|v| v.as_str()), Some("pw"));
+        assert_eq!(
+            stored_password(&host, "22", "root"),
+            Lookup::Found("pw".to_string())
+        );
+
+        keyring_clear(&host, "22", "root").unwrap();
+        assert_eq!(stored_password(&host, "22", "root"), Lookup::Missing);
+        assert_eq!(keyring_load(&host, "22", "root"), Ok(None));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn pasted_key() -> String {
+        crate::ssh::server::server_ssh_key::generate_ssh_keypair("saved-login-test")
+            .unwrap()
+            .private_pem
+    }
+
+    fn has_key(marker: &str) -> bool {
+        login_key::load(Some(marker), None).is_ok()
+    }
+
+    /// Saves a login with a pasted key and returns the marker the window gets for it.
+    fn save_pasted(path: &std::path::Path, host: &str, pem: &str) -> String {
+        save_login_at(path, (host, "22", "root"), "", None, Some(pem))
+            .unwrap()
+            .expect("a marker")
+    }
+
+    #[test]
+    fn a_pasted_key_is_kept_and_only_its_marker_leaves_the_store() {
+        let path = temp_store("pasted");
+        let host = unique_host();
+        let pem = pasted_key();
+        let marker = save_pasted(&path, &host, &pem);
+
+        let file = std::fs::read_to_string(&path).unwrap();
+        let secret = pem.lines().nth(1).unwrap();
+        assert!(file.contains(&marker) && !file.contains(secret));
+        let bundle = load_active_at(&path).expect("the panel signs in by itself");
+        assert_eq!(bundle["keyPath"], marker.as_str());
+        assert_eq!(bundle["password"], "");
+        assert!(!bundle.to_string().contains(secret));
+        assert!(has_key(&marker));
+
+        // The wizard saves the login of the panel again: the same marker, the same key.
+        let again = save_login_at(&path, (&host, "22", "root"), "", Some(marker.clone()), None);
+        assert_eq!(again.unwrap().as_deref(), Some(marker.as_str()));
+        assert!(has_key(&marker));
+
+        let newer = save_pasted(&path, &host, &pasted_key());
+        assert!(has_key(&newer) && !has_key(&marker), "the old key is gone");
+        save_login_at(&path, (&host, "22", "root"), "pw", None, None).unwrap();
+        assert!(!has_key(&newer), "a login by password needs no key");
+        clear_active_at(&path);
+    }
+
+    #[test]
+    fn a_pasted_key_goes_with_the_last_login_that_uses_it() {
+        let path = temp_store("pasted_shared");
+        let (first, second) = (unique_host(), unique_host());
+        let marker = save_pasted(&path, &first, &pasted_key());
+        save_creds_at(&path, &second, "22", "root", "", Some(marker.clone())).unwrap();
+
+        clear_for_at(&path, &first, "22", "root");
+        assert!(has_key(&marker), "the other server still signs in with it");
+        clear_active_at(&path);
+        assert!(!has_key(&marker));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_kept_makes_no_record() {
+        let path = temp_store("pasted_store_down");
+        let host = unique_host();
+        let save = |text: &str| save_login_at(&path, (&host, "22", "root"), "", None, Some(text));
+        let refused = {
+            let _down = StoreDown::new();
+            save(&pasted_key())
+        };
+        assert_eq!(refused, Err("SSH_SECRET_SAVE_FAILED".to_string()));
+        assert_eq!(
+            save("half a key"),
+            Err("SSH_KEY_REENTER_REQUIRED|pasted".to_string())
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn clearing_a_record_removes_its_stored_password() {
+        let path = temp_store("store_clear");
+        let host = unique_host();
+        save_creds_at(&path, &host, "22", "root", "pw", None).unwrap();
+        assert_eq!(
+            stored_password(&host, "22", "root"),
+            Lookup::Found("pw".to_string())
+        );
+        clear_for_at(&path, &host, "22", "root");
+        assert_eq!(stored_password(&host, "22", "root"), Lookup::Missing);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_stored_server_key_goes_with_the_last_record_of_its_server() {
+        let path = temp_store("key_clear");
+        let host = unique_host();
+        let kind = crate::secret_store::SecretKind::SshKey;
+        let key = || crate::secret_store::get(kind, &host);
+        crate::secret_store::put_verified(kind, &host, "old key").unwrap();
+        save_creds_at(&path, &host, "22", "root", "pw", None).unwrap();
+        save_creds_at(&path, &host, "2222", "admin", "pw", None).unwrap();
+
+        clear_for_at(&path, &host, "22", "root");
+        assert_eq!(key(), Lookup::Found("old key".to_string()));
+        clear_active_at(&path);
+        assert_eq!(key(), Lookup::Missing);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_legacy_v1_password_moves_into_the_store_and_the_file_loses_it() {
+        let path = temp_store("v1_lift");
+        let host = unique_host();
+        let legacy = serde_json::json!({
+            "host": host,
+            "port": "22",
+            "user": "root",
+            "keyPath": "",
+            "password": "lifted-pw"
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        let _ = read_store_at(&path);
+
+        assert_eq!(
+            stored_password(&host, "22", "root"),
+            Lookup::Found("lifted-pw".to_string())
+        );
+        let on_disk = disk_json(&path);
+        assert!(!on_disk.contains("lifted-pw"), "{on_disk}");
+        assert!(!on_disk.contains("password"), "{on_disk}");
+        assert!(on_disk.contains(&host), "the record survived");
+        keyring_clear(&host, "22", "root").unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_failed_store_write_leaves_the_v1_file_untouched_and_sets_the_warning() {
+        let _m = migration_lock();
+        let _ = secret_store::take_secret_migration_warning();
+        let path = temp_store("v1_lift_fails");
+        let host = unique_host();
+        let legacy = serde_json::json!({
+            "host": host,
+            "port": "22",
+            "user": "root",
+            "keyPath": "",
+            "password": "kept-pw"
+        });
+        let original = serde_json::to_string_pretty(&legacy).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        {
+            let _down = StoreDown::new();
+            let _ = read_store_at(&path);
+        }
+
+        assert_eq!(
+            disk_json(&path),
+            original,
+            "the v1 file keeps the password until a verified copy exists"
+        );
+        assert_eq!(stored_password(&host, "22", "root"), Lookup::Missing);
+        let warning = secret_store::take_secret_migration_warning()
+            .expect("the failure is noted for the D-05 warning");
+        assert!(
+            warning.starts_with("SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=1"),
+            "{warning}"
+        );
+        assert!(warning.ends_with("cause=SECRET_FOLDER_UNSAFE"), "{warning}");
+
+        // The next read, with the store back, finishes the move.
+        let _ = read_store_at(&path);
+        assert_eq!(
+            stored_password(&host, "22", "root"),
+            Lookup::Found("kept-pw".to_string())
+        );
+        assert!(!disk_json(&path).contains("kept-pw"));
+        keyring_clear(&host, "22", "root").unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A legacy v1 file for `host` whose password is waiting for the store.
+    fn write_pending_v1(path: &std::path::Path, host: &str) {
+        let legacy = serde_json::json!({
+            "host": host,
+            "port": "22",
+            "user": "root",
+            "keyPath": "",
+            "password": "pending-pw"
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn forgetting_the_record_of_a_pending_v1_password_removes_the_password_from_disk() {
+        let _m = migration_lock();
+        let _ = secret_store::take_secret_migration_warning();
+        let host = unique_host();
+        let by_host = temp_store("v1_pending_clear_for");
+        let active = temp_store("v1_pending_clear_active");
+        write_pending_v1(&by_host, &host);
+        write_pending_v1(&active, &host);
+
+        {
+            let _down = StoreDown::new();
+            clear_for_at(&by_host, &host, "22", "root");
+            clear_active_at(&active);
+        }
+
+        for path in [&by_host, &active] {
+            assert!(
+                !disk_json(path).contains("pending-pw"),
+                "the user asked for the password to be forgotten"
+            );
+            assert_eq!(records_count(path), 0);
+        }
+        // Nothing is left for a later read to move into the store.
+        assert_eq!(stored_password(&host, "22", "root"), Lookup::Missing);
+        let _ = secret_store::take_secret_migration_warning();
+        let _ = std::fs::remove_file(&by_host);
+        let _ = std::fs::remove_file(&active);
+    }
+
+    #[test]
+    fn a_key_save_for_another_host_succeeds_while_a_v1_password_is_pending() {
+        let _m = migration_lock();
+        let _ = secret_store::take_secret_migration_warning();
+        let path = temp_store("v1_pending_other_save");
+        let host = unique_host();
+        let other = unique_host();
+        write_pending_v1(&path, &host);
+
+        {
+            let _down = StoreDown::new();
+            save_creds_at(&path, &other, "22", "root", "", Some("key.pem".into())).unwrap();
+            assert_eq!(records_count(&path), 2);
+            // A clear of a host that has no record leaves the pending password alone.
+            clear_for_at(&path, &unique_host(), "22", "root");
+        }
+        assert!(
+            disk_json(&path).contains("pending-pw"),
+            "the v1 password stays on disk until the store holds it (D-04)"
+        );
+        let _ = secret_store::take_secret_migration_warning();
+
+        // With the store back, the next read moves the password and keeps both records.
+        let store = read_store_at(&path);
+        assert_eq!(
+            stored_password(&host, "22", "root"),
+            Lookup::Found("pending-pw".to_string())
+        );
+        assert!(!disk_json(&path).contains("pending-pw"));
+        assert_eq!(records_count(&path), 2);
+        assert_eq!(
+            store.get("last_active").and_then(|v| v.as_str()),
+            Some(record_id(&other, "22", "root").as_str())
+        );
+        keyring_clear(&host, "22", "root").unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_pending_v1_password_survives_a_save_of_its_own_record_without_a_password() {
+        let _m = migration_lock();
+        let _ = secret_store::take_secret_migration_warning();
+        let path = temp_store("v1_pending_own_save");
+        let host = unique_host();
+        write_pending_v1(&path, &host);
+
+        {
+            let _down = StoreDown::new();
+            save_creds_at(&path, &host, "22", "root", "", Some("key.pem".into())).unwrap();
+        }
+        assert!(
+            disk_json(&path).contains("pending-pw"),
+            "a save without a password keeps the record's password (D-04)"
+        );
+        let _ = secret_store::take_secret_migration_warning();
+
+        let bundle = load_for_at(&path, &host, "22", "root").expect("record present");
+        assert_eq!(
+            bundle.get("keyPath").and_then(|v| v.as_str()),
+            Some("key.pem")
+        );
+        assert_eq!(
+            stored_password(&host, "22", "root"),
+            Lookup::Found("pending-pw".to_string())
+        );
+        assert!(!disk_json(&path).contains("pending-pw"));
+        keyring_clear(&host, "22", "root").unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_new_password_is_not_replaced_by_a_stale_v1_password_of_the_same_host() {
+        let path = temp_store("v1_stale_vs_new");
+        let host = unique_host();
+        let legacy = serde_json::json!({
+            "host": host,
+            "port": "22",
+            "user": "root",
+            "keyPath": "",
+            "password": "stale-pw"
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+
+        save_creds_at(&path, &host, "22", "root", "new-pw", None).unwrap();
+
+        assert_eq!(
+            stored_password(&host, "22", "root"),
+            Lookup::Found("new-pw".to_string())
+        );
+        assert!(!disk_json(&path).contains("stale-pw"));
+        keyring_clear(&host, "22", "root").unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_install_command_takes_an_optional_tls_domain_and_builds_the_options_with_it() {
+        // D-05: a domain the user chose replaces the hostname-derived default; without one the
+        // install behaves as before. Validation stays inside the install (before any change).
+        let source = include_str!("ssh_commands.rs").replace("\r\n", "\n");
+        let body = source
+            .split(concat!("pub async fn ", "mtproto_install("))
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("install command body");
+        assert!(body.contains("tls_domain: Option<String>"), "{body}");
+        assert!(body.contains("run_telemt_install("), "{body}");
+        assert!(body.contains("InstallOptions {"), "{body}");
+        assert!(body.contains("SecretPolicy::ReuseIfValid"), "{body}");
+    }
+
+    #[test]
+    fn the_store_file_is_replaced_whole_never_truncated_in_place() {
+        // While a v1 password waits for the protected store, this file is its only copy (D-04),
+        // and any save or clear of another record rewrites it. A truncate-then-write cut short
+        // by a crash or power loss would lose that password; a temp file renamed over the old
+        // one leaves either the old file or the new one.
+        let source = include_str!("ssh_commands.rs").replace("\r\n", "\n");
+        let body = source
+            .split(&format!("fn {}(", "write_store_at"))
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("writer body");
+        assert!(body.contains("write_bytes_atomic("), "{body}");
+        assert!(!body.contains("fs::write("), "{body}");
+    }
+
+    #[test]
+    fn a_rewrite_keeps_the_pending_password_and_leaves_no_temp_file() {
+        let _m = migration_lock();
+        let _ = secret_store::take_secret_migration_warning();
+        let path = temp_store("v1_pending_atomic");
+        let host = unique_host();
+        write_pending_v1(&path, &host);
+
+        {
+            let _down = StoreDown::new();
+            save_creds_at(&path, &unique_host(), "22", "root", "", None).unwrap();
+        }
+
+        let store: serde_json::Value =
+            serde_json::from_str(&disk_json(&path)).expect("the file is whole JSON");
+        assert_eq!(
+            store["records"][record_id(&host, "22", "root")][PENDING_PASSWORD],
+            "pending-pw"
+        );
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let temps: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|f| f.starts_with(&format!("{name}.")))
+            .collect();
+        assert!(temps.is_empty(), "no temp file stays: {temps:?}");
+        let _ = secret_store::take_secret_migration_warning();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn helper_errors_are_stable_codes_without_the_host_user_or_password() {
+        let host = unique_host();
+        let _down = StoreDown::new();
+        let save = keyring_save(&host, "22", "alice", "hunter2-secret").unwrap_err();
+        assert_eq!(save, "SSH_SECRET_SAVE_FAILED");
+        let clear = keyring_clear(&host, "22", "alice").unwrap_err();
+        assert_eq!(clear, "SSH_SECRET_CLEAR_FAILED");
+        // An unreadable store loads as "no password", like a missing one (D-06).
+        assert_eq!(keyring_load(&host, "22", "alice"), Ok(None));
+        for text in [&save, &clear] {
+            assert!(!text.contains(&host) && !text.contains("alice") && !text.contains("hunter2"));
+        }
+    }
+
+    // ─── D-02 / E-05: read-through and startup migration ─────────────
+    //
+    // The legacy entries are written under the cfg(test) service name with a unique user part,
+    // so a test never reads, moves or deletes a real saved credential (T-38-38).
+
+    use crate::secret_store::LegacyEntry;
+
+    #[test]
+    fn a_password_only_in_credential_manager_is_read_through_into_the_store() {
+        let host = unique_host();
+        let key = keyring_key(&host, "22", "root");
+        let _cleanup = secret_store::legacy_fixture::Cleanup::new(KEYRING_SERVICE, &key);
+        secret_store::legacy_fixture::put(KEYRING_SERVICE, &key, "old-pw");
+
+        assert_eq!(
+            keyring_load(&host, "22", "root"),
+            Ok(Some("old-pw".to_string()))
+        );
+        assert_eq!(
+            stored_password(&host, "22", "root"),
+            Lookup::Found("old-pw".to_string())
+        );
+        assert!(
+            !secret_store::legacy_fixture::exists(KEYRING_SERVICE, &key),
+            "the Credential Manager entry is gone after the verified copy"
+        );
+        keyring_clear(&host, "22", "root").unwrap();
+    }
+
+    #[test]
+    fn a_stale_credential_manager_entry_never_overrides_the_store() {
+        let host = unique_host();
+        let key = keyring_key(&host, "22", "root");
+        let _cleanup = secret_store::legacy_fixture::Cleanup::new(KEYRING_SERVICE, &key);
+        secret_store::legacy_fixture::put(KEYRING_SERVICE, &key, "stale-pw");
+        keyring_save(&host, "22", "root", "new-pw").unwrap();
+
+        assert_eq!(
+            keyring_load(&host, "22", "root"),
+            Ok(Some("new-pw".to_string()))
+        );
+        keyring_clear(&host, "22", "root").unwrap();
+        assert!(
+            !secret_store::legacy_fixture::exists(KEYRING_SERVICE, &key),
+            "clearing a record also removes the old entry, so it cannot come back"
+        );
+        assert_eq!(keyring_load(&host, "22", "root"), Ok(None));
+    }
+
+    #[test]
+    fn with_the_store_down_the_old_password_still_loads_and_the_entry_stays() {
+        let _m = migration_lock();
+        let _ = secret_store::take_secret_migration_warning();
+        let host = unique_host();
+        let key = keyring_key(&host, "22", "root");
+        let _cleanup = secret_store::legacy_fixture::Cleanup::new(KEYRING_SERVICE, &key);
+        secret_store::legacy_fixture::put(KEYRING_SERVICE, &key, "old-pw");
+
+        {
+            let _down = StoreDown::new();
+            assert_eq!(
+                keyring_load(&host, "22", "root"),
+                Ok(Some("old-pw".to_string()))
+            );
+        }
+        assert!(secret_store::legacy_fixture::exists(KEYRING_SERVICE, &key));
+        let warning = secret_store::take_secret_migration_warning()
+            .expect("the unmoved entry is noted for the D-05 warning");
+        assert!(
+            warning.starts_with("SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=1"),
+            "{warning}"
+        );
+        assert!(!warning.contains(&host) && !warning.contains("old-pw"));
+    }
+
+    fn legacy_entry(kind: SecretKind, user: &str) -> LegacyEntry {
+        LegacyEntry {
+            kind,
+            user: user.to_string(),
+            service: KEYRING_SERVICE.to_string(),
+        }
+    }
+
+    #[test]
+    fn migration_moves_every_legacy_entry_and_deletes_each_after_its_copy() {
+        let _m = migration_lock();
+        let _ = secret_store::take_secret_migration_warning();
+        let host = unique_host();
+        let password_key = keyring_key(&host, "22", "root");
+        let key_user = format!("key-{host}");
+        let _c1 = secret_store::legacy_fixture::Cleanup::new(KEYRING_SERVICE, &password_key);
+        let _c2 = secret_store::legacy_fixture::Cleanup::new(KEYRING_SERVICE, &key_user);
+        secret_store::legacy_fixture::put(KEYRING_SERVICE, &password_key, "pw-1");
+        secret_store::legacy_fixture::put(KEYRING_SERVICE, &key_user, "pem-text");
+
+        let failures = secret_store::migrate_legacy_entries(&[
+            legacy_entry(SecretKind::SshPassword, &password_key),
+            legacy_entry(SecretKind::SshKey, &key_user),
+        ]);
+
+        assert_eq!(failures, 0);
+        assert_eq!(
+            secret_store::get(SecretKind::SshPassword, &password_key),
+            Lookup::Found("pw-1".to_string())
+        );
+        assert_eq!(
+            secret_store::get(SecretKind::SshKey, &key_user),
+            Lookup::Found("pem-text".to_string())
+        );
+        assert!(!secret_store::legacy_fixture::exists(
+            KEYRING_SERVICE,
+            &password_key
+        ));
+        assert!(!secret_store::legacy_fixture::exists(
+            KEYRING_SERVICE,
+            &key_user
+        ));
+        assert_eq!(secret_store::take_secret_migration_warning(), None);
+        secret_store::delete(SecretKind::SshPassword, &password_key).unwrap();
+        secret_store::delete(SecretKind::SshKey, &key_user).unwrap();
+    }
+
+    #[test]
+    fn legacy_targets_become_entries_with_the_service_taken_from_the_target() {
+        let entries = legacy_entries_from_targets(&[
+            "ssh|h=a.example|p=22|u=root.TrustTunnel".to_string(),
+            "a.example.trusttunnel-sshkey".to_string(),
+            "unrelated.Other".to_string(),
+        ]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, SecretKind::SshPassword);
+        assert_eq!(entries[0].user, "ssh|h=a.example|p=22|u=root");
+        assert_eq!(entries[0].service, "TrustTunnel");
+        assert_eq!(entries[1].kind, SecretKind::SshKey);
+        assert_eq!(entries[1].user, "a.example");
+        assert_eq!(entries[1].service, "trusttunnel-sshkey");
+    }
+
+    #[test]
+    fn setup_runs_the_ssh_migration_after_the_vpn_migration() {
+        let lib = include_str!("../lib.rs").replace("\r\n", "\n");
+        let call = "commands::ssh_commands::migrate_legacy_ssh_secrets()";
+        assert_eq!(lib.matches(call).count(), 1);
+        let at = lib.find(call).unwrap();
+        let absorb = lib.find("profile_store::absorb_all_profiles()").unwrap();
+        let sweep = lib
+            .find("profile_store::sweep_orphan_vpn_secrets()")
+            .unwrap();
+        let egress = lib.find("net_egress::sweep_stale_overrides()").unwrap();
+        assert!(
+            absorb < at && sweep < at,
+            "after the VPN migration and sweep"
+        );
+        assert!(at < egress, "before anything can connect");
+    }
+
+    #[test]
+    fn no_production_code_writes_to_credential_manager() {
+        // Built from pieces so this test's own lines do not match.
+        let write = concat!(".set_", "password(");
+        for (name, source) in [
+            ("ssh_commands.rs", include_str!("ssh_commands.rs")),
+            ("secret_store.rs", include_str!("../secret_store.rs")),
+            (
+                "server_ssh_key.rs",
+                include_str!("../ssh/server/server_ssh_key.rs"),
+            ),
+        ] {
+            let production = source
+                .replace("\r\n", "\n")
+                .split("#[cfg(test)]\nmod tests {")
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            assert!(!production.contains(write), "{name} writes to the vault");
+        }
     }
 
     #[test]
     fn save_never_writes_password_to_disk() {
         let path = temp_store("nopwd");
         // Even when a non-empty password is supplied, the on-disk JSON must not
-        // contain it (keyring is the only at-rest secret store). keyring_save may
-        // fail headlessly; metadata write still proceeds.
+        // contain it (the protected store is the only at-rest secret store).
         let _ = save_creds_at(&path, "10.0.0.9", "22", "root", "topsecretpw", None);
         let on_disk = disk_json(&path);
-        assert!(!on_disk.contains("topsecretpw"), "password must not be on disk");
-        assert!(!on_disk.contains("\"password\""), "no password field on disk");
+        assert!(
+            !on_disk.contains("topsecretpw"),
+            "password must not be on disk"
+        );
+        assert!(
+            !on_disk.contains("\"password\""),
+            "no password field on disk"
+        );
+        let _ = keyring_clear("10.0.0.9", "22", "root");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1596,8 +3270,14 @@ mod cred_store_tests {
         clear_active_at(&path);
         // B removed, A survives.
         assert_eq!(records_count(&path), 1, "only the active record is cleared");
-        assert!(load_for_at(&path, "10.0.0.1", "22", "root").is_some(), "A survives");
-        assert!(load_for_at(&path, "10.0.0.2", "22", "deploy").is_none(), "B cleared");
+        assert!(
+            load_for_at(&path, "10.0.0.1", "22", "root").is_some(),
+            "A survives"
+        );
+        assert!(
+            load_for_at(&path, "10.0.0.2", "22", "deploy").is_none(),
+            "B cleared"
+        );
 
         // Clearing the last record removes the file entirely.
         clear_active_at(&path);
@@ -1659,7 +3339,10 @@ mod cred_store_tests {
             .get("last_active")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        assert_eq!(active_before, active_after, "active record pointer preserved");
+        assert_eq!(
+            active_before, active_after,
+            "active record pointer preserved"
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1707,5 +3390,154 @@ mod cred_store_tests {
             keyring_key("fe80", ":1:22", "u"),
             "colon-bearing (IPv6) host/port triples must not collide"
         );
+    }
+}
+
+#[cfg(test)]
+mod saved_access_tests {
+    use super::*;
+    use crate::commands::vpn::VpnStatus;
+    use std::path::PathBuf;
+
+    fn temp_store(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "tt_saved_access_{tag}_{nanos}_{:?}.json",
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    const PROFILE: &str = "[endpoint]\nhostname = \"vpn.example.com\"\naddresses = [\"203.0.113.5:443\"]\npassword = \"p\"\n";
+
+    #[test]
+    fn a_saved_record_is_found_by_host_with_any_port_and_user() {
+        let path = temp_store("by_host");
+        save_creds_at(
+            &path,
+            "203.0.113.5",
+            "2222",
+            "deploy",
+            "",
+            Some("/keys/k.pem".into()),
+        )
+        .unwrap();
+        let found = find_saved_ssh_for_host_at(&path, "203.0.113.5").expect("record");
+        assert_eq!(found.host, "203.0.113.5");
+        assert_eq!(found.port, 2222);
+        assert_eq!(found.ssh_user, "deploy");
+        assert_eq!(found.key_path.as_deref(), Some("/keys/k.pem"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_host_match_ignores_case_and_ipv6_brackets() {
+        let path = temp_store("case");
+        save_creds_at(&path, "Vpn.Example.COM", "22", "root", "", None).unwrap();
+        save_creds_at(&path, "2001:db8::7", "22", "root", "", None).unwrap();
+        assert!(find_saved_ssh_for_host_at(&path, "vpn.example.com").is_some());
+        assert!(find_saved_ssh_for_host_at(&path, "[2001:DB8::7]").is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unknown_host_or_a_missing_store_gives_none() {
+        let path = temp_store("none");
+        assert!(
+            find_saved_ssh_for_host_at(&path, "203.0.113.5").is_none(),
+            "no store file"
+        );
+        save_creds_at(&path, "198.51.100.9", "22", "root", "", None).unwrap();
+        assert!(find_saved_ssh_for_host_at(&path, "203.0.113.5").is_none());
+        assert!(find_saved_ssh_for_host_at(&path, "").is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_last_active_record_wins_when_several_match() {
+        let path = temp_store("active");
+        save_creds_at(&path, "203.0.113.5", "22", "alice", "", None).unwrap();
+        save_creds_at(&path, "203.0.113.5", "22", "bob", "", None).unwrap();
+        let found = find_saved_ssh_for_host_at(&path, "203.0.113.5").expect("record");
+        assert_eq!(found.ssh_user, "bob");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_missing_port_defaults_to_22() {
+        let path = temp_store("port");
+        save_creds_at(&path, "203.0.113.5", "22", "root", "", None).unwrap();
+        let mut store = read_store_at(&path);
+        for record in store
+            .get_mut("records")
+            .and_then(|v| v.as_object_mut())
+            .expect("records")
+            .values_mut()
+        {
+            record.as_object_mut().expect("record").remove("port");
+        }
+        let params = record_to_params(
+            store["records"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap(),
+        )
+        .expect("params");
+        assert_eq!(params.port, 22);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_profile_finds_saved_access_through_any_of_its_hosts() {
+        let path = temp_store("profile");
+        save_creds_at(&path, "203.0.113.5", "22", "root", "", None).unwrap();
+        let by_address = saved_ssh_for_config_at(&path, PROFILE).expect("by address");
+        assert_eq!(by_address.host, "203.0.113.5");
+        let other = temp_store("profile2");
+        save_creds_at(&other, "VPN.example.com", "22", "root", "", None).unwrap();
+        let by_name = saved_ssh_for_config_at(&other, PROFILE).expect("by name");
+        assert_eq!(by_name.host, "VPN.example.com");
+        assert!(
+            saved_ssh_for_config_at(&path, "[endpoint]\nhostname = \"x.example.org\"\n").is_none()
+        );
+        assert!(saved_ssh_for_config_at(&path, "not toml [").is_none());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn the_live_session_uses_a_server_only_when_the_profile_names_it() {
+        assert!(session_uses_host(PROFILE, "vpn.example.com"));
+        assert!(session_uses_host(PROFILE, "VPN.Example.com"));
+        assert!(session_uses_host(PROFILE, "203.0.113.5"));
+        assert!(!session_uses_host(PROFILE, "198.51.100.9"));
+        assert!(!session_uses_host(PROFILE, ""));
+        assert!(!session_uses_host("not toml [", "vpn.example.com"));
+    }
+
+    #[test]
+    fn only_a_present_or_returning_session_is_live() {
+        for live in [
+            VpnStatus::Connected,
+            VpnStatus::Connecting,
+            VpnStatus::Reconnecting,
+            VpnStatus::Recovering,
+        ] {
+            assert!(status_is_live(live), "{live:?}");
+        }
+        for idle in [
+            VpnStatus::Disconnected,
+            VpnStatus::Disconnecting,
+            VpnStatus::Error,
+        ] {
+            assert!(!status_is_live(idle), "{idle:?}");
+        }
     }
 }

@@ -230,6 +230,8 @@ pub async fn run_benchmark(
     let mut cancel_rx = Box::pin(cancel_rx);
     let mut cancelled = false;
     let mut forced = false;
+    // A connection that is cut closes the channel too, only without a word about the script.
+    let mut has_exited = false;
     // 09-38: no Rust-side monotonic percent clamp anymore — the frontend
     // reducer (computeProgress) owns monotonicity. Rust just emits raw markers.
 
@@ -298,7 +300,9 @@ pub async fn run_benchmark(
                     }
 
                     // Exit status — noted but loop continues until channel closes.
-                    Ok(Some(ChannelMsg::ExitStatus { .. })) => {}
+                    Ok(Some(ChannelMsg::ExitStatus { .. } | ChannelMsg::ExitSignal { .. })) => {
+                        has_exited = true;
+                    }
 
                     // All other messages — ignore.
                     Ok(Some(_)) => {}
@@ -321,6 +325,9 @@ pub async fn run_benchmark(
     }
     if cancelled {
         return Err(format!("BENCHMARK_CANCELLED|dur={duration}"));
+    }
+    if !has_exited {
+        return Err("SSH_EXEC_FAILED|no exit status".into());
     }
 
     Ok(BenchmarkResult {
@@ -364,7 +371,10 @@ mod tests {
     // Test 2 — section header detect 1..=6 (INCLUDING 6), whitespace + ANSI.
     #[test]
     fn detect_section_detects_one_through_six() {
-        assert_eq!(detect_section("1. Basic Information (Maxmind Database)"), Some(1));
+        assert_eq!(
+            detect_section("1. Basic Information (Maxmind Database)"),
+            Some(1)
+        );
         assert_eq!(detect_section("2. IP Type"), Some(2));
         assert_eq!(detect_section("3. Risk Score"), Some(3));
         assert_eq!(detect_section("4. Risk Factors"), Some(4));
@@ -394,7 +404,7 @@ mod tests {
             "No progress here at all",
             "",
             "   ",
-            "1.Basic",       // missing space after dot
+            "1.Basic",         // missing space after dot
             "11. Bad section", // two digits before dot
         ];
         for l in lines {
@@ -419,7 +429,10 @@ mod tests {
         let section = serde_json::to_string(&BenchmarkProgress::Section { section: 4 }).unwrap();
         assert!(section.contains("\"kind\":\"section\""), "got: {section}");
         assert!(section.contains("\"section\":4"), "got: {section}");
-        assert!(!section.contains("percent"), "no fabricated percent: {section}");
+        assert!(
+            !section.contains("percent"),
+            "no fabricated percent: {section}"
+        );
     }
 
     // ── BenchmarkResult shape assertion (B5) ─────────────────────────────────
@@ -445,7 +458,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_concurrent() {
         use std::sync::Arc;
-        use tokio::sync::{Mutex, oneshot};
+        use tokio::sync::{oneshot, Mutex};
 
         // Minimal AppState construction — just the field we need.
         let benchmark_cancel_tx: Arc<Mutex<Option<oneshot::Sender<()>>>> =
@@ -474,7 +487,7 @@ mod tests {
     #[tokio::test]
     async fn can_rerun_after_cancel() {
         use std::sync::Arc;
-        use tokio::sync::{Mutex, oneshot};
+        use tokio::sync::{oneshot, Mutex};
 
         let benchmark_cancel_tx: Arc<Mutex<Option<oneshot::Sender<()>>>> =
             Arc::new(Mutex::new(None));

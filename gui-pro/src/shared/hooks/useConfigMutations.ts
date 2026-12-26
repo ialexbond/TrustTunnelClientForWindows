@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { i18n as I18nType } from "i18next";
 import type { ConfigSummary } from "./useConfigList";
 import type { VpnStatus } from "../types";
 import { ADAPTER_CONFLICT_EVENT, type AdapterConflictEvent } from "../ipc/events";
-import { formatError } from "../utils/formatError";
+import { usePresentError } from "../utils/presentError";
 import { markSelfDelete, clearSelfDelete } from "../utils/selfDeleteGuard";
 import type { ConfirmFn } from "../ui/ConfirmDialogProvider";
 
@@ -63,8 +63,12 @@ interface UseConfigMutationsParams {
   reloadAndReveal: () => Promise<void> | void;
   /** The danger confirm dialog (useConfirm) — the delete gate. */
   confirm: ConfirmFn;
-  /** Push a snackbar (success default, "error" for a failure). */
-  pushSnack: (message: string, variant?: "success" | "error") => void;
+  /** Push a snackbar (success default, "error" for a failure; `detail` feeds the copy button). */
+  pushSnack: (
+    message: string,
+    variant?: "success" | "error",
+    options?: { detail?: string },
+  ) => void;
   /** i18n translate. */
   t: I18nType["t"];
 }
@@ -93,6 +97,9 @@ export function useConfigMutations({
   pushSnack,
   t,
 }: UseConfigMutationsParams): UseConfigMutationsResult {
+  // D-09: a caught error never reaches the screen raw. The action sentence is shown, the
+  // redacted raw text rides along as the snackbar's copyable detail.
+  const presentError = usePresentError();
   // ─── configs-changed: silent refresh the INSTANT the config data dir changes on disk ───
   // (IN-31) A config added/removed externally (e.g. deleted in the file manager). The Rust
   // fs-watcher emits `configs-changed`; we silent-refresh (no skeleton, scroll preserved) so a
@@ -125,7 +132,7 @@ export function useConfigMutations({
       unlisten.then((f) => f());
     };
   }, []);
-  // Fable review #151: clear a stale conflict at the START of each connect attempt. The Rust
+  // review #151: clear a stale conflict at the START of each connect attempt. The Rust
   // detection thread re-emits `vpn-adapter-conflict` ~1s after every vpn_connect, so a conflict
   // that is STILL present re-shows on its own; one the user already resolved (disabled the other
   // VPN — the banner's own advice) produces no event, so the banner correctly disappears instead
@@ -151,13 +158,20 @@ export function useConfigMutations({
         await reloadAndReveal(); // IN-45: a duplicate is a user add → reveal the new copy
         pushSnack(t("connection.snackbar.config_duplicated"));
       } catch (e) {
-        pushSnack(formatError(e), "error");
+        const { text, detail } = presentError(e, "errors.action.duplicate_config");
+        pushSnack(text, "error", detail ? { detail } : undefined);
       }
     },
-    [reloadAndReveal, pushSnack, t],
+    [reloadAndReveal, pushSnack, presentError, t],
   );
 
   // ─── Delete (LIVE active = disconnect-then-delete, D-03; last → empty) ───
+  // The dialog stays open as long as the user likes. What decides about the tunnel after the answer
+  // is read from here: the values of the render the dialog was opened in may be long out of date.
+  const nowRef = useRef({ isLiveActive, isSwitching, activeConfigPath, onDisconnect });
+  useEffect(() => {
+    nowRef.current = { isLiveActive, isSwitching, activeConfigPath, onDisconnect };
+  });
   const handleDelete = useCallback(
     async (config: ConfigSummary) => {
       // Phase 14 (FAB-05): the delete confirm is ASYNC — the user may sit on the dialog while a
@@ -174,7 +188,6 @@ export function useConfigMutations({
           : t("connection.delete.body", { name: config.name }),
         variant: "danger",
         confirmText: activeAtOpen ? t("connection.delete.confirm_active") : t("connection.delete.confirm"),
-        cancelText: t("connection.delete.cancel"),
         // FAB-05: block the confirm while a switch is in flight — a delete landing mid-swap would
         // race the teardown/reconnect (and delete the .toml the swap is connecting).
         confirmDisabled: isSwitching,
@@ -182,12 +195,14 @@ export function useConfigMutations({
       if (!ok) return;
       // FAB-05: re-check at CONFIRM time. If a switch is in flight now (started while the dialog was
       // open), abort the delete entirely — the swap owns the connection lifecycle right now.
-      if (isSwitching) return;
+      const now = nowRef.current;
+      if (now.isSwitching) return;
+      const activeConfigPath = now.activeConfigPath;
       try {
         // D-03: an ACTIVE config must disconnect BEFORE the file is removed — never delete
         // the .toml out from under a live tunnel. Re-evaluate active at CONFIRM time (the active
         // config may have changed while the dialog was open).
-        if (isLiveActive(config.path)) await onDisconnect();
+        if (now.isLiveActive(config.path)) await now.onDisconnect();
         // B2 (16-UAT round 2): mark the paths this in-app delete will remove so the fs-watcher on
         // the ACTIVE config does not raise a SECOND (red) «Конфиг удалён» snackbar on top of the
         // green success below (the double-snackbar bug). We mark both the card's own path AND the
@@ -196,7 +211,7 @@ export function useConfigMutations({
         // sweeps same-server twins, but only the ACTIVE `.toml` is watched, so marking the active
         // path is sufficient to suppress the one watcher event a sweep can trigger.
         //
-        // #7 (Fable re-review): the mark is set HERE — AFTER `await onDisconnect()`, immediately
+        // #7 (re-review): the mark is set HERE — AFTER `await onDisconnect()`, immediately
         // before invoke("delete_config") — NOT before the disconnect. The disconnect teardown can
         // take up to ~7s (graceful 1.5s + hard-kill confirm + DNS restore); marking before it
         // meant the guard's TTL could expire DURING the disconnect, so the mark was already gone by
@@ -235,7 +250,8 @@ export function useConfigMutations({
             : t("connection.snackbar.config_deleted"),
         );
       } catch (e) {
-        pushSnack(formatError(e), "error");
+        const { text, detail } = presentError(e, "errors.action.delete_config");
+        pushSnack(text, "error", detail ? { detail } : undefined);
       } finally {
         // Clear the guard once the reload has settled (a TTL backstop in the guard clears it
         // anyway if this is skipped). After this point a GENUINE external delete of the same
@@ -244,7 +260,15 @@ export function useConfigMutations({
         if (activeConfigPath) clearSelfDelete(activeConfigPath);
       }
     },
-    [isLiveActive, isSwitching, activeConfigPath, confirm, onDisconnect, reload, pushSnack, t],
+    [
+      isLiveActive,
+      isSwitching,
+      confirm,
+      reload,
+      pushSnack,
+      presentError,
+      t,
+    ],
   );
 
   // ─── Rename (Enter/✓ commits via rename_config; returns an error string on failure) ───
@@ -255,11 +279,14 @@ export function useConfigMutations({
         await reload();
         pushSnack(t("connection.snackbar.config_renamed"));
       } catch (e) {
-        // Surface the failure inline in the card's FieldError (the rename stays open).
-        return formatError(e);
+        // Surface the failure inline in the card's FieldError (the rename stays open). When
+        // there is raw detail to copy, the persistent snackbar carries it.
+        const { text, detail } = presentError(e, "errors.action.rename_config");
+        if (detail) pushSnack(text, "error", { detail });
+        return text;
       }
     },
-    [reload, pushSnack, t],
+    [reload, pushSnack, presentError, t],
   );
 
   return {

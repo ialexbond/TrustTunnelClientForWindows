@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, fireEvent, act } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, act, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
@@ -678,5 +678,59 @@ describe("ProcessPickerModal", () => {
     renderModal({ processes: duped });
     const chromeItems = screen.getAllByText("chrome.exe");
     expect(chromeItems).toHaveLength(1);
+  });
+
+  // ── Pinned footer (Phase 37, D-18) ───────────────────────────────────────────────────────────
+  //
+  // A long process list scrolls inside the window; the two terminal actions must not scroll with
+  // it, so they live in Modal's footer region.
+  describe("pinned footer", () => {
+    it("puts cancel and the confirm button inside the modal footer", () => {
+      renderModal();
+      const footer = screen.getByTestId("modal-footer");
+      expect(within(footer).getByRole("button", { name: "Отмена" })).toBeInTheDocument();
+      expect(within(footer).getByRole("button", { name: "Добавить выбранные" })).toBeInTheDocument();
+    });
+
+    it("shows the selected count on the footer confirm button and enables it", async () => {
+      renderModal();
+      await userEvent.click(screen.getByRole("checkbox", { name: "code.exe" }));
+      await userEvent.click(screen.getByRole("checkbox", { name: "node.exe" }));
+
+      const confirm = within(screen.getByTestId("modal-footer")).getByRole("button", {
+        name: "Добавить выбранные (2)",
+      });
+      expect(confirm).toBeEnabled();
+      await userEvent.click(confirm);
+      expect(onConfirm).toHaveBeenCalledWith(expect.arrayContaining(["code.exe", "node.exe"]));
+    });
+
+    it("keeps the footer confirm button disabled while nothing is selected", () => {
+      renderModal();
+      const confirm = within(screen.getByTestId("modal-footer")).getByRole("button", {
+        name: "Добавить выбранные",
+      });
+      expect(confirm).toBeDisabled();
+    });
+
+    it("closes through the footer cancel button", async () => {
+      renderModal();
+      await userEvent.click(
+        within(screen.getByTestId("modal-footer")).getByRole("button", { name: "Отмена" }),
+      );
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the file pick control in the body, not in the footer", () => {
+      renderModal();
+      const browse = screen.getByRole("button", { name: /обзор/i });
+      expect(screen.getByTestId("modal-footer")).not.toContainElement(browse);
+      expect(screen.getByTestId("modal-body")).toContainElement(browse);
+    });
+
+    it("renders the title in the pinned header", () => {
+      renderModal();
+      expect(within(screen.getByTestId("modal-header")).getByText("Выберите процессы")).toBeInTheDocument();
+    });
   });
 });

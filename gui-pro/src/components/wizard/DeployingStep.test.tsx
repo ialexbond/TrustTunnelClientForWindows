@@ -102,6 +102,61 @@ describe("DeployingStep", () => {
     expect(screen.queryByRole("button", { name: i18n.t("buttons.cancel") })).not.toBeInTheDocument();
   });
 
+  // G-39-24 (owner rule 11): the moment the cancel is pressed the screen says it is cancelling
+  // and shows no install progress: no step list, no percentages, no raw command line.
+  describe("cancelling view (G-39-24)", () => {
+    const cancellingState = () =>
+      makeWizardState({
+        step: "deploying",
+        cancellingDeploy: true,
+        camouflageEnabled: true,
+        deploySteps: {
+          connect: { step: "connect", status: "ok", message: "Connected" },
+          site: { step: "site", status: "progress", message: "Connecting the site" },
+        },
+        deployLogs: [
+          { level: "info", message: "Reading database ... 25%" },
+          { level: "info", message: "Executing: systemctl restart trusttunnel" },
+        ],
+      });
+
+    it("shows the cancelling heading and line with an indeterminate bar", () => {
+      render(<DeployingStep {...cancellingState()} />);
+      expect(screen.getByRole("heading", { name: "Отменяем установку" })).toBeVisible();
+      expect(screen.getByText("Возвращаем сервер в прежнее состояние.")).toBeVisible();
+      const bar = screen.getByRole("progressbar");
+      expect(bar).toHaveAttribute("aria-busy", "true");
+      expect(bar).not.toHaveAttribute("aria-valuenow");
+    });
+
+    it("shows no step label, no percent and no command line while cancelling", () => {
+      const { container } = render(<DeployingStep {...cancellingState()} />);
+      expect(screen.queryByText(i18n.t("wizard.steps.connect"))).not.toBeInTheDocument();
+      expect(screen.queryByText("Подключаем сайт")).not.toBeInTheDocument();
+      expect(screen.queryByText(i18n.t("wizard.deploying.overall_progress"))).not.toBeInTheDocument();
+      expect(container.textContent).not.toMatch(/%/);
+      expect(container.textContent).not.toMatch(/Executing/);
+      expect(screen.queryByText(i18n.t("wizard.deploying.title"))).not.toBeInTheDocument();
+    });
+
+    it("keeps the bottom button disabled with its spinner and the cancelling label", () => {
+      const { container } = render(<DeployingStep {...cancellingState()} />);
+      const btn = screen.getByRole("button", { name: i18n.t("wizard.deploying.cancelling") });
+      expect(btn).toBeDisabled();
+      expect(container.querySelector("button .animate-spin")).toBeInTheDocument();
+    });
+
+    it("leaves the running screen unchanged when not cancelling", () => {
+      const w = { ...cancellingState(), cancellingDeploy: false };
+      const { container } = render(<DeployingStep {...w} />);
+      expect(screen.getByText(i18n.t("wizard.deploying.title"))).toBeInTheDocument();
+      expect(screen.getByText("Подключаем сайт")).toBeInTheDocument();
+      expect(screen.getByText(i18n.t("wizard.deploying.overall_progress"))).toBeInTheDocument();
+      expect(container.textContent).toMatch(/Executing: systemctl restart trusttunnel/);
+      expect(screen.queryByText("Отменяем установку")).not.toBeInTheDocument();
+    });
+  });
+
   // #23 (06-uat): during the post-deploy FINALIZE phase the «Завершаем настройку…» label
   // now lives ON the action button (disabled + spinner) — the standalone fix_16 <p> line
   // was REMOVED so there is exactly ONE in-progress indicator at any time.
@@ -170,5 +225,48 @@ describe("DeployingStep", () => {
     render(<DeployingStep {...w} />);
     expect(screen.queryByText("CERT TT_MISSING")).not.toBeInTheDocument();
     expect(screen.getByText("Reading database ... 25%")).toBeInTheDocument();
+  });
+  // ── 39-19 (D-14): the site step is listed only when the user chose the site ──
+
+  it("lists «Подключаем сайт» when the site option is on", () => {
+    const w = makeWizardState({ step: "deploying", camouflageEnabled: true });
+    render(<DeployingStep {...w} />);
+    expect(screen.getByText("Подключаем сайт")).toBeVisible();
+  });
+
+  it("does not list «Подключаем сайт» when the site option is off", () => {
+    const w = makeWizardState({ step: "deploying", camouflageEnabled: false });
+    render(<DeployingStep {...w} />);
+    expect(screen.queryByText("Подключаем сайт")).not.toBeInTheDocument();
+  });
+
+  it("lists the site step between the protection step and the export step", () => {
+    const w = makeWizardState({ step: "deploying", camouflageEnabled: true });
+    render(<DeployingStep {...w} />);
+    const order = ["Защита сервера", "Подключаем сайт", "Экспорт конфига"].map(
+      (label) => screen.getByText(label),
+    );
+    expect(order[0].compareDocumentPosition(order[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(order[1].compareDocumentPosition(order[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("counts a site step that ended in warn as resolved: every step done gives 100 percent", () => {
+    const ids = ["connect", "auth", "check", "update", "install", "configure", "service", "security", "site", "export", "save", "done"];
+    const deploySteps = Object.fromEntries(
+      ids.map((id) => [id, { step: id, status: id === "site" ? "warn" : "ok", message: id === "site" ? "CAMOUFLAGE_UNAVAILABLE" : "ok" }]),
+    );
+    const w = makeWizardState({ step: "deploying", camouflageEnabled: true, deploySteps });
+    render(<DeployingStep {...w} />);
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "100");
+  });
+
+  // 39-62 proofread: the wizard's progress texts use the typographic ellipsis like the rest of the
+  // new strings, in both languages.
+  it.each(["ru", "en"])("writes the deploy title and the cancel label with «…», not three dots (%s)", (lng) => {
+    for (const key of ["wizard.deploying.title", "wizard.deploying.cancelling"]) {
+      const text = i18n.t(key, { lng });
+      expect(text.endsWith("…"), text).toBe(true);
+      expect(text).not.toContain("...");
+    }
   });
 });

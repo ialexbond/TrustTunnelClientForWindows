@@ -1,3 +1,5 @@
+#include <chrono>
+
 #include <gtest/gtest.h>
 
 #include "../src/process_socket_owner.h"
@@ -181,4 +183,119 @@ TEST(ProcessSocketOwner, SocksTcpSharedClientEndpointNeverChoosesFirstProcess) {
     EXPECT_EQ(select_process_socket_owner(v4(1, 40000), v4(2, 443), TCP, rows, context), 0);
     EXPECT_EQ(select_process_socket_owner(v4(3, 40000), std::nullopt, TCP, rows, context), 0);
     EXPECT_EQ(select_process_socket_owner(v4(1, 40000), v4(2, 443), TCP, rows), 200);
+}
+
+namespace {
+
+struct ReasonResult {
+    uint32_t pid;
+    ProcessSocketOwnerReason reason;
+};
+
+ReasonResult select_with_reason(const ProcessSocketAddress &source, const std::optional<ProcessSocketAddress> &destination,
+        ProcessSocketProtocol protocol, std::span<const ProcessSocketOwner> rows,
+        ProcessSocketContext context = ProcessSocketContext::TUN) {
+    // Start from a value that no branch returns, so an unset reason fails the test.
+    auto reason = static_cast<ProcessSocketOwnerReason>(99);
+    uint32_t pid = select_process_socket_owner(source, destination, protocol, rows, context, &reason);
+    return {pid, reason};
+}
+
+} // namespace
+
+TEST(ProcessSocketOwnerReason, FoundUniqueOwner) {
+    ProcessSocketOwner rows[] = {{v4(1, 40000), v4(2, 443), 100}};
+    auto result = select_with_reason(v4(1, 40000), v4(2, 443), TCP, rows);
+    EXPECT_EQ(result.pid, 100);
+    EXPECT_EQ(result.reason, ProcessSocketOwnerReason::FOUND);
+
+    // The unique-owner fallback for a differing TUN source is a found owner too.
+    ProcessSocketOwner other_source[] = {{v4(3, 40000), v4(2, 443), 100}};
+    result = select_with_reason(v4(1, 40000), v4(2, 443), TCP, other_source);
+    EXPECT_EQ(result.pid, 100);
+    EXPECT_EQ(result.reason, ProcessSocketOwnerReason::FOUND);
+}
+
+TEST(ProcessSocketOwnerReason, BadInput) {
+    ProcessSocketOwner rows[] = {{v4(1, 40000), v4(2, 443), 100}};
+    for (auto result : {
+                 select_with_reason(v4(1, 0), v4(2, 443), TCP, rows),
+                 select_with_reason({}, v4(2, 443), TCP, rows),
+                 select_with_reason(v4(1, 40000), v4(2, 443), ProcessSocketProtocol::UNKNOWN, rows),
+                 select_with_reason(v4(1, 40000), std::nullopt, TCP, rows),
+                 select_with_reason(v4(1, 40000), v4(2, 0), TCP, rows),
+                 select_with_reason(v4(1, 40000), v6(2, 443), TCP, rows),
+         }) {
+        EXPECT_EQ(result.pid, 0);
+        EXPECT_EQ(result.reason, ProcessSocketOwnerReason::BAD_INPUT);
+    }
+}
+
+TEST(ProcessSocketOwnerReason, NoRow) {
+    auto result = select_with_reason(v4(1, 40000), v4(2, 443), TCP, {});
+    EXPECT_EQ(result.pid, 0);
+    EXPECT_EQ(result.reason, ProcessSocketOwnerReason::NO_ROW);
+
+    ProcessSocketOwner other_port[] = {{v4(1, 40001), v4(2, 443), 100}};
+    result = select_with_reason(v4(1, 40000), v4(2, 443), TCP, other_port);
+    EXPECT_EQ(result.pid, 0);
+    EXPECT_EQ(result.reason, ProcessSocketOwnerReason::NO_ROW);
+}
+
+TEST(ProcessSocketOwnerReason, Ambiguous) {
+    ProcessSocketOwner exact[] = {{v4(1, 40000), v4(2, 443), 100}, {v4(1, 40000), v4(2, 443), 200}};
+    auto result = select_with_reason(v4(1, 40000), v4(2, 443), TCP, exact);
+    EXPECT_EQ(result.pid, 0);
+    EXPECT_EQ(result.reason, ProcessSocketOwnerReason::AMBIGUOUS);
+
+    ProcessSocketOwner fallback[] = {{v4(3, 40000), {}, 100}, {v4(4, 40000), {}, 200}};
+    result = select_with_reason(v4(1, 40000), std::nullopt, UDP, fallback);
+    EXPECT_EQ(result.pid, 0);
+    EXPECT_EQ(result.reason, ProcessSocketOwnerReason::AMBIGUOUS);
+}
+
+TEST(ProcessSocketOwnerReason, SystemPid) {
+    for (uint32_t reserved : {0, 4}) {
+        ProcessSocketOwner rows[] = {{v4(1, 40000), v4(2, 443), reserved}};
+        auto result = select_with_reason(v4(1, 40000), v4(2, 443), TCP, rows);
+        EXPECT_EQ(result.pid, 0);
+        EXPECT_EQ(result.reason, ProcessSocketOwnerReason::SYSTEM_PID);
+    }
+    // A reserved PID next to a user process is still a system PID, never a unique owner.
+    ProcessSocketOwner shared[] = {{v4(0, 40000), {}, 100}, {v4(0, 40000), {}, 4}};
+    auto result = select_with_reason(v4(1, 40000), std::nullopt, UDP, shared);
+    EXPECT_EQ(result.pid, 0);
+    EXPECT_EQ(result.reason, ProcessSocketOwnerReason::SYSTEM_PID);
+}
+
+TEST(ProcessSocketOwnerReason, NullPointerKeepsOldBehaviour) {
+    ProcessSocketOwner rows[] = {{v4(1, 40000), v4(2, 443), 100}};
+    EXPECT_EQ(select_process_socket_owner(v4(1, 40000), v4(2, 443), TCP, rows, ProcessSocketContext::TUN, nullptr),
+            100);
+    EXPECT_EQ(select_process_socket_owner(v4(1, 40000), v4(2, 443), TCP, {}, ProcessSocketContext::TUN, nullptr), 0);
+    EXPECT_EQ(select_process_socket_owner(v4(1, 0), v4(2, 443), TCP, rows, ProcessSocketContext::TUN, nullptr), 0);
+}
+
+TEST(OwnerCountersLine, ExactFormat) {
+    OwnerLookupCounts counts{10, 4, 1, 0, 1, 1, 1, 0};
+    EXPECT_EQ(format_owner_counters_line(counts),
+            "[OWNER] lookups=10 unknown=4 bad_input=1 no_snapshot=0 no_row=1 ambiguous=1 system_pid=1 "
+            "exe_name_failed=0");
+    EXPECT_EQ(format_owner_counters_line({}),
+            "[OWNER] lookups=0 unknown=0 bad_input=0 no_snapshot=0 no_row=0 ambiguous=0 system_pid=0 "
+            "exe_name_failed=0");
+}
+
+TEST(OwnerCountersLine, LogDue) {
+    using std::chrono::seconds;
+    // Nothing changed: never.
+    EXPECT_FALSE(owner_counters_log_due(false, std::nullopt));
+    EXPECT_FALSE(owner_counters_log_due(false, seconds{600}));
+    // Changed, but the last line is younger than 60 s.
+    EXPECT_FALSE(owner_counters_log_due(true, seconds{0}));
+    EXPECT_FALSE(owner_counters_log_due(true, seconds{59}));
+    // Changed, at least 60 s since the last line, or no line yet.
+    EXPECT_TRUE(owner_counters_log_due(true, seconds{60}));
+    EXPECT_TRUE(owner_counters_log_due(true, seconds{3600}));
+    EXPECT_TRUE(owner_counters_log_due(true, std::nullopt));
 }

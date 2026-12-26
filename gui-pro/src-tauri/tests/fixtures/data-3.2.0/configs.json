@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "configs": [
+    {
+      "id": "nl_trusttunnel_owner-69d804b0-89e273c8e1180000",
+      "name": "Дом",
+      "path": "{DATA}\\NL_TrustTunnel_owner.toml",
+      "order": 0,
+      "last_used": true,
+      "copy": false
+    },
+    {
+      "id": "config-3c3a98e1-89e2753bca380001",
+      "name": "Германия",
+      "path": "{DATA}\\config.toml",
+      "order": 1,
+      "last_used": false,
+      "copy": false
+    },
+    {
+      "id": "config-2-4ce7ef15-89e276dba0e80002",
+      "name": "Дом (копия)",
+      "path": "{DATA}\\config-2.toml",
+      "order": 2,
+      "last_used": false,
+      "copy": true
+    },
+    {
+      "id": "trusttunnel_owner-0c70fafb-89e278448b0c0003",
+      "name": "owner",
+      "path": "{DATA}\\TrustTunnel_owner.toml",
+      "order": 3,
+      "last_used": false,
+      "copy": false
+    }
+  ]
+}

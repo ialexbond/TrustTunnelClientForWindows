@@ -602,7 +602,7 @@ bool ag::DnsHandler::update_parameters(DnsHandlerParameters parameters) {
 }
 
 bool ag::DnsHandler::start_dns_proxy() {
-    m_upstream_conn_id_by_client_id.clear();
+    stat_lost_all(m_upstream_conn_id_by_client_id);
     m_client.reset();
     if (m_dns_proxy) {
         m_dns_proxy->stop();
@@ -625,6 +625,12 @@ bool ag::DnsHandler::start_dns_proxy() {
                     .socks_listener_username = m_parameters.dns_proxy_listener_username,
                     .socks_listener_password = m_parameters.dns_proxy_listener_password,
                     .cert_verify_handler = m_parameters.cert_verify_handler,
+#if defined(__APPLE__)
+                    .check_local_network_permission =
+                            [this] {
+                                this->raise_check_local_network_permission();
+                            },
+#endif // __APPLE__
 #if defined(__APPLE__) && TARGET_OS_IPHONE
                     .qos_settings = {.qos_class = ServerUpstream::vpn->parameters.qos_settings.qos_class,
                             .relative_priority = ServerUpstream::vpn->parameters.qos_settings.relative_priority}
@@ -665,8 +671,10 @@ bool ag::DnsHandler::start_dns_proxy() {
 bool ag::DnsHandler::start_system_dns_proxy() {
     SystemDnsServers servers = dns_manager_get_system_servers(ServerUpstream::vpn->parameters.network_manager->dns);
 
+    bool used_fallback_servers = false;
     if (servers.main.empty()) {
         log_handler(this, info, "System DNS servers empty");
+        used_fallback_servers = true;
         servers = {};
         for (std::string_view address : AG_UNFILTERED_DNS_IPS_V4) {
             servers.main.emplace_back(SystemDnsServer{.address = std::string{address}});
@@ -702,8 +710,16 @@ bool ag::DnsHandler::start_system_dns_proxy() {
 
     assert(!servers.main.empty() || !servers_v6.main.empty());
 
+    // Facts of the server list, overwritten on every start: how many servers and whether the unfiltered
+    // fallback replaced an empty list. Numbers only.
+    if (m_parameters.stats) {
+        m_parameters.stats->sys4n = servers.main.size();
+        m_parameters.stats->sys6n = servers_v6.main.size();
+        m_parameters.stats->sysfb = used_fallback_servers ? 1 : 0;
+    }
+
     using P = std::tuple<SystemDnsServers *, std::unique_ptr<DnsProxyAccessor> &, std::unique_ptr<DnsClient> &,
-            std::string, std::unordered_map<uint16_t, uint64_t> &>;
+            std::string, PendingByClientId &>;
     for (auto &[servers, proxy, client, tag, map] :
             {P{&servers, m_system_dns_proxy, m_system_client, "system-dns-proxy",
                      m_upstream_conn_id_by_system_client_id},
@@ -714,7 +730,9 @@ bool ag::DnsHandler::start_system_dns_proxy() {
             proxy->stop();
             proxy.reset();
         }
-        map.clear();
+        // Queries still waiting for an answer are gone with the old proxy; count them so the per-class
+        // invariant q == a + bad + unsent + lost holds across a restart.
+        stat_lost_all(map);
 
         if (servers->main.empty()) {
             continue;
@@ -730,6 +748,12 @@ bool ag::DnsHandler::start_system_dns_proxy() {
                 .fallbacks = std::move(servers->fallback),
                 .bootstraps = std::move(servers->bootstrap),
                 .cert_verify_handler = m_parameters.cert_verify_handler,
+#if defined(__APPLE__)
+                .check_local_network_permission =
+                        [this] {
+                            this->raise_check_local_network_permission();
+                        },
+#endif // __APPLE__
 #if defined(__APPLE__) && TARGET_OS_IPHONE
                 .qos_settings = {.qos_class = ServerUpstream::vpn->parameters.qos_settings.qos_class,
                         .relative_priority = ServerUpstream::vpn->parameters.qos_settings.relative_priority}
@@ -783,14 +807,16 @@ void ag::DnsHandler::system_client_ipv6_handler(void *arg, DnsClientEvent what, 
     self->client_handler(self->m_upstream_conn_id_by_system_client_ipv6_id, what, data);
 }
 
-void ag::DnsHandler::client_handler(std::unordered_map<uint16_t, uint64_t> &map, DnsClientEvent what, void *data) {
+void ag::DnsHandler::client_handler(PendingByClientId &map, DnsClientEvent what, void *data) {
     switch (what) {
     case DNS_CLIENT_RESPONSE: {
         auto *event = (DnsClientResponse *) data;
         auto node = map.extract(event->id);
         assert(!node.empty());
+        // The class was fixed when the query was sent; never recompute it here.
+        stat_answered(node.mapped(), event->data);
         if (!event->data.empty()) {
-            on_dns_response(node.mapped(), event->data);
+            forward_response(node.mapped().upstream_conn_id, event->data);
         } else {
             log_handler(this, info, "{}DNS proxy request id={} failed",
                     &map == &m_upstream_conn_id_by_system_client_id                ? "System "
@@ -811,35 +837,62 @@ void ag::DnsHandler::client_handler(std::unordered_map<uint16_t, uint64_t> &map,
 void ag::DnsHandler::on_dns_change(void *arg) {
     auto *self = (DnsHandler *) arg;
     log_handler(self, info, "Restarting system DNS proxy");
+    if (self->m_parameters.stats) {
+        ++self->m_parameters.stats->sysrst;
+    }
     self->start_system_dns_proxy();
 }
+
+#ifdef __APPLE__
+void ag::DnsHandler::raise_check_local_network_permission() {
+    ServerUpstream::vpn->parameters.handler.func(
+            ServerUpstream::vpn->parameters.handler.arg, vpn_client::EVENT_CHECK_LOCAL_NETWORK_PERMISSION, nullptr);
+}
+#endif // __APPLE__
 
 void ag::DnsHandler::on_network_change() {
     // System proxy has to be restarted with a new `outbound_interface`.
     // Assume `vpn_network_manager_set_outbound_interface` has been called before `vpn_notify_network_change`.
     log_handler(this, info, "Restarting system DNS proxy");
+    if (m_parameters.stats) {
+        ++m_parameters.stats->sysrst;
+    }
     start_system_dns_proxy();
 }
 
 void ag::DnsHandler::on_upstream_connection_closed(uint64_t upstream_conn_id) {
+    stat_listener_closed(upstream_conn_id);
     close_listener_connection_by_upstream_conn_id(upstream_conn_id);
 }
 
-void ag::DnsHandler::send_request(bool system_proxy, bool ipv6, bool tcp, uint64_t upstream_conn_id, U8View message) {
+void ag::DnsHandler::send_request(bool system_proxy, bool ipv6, bool tcp, uint64_t upstream_conn_id, U8View message,
+        bool direct, bool res) {
     auto &client = !system_proxy ? m_client : (ipv6 && m_system_client_ipv6) ? m_system_client_ipv6 : m_system_client;
+    // The class is chosen here, once, and travels with the pending query to its answer.
+    PendingDnsQuery query{
+            .upstream_conn_id = upstream_conn_id,
+            .cls = res                                  ? DnsStatClass::RES
+                    : !system_proxy                     ? DnsStatClass::VPN
+                    : (ipv6 && m_system_client_ipv6)    ? DnsStatClass::SYS6
+                                                        : DnsStatClass::SYS4,
+            .direct = direct && !res,
+    };
+    stat_sent(query);
     if (!client) {
         log_handler(this, dbg, "No DNS client, system: {}, ipv6: {}", system_proxy, ipv6);
+        stat_unsent(query);
         return;
     }
     auto request_id = client->send(message, tcp);
     if (!request_id.has_value()) {
         log_handler(this, info, "Dropping DNS request: failed to send to {}DNS proxy", system_proxy ? "system " : "");
+        stat_unsent(query);
         return;
     }
     auto &map = !system_proxy                ? m_upstream_conn_id_by_client_id
             : (ipv6 && m_system_client_ipv6) ? m_upstream_conn_id_by_system_client_ipv6_id
                                              : m_upstream_conn_id_by_system_client_id;
-    auto [_, placed] = map.emplace(*request_id, upstream_conn_id);
+    auto [_, placed] = map.emplace(*request_id, query);
     assert_use(placed);
 }
 
@@ -855,6 +908,7 @@ void ag::DnsHandler::shutdown() {
     }
     DnsHandlerServerUpstreamBase::deinit();
     DnsHandlerClientListenerBase::deinit();
+    m_pending_listener_queries.clear();
     m_client.reset();
     m_system_client.reset();
     m_system_client_ipv6.reset();
@@ -891,6 +945,8 @@ void ag::DnsHandler::on_dns_request(const ConnectionInfo &info, U8View message) 
     bool ipv6 = std::holds_alternative<SocketAddress>(info.addrs->dst)
             && std::get<SocketAddress>(info.addrs->dst).is_ipv6();
     bool tcp = (info.proto == IPPROTO_TCP);
+    // The core's own pre-resolve is counted apart (`res_*`), on whichever route it goes.
+    bool res = m_parameters.stats && is_vpn_resolver_connection(info.upstream_conn_id);
 
     if (!ServerUpstream::vpn->tunnel->endpoint_upstream_connected) {
         if (!ServerUpstream::vpn->kill_switch_on) {
@@ -900,7 +956,7 @@ void ag::DnsHandler::on_dns_request(const ConnectionInfo &info, U8View message) 
                 return;
             }
             log_handler(this, dbg, "{} qname: {} -> system DNS proxy (not connected)", info, request.name);
-            send_request(/*system proxy*/ true, ipv6, tcp, info.upstream_conn_id, message);
+            send_request(/*system proxy*/ true, ipv6, tcp, info.upstream_conn_id, message, /*direct*/ false, res);
             return;
         }
         if (vpn_network_manager_check_app_request_domain(request.name.c_str())) {
@@ -911,7 +967,7 @@ void ag::DnsHandler::on_dns_request(const ConnectionInfo &info, U8View message) 
                 return;
             }
             log_handler(this, dbg, "{} qname: {} -> system DNS proxy (not connected, app request)", info, request.name);
-            send_request(/*system proxy*/ true, ipv6, tcp, info.upstream_conn_id, message);
+            send_request(/*system proxy*/ true, ipv6, tcp, info.upstream_conn_id, message, /*direct*/ false, res);
             return;
         }
         log_handler(this, dbg, "{} qname: {} dropped: not connected, kill switch enabled", info, request.name);
@@ -924,19 +980,47 @@ void ag::DnsHandler::on_dns_request(const ConnectionInfo &info, U8View message) 
 
     if (included && m_client) {
         log_handler(this, dbg, "{} qname: {} -> DNS proxy", info, request.name);
-        send_request(/*system proxy*/ false, ipv6, tcp, info.upstream_conn_id, message);
+        send_request(/*system proxy*/ false, ipv6, tcp, info.upstream_conn_id, message, /*direct*/ false, res);
     } else if (!included && !m_parameters.alt_exclusions_route) {
         log_handler(this, dbg, "{} qname: {} -> system DNS proxy", info, request.name);
-        send_request(/*system proxy*/ true, ipv6, tcp, info.upstream_conn_id, message);
+        if (m_parameters.stats && !res) {
+            ++m_parameters.stats->dir_q;
+        }
+        send_request(/*system proxy*/ true, ipv6, tcp, info.upstream_conn_id, message, /*direct*/ true, res);
     } else {
         bool bypass = !included;
         log_handler(this, dbg, "{} qname: {} -> {}{}", info, request.name, tunnel_addr_to_str(&info.addrs->dst),
                 bypass ? " (direct upstream)" : "");
+        if (m_parameters.stats) {
+            // The product never sets `alt_exclusions_route` (the app does not expose it), so the bypass branch
+            // is counted only to make a surprise visible: `alt_q` and nothing else, no answer is tracked.
+            // Queries that go through the listener to the VPN are tracked, to count their answers.
+            if (res || !bypass) {
+                PendingDnsQuery query{info.upstream_conn_id, res ? DnsStatClass::RES : DnsStatClass::VPN, false};
+                stat_sent(query);
+                auto [pending_it, placed] =
+                        m_pending_listener_queries[info.upstream_conn_id].try_emplace(request.id, query);
+                if (!placed) {
+                    // The same DNS ID again on one connection (a retransmit): the first copy will not be answered.
+                    stat_lost(pending_it->second);
+                    pending_it->second = query;
+                }
+            } else {
+                ++m_parameters.stats->alt_q;
+            }
+        }
         send_request_as_listener(info, message, bypass);
     }
 }
 
+// Called for answers that came back through the listener path (no user DNS proxy); answers of the DNS proxies
+// go straight to `forward_response()` from `client_handler()`, where their class is already counted.
 void ag::DnsHandler::on_dns_response(uint64_t upstream_conn_id, U8View message) {
+    stat_listener_answered(upstream_conn_id, message);
+    forward_response(upstream_conn_id, message);
+}
+
+void ag::DnsHandler::forward_response(uint64_t upstream_conn_id, U8View message) {
     dns_utils::LdnsBufferPtr pkt_buffer;
     auto decode_result = dns_utils::decode_packet(message);
     if (auto *response = std::get_if<dns_utils::DecodedReply>(&decode_result)) {
@@ -962,4 +1046,133 @@ void ag::DnsHandler::on_dns_response(uint64_t upstream_conn_id, U8View message) 
         }
     }
     send_response(upstream_conn_id, message);
+}
+
+// ---- Counters of the "[DNSSTAT]" line. They touch integers only: never a name, an address or a port. ----
+
+ag::DnsClassCounters *ag::DnsHandler::stat_class(DnsStatClass cls) {
+    DnsStats *stats = m_parameters.stats;
+    if (!stats) {
+        return nullptr;
+    }
+    switch (cls) {
+    case DnsStatClass::VPN:
+        return &stats->vpn;
+    case DnsStatClass::SYS4:
+        return &stats->sys4;
+    case DnsStatClass::SYS6:
+        return &stats->sys6;
+    case DnsStatClass::PUB:
+        return &stats->pub;
+    case DnsStatClass::PUB_CF:
+        return &stats->pub_cf;
+    case DnsStatClass::RES:
+        return &stats->res;
+    }
+    return nullptr;
+}
+
+void ag::DnsHandler::stat_sent(const PendingDnsQuery &query) {
+    if (DnsClassCounters *counters = stat_class(query.cls)) {
+        ++counters->q;
+    }
+}
+
+void ag::DnsHandler::stat_unsent(const PendingDnsQuery &query) {
+    if (DnsClassCounters *counters = stat_class(query.cls)) {
+        ++counters->unsent;
+        if (query.direct) {
+            ++m_parameters.stats->dir_bad;
+        }
+    }
+}
+
+void ag::DnsHandler::stat_lost(const PendingDnsQuery &query) {
+    if (DnsClassCounters *counters = stat_class(query.cls)) {
+        ++counters->lost;
+        if (query.direct) {
+            ++m_parameters.stats->dir_bad;
+        }
+    }
+}
+
+void ag::DnsHandler::stat_lost_all(PendingByClientId &map) {
+    for (const auto &[_, query] : map) {
+        stat_lost(query);
+    }
+    map.clear();
+}
+
+// An empty `message` is a failure of the DNS client (the 30 s timeout or a closed socket). A SERVFAIL or REFUSED
+// answer is counted as bad too: the DNS proxy turns "every upstream failed" into a SERVFAIL packet, and that is
+// exactly the home-DNS failure the counters have to show.
+void ag::DnsHandler::stat_answered(const PendingDnsQuery &query, U8View message) {
+    DnsClassCounters *counters = stat_class(query.cls);
+    if (!counters) {
+        return;
+    }
+    static constexpr size_t DNS_HEADER_SIZE = 12;
+    static constexpr uint8_t RCODE_MASK = 0x0f;
+    static constexpr uint8_t RCODE_SERVFAIL = 2;
+    static constexpr uint8_t RCODE_REFUSED = 5;
+    uint8_t rcode = message.size() >= DNS_HEADER_SIZE ? (message[3] & RCODE_MASK) : RCODE_SERVFAIL;
+    bool bad = message.empty() || rcode == RCODE_SERVFAIL || rcode == RCODE_REFUSED;
+    DnsStats &stats = *m_parameters.stats;
+    if (bad) {
+        ++counters->bad;
+        if (query.direct) {
+            ++stats.dir_bad;
+        }
+        return;
+    }
+    ++counters->a;
+    if (!query.direct) {
+        return;
+    }
+    switch (query.cls) {
+    case DnsStatClass::VPN:
+        ++stats.dir_vpn;
+        break;
+    case DnsStatClass::SYS4:
+        ++stats.dir_sys4;
+        break;
+    case DnsStatClass::SYS6:
+        ++stats.dir_sys6;
+        break;
+    case DnsStatClass::PUB:
+    case DnsStatClass::PUB_CF:
+        ++stats.dir_pub;
+        break;
+    case DnsStatClass::RES:
+        break;
+    }
+}
+
+void ag::DnsHandler::stat_listener_answered(uint64_t upstream_conn_id, U8View message) {
+    if (!m_parameters.stats || message.size() < sizeof(uint16_t)) {
+        return;
+    }
+    auto conn_it = m_pending_listener_queries.find(upstream_conn_id);
+    if (conn_it == m_pending_listener_queries.end()) {
+        return;
+    }
+    uint16_t id = uint16_t(message[0] << 8) | message[1];
+    auto node = conn_it->second.extract(id);
+    if (conn_it->second.empty()) {
+        m_pending_listener_queries.erase(conn_it);
+    }
+    if (!node.empty()) {
+        stat_answered(node.mapped(), message);
+    }
+}
+
+void ag::DnsHandler::stat_listener_closed(uint64_t upstream_conn_id) {
+    auto conn_it = m_pending_listener_queries.find(upstream_conn_id);
+    if (conn_it == m_pending_listener_queries.end()) {
+        return;
+    }
+    for (const auto &[_, query] : conn_it->second) {
+        stat_lost(query);
+    }
+    m_pending_listener_queries.erase(conn_it);
 }

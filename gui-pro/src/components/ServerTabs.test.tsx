@@ -3,7 +3,6 @@ import { screen, within, fireEvent, waitFor } from "@testing-library/react";
 import { renderWithProviders } from "../test/test-utils";
 import { makeState } from "../test/fixtures";
 import i18n from "../shared/i18n";
-import { configTabDirtyRef } from "./server/ConfigurationTab";
 import { ServerTabs } from "./ServerTabs";
 
 // ServerTabs characterization (Phase 3 safety-net, Wave 1, stream 6a).
@@ -11,20 +10,15 @@ import { ServerTabs } from "./ServerTabs";
 // FIRST-EVER test for ServerTabs — there is no production code change here
 // (D-06). We pin the current chrome behavior so a Phase 4 refactor that breaks
 // the WAI-ARIA tablist, the persisted-tab logic, the disconnect confirm flow,
-// the navigate-away dirty guard, or the `service-tab-update-dot` cascade slice
-// flips this suite red.
+// or the `service-tab-update-dot` cascade slice flips this suite red.
 //
 // The five inner section components (Overview/Users/Configuration/Security/
 // Service) are mocked: they pull in heavy SSH/Tauri logic that is exercised by
 // their own per-surface plans. Mocking them keeps THIS suite focused on the
-// chrome (tablist, panels, disconnect, dirty guard, dot) and avoids coupling to
+// chrome (tablist, panels, disconnect, dot) and avoids coupling to
 // section internals. Each mock renders a unique testid so we can assert which
 // panel content is active.
 //
-// `configTabDirtyRef` is a real module-level shared ref (NOT mocked) — the
-// navigate-away guard reads `configTabDirtyRef.current`, so the tests toggle the
-// real ref to drive the guard, exactly as ConfigurationTab does in production.
-
 vi.mock("./server/OverviewSection", () => ({
   OverviewSection: ({
     onNavigate,
@@ -46,26 +40,20 @@ vi.mock("./server/OverviewSection", () => ({
 vi.mock("./server/UsersSection", () => ({
   UsersSection: () => <div data-testid="mock-users">Users content</div>,
 }));
-vi.mock("./server/ConfigurationTab", async () => {
-  // Keep the REAL configTabDirtyRef (shared module-level ref the guard reads),
-  // only stub the heavy ConfigurationTab component itself.
-  const actual = await vi.importActual<
-    typeof import("./server/ConfigurationTab")
-  >("./server/ConfigurationTab");
-  return {
-    ...actual,
-    ConfigurationTab: () => (
-      <div data-testid="mock-configuration">Configuration content</div>
-    ),
-  };
-});
+vi.mock("./server/ConfigurationTab", () => ({
+  ConfigurationTab: () => <div data-testid="mock-configuration">Configuration content</div>,
+}));
 vi.mock("./server/SecurityTabSection", () => ({
   SecurityTabSection: () => (
     <div data-testid="mock-security">Security content</div>
   ),
 }));
 vi.mock("./server/ServiceTabSection", () => ({
-  ServiceTabSection: () => <div data-testid="mock-service">Service content</div>,
+  ServiceTabSection: ({ active }: { active?: boolean }) => (
+    <div data-testid="mock-service" data-active={String(active)}>
+      Service content
+    </div>
+  ),
 }));
 
 const STORAGE_KEY = "tt_active_tab";
@@ -94,13 +82,28 @@ describe("ServerTabs", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
-    configTabDirtyRef.current = false;
     i18n.changeLanguage("ru");
   });
 
   afterEach(() => {
     localStorage.clear();
-    configTabDirtyRef.current = false;
+  });
+
+  // FE-02 (E-02): the Service section re-reads the journal level each time it is shown. All panels
+  // stay mounted, so it has to be told when its tab becomes the visible one.
+  describe("Service tab visibility (FE-02)", () => {
+    it("tells the Service section it is not shown while another tab is active", () => {
+      renderTabs();
+      expect(screen.getByTestId("mock-service")).toHaveAttribute("data-active", "false");
+    });
+
+    it("tells the Service section it is shown once its tab is selected, and not shown again after leaving", () => {
+      renderTabs();
+      fireEvent.click(document.getElementById("tab-service")!);
+      expect(screen.getByTestId("mock-service")).toHaveAttribute("data-active", "true");
+      fireEvent.click(document.getElementById("tab-overview")!);
+      expect(screen.getByTestId("mock-service")).toHaveAttribute("data-active", "false");
+    });
   });
 
   // ─── Tablist WAI-ARIA structure ────────────────────────────────────────────
@@ -110,6 +113,25 @@ describe("ServerTabs", () => {
       const tablist = screen.getByRole("tablist");
       const tabs = within(tablist).getAllByRole("tab");
       expect(tabs).toHaveLength(5);
+    });
+
+    it("a relay has only its overview and its security, and keeps the tab of other servers", () => {
+      localStorage.setItem(STORAGE_KEY, "service");
+      const serverInfo = {
+        installed: true,
+        version: "1.0.20",
+        serviceActive: false,
+        users: [],
+        relay: { active: true, port: 443, targets: [] },
+      };
+      renderTabs({ state: { serverInfo } as unknown as ReturnType<typeof makeState> });
+      const tabs = within(screen.getByRole("tablist")).getAllByRole("tab");
+      expect(tabs.map((tab) => tab.id)).toEqual(["tab-overview", "tab-security"]);
+      expect(tabs[0]).toHaveAttribute("aria-selected", "true");
+      expect(screen.queryByTestId("mock-service")).not.toBeInTheDocument();
+      fireEvent.keyDown(tabs[0], { key: "ArrowLeft" });
+      expect(tabs[1]).toHaveFocus();
+      expect(localStorage.getItem(STORAGE_KEY)).toBe("service");
     });
 
     it("each tab has aria-controls pointing at its panel + a stable id", () => {
@@ -302,85 +324,6 @@ describe("ServerTabs", () => {
     });
   });
 
-  // ─── Navigate-away dirty guard (configTabDirtyRef) ─────────────────────────
-  describe("navigate-away dirty guard", () => {
-    it("blocks a tab switch from a dirty Configuration tab when user chooses Stay", async () => {
-      localStorage.setItem(STORAGE_KEY, "configuration");
-      renderTabs();
-      configTabDirtyRef.current = true;
-      // Try to leave Configuration → Overview.
-      fireEvent.click(document.getElementById("tab-overview")!);
-      // Guard dialog appears — choose «Остаться» (Stay = cancel).
-      const stayBtn = await screen.findByRole("button", {
-        name: i18n.t("server.config.stay"),
-      });
-      fireEvent.click(stayBtn);
-      await waitFor(() =>
-        expect(document.getElementById("tab-configuration")).toHaveAttribute(
-          "aria-selected",
-          "true",
-        ),
-      );
-    });
-
-    it("allows the tab switch when user chooses Discard & leave", async () => {
-      localStorage.setItem(STORAGE_KEY, "configuration");
-      renderTabs();
-      configTabDirtyRef.current = true;
-      fireEvent.click(document.getElementById("tab-overview")!);
-      const discardBtn = await screen.findByRole("button", {
-        name: i18n.t("server.config.discard_and_leave"),
-      });
-      fireEvent.click(discardBtn);
-      await waitFor(() =>
-        expect(document.getElementById("tab-overview")).toHaveAttribute(
-          "aria-selected",
-          "true",
-        ),
-      );
-      // Discard clears the shared dirty ref.
-      expect(configTabDirtyRef.current).toBe(false);
-    });
-
-    it("disconnect from a dirty Configuration tab is blocked when user chooses Stay", async () => {
-      localStorage.setItem(STORAGE_KEY, "configuration");
-      const { onDisconnect } = renderTabs();
-      configTabDirtyRef.current = true;
-      fireEvent.click(
-        screen.getByRole("button", { name: i18n.t("control.disconnect") }),
-      );
-      // First (unsaved) guard dialog — choose Stay.
-      const stayBtn = await screen.findByRole("button", {
-        name: i18n.t("server.config.stay"),
-      });
-      fireEvent.click(stayBtn);
-      await waitFor(() =>
-        expect(screen.queryByText(i18n.t("server.config.unsaved_title"))).toBeNull(),
-      );
-      expect(onDisconnect).not.toHaveBeenCalled();
-    });
-
-    it("disconnect from a dirty Configuration tab proceeds after Discard & leave + Confirm", async () => {
-      localStorage.setItem(STORAGE_KEY, "configuration");
-      const { onDisconnect } = renderTabs();
-      configTabDirtyRef.current = true;
-      fireEvent.click(
-        screen.getByRole("button", { name: i18n.t("control.disconnect") }),
-      );
-      // 1) unsaved guard → Discard & leave.
-      const discardBtn = await screen.findByRole("button", {
-        name: i18n.t("server.config.discard_and_leave"),
-      });
-      fireEvent.click(discardBtn);
-      // 2) disconnect confirm → Confirm.
-      const confirmBtn = await screen.findByRole("button", {
-        name: i18n.t("buttons.confirm"),
-      });
-      fireEvent.click(confirmBtn);
-      await waitFor(() => expect(onDisconnect).toHaveBeenCalledTimes(1));
-    });
-  });
-
   // ─── service-tab-update-dot cascade slice ──────────────────────────────────
   describe("service-tab-update-dot (cascade slice)", () => {
     it("is visible when an update is available AND the user is NOT on the service tab", () => {
@@ -421,6 +364,55 @@ describe("ServerTabs", () => {
       await waitFor(() =>
         expect(screen.getByTestId("service-tab-update-dot")).toBeInTheDocument(),
       );
+    });
+  });
+
+  // ─── MTP-03 / D-07: the same dot also marks a pending MTProto fix ──────────
+  describe("service-tab-update-dot (MTProto fix cause, Phase 39)", () => {
+    const fixState = {
+      serverInfo: {
+        installed: true,
+        version: "1.0.34",
+        serviceActive: true,
+        users: ["u1"],
+        mtprotoFixAvailable: true,
+      },
+    } as unknown as Partial<ReturnType<typeof makeState>>;
+
+    it("lights for the MTProto upgrade alone, named «Доступно обновление MTProto»", () => {
+      renderTabs({ state: fixState as never, hasSidecarUpdate: false });
+      const dot = screen.getByTestId("service-tab-update-dot");
+      expect(dot).toBeVisible();
+      expect(dot).toHaveAttribute("role", "status");
+      expect(dot).toHaveAttribute("aria-label", "Доступно обновление MTProto");
+      expect(dot.closest('[role="tab"]')?.getAttribute("id")).toBe("tab-service");
+    });
+
+    it("keeps the protocol text when both causes are pending", () => {
+      renderTabs({ state: fixState as never, hasSidecarUpdate: true });
+      expect(screen.getByTestId("service-tab-update-dot")).toHaveAttribute(
+        "aria-label",
+        i18n.t("server.service.tab_update_available_aria"),
+      );
+    });
+
+    it("is hidden on the «Сервис» tab even with the MTProto fix pending", () => {
+      localStorage.setItem(STORAGE_KEY, "service");
+      renderTabs({ state: fixState as never, hasSidecarUpdate: false });
+      expect(screen.queryByTestId("service-tab-update-dot")).toBeNull();
+    });
+
+    it("has no dot with neither cause", () => {
+      renderTabs({ hasSidecarUpdate: false });
+      expect(screen.queryByTestId("service-tab-update-dot")).toBeNull();
+    });
+
+    it("does not call onSidecarUpdateSeen on a visit when only the MTProto fix is pending", async () => {
+      const onSidecarUpdateSeen = vi.fn();
+      renderTabs({ state: fixState as never, hasSidecarUpdate: false, onSidecarUpdateSeen });
+      fireEvent.click(document.getElementById("tab-service")!);
+      await waitFor(() => expect(screen.queryByTestId("service-tab-update-dot")).toBeNull());
+      expect(onSidecarUpdateSeen).not.toHaveBeenCalled();
     });
   });
 

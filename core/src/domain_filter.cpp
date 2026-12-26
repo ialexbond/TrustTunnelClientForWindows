@@ -19,7 +19,17 @@ enum DomainFilter::MatchFlags : uint32_t {
     DFMM_SUBDOMAINS, // match only subdomains and www. + the domain, but not the domain itself
 };
 
-DomainFilter::DomainFilter() = default;
+DomainFilter::DomainFilter()
+        : DomainFilter(DEFAULT_HOST_NAME_TTL, MIN_DIRECT_SUSPECT_TTL) {
+}
+
+DomainFilter::DomainFilter(
+        std::chrono::seconds host_name_ttl, std::chrono::seconds min_suspect_ttl, std::chrono::seconds tag_ttl)
+        : m_resolved_tags(DEFAULT_CACHE_SIZE, tag_ttl)
+        , m_resolved_hosts(DEFAULT_CACHE_SIZE, host_name_ttl)
+        , m_host_name_ttl(host_name_ttl)
+        , m_min_suspect_ttl(min_suspect_ttl) {
+}
 
 DomainFilter::~DomainFilter() = default;
 
@@ -240,17 +250,18 @@ DomainFilterMatchResult DomainFilter::match_tag(const SockAddrTag &tag) const {
     }
     if (domain) {
         if (auto explicit_match = match_explicit_domain(*domain)) {
-            return {.status = *explicit_match, .domain = domain};
+            return {.status = *explicit_match, .domain = domain, .name_from_cache = true};
         }
     }
     if (m_explicit_defaults && m_explicit_defaults->match_tag(tag).status == DFMS_EXCLUSION) {
         return {.status = DFMS_DEFAULT_OVERRIDE, .domain = domain};
     }
     bool explicit_address = m_explicit_exclusions && m_explicit_exclusions->match_tag(tag).status == DFMS_EXCLUSION;
-    if (!explicit_address && m_default_overrides
-            && ((domain && m_default_overrides->match_domain(*domain) == DFMS_EXCLUSION)
-                    || m_default_overrides->match_tag(tag).status == DFMS_EXCLUSION)) {
-        return {.status = DFMS_DEFAULT_OVERRIDE, .domain = domain};
+    if (!explicit_address && m_default_overrides) {
+        bool override_by_name = domain && m_default_overrides->match_domain(*domain) == DFMS_EXCLUSION;
+        if (override_by_name || m_default_overrides->match_tag(tag).status == DFMS_EXCLUSION) {
+            return {.status = DFMS_DEFAULT_OVERRIDE, .domain = domain, .name_from_cache = override_by_name};
+        }
     }
 
     SocketAddress addr_no_port = tag.addr;
@@ -280,19 +291,114 @@ DomainFilterMatchResult DomainFilter::match_tag(const SockAddrTag &tag) const {
                 || (m_explicit_defaults && !m_explicit_defaults->m_domains.empty());
         result.status = !domain && has_domain_override ? DFMS_SUSPECT_EXCLUSION : DFMS_EXCLUSION;
         result.domain = domain;
+        // Without the cached name this address would be a suspect: the name turned it into a direct route.
+        result.name_from_cache = domain && !explicit_address && has_domain_override;
+        if (result.status == DFMS_SUSPECT_EXCLUSION) {
+            // The same program reached this server only under a name no override claims: its
+            // nameless flows (call media) follow the address rule like the page did.
+            if (auto name = host_name(addr_no_port, tag.appname);
+                    name && match_domain(*name) != DFMS_DEFAULT_OVERRIDE) {
+                log_filter(this, dbg, "Nameless flow {}#{} follows {}", tag.addr, tag.appname, *name);
+                result.status = DFMS_EXCLUSION;
+                result.domain = std::move(name);
+                // The direct route comes from the name memory, not from the address: where the port
+                // allows a scan, the tunnel reads the new connection's own name first (EC-25, D-06).
+                result.name_from_cache = true;
+            }
+        }
     } else if (domain) {
         log_filter(this, dbg, "Cache hit: {}#{} -> {}", tag.addr, tag.appname, *domain);
         result.status = match_domain(*domain);
         result.domain = *domain;
+        result.name_from_cache = true;
     } else if (m_exclusion_suspects.get(addr_no_port)) {
         result.status = DFMS_SUSPECT_EXCLUSION;
+        // The DNS answer for a listed name pointed here, and the same program reached this server
+        // only under listed names: its nameless flows (call media on a non-scannable port) follow
+        // that site's rule instead of the tunnel default.
+        if (auto name = host_name(addr_no_port, tag.appname); name && match_domain(*name) == DFMS_EXCLUSION) {
+            log_filter(this, dbg, "Nameless flow {}#{} follows {}", tag.addr, tag.appname, *name);
+            result.status = DFMS_EXCLUSION;
+            result.domain = std::move(name);
+            result.name_from_cache = true; // as above: a remembered name is not the new connection's name
+        }
     }
 
     return result;
 }
 
+bool DomainFilter::conflict_expired(const ResolvedHost &host) const {
+    return host.name.empty() && std::chrono::steady_clock::now() - host.conflict_since >= m_host_name_ttl;
+}
+
+std::optional<std::string> DomainFilter::host_name(const SocketAddress &addr_no_port, const std::string &app) const {
+    // An unknown owner is not one program: its flows must not share a name memory.
+    if (app.empty()) {
+        return std::nullopt;
+    }
+    SockAddrTag key{addr_no_port, app};
+    auto cached = m_resolved_hosts.get(key);
+    if (!cached) {
+        return std::nullopt;
+    }
+    if (cached->name.empty()) {
+        if (conflict_expired(*cached)) {
+            m_resolved_hosts.erase(key);
+        }
+        return std::nullopt;
+    }
+    return cached->name;
+}
+
+bool DomainFilter::has_vpn_domain_rules() const {
+    auto has_domains = [](const DomainFilter *filter) {
+        return filter != nullptr && !filter->m_domains.empty();
+    };
+    if (m_mode == VPN_MODE_SELECTIVE) {
+        // An exclusion is the site that goes through the VPN there.
+        return !m_domains.empty() || has_domains(m_explicit_exclusions.get());
+    }
+    return has_domains(m_default_overrides.get()) || has_domains(m_explicit_defaults.get());
+}
+
+std::optional<std::string> DomainFilter::known_direct_host(const SocketAddress &addr, const std::string &app) const {
+    SocketAddress addr_no_port = addr;
+    addr_no_port.set_port(0);
+    std::optional<std::string> name = host_name(addr_no_port, app);
+    if (!name) {
+        return std::nullopt;
+    }
+    // The same predicate that turns a found name into the direct action: an exclusion in the general mode, a
+    // default-route override in the selective mode.
+    DomainFilterMatchStatus direct = m_mode == VPN_MODE_SELECTIVE ? DFMS_DEFAULT_OVERRIDE : DFMS_EXCLUSION;
+    if (match_domain(*name) != direct) {
+        return std::nullopt;
+    }
+    return name;
+}
+
 void DomainFilter::add_resolved_tag(SockAddrTag tag, std::string domain) {
     log_filter(this, dbg, "{}#{} -> {}", tag.addr, tag.appname, domain);
+
+    // Nameless flows of an unknown owner stay conservative, so there is nothing to remember.
+    if (!tag.appname.empty()) {
+        SockAddrTag host{tag.addr, tag.appname};
+        host.addr.set_port(0);
+        std::optional<ResolvedHost> known;
+        if (auto cached = m_resolved_hosts.get(host); cached && !conflict_expired(*cached)) {
+            known = *cached;
+        }
+        if (!known) {
+            m_resolved_hosts.insert(std::move(host), ResolvedHost{.name = domain});
+        } else if (!known->name.empty() && known->name != domain && match_domain(known->name) != match_domain(domain)) {
+            // Names with different routes on one server: nameless flows keep the conservative default.
+            m_resolved_hosts.insert(
+                    std::move(host), ResolvedHost{.conflict_since = std::chrono::steady_clock::now()});
+        } else {
+            // Keeps the stored struct as is, so an existing marker never gets a newer time.
+            m_resolved_hosts.insert(std::move(host), std::move(*known));
+        }
+    }
 
     m_resolved_tags.insert(std::move(tag), std::move(domain));
 }
@@ -302,7 +408,9 @@ void DomainFilter::add_exclusion_suspect(const SocketAddress &addr_, std::chrono
     addr.set_port(0);
     log_filter(this, dbg, "{} / {}", addr.host_str(/*ipv6_brackets=*/true), ttl);
 
-    m_exclusion_suspects.insert(addr, 0, ttl, /*preserve_longer_timeout=*/true);
+    // A short TTL from the home DNS must not let the hint lapse before the program connects.
+    // The hint only makes a flow scan its name; the route is still decided by the name.
+    m_exclusion_suspects.insert(addr, 0, std::max(ttl, m_min_suspect_ttl), /*preserve_longer_timeout=*/true);
 }
 
 std::vector<std::string_view> DomainFilter::get_resolvable_exclusions() const {

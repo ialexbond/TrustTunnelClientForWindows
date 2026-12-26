@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
-const EXPECTED_VERSION = "1.1.11";
+const EXPECTED_VERSION = "1.3.0";
 const EXPECTED_POLICY_VERSION = "1";
 const EXPECTED_ENDPOINT_PROBE_VERSION = "1";
 const EXPECTED_CLEANUP_VERSION = "1";

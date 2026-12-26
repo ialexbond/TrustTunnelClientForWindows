@@ -82,7 +82,7 @@ use crate::commands::paths::validate_app_path;
 /// dial target anyway, so behavior is unchanged). The PORT always comes from the first
 /// `addresses` entry's `:port` suffix, defaulting to 443 when absent. NEVER reads
 /// `endpoint.password` (D-29).
-fn read_endpoint_host_port(content: &str) -> Result<(String, u16), String> {
+pub(crate) fn read_endpoint_host_port(content: &str) -> Result<(String, u16), String> {
     let v: toml::Value =
         toml::from_str(content).map_err(|e| format!("Failed to parse config: {e}"))?;
     let ep = v
@@ -90,13 +90,24 @@ fn read_endpoint_host_port(content: &str) -> Result<(String, u16), String> {
         .and_then(|e| e.as_table())
         .ok_or("Config has no [endpoint] section")?;
 
-    // The first address entry, "host:port" — used for the port, and for the host when
-    // there is no named hostname.
-    let first_addr = ep
+    // The address entry to read, "host:port" — used for the port, and for the host when there is
+    // no named hostname. The first IPv4 literal when the list has one, else the first entry:
+    // profiles made by the app list [IPv4, IPv6], but a profile made on the server may list IPv6
+    // first, and on a network without IPv6 probing that entry reads «Недоступен» although the core
+    // connects over IPv4. The egress guard (`config_dial_ip`) shares this choice, and IPv4 is also
+    // the family it prefers for a resolved name.
+    let entries: Vec<&str> = ep
         .get("addresses")
         .and_then(|a| a.as_array())
-        .and_then(|a| a.first())
-        .and_then(|s| s.as_str());
+        .map(|a| a.iter().filter_map(|s| s.as_str()).collect())
+        .unwrap_or_default();
+    let first_addr = entries
+        .iter()
+        .copied()
+        .find(|entry| {
+            host_from_addr(entry).is_some_and(|host| host.parse::<std::net::Ipv4Addr>().is_ok())
+        })
+        .or_else(|| entries.first().copied());
 
     // Port: parse the `:port` suffix of the first address. WR-04: a PRESENT-but-invalid port
     // (`:99999`, `:abc`) is a corrupt config — surface it as an error (the command maps that to
@@ -131,6 +142,40 @@ fn read_endpoint_host_port(content: &str) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
+/// Every host a profile's endpoint can be reached by: the `[endpoint]` hostname and the host of
+/// every `addresses` entry, lowercased, without the port or IPv6 brackets, in file order and
+/// without repeats. Used to match a VPN profile to saved SSH access and to the live session.
+/// Never reads the endpoint password (D-29). An unreadable profile has no hosts.
+pub(crate) fn profile_endpoint_hosts(content: &str) -> Vec<String> {
+    let Ok(profile) = toml::from_str::<toml::Value>(content) else {
+        return Vec::new();
+    };
+    let Some(endpoint) = profile.get("endpoint").and_then(|e| e.as_table()) else {
+        return Vec::new();
+    };
+    let mut hosts: Vec<String> = Vec::new();
+    let mut push = |host: &str| {
+        let host = host
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    };
+    if let Some(name) = endpoint.get("hostname").and_then(|h| h.as_str()) {
+        push(name);
+    }
+    if let Some(addresses) = endpoint.get("addresses").and_then(|a| a.as_array()) {
+        for address in addresses.iter().filter_map(|a| a.as_str()) {
+            if let Some(host) = host_from_addr(address) {
+                push(&host);
+            }
+        }
+    }
+    hosts
+}
+
 /// How long a DNS lookup of the endpoint hostname may take before the egress guard gives up and
 /// connects with no override. Short on purpose: this sits on the connect path, and a stalled
 /// resolver must never hold the connect hostage — losing the override only costs the guard, which
@@ -158,6 +203,7 @@ const DIAL_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// before. Bounded by `DIAL_RESOLVE_TIMEOUT` on a detached thread so a hung resolver cannot stall
 /// the connect.
 pub(crate) fn config_dial_ip(config_path: &str) -> Option<std::net::IpAddr> {
+    servers().looked_up = None;
     let content = std::fs::read_to_string(config_path).ok()?;
     let (host, port) = read_endpoint_host_port(&content).ok()?;
     // Strip brackets off a literal IPv6 (`[::1]`) before parsing.
@@ -165,7 +211,105 @@ pub(crate) fn config_dial_ip(config_path: &str) -> Option<std::net::IpAddr> {
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
         return Some(ip);
     }
-    resolve_host_bounded(trimmed, port)
+    let ip = resolve_host_bounded(trimmed, port)?;
+    servers().looked_up = Some((trimmed.to_string(), ip));
+    Some(ip)
+}
+
+/// A server by its name, and the address it had. A dead tunnel takes the system resolver with it,
+/// so the server of a lost session cannot be found by its name any more. Memory only.
+pub(crate) type KnownServer = (String, std::net::IpAddr);
+
+struct Servers {
+    /// What the lookup before the newest start of a core found; nothing for a server that the
+    /// profile gives by its address.
+    looked_up: Option<KnownServer>,
+    /// The same of the last core that connected. A lookup alone proves nothing: the login page of
+    /// a hotel network answers for every name.
+    connected_to: Option<KnownServer>,
+}
+
+static SERVERS: std::sync::Mutex<Servers> = std::sync::Mutex::new(Servers {
+    looked_up: None,
+    connected_to: None,
+});
+
+fn servers() -> std::sync::MutexGuard<'static, Servers> {
+    SERVERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Servers {
+    fn note_connected(&mut self) {
+        if self.looked_up.is_some() {
+            self.connected_to.clone_from(&self.looked_up);
+        }
+    }
+
+    /// The server a core last connected to, when `host` is its name.
+    fn known(&self, host: &str) -> Option<KnownServer> {
+        let same = |(name, _): &&KnownServer| name.eq_ignore_ascii_case(host);
+        self.connected_to.as_ref().filter(same).cloned()
+    }
+}
+
+/// The newest core has connected.
+pub(crate) fn note_server_connected() {
+    servers().note_connected();
+}
+
+/// A name that cannot be looked up now, and the address it had for the core that last connected.
+pub(crate) type LostName = (String, Option<std::net::IpAddr>);
+
+/// The names this profile dials.
+fn dialled_names(content: &str) -> Vec<String> {
+    let Ok(profile) = toml::from_str::<toml::Value>(content) else {
+        return Vec::new();
+    };
+    let addresses = profile.get("endpoint").and_then(|e| e.get("addresses"));
+    let mut names: Vec<String> = Vec::new();
+    for entry in addresses
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str())
+    {
+        // The core marks an entry that is a relay this way.
+        let host = host_from_addr(entry.strip_prefix('|').unwrap_or(entry))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let literal = host.trim_matches(|c| c == '[' || c == ']');
+        if !literal.is_empty()
+            && literal.parse::<std::net::IpAddr>().is_err()
+            && !names.contains(&host)
+        {
+            names.push(host);
+        }
+    }
+    names
+}
+
+/// Every name of this profile that cannot be looked up now. All are asked at once, so this takes no
+/// longer than one lookup.
+pub(crate) fn lost_names(config_path: &str) -> Vec<LostName> {
+    let content = std::fs::read_to_string(config_path).unwrap_or_default();
+    let lookups: Vec<_> = dialled_names(&content)
+        .into_iter()
+        .map(|name| {
+            std::thread::spawn(move || {
+                let found = resolve_host_bounded(&name, DEFAULT_ENDPOINT_PORT).is_some();
+                (found, name)
+            })
+        })
+        .collect();
+    lookups
+        .into_iter()
+        .filter_map(|lookup| lookup.join().ok())
+        .filter(|(found, _)| !found)
+        .map(|(_, name)| {
+            let address = servers().known(&name).map(|(_, ip)| ip);
+            (name, address)
+        })
+        .collect()
 }
 
 /// Resolve `host:port` to a single address, giving up after `DIAL_RESOLVE_TIMEOUT`.
@@ -179,7 +323,10 @@ fn resolve_host_bounded(host: &str, port: u16) -> Option<std::net::IpAddr> {
     let (tx, rx) = std::sync::mpsc::channel();
     let target = format!("{host}:{port}");
     std::thread::spawn(move || {
-        let resolved = target.to_socket_addrs().ok().map(|it| it.collect::<Vec<_>>());
+        let resolved = target
+            .to_socket_addrs()
+            .ok()
+            .map(|it| it.collect::<Vec<_>>());
         // The receiver may already have timed out and gone away — that is fine, drop the result.
         let _ = tx.send(resolved);
     });
@@ -312,7 +459,10 @@ async fn sample_measurement(
     match outcome {
         Ok(PingResult::Ok { ms }) => (
             PingResult::Ok { ms },
-            ProbeSample { outcome: ProbeOutcome::Connected, elapsed_ms },
+            ProbeSample {
+                outcome: ProbeOutcome::Connected,
+                elapsed_ms,
+            },
         ),
         // A completed native socket measurement confirmed a connection failure.
         Ok(PingResult::Unreachable) => (
@@ -324,12 +474,18 @@ async fn sample_measurement(
         ),
         Ok(PingResult::NoData) => (
             PingResult::NoData,
-            ProbeSample { outcome: ProbeOutcome::Unavailable, elapsed_ms },
+            ProbeSample {
+                outcome: ProbeOutcome::Unavailable,
+                elapsed_ms,
+            },
         ),
         // A helper/startup/capability/DNS deadline does not prove a dead server.
         Err(_) => (
             PingResult::NoData,
-            ProbeSample { outcome: ProbeOutcome::Unavailable, elapsed_ms },
+            ProbeSample {
+                outcome: ProbeOutcome::Unavailable,
+                elapsed_ms,
+            },
         ),
     }
 }
@@ -366,8 +522,11 @@ fn parse_native_probe_reply(output: &[u8], timeout_ms: u64) -> PingResult {
 fn native_probe_help_supported(exit: Option<i32>, stdout: &[u8]) -> bool {
     matches!(exit, Some(0 | 1))
         && std::str::from_utf8(stdout).is_ok_and(|text| {
-            text.split_whitespace().any(|word| word == "--endpoint-probe-version")
-                && text.split_whitespace().any(|word| word == "--probe-endpoint")
+            text.split_whitespace()
+                .any(|word| word == "--endpoint-probe-version")
+                && text
+                    .split_whitespace()
+                    .any(|word| word == "--probe-endpoint")
         })
 }
 
@@ -377,12 +536,19 @@ fn native_probe_binary() -> Option<std::path::PathBuf> {
         return Some(path.into());
     }
     std::env::current_exe().ok().map(|exe| {
-        exe.with_file_name(if cfg!(windows) { "trusttunnel_client.exe" } else { "trusttunnel_client" })
+        exe.with_file_name(if cfg!(windows) {
+            "trusttunnel_client.exe"
+        } else {
+            "trusttunnel_client"
+        })
     })
 }
 
 trait ProbeExecutor: Send + Sync {
-    fn run(&self, args: &[&str]) -> impl std::future::Future<Output = Option<std::process::Output>> + Send;
+    fn run(
+        &self,
+        args: &[&str],
+    ) -> impl std::future::Future<Output = Option<std::process::Output>> + Send;
 }
 
 struct NativeProbeExecutor(std::path::PathBuf);
@@ -400,26 +566,50 @@ impl ProbeExecutor for NativeProbeExecutor {
 /// Numeric RTT comes only from a socket pinned to physical egress in the SAME
 /// core executable permitted by the active Kill Switch. No GUI TCP fallback:
 /// TUN early acknowledgement can finish that connect before a remote SYN exists.
-async fn native_tcp_measurement(executor: &impl ProbeExecutor, host: &str, port: u16, timeout_ms: u64) -> PingResult {
+async fn native_tcp_measurement(
+    executor: &impl ProbeExecutor,
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+) -> PingResult {
     let started = std::time::Instant::now();
     if port == 0 {
         return PingResult::NoData;
     }
-    if validate_ping_host(host).is_err() {
+    if validate_ping_host(host).is_err() || !native_probe_supported(executor).await {
         return PingResult::NoData;
     }
+    let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+    native_tcp_probe(executor, host, port, remaining).await
+}
+
+async fn native_probe_supported(executor: &impl ProbeExecutor) -> bool {
     // Old cores may start a default config when given an unknown flag. Only the
     // standard --help is safe before capability advertisement has been verified.
-    let Some(help) = executor.run(&["--help"]).await else { return PingResult::NoData; };
+    let Some(help) = executor.run(&["--help"]).await else {
+        return false;
+    };
     if !native_probe_help_supported(help.status.code(), &help.stdout) {
-        return PingResult::NoData;
+        return false;
     }
-    let Some(version) = executor.run(&["--endpoint-probe-version"]).await else { return PingResult::NoData; };
-    if !version.status.success() || version.stdout != b"1\n" && version.stdout != b"1\r\n" {
-        return PingResult::NoData;
-    }
+    let Some(version) = executor.run(&["--endpoint-probe-version"]).await else {
+        return false;
+    };
+    version.status.success() && (version.stdout == b"1\n" || version.stdout == b"1\r\n")
+}
+
+/// Call it only for a valid host and a core that supports the probe.
+async fn native_tcp_probe(
+    executor: &impl ProbeExecutor,
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+) -> PingResult {
+    let started = std::time::Instant::now();
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let Ok(addresses) = tokio::net::lookup_host((host, port)).await else { return PingResult::NoData; };
+    let Ok(addresses) = tokio::net::lookup_host((host, port)).await else {
+        return PingResult::NoData;
+    };
     let mut addresses: Vec<_> = addresses.collect();
     addresses.sort_by_key(|address| !address.is_ipv4());
     addresses.dedup();
@@ -434,35 +624,137 @@ async fn native_tcp_measurement(executor: &impl ProbeExecutor, host: &str, port:
             return PingResult::NoData;
         }
         let budget = native_budget.to_string();
-        let Some(output) = executor.run(&["--probe-endpoint", &address, "--probe-timeout-ms", &budget]).await else { continue; };
+        let Some(output) = executor
+            .run(&["--probe-endpoint", &address, "--probe-timeout-ms", &budget])
+            .await
+        else {
+            continue;
+        };
         if !output.status.success() {
             continue;
         }
         match parse_native_probe_reply(&output.stdout, native_budget) {
             ok @ PingResult::Ok { .. } => return ok,
             PingResult::Unreachable => verdict = PingResult::Unreachable,
-            PingResult::NoData => {},
+            PingResult::NoData => {}
         }
     }
     verdict
 }
 
-async fn probe_tcp_sampled(host: &str, port: u16, timeout_ms: u64) -> (PingResult, ProbeSample) {
-    let Some(binary) = native_probe_binary() else {
-        return (PingResult::NoData, ProbeSample {outcome: ProbeOutcome::Unavailable, elapsed_ms: 0});
-    };
-    probe_tcp_sampled_with_executor(&NativeProbeExecutor(binary), host, port, timeout_ms).await
-}
-
-async fn probe_tcp_sampled_with_executor(executor: &impl ProbeExecutor, host: &str, port: u16, timeout_ms: u64) -> (PingResult, ProbeSample) {
+async fn probe_tcp_sampled_with_executor(
+    executor: &impl ProbeExecutor,
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+) -> (PingResult, ProbeSample) {
     if timeout_ms == 0 {
-        return (PingResult::NoData, ProbeSample {outcome: ProbeOutcome::Unavailable, elapsed_ms: 0});
+        return (
+            PingResult::NoData,
+            ProbeSample {
+                outcome: ProbeOutcome::Unavailable,
+                elapsed_ms: 0,
+            },
+        );
     }
-    sample_measurement(native_tcp_measurement(executor, host, port, timeout_ms), timeout_ms).await
+    sample_measurement(
+        native_tcp_measurement(executor, host, port, timeout_ms),
+        timeout_ms,
+    )
+    .await
 }
 
-pub(crate) async fn probe_endpoint_latency(host: &str, port: u16, timeout_ms: u64) -> PingResult {
-    probe_tcp_sampled(host, port, timeout_ms).await.0
+/// How long a server may take to answer. The silent server of a dead session delays the switch to
+/// another one by no more than this.
+const SERVER_ANSWER_TIMEOUT_MS: u64 = 3000;
+
+/// How much earlier each question ends, so that its verdict still arrives in time on a busy computer.
+const SERVER_VERDICT_MARGIN_MS: u64 = 400;
+
+/// How many times a server is asked, one question this long after another. A filter on the way
+/// may leave a connection without an answer for good, whatever is repeated on it, and let the next
+/// one pass, so every question goes over a connection of its own.
+const SERVER_QUESTIONS: u32 = 4;
+const SERVER_QUESTION_GAP: Duration = Duration::from_millis(500);
+
+/// A question with less time than this says nothing by its silence: starting the core program can
+/// eat the time on a busy computer.
+const SERVER_FAIR_TIME_MS: u64 = 900;
+
+/// Ask the server of a dead session directly, past the tunnel, whether it still answers.
+pub(crate) async fn ask_lost_server(config_path: &str) -> PingResult {
+    let endpoint = std::fs::read_to_string(config_path)
+        .map_err(|_| String::new())
+        .and_then(|content| read_endpoint_host_port(&content));
+    let Ok((host, port)) = endpoint else {
+        return PingResult::NoData;
+    };
+    let known = servers().known(&host);
+    let host = known.map_or(host, |(_, ip)| ip.to_string());
+    ask_endpoint(&host, port).await
+}
+
+/// Ask a server past the tunnel whether it answers on `port`, and how fast.
+pub(crate) async fn ask_endpoint(host: &str, port: u16) -> PingResult {
+    match native_probe_binary() {
+        Some(binary) => ask_server(&NativeProbeExecutor(binary), host, port).await,
+        None => PingResult::NoData,
+    }
+}
+
+async fn ask_server(executor: &impl ProbeExecutor, host: &str, port: u16) -> PingResult {
+    if port == 0 || validate_ping_host(host).is_err() {
+        return PingResult::NoData;
+    }
+    let started = std::time::Instant::now();
+    let questions = async {
+        if !native_probe_supported(executor).await {
+            return PingResult::NoData;
+        }
+        first_answer(SERVER_QUESTION_GAP, || async {
+            let budget = (SERVER_ANSWER_TIMEOUT_MS - SERVER_VERDICT_MARGIN_MS)
+                .saturating_sub(started.elapsed().as_millis() as u64);
+            fair_answer(native_tcp_probe(executor, host, port, budget).await, budget)
+        })
+        .await
+    };
+    sample_measurement(questions, SERVER_ANSWER_TIMEOUT_MS)
+        .await
+        .0
+}
+
+/// What the answer to a question that had `budget_ms` says about the server.
+fn fair_answer(answer: PingResult, budget_ms: u64) -> PingResult {
+    match answer {
+        PingResult::Unreachable if budget_ms < SERVER_FAIR_TIME_MS => PingResult::NoData,
+        answer => answer,
+    }
+}
+
+/// Ask `SERVER_QUESTIONS` times, `gap` apart, and take the first answer. With none, a server
+/// that stayed silent counts more than a question that could not be put.
+async fn first_answer<F, Q>(gap: Duration, ask: F) -> PingResult
+where
+    F: Fn() -> Q,
+    Q: std::future::Future<Output = PingResult>,
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let ask = &ask;
+    let mut questions: FuturesUnordered<_> = (0..SERVER_QUESTIONS)
+        .map(|n| async move {
+            tokio::time::sleep(gap * n).await;
+            ask().await
+        })
+        .collect();
+    let mut verdict = PingResult::NoData;
+    while let Some(answer) = questions.next().await {
+        match answer {
+            PingResult::Ok { .. } => return answer,
+            PingResult::Unreachable => verdict = PingResult::Unreachable,
+            PingResult::NoData => {}
+        }
+    }
+    verdict
 }
 
 // ─── D-04: truthful steady-state measurement (discard-first warm-up + min-of-2) ──────────
@@ -506,11 +798,11 @@ fn steady_state_ms(samples: &[u64]) -> Option<u64> {
 /// (result discarded, never banded), then takes `STEADY_STATE_REAL_SAMPLES` real probes and
 /// returns the MIN via `steady_state_ms`.
 ///
-/// Non-`Ok` handling preserves the tri-state exactly:
-///   - if ANY real probe reads `Unreachable`/`NoData` (i.e. not every real sample is a numeric
-///     ms), the endpoint is not steadily reachable → return that first non-Ok result verbatim
-///     (a refused/filtered endpoint stays `Unreachable`, an unusable one stays `NoData`).
-///   - only when every real probe is `Ok` do we report the min steady-state ms.
+/// Non-`Ok` handling:
+///   - if the FIRST real probe reads `Unreachable`/`NoData`, there is no number to show → return it
+///     verbatim (a refused/filtered endpoint stays `Unreachable`, an unusable one stays `NoData`).
+///   - a later one that is lost takes nothing away: the endpoint has answered, and the min of the
+///     samples that came back is reported.
 ///
 /// TIMEOUT BUDGET (F8, 17-review): `timeout_ms` is the OVERALL budget, NOT a per-probe cap. The
 /// warm-up runs FIRST and its result is inspected: if it is non-`Ok` (the endpoint refused /
@@ -536,12 +828,23 @@ async fn probe_tcp_steady_state_sampled(
     timeout_ms: u64,
 ) -> (PingResult, Vec<ProbeSample>) {
     let Some(binary) = native_probe_binary() else {
-        return (PingResult::NoData, vec![ProbeSample {outcome: ProbeOutcome::Unavailable, elapsed_ms: 0}]);
+        return (
+            PingResult::NoData,
+            vec![ProbeSample {
+                outcome: ProbeOutcome::Unavailable,
+                elapsed_ms: 0,
+            }],
+        );
     };
     probe_tcp_steady_state_with_executor(&NativeProbeExecutor(binary), host, port, timeout_ms).await
 }
 
-async fn probe_tcp_steady_state_with_executor(executor: &impl ProbeExecutor, host: &str, port: u16, timeout_ms: u64) -> (PingResult, Vec<ProbeSample>) {
+async fn probe_tcp_steady_state_with_executor(
+    executor: &impl ProbeExecutor,
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+) -> (PingResult, Vec<ProbeSample>) {
     let started = std::time::Instant::now();
     // Warm-up: warms OS DNS + the TCP path so the cold-first inflation does not ride into the
     // reported number. On a REACHABLE endpoint its numeric result is deliberately discarded (never
@@ -552,27 +855,30 @@ async fn probe_tcp_steady_state_with_executor(executor: &impl ProbeExecutor, hos
     // the reals were skipped rather than silently failing.
     let mut samples: Vec<ProbeSample> = Vec::with_capacity(STEADY_STATE_REAL_SAMPLES + 1);
 
-    let (warm_verdict, warm_sample) = probe_tcp_sampled_with_executor(executor, host, port, timeout_ms).await;
+    let (warm_verdict, warm_sample) =
+        probe_tcp_sampled_with_executor(executor, host, port, timeout_ms).await;
     samples.push(warm_sample);
     match warm_verdict {
         PingResult::Ok { .. } => {} // warmed — fall through to the real samples (result discarded)
         not_reachable => return (not_reachable, samples),
     }
 
-    // Real samples. A non-Ok real sample means the endpoint is not steadily reachable — return
-    // it verbatim so a refused endpoint stays Unreachable (never a spurious min over a partial set).
+    // Real samples. Without one there is nothing to show, so the first failure is the verdict; a
+    // failure after a good sample only ends the sampling.
     let mut real_ms: Vec<u64> = Vec::with_capacity(STEADY_STATE_REAL_SAMPLES);
     for _ in 0..STEADY_STATE_REAL_SAMPLES {
         let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-        let (verdict, sample) = probe_tcp_sampled_with_executor(executor, host, port, remaining).await;
+        let (verdict, sample) =
+            probe_tcp_sampled_with_executor(executor, host, port, remaining).await;
         samples.push(sample);
         match verdict {
             PingResult::Ok { ms } => real_ms.push(ms),
-            other => return (other, samples),
+            other if real_ms.is_empty() => return (other, samples),
+            _ => break,
         }
     }
 
-    // Every real sample was Ok → the honest steady-state is their min (the warm-up is prefixed
+    // The honest steady-state is the min of the good samples (the warm-up is prefixed
     // so `steady_state_ms` discards it consistently with the pure-fn contract the RED test pins).
     let mut with_warmup = Vec::with_capacity(real_ms.len() + 1);
     with_warmup.push(0); // placeholder for the discarded warm-up slot
@@ -587,13 +893,17 @@ async fn probe_tcp_steady_state_with_executor(executor: &impl ProbeExecutor, hos
 }
 
 /// Phase 13 (13-08): the endpoint address as a DISPLAY string `"host:port"` from a config's TOML
-/// CONTENT — the value the CONNECT notification plate shows in its address row. Pure (content in,
-/// display string out) so it is unit-testable exactly like `read_endpoint_host_port`, without a real
-/// data-dir path. Reuses `read_endpoint_host_port` (the same reader the ping uses) + the same host
-/// whitelist, so the plate address matches exactly what would be probed. `None` when the endpoint is
-/// missing / unparseable / has a metachar host. D-29: reads ONLY host + port — NEVER the password.
+/// CONTENT — the value the CONNECT notification plate shows in its address row. The host is the one the
+/// card of the server shows (`manifest::derive_display_host`): the domain when the server has one, its
+/// IP address otherwise. It may differ from the host the ping dials, which is `addresses[0]` first.
+/// `None` when the endpoint is missing / unparseable / has a metachar host. D-29: reads ONLY host +
+/// port — NEVER the password.
 fn endpoint_address_from_content(content: &str) -> Option<String> {
-    let (host, port) = read_endpoint_host_port(content).ok()?;
+    let (dialed, port) = read_endpoint_host_port(content).ok()?;
+    let v: toml::Value = toml::from_str(content).ok()?;
+    let hostname = v.get("endpoint")?.get("hostname").and_then(|h| h.as_str());
+    let host =
+        crate::commands::manifest::derive_display_host(hostname.unwrap_or_default(), Some(&dialed));
     // Whitelist-validate the host before displaying it (defense-in-depth; a corrupt config fails
     // closed rather than surfacing a metachar host on the plate).
     validate_ping_host(&host).ok()?;
@@ -610,6 +920,11 @@ pub fn endpoint_address_for_config(config_path: &str) -> Option<String> {
     endpoint_address_from_content(&content)
 }
 
+/// The first half of the `PING-DIAG` line: which server was measured, without naming it.
+fn ping_diag_message(server: Option<&str>, port: u16) -> String {
+    format!("server={} port={port}", server.unwrap_or("unlisted"))
+}
+
 /// Ping a config's endpoint for reachability (D-16). Reads host:port Rust-side from the
 /// config's own `.toml` (path-validated to the data dir, host whitelist-validated, port
 /// range-checked), then does a bounded TCP connect. Returns a numeric-ms / unreachable /
@@ -622,8 +937,8 @@ pub async fn ping_config_endpoint(
     // T-11-06: the path must be a real config inside the portable data dir — never an
     // arbitrary frontend-supplied file or host.
     validate_app_path(&config_path)?;
-    let content = std::fs::read_to_string(&config_path)
-        .map_err(|e| format!("Failed to read config: {e}"))?;
+    let content =
+        std::fs::read_to_string(&config_path).map_err(|e| format!("Failed to read config: {e}"))?;
 
     // host:port come from the config's own [endpoint] — not from frontend input.
     let (host, port) = match read_endpoint_host_port(&content) {
@@ -650,13 +965,10 @@ pub async fn ping_config_endpoint(
 
     // DIAG-01: record the measurement's SHAPE, not just its verdict. Without this line an
     // «Недоступен» sweep is indistinguishable from a slow-network sweep, and the
-    // intermittent-degradation report cannot be diagnosed at all — only guessed at. The config
-    // is named by file stem (never its content — D-29), and the activity-log writer masks the
-    // address on the way out (D-13).
-    let label = std::path::Path::new(&config_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("config");
+    // intermittent-degradation report cannot be diagnosed at all — only guessed at. The server is
+    // named by its reference in the drop journal (D-29): the wizard calls the file of a profile
+    // after the VPN login, and the host may be a domain, which no mask of the writer hides.
+    let server = crate::drop_journal::reference_of_profile(&config_path);
     let rendered: Vec<String> = samples.iter().map(ProbeSample::render).collect();
     let verdict_token = match &verdict {
         PingResult::Ok { ms } => format!("ok/{ms}"),
@@ -665,7 +977,7 @@ pub async fn ping_config_endpoint(
     };
     let _ = crate::commands::activity_log::write_activity_log(
         "PING-DIAG".to_string(),
-        format!("{label} {host}:{port}"),
+        ping_diag_message(server.as_deref(), port),
         Some(format!(
             "metric=physical-tcp-rtt budget={timeout_ms}ms verdict={verdict_token} probes=[{}]",
             rendered.join(" ")
@@ -703,7 +1015,10 @@ pub async fn ping_config_endpoint(
 #[cfg(test)]
 mod probe_test_support {
     use super::*;
-    use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
 
     pub(super) struct FakeExecutor {
         pub calls: Mutex<Vec<Vec<String>>>,
@@ -716,21 +1031,41 @@ mod probe_test_support {
 
     impl FakeExecutor {
         pub fn new(replies: Vec<PingResult>) -> Self {
-            Self { calls: Mutex::new(Vec::new()), help: "--endpoint-probe-version --probe-endpoint", delay: Duration::ZERO, peer_response: false, replies, next: AtomicUsize::new(0) }
+            Self {
+                calls: Mutex::new(Vec::new()),
+                help: "--endpoint-probe-version --probe-endpoint",
+                delay: Duration::ZERO,
+                peer_response: false,
+                replies,
+                next: AtomicUsize::new(0),
+            }
         }
     }
 
     fn output(code: i32, stdout: Vec<u8>) -> std::process::Output {
         #[cfg(windows)]
-        let status = { use std::os::windows::process::ExitStatusExt; std::process::ExitStatus::from_raw(code as u32) };
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code as u32)
+        };
         #[cfg(not(windows))]
-        let status = { use std::os::unix::process::ExitStatusExt; std::process::ExitStatus::from_raw(code << 8) };
-        std::process::Output { status, stdout, stderr: Vec::new() }
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code << 8)
+        };
+        std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        }
     }
 
     impl ProbeExecutor for FakeExecutor {
         async fn run(&self, args: &[&str]) -> Option<std::process::Output> {
-            self.calls.lock().unwrap().push(args.iter().map(|arg| arg.to_string()).collect());
+            self.calls
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|arg| arg.to_string()).collect());
             match args[0] {
                 "--help" => Some(output(1, self.help.as_bytes().to_vec())),
                 "--endpoint-probe-version" => Some(output(0, b"1\n".to_vec())),
@@ -742,7 +1077,7 @@ mod probe_test_support {
                     let mut bytes = Vec::new();
                     stream.read_to_end(&mut bytes).await.ok()?;
                     Some(output(0, bytes))
-                },
+                }
                 "--probe-endpoint" => {
                     tokio::time::sleep(self.delay).await;
                     let index = self.next.fetch_add(1, Ordering::SeqCst);
@@ -750,7 +1085,7 @@ mod probe_test_support {
                     let mut value = serde_json::to_value(reply).unwrap();
                     value["version"] = 1.into();
                     Some(output(0, serde_json::to_vec(&value).unwrap()))
-                },
+                }
                 _ => None,
             }
         }
@@ -760,6 +1095,25 @@ mod probe_test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spy: the file name of a profile carries the VPN login, so the line names the server only by
+    /// the reference the journal of drops uses.
+    #[test]
+    fn the_diag_line_names_neither_the_profile_nor_the_host() {
+        assert_eq!(ping_diag_message(None, 443), "server=unlisted port=443");
+        assert_eq!(
+            ping_diag_message(Some("s1a2"), 8443),
+            "server=s1a2 port=8443"
+        );
+        let source: String = include_str!("ping.rs")
+            .split("mod tests {")
+            .next()
+            .expect("the production half")
+            .split_whitespace()
+            .collect();
+        assert!(source.contains("letserver=crate::drop_journal::reference_of_profile("));
+        assert!(source.contains("ping_diag_message(server.as_deref(),port)"));
+    }
     use std::io::Write as _;
     use std::path::Path;
 
@@ -820,18 +1174,56 @@ mod tests {
     #[tokio::test]
     async fn steady_state_early_returns_on_unreachable_warmup() {
         let executor = probe_test_support::FakeExecutor::new(vec![PingResult::Unreachable]);
-        let (result, samples) = probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 1500).await;
+        let (result, samples) =
+            probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 1500).await;
         assert_eq!(result, PingResult::Unreachable);
         assert_eq!(samples.len(), 1);
-        assert_eq!(executor.calls.lock().unwrap().iter().filter(|args| args[0] == "--probe-endpoint").count(), 1);
+        assert_eq!(
+            executor
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|args| args[0] == "--probe-endpoint")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
     async fn steady_state_measures_reachable_endpoint() {
-        let executor = probe_test_support::FakeExecutor::new(vec![PingResult::Ok { ms: 190 }, PingResult::Ok { ms: 70 }, PingResult::Ok { ms: 65 }]);
-        let (result, samples) = probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 2000).await;
+        let executor = probe_test_support::FakeExecutor::new(vec![
+            PingResult::Ok { ms: 190 },
+            PingResult::Ok { ms: 70 },
+            PingResult::Ok { ms: 65 },
+        ]);
+        let (result, samples) =
+            probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 2000).await;
         assert_eq!(result, PingResult::Ok { ms: 65 });
         assert_eq!(samples.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_sample_lost_after_a_good_one_does_not_hide_it() {
+        for lost in [PingResult::NoData, PingResult::Unreachable] {
+            let executor = probe_test_support::FakeExecutor::new(vec![
+                PingResult::Ok { ms: 149 },
+                PingResult::Ok { ms: 155 },
+                lost,
+            ]);
+            let (result, samples) =
+                probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 2000).await;
+            assert_eq!(result, PingResult::Ok { ms: 155 });
+            assert_eq!(samples.len(), 3);
+        }
+        // The warm-up alone is no measurement.
+        let executor = probe_test_support::FakeExecutor::new(vec![
+            PingResult::Ok { ms: 149 },
+            PingResult::Unreachable,
+        ]);
+        let (result, _) =
+            probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 2000).await;
+        assert_eq!(result, PingResult::Unreachable);
     }
 
     /// Truth: a config with a shell-metachar host is rejected by the validator before any
@@ -845,7 +1237,10 @@ mod tests {
         let content =
             "[endpoint]\nhostname = \"evil;rm -rf /\"\nusername = \"u\"\npassword = \"p\"\n";
         let (host, _port) = read_endpoint_host_port(content).unwrap();
-        assert_eq!(host, "evil;rm -rf /", "host is read verbatim from the config");
+        assert_eq!(
+            host, "evil;rm -rf /",
+            "host is read verbatim from the config"
+        );
         assert!(
             validate_ping_host(&host).is_err(),
             "a shell-metachar host must be rejected by the whitelist validator"
@@ -863,7 +1258,10 @@ mod tests {
     fn read_endpoint_host_port_prefers_address_ip_over_fake_sni() {
         let content = sample_config("trusttunnel.local", "203.0.113.141:443");
         let (host, port) = read_endpoint_host_port(&content).unwrap();
-        assert_eq!(host, "203.0.113.141", "ping must target the real dial IP, not the .local SNI");
+        assert_eq!(
+            host, "203.0.113.141",
+            "ping must target the real dial IP, not the .local SNI"
+        );
         assert_eq!(port, 443);
 
         // A domain config: hostname == addresses host, so the target is unchanged.
@@ -900,9 +1298,102 @@ mod tests {
             resolved.is_some(),
             "a domain endpoint must resolve to an address — otherwise the egress guard never runs",
         );
-        assert!(resolved.unwrap().is_loopback(), "localhost must resolve to loopback");
+        assert!(
+            resolved.unwrap().is_loopback(),
+            "localhost must resolve to loopback"
+        );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// A lost session's server is asked, and held, by the address a core has connected to.
+    #[test]
+    fn a_server_is_known_by_the_address_a_core_connected_to() {
+        let server = |name: &str, ip: &str| Some((name.to_string(), ip.parse().unwrap()));
+        let vpn = || server("vpn.example.com", "203.0.113.7");
+        let mut servers = Servers {
+            looked_up: vpn(),
+            connected_to: None,
+        };
+        assert_eq!(servers.known("vpn.example.com"), None, "only looked up");
+        servers.note_connected();
+        assert_eq!(servers.known("VPN.example.com"), vpn());
+        assert_eq!(servers.known("cdn.example.com"), None);
+        assert_eq!(servers.known("203.0.113.9"), None);
+
+        // The network at a hotel answers for the name, and the attempt fails.
+        servers.looked_up = server("vpn.example.com", "192.0.2.1");
+        assert_eq!(servers.known("vpn.example.com"), vpn());
+        // A server that its profile gives by the address connects: nothing to learn from it.
+        servers.looked_up = None;
+        servers.note_connected();
+        assert_eq!(servers.known("vpn.example.com"), vpn());
+    }
+
+    #[tokio::test]
+    async fn a_lost_server_is_asked_again_when_the_first_question_gets_no_answer() {
+        let gap = Duration::from_millis(5);
+        // The first question hangs for good, the third is the first to pass.
+        let asked = std::sync::atomic::AtomicU64::new(0);
+        let asked = &asked;
+        let answer = first_answer(gap, || async move {
+            let ms = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if ms < 2 {
+                std::future::pending::<()>().await;
+            }
+            PingResult::Ok { ms }
+        });
+        assert_eq!(answer.await, PingResult::Ok { ms: 2 });
+
+        // The last question still has time for an answer from the other side of the world.
+        assert!(
+            SERVER_QUESTION_GAP * (SERVER_QUESTIONS - 1) + Duration::from_secs(1)
+                <= Duration::from_millis(SERVER_ANSWER_TIMEOUT_MS - SERVER_VERDICT_MARGIN_MS)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_lost_server_is_told_apart_from_one_that_could_not_be_asked() {
+        // One question that could not be put does not hide the silence of the others, and the core
+        // is asked what it can do only once.
+        let executor = probe_test_support::FakeExecutor::new(vec![
+            PingResult::Unreachable,
+            PingResult::NoData,
+        ]);
+        assert_eq!(
+            ask_server(&executor, "127.0.0.1", 443).await,
+            PingResult::Unreachable
+        );
+        let calls = executor.calls.lock().unwrap().clone();
+        let count = |flag: &str| calls.iter().filter(|args| args[0] == flag).count();
+        assert_eq!(count("--help"), 1);
+        assert_eq!(count("--probe-endpoint"), SERVER_QUESTIONS as usize);
+
+        let mut old_core = probe_test_support::FakeExecutor::new(vec![]);
+        old_core.help = "--help --version";
+        assert_eq!(
+            ask_server(&old_core, "127.0.0.1", 443).await,
+            PingResult::NoData
+        );
+        assert_eq!(old_core.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_silence_of_a_question_without_time_says_nothing_about_the_server() {
+        let short = SERVER_FAIR_TIME_MS - 1;
+        let silent = PingResult::Unreachable;
+        assert_eq!(fair_answer(silent.clone(), short), PingResult::NoData);
+        assert_eq!(fair_answer(silent.clone(), SERVER_FAIR_TIME_MS), silent);
+        let answered = PingResult::Ok { ms: 60 };
+        assert_eq!(fair_answer(answered.clone(), short), answered);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_profile_gives_no_answer_for_its_server() {
+        assert_eq!(
+            ask_lost_server("Z:/no-such-folder/none.toml").await,
+            PingResult::NoData
+        );
     }
 
     /// An unresolvable host must degrade to "no destination" (and therefore no override) rather than
@@ -924,6 +1415,30 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
+    /// The core gives up over one name that nobody can look up, wherever it stands in the list.
+    #[test]
+    fn every_name_that_cannot_be_looked_up_is_found() {
+        let tmp = std::env::temp_dir().join(format!("tt_lost_{}.toml", std::process::id()));
+        std::fs::write(
+            &tmp,
+            "[endpoint]\nhostname = \"sni.invalid\"\naddresses = [\"203.0.113.9:443\", \
+             \"[2001:db8::1]:443\", \"localhost:443\", \"First.invalid:443\", \"second.invalid\", \
+             \"first.invalid:8443\", \"|203.0.113.5:443\", \"|relay.invalid:443\"]\n",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            lost_names(&tmp.to_string_lossy()),
+            [
+                ("first.invalid".to_string(), None),
+                ("second.invalid".to_string(), None),
+                ("relay.invalid".to_string(), None)
+            ]
+        );
+        assert!(started.elapsed() < DIAL_RESOLVE_TIMEOUT + std::time::Duration::from_secs(3));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
     /// The host:port extraction reads the dial IP from the first address entry + its port
     /// (16-12 PING-IP: addresses[0] host wins over the SNI hostname); the password is never
     /// touched.
@@ -931,7 +1446,10 @@ mod tests {
     fn read_endpoint_host_port_prefers_address_ip_and_address_port() {
         let content = sample_config("de1.example.com", "203.0.113.10:8443");
         let (host, port) = read_endpoint_host_port(&content).unwrap();
-        assert_eq!(host, "203.0.113.10", "the dial IP from addresses[0] is the probe target");
+        assert_eq!(
+            host, "203.0.113.10",
+            "the dial IP from addresses[0] is the probe target"
+        );
         assert_eq!(port, 8443);
     }
 
@@ -953,8 +1471,9 @@ mod tests {
     #[test]
     fn read_endpoint_host_port_rejects_invalid_present_port() {
         for bad in ["203.0.113.10:99999", "203.0.113.10:abc", "de.example:0x1f"] {
-            let content =
-                format!("[endpoint]\naddresses = [\"{bad}\"]\nusername = \"u\"\npassword = \"p\"\n");
+            let content = format!(
+                "[endpoint]\naddresses = [\"{bad}\"]\nusername = \"u\"\npassword = \"p\"\n"
+            );
             assert!(
                 read_endpoint_host_port(&content).is_err(),
                 "an invalid present port ({bad}) must error, not default to 443"
@@ -994,17 +1513,36 @@ mod tests {
         cleanup(&tmp);
     }
 
-    /// Phase 13 (13-08): the plate address helper formats `"host:port"` from a config's content,
-    /// preferring the named hostname + the address port (matching `read_endpoint_host_port`), and it
-    /// NEVER carries the password (D-29). This is the exact display string the CONNECT plate shows in
-    /// its address row.
+    /// Phase 13 (13-08): the plate address helper formats `"host:port"` from a config's content: the
+    /// domain when the server has one, else its IP address, + the address port. It NEVER carries the
+    /// password (D-29). This is the exact display string the CONNECT plate shows in its address row.
     #[test]
     fn endpoint_address_from_content_formats_host_port_and_never_the_password() {
-        // 16-12 PING-IP: the plate address mirrors the ping target = the dial IP from
-        // addresses[0] + its port (the plate shows the same host:port that is probed).
-        let content = sample_config("de-fra.trusttunnel.net", "203.0.113.42:8443");
+        // The profiles the app makes dial an IP address and name the domain beside it.
+        let content = sample_config("de-fra.example.com", "203.0.113.42:8443");
         let addr = endpoint_address_from_content(&content).expect("a usable endpoint → an address");
-        assert_eq!(addr, "203.0.113.42:8443");
+        assert_eq!(addr, "de-fra.example.com:8443");
+        // A server without a domain: the placeholder and a repeated IP address are no name.
+        for hostname in ["trusttunnel.local", "203.0.113.42", ""] {
+            assert_eq!(
+                endpoint_address_from_content(&sample_config(hostname, "203.0.113.42:8443"))
+                    .as_deref(),
+                Some("203.0.113.42:8443"),
+                "{hostname}"
+            );
+        }
+        // An IPv6 address keeps the brackets that part it from the port.
+        assert_eq!(
+            endpoint_address_from_content(&sample_config("trusttunnel.local", "[2001:db8::1]:443"))
+                .as_deref(),
+            Some("[2001:db8::1]:443")
+        );
+        // The domain stands in the address.
+        assert_eq!(
+            endpoint_address_from_content(&sample_config("de1.example.com", "de1.example.com:443"))
+                .as_deref(),
+            Some("de1.example.com:443")
+        );
         // D-29: the address must never carry the fixture password.
         assert!(
             !addr.contains("SUPER-SECRET-XYZ"),
@@ -1136,16 +1674,25 @@ mod diag01_tests {
         ] {
             assert_eq!(parse_native_probe_reply(invalid, 3000), PingResult::NoData);
         }
-        assert_eq!(parse_native_probe_reply(br#"{"version":1,"status":"ok","ms":67}"#, 3000), PingResult::Ok {ms:67});
+        assert_eq!(
+            parse_native_probe_reply(br#"{"version":1,"status":"ok","ms":67}"#, 3000),
+            PingResult::Ok { ms: 67 }
+        );
     }
 
     #[tokio::test]
     async fn immediate_resolution_failure_is_no_data_without_a_socket_measurement() {
         let executor = probe_test_support::FakeExecutor::new(vec![]);
-        let (verdict, sample) = probe_tcp_sampled_with_executor(&executor, "[::invalid]", 443, 1000).await;
+        let (verdict, sample) =
+            probe_tcp_sampled_with_executor(&executor, "[::invalid]", 443, 1000).await;
         assert_eq!(verdict, PingResult::NoData);
         assert_eq!(sample.outcome, ProbeOutcome::Unavailable);
-        assert!(executor.calls.lock().unwrap().iter().all(|args| args[0] != "--probe-endpoint"));
+        assert!(executor
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|args| args[0] != "--probe-endpoint"));
     }
 
     #[tokio::test]
@@ -1153,37 +1700,65 @@ mod diag01_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut executor = probe_test_support::FakeExecutor::new(vec![]);
         executor.help = "--help --version --routing-policy-version";
-        let (verdict, sample) = probe_tcp_sampled_with_executor(&executor, "127.0.0.1", listener.local_addr().unwrap().port(), 1000).await;
+        let (verdict, sample) = probe_tcp_sampled_with_executor(
+            &executor,
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            1000,
+        )
+        .await;
         assert_eq!(verdict, PingResult::NoData);
         assert_eq!(sample.outcome, ProbeOutcome::Unavailable);
-        assert_eq!(*executor.calls.lock().unwrap(), vec![vec!["--help".to_string()]]);
-        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err(), "a raw GUI fallback would produce another false local ACK");
+        assert_eq!(
+            *executor.calls.lock().unwrap(),
+            vec![vec!["--help".to_string()]]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err(),
+            "a raw GUI fallback would produce another false local ACK"
+        );
     }
 
     #[tokio::test]
     async fn synthetic_fast_accept_cannot_replace_a_delayed_real_measurement() {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            stream.write_all(br#"{"version":1,"status":"ok","ms":67}"#).await.unwrap();
+            stream
+                .write_all(br#"{"version":1,"status":"ok","ms":67}"#)
+                .await
+                .unwrap();
+            // Close with a FIN and keep the socket until the reader is done. Dropping a Windows
+            // socket right after the write can reset the connection, and the reader's
+            // read_to_end then fails with ConnectionReset although every byte arrived.
+            stream.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest).await;
         });
         let mut executor = probe_test_support::FakeExecutor::new(vec![]);
         executor.peer_response = true;
-        let (verdict, sample) = probe_tcp_sampled_with_executor(&executor, "127.0.0.1", port, 1000).await;
+        let (verdict, sample) =
+            probe_tcp_sampled_with_executor(&executor, "127.0.0.1", port, 1000).await;
         server.await.unwrap();
-        assert_eq!(verdict, PingResult::Ok {ms:67});
-        assert!(sample.elapsed_ms >= 100, "must wait for the measurement, not use the immediate local connect");
+        assert_eq!(verdict, PingResult::Ok { ms: 67 });
+        assert!(
+            sample.elapsed_ms >= 100,
+            "must wait for the measurement, not use the immediate local connect"
+        );
     }
 
     #[tokio::test]
     async fn warmup_and_reals_share_one_total_process_budget() {
-        let mut executor = probe_test_support::FakeExecutor::new(vec![PingResult::Ok {ms:20}]);
+        let mut executor = probe_test_support::FakeExecutor::new(vec![PingResult::Ok { ms: 20 }]);
         executor.delay = Duration::from_millis(250);
         let start = std::time::Instant::now();
-        let (verdict, samples) = probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 400).await;
+        let (verdict, samples) =
+            probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 400).await;
         assert_eq!(verdict, PingResult::NoData);
         assert_eq!(samples.len(), 2);
         assert!(start.elapsed() < Duration::from_millis(550));
@@ -1193,8 +1768,14 @@ mod diag01_tests {
     /// `ConnectionRefused/2` rendered the same, the whole instrument would be pointless.
     #[test]
     fn render_distinguishes_the_three_outcomes() {
-        let ok = ProbeSample { outcome: ProbeOutcome::Connected, elapsed_ms: 71 };
-        let slow = ProbeSample { outcome: ProbeOutcome::Unavailable, elapsed_ms: 3001 };
+        let ok = ProbeSample {
+            outcome: ProbeOutcome::Connected,
+            elapsed_ms: 71,
+        };
+        let slow = ProbeSample {
+            outcome: ProbeOutcome::Unavailable,
+            elapsed_ms: 3001,
+        };
         let refused = ProbeSample {
             outcome: ProbeOutcome::Failed("ConnectionRefused".to_string()),
             elapsed_ms: 2,
@@ -1212,7 +1793,8 @@ mod diag01_tests {
     async fn outcome_label_always_matches_the_elapsed_time() {
         for budget_ms in [200u64, 500, 4000] {
             let executor = probe_test_support::FakeExecutor::new(vec![PingResult::Unreachable]);
-            let (verdict, sample) = probe_tcp_sampled_with_executor(&executor, "127.0.0.1", 443, budget_ms).await;
+            let (verdict, sample) =
+                probe_tcp_sampled_with_executor(&executor, "127.0.0.1", 443, budget_ms).await;
             assert_eq!(verdict, PingResult::Unreachable);
             assert_eq!(sample.outcome, ProbeOutcome::Failed("ConnectFailed".into()));
             assert!(sample.elapsed_ms < budget_ms);
@@ -1223,7 +1805,8 @@ mod diag01_tests {
     async fn expired_helper_budget_is_no_data_never_a_peer_refusal() {
         let mut executor = probe_test_support::FakeExecutor::new(vec![PingResult::Ok { ms: 70 }]);
         executor.delay = Duration::from_secs(1);
-        let (verdict, sample) = probe_tcp_sampled_with_executor(&executor, "127.0.0.1", 443, 200).await;
+        let (verdict, sample) =
+            probe_tcp_sampled_with_executor(&executor, "127.0.0.1", 443, 200).await;
         assert_eq!(verdict, PingResult::NoData);
         assert_eq!(sample.outcome, ProbeOutcome::Unavailable);
         assert!(sample.elapsed_ms >= 200);
@@ -1232,17 +1815,199 @@ mod diag01_tests {
     #[tokio::test]
     async fn reachable_endpoint_records_warmup_plus_two_reals() {
         let executor = probe_test_support::FakeExecutor::new(vec![PingResult::Ok { ms: 64 }]);
-        let (verdict, samples) = probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 2000).await;
+        let (verdict, samples) =
+            probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 2000).await;
         assert_eq!(verdict, PingResult::Ok { ms: 64 });
         assert_eq!(samples.len(), STEADY_STATE_REAL_SAMPLES + 1);
-        assert!(samples.iter().all(|sample| sample.outcome == ProbeOutcome::Connected));
+        assert!(samples
+            .iter()
+            .all(|sample| sample.outcome == ProbeOutcome::Connected));
     }
 
     #[tokio::test]
     async fn unreachable_endpoint_records_exactly_one_probe() {
         let executor = probe_test_support::FakeExecutor::new(vec![PingResult::Unreachable]);
-        let (verdict, samples) = probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 1500).await;
+        let (verdict, samples) =
+            probe_tcp_steady_state_with_executor(&executor, "127.0.0.1", 443, 1500).await;
         assert_eq!(verdict, PingResult::Unreachable);
         assert_eq!(samples.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod endpoint_hosts_tests {
+    use super::*;
+
+    #[test]
+    fn hostname_and_address_hosts_are_both_listed_lowercased_without_the_port() {
+        let text = "[endpoint]\nhostname = \"VPN.Example.com\"\naddresses = [\"203.0.113.5:443\"]\npassword = \"secret\"\n";
+        assert_eq!(
+            profile_endpoint_hosts(text),
+            vec!["vpn.example.com".to_string(), "203.0.113.5".to_string()]
+        );
+    }
+
+    #[test]
+    fn every_address_counts_and_repeats_are_dropped() {
+        let text = "[endpoint]\nhostname = \"a.example.com\"\naddresses = [\"a.example.com:443\", \"198.51.100.7:8443\", \"198.51.100.7\"]\n";
+        assert_eq!(
+            profile_endpoint_hosts(text),
+            vec!["a.example.com".to_string(), "198.51.100.7".to_string()]
+        );
+    }
+
+    #[test]
+    fn bracketed_ipv6_loses_its_brackets_and_port() {
+        let text = "[endpoint]\nhostname = \"\"\naddresses = [\"[2001:DB8::7]:443\"]\n";
+        assert_eq!(
+            profile_endpoint_hosts(text),
+            vec!["2001:db8::7".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_unreadable_profile_or_one_without_an_endpoint_has_no_hosts() {
+        assert!(profile_endpoint_hosts("not toml [").is_empty());
+        assert!(profile_endpoint_hosts("loglevel = \"info\"\n").is_empty());
+        assert!(profile_endpoint_hosts("[endpoint]\nhostname = \"  \"\n").is_empty());
+    }
+
+    /// 40-25 (D-25, E-16): the five shapes of `[endpoint] addresses` a profile may carry once the
+    /// wizard writes a second, IPv6 address. Documentation-range values only. Columns: shape name,
+    /// hostname, addresses, `read_endpoint_host_port` host (brackets kept), `profile_endpoint_hosts`,
+    /// dial IP (`None` = a name, resolved over the network, so not asserted here).
+    #[allow(clippy::type_complexity)]
+    const TWO_ADDRESS_SHAPES: &[(&str, &str, &[&str], &str, &[&str], Option<&str>)] = &[
+        (
+            "A [IPv4, IPv6]",
+            "trusttunnel.local",
+            &["203.0.113.10:443", "[2001:db8::10]:443"],
+            "203.0.113.10",
+            &["trusttunnel.local", "203.0.113.10", "2001:db8::10"],
+            Some("203.0.113.10"),
+        ),
+        (
+            "B [IPv6, IPv4]",
+            "trusttunnel.local",
+            &["[2001:db8::10]:443", "203.0.113.10:443"],
+            "203.0.113.10",
+            &["trusttunnel.local", "2001:db8::10", "203.0.113.10"],
+            Some("203.0.113.10"),
+        ),
+        (
+            "C [IPv6]",
+            "trusttunnel.local",
+            &["[2001:db8::10]:443"],
+            "[2001:db8::10]",
+            &["trusttunnel.local", "2001:db8::10"],
+            Some("2001:db8::10"),
+        ),
+        (
+            "D [name]",
+            "vpn.example.com",
+            &["vpn.example.com:443"],
+            "vpn.example.com",
+            &["vpn.example.com"],
+            None,
+        ),
+        (
+            "E [IPv4]",
+            "trusttunnel.local",
+            &["203.0.113.10:443"],
+            "203.0.113.10",
+            &["trusttunnel.local", "203.0.113.10"],
+            Some("203.0.113.10"),
+        ),
+    ];
+
+    /// A profile text for one shape. No password line: the readers under test never need it.
+    fn shape_profile(hostname: &str, addresses: &[&str]) -> String {
+        let list = addresses
+            .iter()
+            .map(|a| format!("\"{a}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "[endpoint]
+hostname = \"{hostname}\"
+addresses = [{list}]
+username = \"swift-fox\"
+"
+        )
+    }
+
+    /// The reachability reader takes the first IPv4 entry when the list has one, else the first
+    /// entry: the host (brackets kept on an IPv6 literal) and the port from that same entry. A
+    /// profile made outside the app may list IPv6 first; on a network without IPv6 the probe of that
+    /// entry fails although the core connects over IPv4, so the card read «Недоступен».
+    #[test]
+    fn two_address_profiles_ping_their_ipv4_entry() {
+        for (shape, hostname, addresses, host, _, _) in TWO_ADDRESS_SHAPES {
+            assert_eq!(
+                read_endpoint_host_port(&shape_profile(hostname, addresses)),
+                Ok((host.to_string(), 443)),
+                "ping target, shape {shape}"
+            );
+        }
+    }
+
+    /// Endpoint-host matching lists the hostname and every address host in file order, so a profile
+    /// with two addresses still matches its saved SSH access and the live session on either one.
+    #[test]
+    fn two_address_profiles_list_every_host_in_file_order() {
+        for (shape, hostname, addresses, _, hosts, _) in TWO_ADDRESS_SHAPES {
+            let expected: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+            assert_eq!(
+                profile_endpoint_hosts(&shape_profile(hostname, addresses)),
+                expected,
+                "endpoint hosts, shape {shape}"
+            );
+        }
+    }
+
+    /// The egress guard dials the same entry the probe reads: the IPv4 one when present, else the
+    /// first (a bracketed IPv6 loses its brackets for the parse). A name is resolved over the network,
+    /// so that shape is skipped (network-free).
+    #[test]
+    fn two_address_profiles_dial_the_ipv4_entry() {
+        for (index, (shape, hostname, addresses, _, _, dial)) in
+            TWO_ADDRESS_SHAPES.iter().enumerate()
+        {
+            let Some(dial) = dial else { continue };
+            let tmp = std::env::temp_dir().join(format!(
+                "tt_two_addr_dial_{}_{index}.toml",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, shape_profile(hostname, addresses)).unwrap();
+            let ip = config_dial_ip(&tmp.to_string_lossy());
+            let _ = std::fs::remove_file(&tmp);
+            assert_eq!(
+                ip,
+                Some(dial.parse::<std::net::IpAddr>().unwrap()),
+                "dial IP, shape {shape}"
+            );
+        }
+    }
+
+    /// The port comes from the chosen IPv4 entry, not from the IPv6 entry listed before it.
+    #[test]
+    fn ipv6_first_profile_pings_the_ipv4_entry_with_its_own_port() {
+        let text = shape_profile(
+            "relay.example.com",
+            &["[2001:db8::10]:8443", "203.0.113.10:443"],
+        );
+        assert_eq!(
+            read_endpoint_host_port(&text),
+            Ok(("203.0.113.10".to_string(), 443))
+        );
+    }
+
+    #[test]
+    fn the_endpoint_reader_is_visible_to_the_crate() {
+        let text = "[endpoint]\nhostname = \"h.example.com\"\naddresses = [\"203.0.113.5:8443\"]\n";
+        assert_eq!(
+            read_endpoint_host_port(text),
+            Ok(("203.0.113.5".to_string(), 8443))
+        );
     }
 }

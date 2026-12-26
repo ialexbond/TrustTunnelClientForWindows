@@ -150,4 +150,42 @@ describe("SettingsRow", () => {
       unmount();
     }
   });
+
+  // `controlAlign` is geometry too, so the only observable fact is the class pair that produces it:
+  // the one exception to this file's no-Tailwind-class rule, because the class IS the contract here.
+  describe("controlAlign", () => {
+    const controlCellOf = (controlAlign?: "center" | "label") => {
+      render(
+        <SettingsRow
+          label="Режим"
+          description="Длинное описание в три строки, которое не должно тянуть переключатель к своей середине."
+          controlAlign={controlAlign}
+          control={<button type="button">Действие</button>}
+        />,
+      );
+      return screen.getByRole("button", { name: "Действие" }).parentElement!;
+    };
+
+    it("pins the control to the title line with a 20 px centring box for label", () => {
+      const cell = controlCellOf("label");
+      expect(cell.className).toContain("self-start");
+      expect(cell.className).toContain("min-h-5");
+      expect(cell.className).toContain("items-center");
+    });
+
+    it("leaves the control cell as it was by default", () => {
+      const cell = controlCellOf();
+      expect(cell.className).toBe("shrink-0");
+    });
+
+    it("leaves the control cell as it was for center", () => {
+      const cell = controlCellOf("center");
+      expect(cell.className).toBe("shrink-0");
+    });
+
+    it("keeps the control the last cell of the row for label", () => {
+      const cell = controlCellOf("label");
+      expect(cell.parentElement!.lastElementChild).toBe(cell);
+    });
+  });
 });

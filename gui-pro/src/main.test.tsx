@@ -41,20 +41,6 @@ vi.mock("country-flag-emoji-polyfill", () => ({
   polyfillCountryFlagEmojis: vi.fn(),
 }));
 
-// Mock recharts
-vi.mock("recharts", () => ({
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  ResponsiveContainer: ({ children }: any) => <div>{children}</div>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  LineChart: ({ children }: any) => <div>{children}</div>,
-  Line: () => null,
-  XAxis: () => null,
-  YAxis: () => null,
-  Tooltip: () => null,
-  CartesianGrid: () => null,
-  ReferenceLine: () => null,
-}));
-
 // Track what ReactDOM.createRoot receives
 let capturedRenderArg: React.ReactNode | null = null;
 const mockRender = vi.fn((node: React.ReactNode) => {

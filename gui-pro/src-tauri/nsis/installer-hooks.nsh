@@ -280,6 +280,317 @@ Var TT_LEGACY_SURVIVOR_SEEN
 !macroend
 
 
+; ── D-09: stop the old program before an install or update replaces its files ───────────
+;
+;    WHAT IT DOES. Reads `TTProcessHelper` from the uninstall key and the last-write time of
+;    `$INSTDIR\${MAINBINARYNAME}.exe`. Section Install (`TT_RECORD_PROCESS_HELPER`) writes the
+;    value in every build whose executable understands `install_helper::STOP_ARG`, and writes it
+;    as the last-write time of the executable it has just installed. When the value equals the
+;    time of the executable now on disk and that executable exists, the macro runs
+;    `TT_STOP_INSTALL_PROCESSES` (prompt on a locked executable, helper call, unlock wait; a
+;    lock that outlasts the wait aborts an uninstall and only warns an install) and records
+;    that in `$TT_STOPPED_BY_IMAGE_PATH`. In every other case it keeps the
+;    template's by-name `CheckIfAppIsRunning`.
+;
+;    WHY A RECORD AT ALL. The installer of build N runs the helper of the installed build N-1. A
+;    build without the helper would take the stop argument as an unknown argument and start the
+;    app, elevated, as a child of the installer. The key is under HKLM (admin-only), like the
+;    executable in Program Files.
+;
+;    WHY THE FILE TIME AND NOT A FLAG. The record describes the executable that was installed;
+;    the gate has to hold for the executable that will run. Older installers rewrite the uninstall
+;    key value by value and never delete it, and a downgrade runs no uninstaller, so a flag
+;    survives one: install this build, install 3.2.0 over it, and a flag would still be there
+;    next to the 3.2.0 executable. That executable has its own file time (NSIS gives every
+;    extracted file the time it had on the build machine, and a later extraction is a later
+;    write either way), so the stamps differ and the by-name check runs. The same holds when the
+;    person picks a folder that holds another build. The version number cannot do this job: it
+;    stays at the released number until the release bump, so a version test would either never
+;    call the helper in a test build or miss a downgrade in one.
+;
+;    THE REGISTERS are cleared before `GetFileTime`, so an unreadable or missing file compares as
+;    "." whatever the instruction leaves behind, and a stored record is never "." (the writer
+;    removes the value when it cannot read the time). They are saved and restored; the inner
+;    macro keeps its own registers as found.
+;
+;    SECTION UNINSTALL USES IT TOO, before any Delete and before the uninstall key is removed.
+;    Since `AllowSkipFiles off` (installer.nsi) an install can no longer keep an older executable
+;    and still write this build's uninstaller: a file it cannot write stops the install first.
+;    The gate stays for whatever else leaves the record and the executable apart (a record that
+;    could not be written, an executable replaced outside the installer), because such an
+;    executable may have no helper. In the uninstaller `$TT_STOPPED_BY_IMAGE_PATH` also tells
+;    `TT_ERASE_ACCOUNT_SECRETS` and `TT_RESTORE_SHARING` whether the executable on disk may be run
+;    with their arguments.
+Var TT_STOPPED_BY_IMAGE_PATH
+
+!macro TT_STOP_APP_FOR_INSTALL
+  Push $R0
+  Push $R1
+  Push $R2
+  ReadRegStr $R0 SHCTX "${UNINSTKEY}" "TTProcessHelper"
+  StrCpy $R1 ""
+  StrCpy $R2 ""
+  GetFileTime "$INSTDIR\${MAINBINARYNAME}.exe" $R1 $R2
+  ${If} $R0 == "$R1.$R2"
+  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    StrCpy $TT_STOPPED_BY_IMAGE_PATH "1"
+    !insertmacro TT_STOP_INSTALL_PROCESSES
+  ${Else}
+    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
+  Pop $R2
+  Pop $R1
+  Pop $R0
+!macroend
+
+; ── D-09: record that the executable just installed has the stop helper ─────────────────
+;
+;    `Section Install` inserts this next to the MainBinaryName write, after the main executable
+;    was extracted. The value is that executable's last-write time, `<high>.<low>`, the same
+;    string `TT_STOP_APP_FOR_INSTALL` rebuilds from the file on disk. When the time cannot be
+;    read the value is removed instead, so the next run uses the by-name check rather than
+;    trusting a file it could not identify. The uninstall section deletes the whole key.
+;
+;    ONLY WHEN THIS RUN EXTRACTED THE EXECUTABLE. The time is read from whatever file is on
+;    disk. `AllowSkipFiles off` (installer.nsi) already stops the install when the executable
+;    cannot be written, so this macro is normally reached only after a successful extraction.
+;    The check below is the second guard: if a file could ever be skipped again, the file on
+;    disk would still be the previous build, possibly one without the helper, and recording it
+;    would make the next install run that build with the stop argument (it would start the app
+;    elevated, or the update would abort). `Section Install` keeps the extraction's outcome in
+;    `$TT_MAIN_BINARY_EXTRACTED` ("1" only on success), and any other value removes the record,
+;    so the next run keeps the by-name check once.
+Var TT_MAIN_BINARY_EXTRACTED
+
+!macro TT_RECORD_PROCESS_HELPER
+  Push $R1
+  Push $R2
+  StrCpy $R1 ""
+  StrCpy $R2 ""
+  ClearErrors
+  GetFileTime "$INSTDIR\${MAINBINARYNAME}.exe" $R1 $R2
+  ${If} ${Errors}
+  ${OrIf} $TT_MAIN_BINARY_EXTRACTED != "1"
+    DeleteRegValue SHCTX "${UNINSTKEY}" "TTProcessHelper"
+  ${Else}
+    WriteRegStr SHCTX "${UNINSTKEY}" "TTProcessHelper" "$R1.$R2"
+  ${EndIf}
+  Pop $R2
+  Pop $R1
+!macroend
+
+; ── D-09: the template position of the by-name check, now conditional ───────────────────
+;
+;    `Section Install` inserts this where the template used to insert `CheckIfAppIsRunning`,
+;    after the pre-install hook. The by-name check (which ends every process of the same name)
+;    runs here exactly when the hook did not stop the processes by image path in this run, so a
+;    run that used the helper has no by-name kill at all. The decision is the one the hook made,
+;    not a fresh read: the hook may already have removed files the gate looked at.
+!macro TT_INSTALL_APP_CHECK_FALLBACK
+  ${If} $TT_STOPPED_BY_IMAGE_PATH != "1"
+    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
+!macroend
+
+; ── 38-16: wait until a file can be written, without creating or changing it ─────────────
+;
+;    WHAT IT DOES. `TtWaitWritable` takes a path from the stack and sets `$TT_FILE_WRITABLE`
+;    to "1" when the file is absent or can be opened for writing, and to "0" when it is still
+;    held after 40 x 250 ms (10 s). The open is mode `a` (read/write, OPEN_ALWAYS) and is
+;    closed at once: nothing is written, so the file keeps its bytes and its last-write time
+;    (the TTProcessHelper record compares that time). The existence check comes first, so the
+;    same mode never creates a file on a fresh install. Same probe and ceiling as block 0a of
+;    NSIS_HOOK_PREINSTALL, which waits on the main executable only.
+;
+;    WHY A FUNCTION, WRITTEN BY A MACRO. A function keeps its labels to itself however many
+;    files one section probes. NSIS keeps install and uninstall code apart (an uninstall section
+;    can only call `un.` functions), so the macro takes the prefix and writes the one body under
+;    each name a program needs.
+Var TT_FILE_WRITABLE
+
+!macro TT_DEFINE_WAIT_WRITABLE UN
+Function ${UN}TtWaitWritable
+  Exch $R0
+  Push $R1
+  Push $R2
+  StrCpy $R2 0
+  tt_ww_probe:
+    IfFileExists "$R0" 0 tt_ww_free
+    ClearErrors
+    FileOpen $R1 "$R0" a
+    IfErrors 0 tt_ww_open
+    IntOp $R2 $R2 + 1
+    IntCmp $R2 40 tt_ww_held 0 tt_ww_held
+    Sleep 250
+    Goto tt_ww_probe
+  tt_ww_open:
+    FileClose $R1
+  tt_ww_free:
+    StrCpy $TT_FILE_WRITABLE "1"
+    Goto tt_ww_done
+  tt_ww_held:
+    StrCpy $TT_FILE_WRITABLE "0"
+  tt_ww_done:
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
+!macroend
+!insertmacro TT_DEFINE_WAIT_WRITABLE ""
+!insertmacro TT_DEFINE_WAIT_WRITABLE "un."
+
+; ── 38-16: nothing is replaced until every file the install replaces can be written ───────
+;
+;    WHAT IT DOES. Section Install inserts `TT_PREFLIGHT_WRITABLE` once for every file it
+;    replaces (the main executable, each resource, each external binary, the uninstaller),
+;    after the program was closed and before the first `File`. A file that stays held after the
+;    wait gets Retry/Cancel: Retry probes it again, Cancel aborts the install. A silent run
+;    (`/SD IDCANCEL`, the in-app update) cancels and exits with code 2.
+;
+;    WHY BEFORE THE FIRST FILE. `AllowSkipFiles off` (installer.nsi) already stops an install
+;    at a file it cannot write, but every file extracted above that one is the new build by
+;    then: a held `trusttunnel_client.exe` left this build's `trusttunnel.exe` and `wintun.dll`
+;    next to the old core, and the TTProcessHelper record named the new executable. Probing
+;    every target first moves the stop to the point where nothing was replaced, so the old build
+;    stays whole and runs, and the update is simply offered again. The `File` flag stays as the
+;    second guard for a file that gets locked between the probe and its extraction.
+;
+;    THE STACK. The function swaps the path for the caller's $R0 and restores it on the way
+;    out. On the abort path that saved value stays on the stack: the install ends there, so
+;    nothing reads it again.
+!macro TT_PREFLIGHT_WRITABLE Path
+  Push "${Path}"
+  Call TtPreflightWritable
+!macroend
+
+Function TtPreflightWritable
+  Exch $R0
+  tt_pf_probe:
+    Push $R0
+    Call TtWaitWritable
+    StrCmp $TT_FILE_WRITABLE "1" tt_pf_done
+    DetailPrint "$(ttFileInUse) $R0"
+    MessageBox MB_RETRYCANCEL|MB_ICONSTOP "$(ttFileInUse)$\r$\n$R0$\r$\n$\r$\n$(ttFileInUseAdvice)" /SD IDCANCEL IDRETRY tt_pf_probe
+    Abort "$(ttInstallStoppedFileInUse)"
+  tt_pf_done:
+  Pop $R0
+FunctionEnd
+
+; ── G-38-9: an install that stopped ends on one Close button ──────────────────────────────
+;
+;    WHAT IT DOES. The instfiles page runs this leave function when the install thread ends.
+;    On an install that stopped (the preflight above, a File error under AllowSkipFiles off, a
+;    WebView2 abort) it draws one stop screen: the header "Installation Aborted", an empty
+;    progress bar, and a single enabled Close button that is the default and has the focus. The
+;    title-bar close is enabled as well. The stop reason line and the details list stay as NSIS
+;    left them. One press ends the installer with exit code 2.
+;
+;    WHY NOT .onInstFailed. NSIS runs it only after the person presses Cancel, so it cannot
+;    relabel the button the person has to press.
+;
+;    WHY ABORT HERE. After this function returns without an Abort, NSIS moves to the completed
+;    page and sets its captions, which puts the Cancel text back on the button. An Abort in the
+;    instfiles leave function keeps the page as it is, so those captions are never written. MUI's
+;    own abort header code runs after this function and is skipped by the Abort, so the header is
+;    set here.
+;
+;    WHY SetDetailsPrint none. A bare Abort writes its empty message into the status line and
+;    adds an empty row to the details list. With printing off, both stay as NSIS left them.
+;
+;    WHY EMPTY. Nothing was replaced. A full bar would read as installed.
+;
+;    SILENT. NSIS runs no page callback in a silent run, and the exit code 2 comes from the
+;    Abort of the section. IfSilent is a second guard. A successful install jumps over the whole
+;    body (IfAbort), so MUI sets its finish header and the wizard goes on to the finish page.
+;
+;    Control ids (MUI2 InstallFiles.nsh): Cancel is 2 and the header text and subtext are 1037
+;    and 1038 on the main window, the progress bar is 1004 on the inner page dialog.
+!define /ifndef DM_SETDEFID 0x0401
+
+Function TtInstFilesLeave
+  IfSilent tt_ifl_done
+  IfAbort 0 tt_ifl_done
+  Push $R0
+  Push $R1
+  GetDlgItem $R0 $HWNDPARENT 1037
+  SendMessage $R0 ${WM_SETTEXT} 0 "STR:$(MUI_TEXT_ABORT_TITLE)"
+  GetDlgItem $R0 $HWNDPARENT 1038
+  SendMessage $R0 ${WM_SETTEXT} 0 "STR:$(MUI_TEXT_ABORT_SUBTITLE)"
+  FindWindow $R0 "#32770" "" $HWNDPARENT
+  GetDlgItem $R1 $R0 1004
+  SendMessage $R1 ${PBM_SETPOS} 0 0
+  GetDlgItem $R0 $HWNDPARENT 2
+  SendMessage $R0 ${WM_SETTEXT} 0 "STR:$(ttCloseStoppedInstall)"
+  EnableWindow $R0 1
+  SendMessage $HWNDPARENT ${DM_SETDEFID} 2 0
+  SendMessage $HWNDPARENT ${WM_NEXTDLGCTL} $R0 1
+  ; Title-bar close, as NSIS enables it on its own stop screen: SC_CLOSE is 0xF060 and the
+  ; flags 0 are MF_BYCOMMAND|MF_ENABLED. Only the installer's own window is touched.
+  System::Call 'user32::GetSystemMenu(p $HWNDPARENT, i 0) p .R1'
+  System::Call 'user32::EnableMenuItem(p R1, i 0xF060, i 0)'
+  Pop $R1
+  Pop $R0
+  SetDetailsPrint none
+  Abort
+  tt_ifl_done:
+FunctionEnd
+
+; ── 38-16: the uninstaller removes a held binary at the next restart, not never ───────────
+;
+;    WHAT IT DOES. Section Uninstall waits (`TT_UNINSTALL_WAIT_RELEASED`, the same bounded
+;    probe as the install preflight) for each binary it deletes, then deletes it, then inserts
+;    `TT_REMOVE_AT_RESTART_IF_HELD` for the same file. A Delete that failed leaves the file in
+;    place; NSIS reports nothing, so the file used to stay in Program Files for good (a core still
+;    exiting, `wintun.dll` still loaded by the adapter). Now the file is renamed to
+;    `<name>${TT_ASIDE_SUFFIX}` and that copy is handed to Windows to delete at the next restart,
+;    the reboot flag is raised, and the details say which file goes at the restart.
+;
+;    WHY RENAME FIRST. A restart-time delete removes whatever sits at that path when Windows
+;    starts. Scheduled on the original name, it would take the file a reinstall writes there
+;    before the restart, and the reinstalled program would lose its core at the next boot.
+;    Renaming a running image or a loaded DLL works on NTFS, so the original name is free at
+;    once and the pending delete can only take the moved copy. When the rename fails too (a
+;    holder that denies delete sharing), the original name is scheduled: one leftover removed
+;    at the restart beats one kept for good, and that holder also blocks a reinstall's preflight
+;    while it lasts.
+;
+;    THE UNINSTALLER'S OWN FILE IS NOT IN THIS LIST. It runs from a temporary copy, so its
+;    Delete does not fail on a lock, and a restart-time delete of `uninstall.exe` could take the
+;    next install's uninstaller.
+;
+;    THE FOLDER. With a moved copy still inside, `RMDir "$INSTDIR"` cannot remove the folder,
+;    so NSIS_HOOK_POSTUNINSTALL schedules the folder too when `$TT_REMOVE_AT_RESTART` is "1".
+;    Windows removes a folder at the restart only when it is empty by then, after the files
+;    scheduled before it, so a reinstall made before the restart keeps its folder.
+!define TT_ASIDE_SUFFIX ".remove-on-restart"
+Var TT_REMOVE_AT_RESTART
+
+!macro TT_UNINSTALL_WAIT_RELEASED Path
+  Push "${Path}"
+  Call un.TtWaitWritable
+!macroend
+
+!macro TT_REMOVE_AT_RESTART_IF_HELD Path
+  ${If} ${FileExists} "${Path}"
+    Delete "${Path}${TT_ASIDE_SUFFIX}"
+    ClearErrors
+    Rename "${Path}" "${Path}${TT_ASIDE_SUFFIX}"
+    ${If} ${Errors}
+      Delete /REBOOTOK "${Path}"
+    ${Else}
+      Delete /REBOOTOK "${Path}${TT_ASIDE_SUFFIX}"
+    ${EndIf}
+    ; A holder that let go meanwhile lets the delete above succeed at once: report the restart
+    ; only for a file that is still there.
+    ${If} ${FileExists} "${Path}"
+    ${OrIf} ${FileExists} "${Path}${TT_ASIDE_SUFFIX}"
+      SetRebootFlag true
+      StrCpy $TT_REMOVE_AT_RESTART "1"
+      DetailPrint "$(ttRemoveOnRestart) ${Path}"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
 
   ; ── 0. CLOSE THE RUNNING PROGRAM FIRST, AND WAIT FOR IT TO ACTUALLY GO ───────
@@ -296,20 +607,26 @@ Var TT_LEGACY_SURVIVOR_SEEN
   ;    template's to choose and not ours, so the ONLY place this can be fixed is
   ;    from inside the macro: terminate first, remove second.
   ;
-  ;    WHY THE MACRO AND NOT A BARE PLUGIN CALL. `CheckIfAppIsRunning` keeps the
-  ;    OK/Cancel prompt the owner confirmed working in UAT test 1: the person is
-  ;    still ASKED before their VPN client is closed, and Cancel still aborts the
-  ;    install. A bare `KillProcess` would take that consent away. `utils.nsh` is
-  ;    included at `installer.nsi:20`, before this file at `:28`, so the macro is
-  ;    defined by the time this expands.
+  ;    WHY A MACRO AND NOT A BARE PLUGIN CALL. Both branches of the close step
+  ;    (`TT_STOP_APP_FOR_INSTALL`, D-09 below) keep the OK/Cancel prompt the owner
+  ;    confirmed working in UAT test 1: the person is still ASKED before their VPN
+  ;    client is closed, and Cancel still aborts the install. The by-name branch is
+  ;    the template's `CheckIfAppIsRunning`; the image-path branch
+  ;    (`TT_STOP_INSTALL_PROCESSES`) asks the same question, in the template's
+  ;    words, while the executable is locked. A bare `KillProcess` would take that
+  ;    consent away. `utils.nsh` is included at `installer.nsi:20`, before this file
+  ;    at `:28`, so the template macro is defined by the time this expands.
   ;
-  ;    THIS RUNS UNCONDITIONALLY, BEFORE THE REGISTRY PROBE — and that is not an
-  ;    oversight. The template terminates the same image three lines later anyway,
-  ;    so nothing is closed here that would have stayed open; the only change is
-  ;    WHEN. Making it conditional on a legacy install having been found would
-  ;    re-create the defect for the one case that matters most (the legacy folder
-  ;    and the install target being the same place), because there the files being
-  ;    overwritten are the mapped ones.
+  ;    THE CLOSE STEP RUNS ON EVERY INSTALL, BEFORE THE REGISTRY PROBE — and that is
+  ;    not an oversight. Its capability gate decides only HOW the program is closed
+  ;    (by image path or by name), never WHETHER. The template's own by-name check in
+  ;    `Section Install` follows that decision (`TT_INSTALL_APP_CHECK_FALLBACK`): it
+  ;    runs only when this step did not stop by image path, so nothing is closed
+  ;    there that this step left open, and a run that used the image path gets no
+  ;    by-name kill at all. Making the close step conditional on a legacy install
+  ;    having been found would re-create the defect for the one case that matters
+  ;    most (the legacy folder and the install target being the same place),
+  ;    because there the files being overwritten are the mapped ones.
   ;
   ;    WHY A POLL AND NOT A SLEEP. `CheckIfAppIsRunning` kills and then sleeps a
   ;    FIXED 500 ms (`utils.nsh:49`); it never waits on the process. It cannot: the
@@ -331,19 +648,42 @@ Var TT_LEGACY_SURVIVOR_SEEN
   ;    insertion at `:617`. A collision there is a COMPILE error, never a silent
   ;    failure — but a distinct prefix means it cannot arise in the first place.
   ;
-  ;    NOTHING HERE EXECUTES ANOTHER PROGRAM. Every statement is a macro insertion
-  ;    or a plugin call, so D-06 — compiled as
-  ;    `lifecycle.rs::the_pre_install_hook_never_executes_another_program` — stays
-  ;    green without being re-aimed. Killing the SIDECAR BY NAME is refused here
-  ;    and everywhere else in this file: the co-installed Light edition ships a
-  ;    process of the same name, and so does another user's session. Block 0b
-  ;    below stops OUR core, by the process id this edition wrote down.
+  ;    THE ONLY PROGRAM THIS BLOCK EXECUTES is the installed executable's stop helper
+  ;    (D-09, below), and only through `TT_STOP_APP_FOR_INSTALL`. D-06 — compiled as
+  ;    `lifecycle.rs::the_pre_install_hook_never_executes_another_program` — was
+  ;    narrowed to permit exactly that one shape and still rejects everything else.
+  ;    Killing the SIDECAR BY NAME is refused here and everywhere else in this file:
+  ;    the co-installed Light edition ships a process of the same name, and so does
+  ;    another user's session. Block 0b below stops OUR core, by the process id this
+  ;    edition wrote down, and only when that process runs the core image.
+  ;
+  ;    D-09 (owner, 2026-11-05): THE CLOSE STEP IS A CAPABILITY-GATED MACRO. When the previous
+  ;    install recorded the file time of an executable that has the helper, and the executable
+  ;    in `$INSTDIR` still has that time, `TT_STOP_APP_FOR_INSTALL` asks it to end only the
+  ;    processes whose image lies in `$INSTDIR` (`TT_STOP_INSTALL_PROCESSES`), the same
+  ;    image-path rule as the uninstaller. Otherwise the by-name `CheckIfAppIsRunning` stays as
+  ;    before. WHY A RECORD AND NOT "RUN IT AND SEE": an executable that predates the helper,
+  ;    started with an argument it does not know, would LAUNCH THE APP (elevated) instead of
+  ;    stopping it. WHY THE FILE TIME: see the macro; a plain flag survives a downgrade.
+  ;
+  ;    THE BY-NAME CHECK IS THE NORMAL FALLBACK, NOT A GAP (owner, 2026-11-10): a fresh install,
+  ;    the first update from 3.2.0 or any other build whose executable has no helper, and the
+  ;    first update after a downgrade to such a build close the app by name once, the way
+  ;    Windows installers usually do, so a same-name process from another folder is also ended
+  ;    in that one run. The template's own check in `Section Install` follows the decision made
+  ;    here (`TT_INSTALL_APP_CHECK_FALLBACK`).
   DetailPrint "$(legacyStoppingApp)"
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro TT_STOP_APP_FOR_INSTALL
 
   Push $R0
   Push $R1
   StrCpy $R1 0
+  ; D-09: the image-path stop has already ended our program and waited for the installed
+  ; executable to unlock (a lock that outlasted that wait printed a warning; it may not be our
+  ; process at all). A process of the same name still listed runs from another folder and is
+  ; meant to keep running; polling for it by name would only add 10 s and a false
+  ; "still running" line. The write-probe wait below still runs.
+  StrCmp $TT_STOPPED_BY_IMAGE_PATH "1" tt_preinstall_wait_done
   tt_preinstall_wait_loop:
     nsis_tauri_utils::FindProcess "${MAINBINARYNAME}.exe"
     Pop $R0
@@ -438,8 +778,8 @@ Var TT_LEGACY_SURVIVOR_SEEN
   ;    `lifecycle.rs::the_uninstall_hook_reads_the_pid_file_the_app_writes` and by
   ;    rule 13 of remediation-hygiene.sh, so the basename cannot drift here either.
   ;
-  ;    BY PROCESS ID, NEVER BY IMAGE NAME -- the same owner decision (`route-b`,
-  ;    2026-09-06) that block 3a and PREUNINSTALL are built on. Both editions ship
+  ;    BY PROCESS ID, NEVER BY IMAGE NAME ALONE -- the same owner decision (`route-b`,
+  ;    2026-09-06) that block 3a is built on. Both editions ship
   ;    a binary called trusttunnel_client.exe, so an image-name kill would end the
   ;    co-installed Light edition's live tunnel, or another user's session. That is
   ;    why the fallback below LOOKS with FindProcess and never kills with it: a
@@ -450,34 +790,99 @@ Var TT_LEGACY_SURVIVOR_SEEN
   ;    THE PID IS UNTRUSTED INPUT and is trimmed and whitelisted as decimal digits
   ;    before it reaches a command line, in the same shape and for the same reasons
   ;    as block 3a. A file that is absent, empty or malformed yields no candidate;
-  ;    unlike 3a, each of those outcomes now says which one it was. The residual
-  ;    risk that a well-formed number names SOMEBODY ELSE'S process through pid
-  ;    reuse is the one already accepted for 3a as T-32-09-02, and it is inherited
-  ;    here unchanged: whoever can write that file can already replace the binaries
-  ;    in that folder outright, which is a strictly stronger position.
+  ;    unlike 3a, each of those outcomes now says which one it was. A well-formed
+  ;    number can still name SOMEBODY ELSE'S process: a record left by a crash or a
+  ;    power loss names whatever process got that id after the reboot. So the kill
+  ;    also carries `IMAGENAME eq trusttunnel_client.exe`, and taskkill ANDs its
+  ;    filters: an id that names any other image ends nothing. The Phase 32
+  ;    acceptance T-32-09-02 («whoever can write this file can already replace the
+  ;    program») no longer applies here, because pid reuse needs no write access at
+  ;    all. What the filter leaves, as in block 3a: the id can still name a running
+  ;    core of that image name (any edition, any session), and that core is ended.
   ;
   ;    EVERY OUTCOME PRINTS A LINE, AND THAT IS THE OTHER HALF OF THE FIX. Block 3a
   ;    announces itself only when a candidate survives validation, on the correct
   ;    principle that a hook must not claim to be stopping the core while doing
   ;    nothing. The INVERSE hole is what made G-32-11 undiagnosable: a step that
   ;    says nothing reads exactly like a step that never ran, and three different
-  ;    explanations fitted the real log equally well. So each of the five ways
-  ;    this can end names itself -- stopped; no record; a record that will not read;
-  ;    a record naming a process that is gone; a core running that is not ours to
-  ;    stop by name. `lifecycle.rs::no_path_through_the_pre_install_core_stop_is_silent`
-  ;    keeps it that way.
+  ;    explanations fitted the real log equally well. So each of the eight ways
+  ;    this can end names itself. After the image-path stop: (1) stopped together
+  ;    with the program, the core's file being free or absent; (2) the core's file
+  ;    still in use at the probe's ceiling. By the record: (3) stopped; (4) a core
+  ;    still running at the poll's ceiling; (5) no record; (6) a record that will
+  ;    not read; (7) a record naming a process that is gone; (8) a core running
+  ;    that is not ours to stop by name. Lines 7 and 8 also cover every other way
+  ;    the record's own process is not stopped: its image cannot be read, the id
+  ;    names a live process of another image, or the kill fails. The block then
+  ;    asks by name only whether any core runs, so a live non-core id, with no core
+  ;    running anywhere, reads as a stale record.
+  ;    `lifecycle.rs::no_path_through_the_pre_install_core_stop_is_silent`
+  ;    keeps every path printing.
   ;
-  ;    THE EXIT CODE IS READ; THE OUTPUT IS NOT. taskkill answers 0 when it
-  ;    terminated the process and non-zero when it found nothing to terminate, and
-  ;    that is the only thing here that can tell a stale record from a live core.
-  ;    Its console TEXT is still never captured and never shown: on Russian Windows
-  ;    the child writes code page 866 into a pane that renders 1251, which is the
-  ;    mojibake read during a real uninstall (G-32-4). A failure to
-  ;    launch taskkill at all is also non-zero and lands in the same two branches --
-  ;    both of which report that the core was NOT stopped, never that it was.
+  ;    AFTER THE IMAGE-PATH STOP THE RECORD IS NOT READ (38-16). When block 0 ran the
+  ;    installed program's stop helper ($TT_STOPPED_BY_IMAGE_PATH is "1", D-09), the
+  ;    helper was asked to end every process whose image lies in this folder, and
+  ;    trusttunnel_client.exe is one of the two names it ends. The record names that
+  ;    same core, so a kill by it could only repeat the helper's attempt, and on a
+  ;    record left behind it would announce a stop of a process already gone. But
+  ;    the stop is not taken on trust: the helper's exit code is not read (by
+  ;    design), its own wait is 5 s, and the unlock wait after it judges only the
+  ;    main executable. So the block asks the core's own file the question block 0a
+  ;    asks of the main executable, with the same write probe (no program is run),
+  ;    for at most ~5 s. Free or absent prints the stop; still held at the ceiling
+  ;    prints that the core's file is in use, and the extraction then offers its
+  ;    Retry as before. Either way the block leaves without reading the record.
+  ;
+  ;    LOOK AT THE RECORD'S OWN PROCESS FIRST, THEN KILL; NO OUTPUT IS EVER READ. A
+  ;    filtered taskkill exits 0 both when it terminated the match and when nothing
+  ;    matched (checked on Windows 11), so its exit code cannot tell a stale record
+  ;    from a live core. And a look by image name alone cannot either: with the
+  ;    record naming a dead or foreign process while a core of another folder or
+  ;    edition runs, it found that core, the block announced «Stopping the VPN
+  ;    core…», the kill ended nothing and the poll waited its full 10 s (38-16). So
+  ;    the record's id itself is checked, through the Windows API (System plugin,
+  ;    kernel32: OpenProcess for a limited query, QueryFullProcessImageNameW,
+  ;    CloseHandle), and its image file name is compared with the core's, the same
+  ;    test the kill's IMAGENAME filter makes. No program is started for it and no
+  ;    tool's localized text is parsed. Any miss goes straight to the branch that
+  ;    reports the record: a core still running is named as not ours, none as a
+  ;    stale record. Only a match is announced and killed. A non-zero kill code
+  ;    still means nothing was terminated by that number (taskkill could not run,
+  ;    or could not end the match) and lands in that same branch. After a zero the
+  ;    poll decides: the core gone is reported as stopped, a core still running at
+  ;    the ceiling as still running, and the install goes on to the same
+  ;    locked-file handling as before. The console TEXT is never captured and never
+  ;    shown: on Russian Windows the child writes code page 866 into a pane that
+  ;    renders 1251, which is the mojibake read during a real uninstall (G-32-4).
   Push $R0
   Push $R1
   Push $R2
+  Push $R3
+
+  StrCmp $TT_STOPPED_BY_IMAGE_PATH "1" 0 tt_preinstall_target_core_byrecord
+    ; Block 0a's write probe, on the core's own file: the guard keeps mode `a` from
+    ; creating it, and nothing is written. Free, or absent, means no core of this
+    ; folder holds it; still held at the ceiling is reported and the install goes on.
+    StrCpy $R1 0
+    IfFileExists "$INSTDIR\trusttunnel_client.exe" 0 tt_preinstall_target_core_withapp
+    tt_preinstall_target_core_withapp_loop:
+      ClearErrors
+      FileOpen $R0 "$INSTDIR\trusttunnel_client.exe" a
+      IfErrors tt_preinstall_target_core_withapp_busy
+        FileClose $R0
+        Goto tt_preinstall_target_core_withapp
+      tt_preinstall_target_core_withapp_busy:
+      IntOp $R1 $R1 + 1
+      ${If} $R1 >= 20
+        DetailPrint "$(legacyCoreStillLocked)"
+        Goto tt_preinstall_target_core_done
+      ${EndIf}
+      Sleep 250
+      Goto tt_preinstall_target_core_withapp_loop
+    tt_preinstall_target_core_withapp:
+    DetailPrint "$(legacyCoreStoppedWithApp)"
+    Goto tt_preinstall_target_core_done
+  tt_preinstall_target_core_byrecord:
 
   StrCpy $R0 ""
   IfFileExists "${TT_SIDECAR_PID_FILE}" 0 tt_preinstall_target_core_norecord
@@ -523,8 +928,22 @@ Var TT_LEGACY_SURVIVOR_SEEN
 
   tt_preinstall_target_core_validated:
   StrCmp $R0 "" tt_preinstall_target_core_unusable
+    ; Look at the record's own process before the kill: the filtered kill exits 0
+    ; even when it matches nothing. A handle for a limited query (0x1000 grants no
+    ; termination) and the image path, then the same image test as the kill's
+    ; filter. A process that is gone or cannot be opened gives a NULL handle, and a
+    ; failed read gives 0; every miss goes to the branch below, which reports the
+    ; record at once, with nothing announced, killed or waited for.
+    System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i $R0) p .R2'
+    StrCmp $R2 "0" tt_preinstall_target_core_notstopped
+    System::Call 'kernel32::QueryFullProcessImageNameW(p R2, i 0, w .R1, *i ${NSIS_MAX_STRLEN}) i .R3'
+    System::Call 'kernel32::CloseHandle(p R2)'
+    StrCmp $R3 "0" tt_preinstall_target_core_notstopped
+    ; StrCmp ignores case, as the IMAGENAME filter does.
+    StrCpy $R2 $R1 "" -23
+    StrCmp $R2 "\trusttunnel_client.exe" 0 tt_preinstall_target_core_notstopped
     DetailPrint "$(legacyStoppingCore)"
-    nsExec::Exec 'taskkill /F /PID $R0'
+    nsExec::Exec 'taskkill /F /FI "IMAGENAME eq trusttunnel_client.exe" /FI "PID eq $R0"'
     Pop $R2
     ; Anything but 0 means nothing was terminated by that number. Which of the two
     ; reasons it was is decided below, by LOOKING and never by killing.
@@ -567,6 +986,7 @@ Var TT_LEGACY_SURVIVOR_SEEN
     DetailPrint "$(legacyCoreRecordUnusable)"
   tt_preinstall_target_core_done:
 
+  Pop $R3
   Pop $R2
   Pop $R1
   Pop $R0
@@ -927,11 +1347,19 @@ Var TT_LEGACY_SURVIVOR_SEEN
     ;                            through;
     ;      - process GONE     -> taskkill reports failure into the details pane and
     ;                            nothing here reads or branches on it;
-    ;      - process SOMEBODY ELSE'S -> an accepted risk, recorded as T-32-09-02: whoever
-    ;                            can write this file can already replace the binaries in
-    ;                            that folder outright, which is a strictly stronger
-    ;                            position. The identical primitive already ships in
-    ;                            PREUNINSTALL.
+    ;      - process SOMEBODY ELSE'S -> matches nothing. The kill carries a second
+    ;                            filter, `IMAGENAME eq trusttunnel_client.exe`, and
+    ;                            taskkill ANDs its filters, so an id that names any
+    ;                            other image ends nothing. This replaces the old
+    ;                            acceptance T-32-09-02 («whoever can write this file can
+    ;                            already replace the binaries»), which did not hold here:
+    ;                            the folder comes from HKCU and the file sits in it, a
+    ;                            non-elevated process of the same account can write both,
+    ;                            and the legacy binaries are never run, so with a bare
+    ;                            `/PID` that process chose what this ELEVATED installer
+    ;                            ended. What the filter leaves: the id can still name a
+    ;                            running core of that image name (any edition, any
+    ;                            session), and that core is ended.
     ;
     ;    NOTHING HERE READS THE TOOL'S OUTPUT — and since 32-FIX-16 nothing SHOWS it
     ;    either. The plain `nsExec::Exec` form is used deliberately: the logging variant
@@ -1006,7 +1434,7 @@ Var TT_LEGACY_SURVIVOR_SEEN
     ; stopping the core while doing nothing is the class of lie this file refuses.
     StrCmp $R0 "" tt_preinstall_core_done
       DetailPrint "$(legacyStoppingCore)"
-      nsExec::Exec 'taskkill /F /PID $R0'
+      nsExec::Exec 'taskkill /F /FI "IMAGENAME eq trusttunnel_client.exe" /FI "PID eq $R0"'
       Pop $R2
       StrCpy $R1 0
       tt_preinstall_core_wait_loop:
@@ -1471,27 +1899,206 @@ Var TT_LEGACY_SURVIVOR_SEEN
 !define TT_DATA_ROOT_RECORD_BASENAME ".data-root-pro.txt"
 !define TT_DATA_ROOT_RECORD "${TT_INSTALL_DIR}\${TT_DATA_ROOT_RECORD_BASENAME}"
 
+; ── D-09 / SEC-06: stop only TrustTunnel's OWN processes from THIS folder ────
+;
+;    WHAT IT REPLACES. The template's `CheckIfAppIsRunning` kills every process with the
+;    image name `trusttunnel.exe`, wherever it runs from, and the old pre-uninstall hook
+;    killed whatever process held a saved PID (a recycled PID is somebody else's process).
+;    Identity here is the process IMAGE PATH, and NSIS cannot read one. So the installed
+;    executable does it: `trusttunnel.exe <STOP_ARG> "$INSTDIR\."`
+;    (`install_helper.rs`) opens each `trusttunnel.exe` / `trusttunnel_client.exe` process,
+;    reads the image path from that same handle and ends it only when the file lies directly
+;    inside `$INSTDIR`. A same-name copy in another folder is left running.
+;
+;    ORDER. First the usual question: when `$INSTDIR\${MAINBINARYNAME}.exe` is LOCKED (the
+;    program is running) the person is asked to close it, and Cancel aborts the uninstall
+;    before anything was touched. A running executable cannot be opened for appending; the
+;    probe is guarded by IfFileExists because mode `a` would otherwise CREATE a missing file.
+;    Silent and passive runs skip the question, as the template does.
+;
+;    THE RESULT IS NOT READ. The helper's exit code is never read or branched on (project
+;    rule, `the_uninstall_macros_never_branch_on_a_tool_s_output`). The only judge is the
+;    lock: up to 40 x 250 ms (10 s) for the executable to unlock. What a file that stays
+;    locked does depends on the path, chosen at compile time by makensis's own
+;    `__UNINSTALL__` define (set in Section Uninstall, not in Section Install):
+;      - uninstall: abort with `$(failedToKillApp)`, the template's own failure path, so no
+;        Delete below ever runs against a file a live process still holds;
+;      - install or update (38-16): print `$(legacyAppStillLocked)` and go on. The lock may
+;        not be ours at all (a scanner, G-32-11), and NSIS_HOOK_PREINSTALL's block 0a waits
+;        on the same file again, warn-only, before Section Install's preflight
+;        (`TT_PREFLIGHT_WRITABLE`) asks Retry/Cancel with nothing replaced yet. Aborting
+;        there would leave no installation at all (block 0, "WHY IT CONTINUES").
+;
+;    THE STACK IS LEFT AS FOUND. `nsExec::Exec` pushes the exit code onto the same stack that
+;    holds the three saved registers, so the `Pop $R2` right after it is stack hygiene, not a
+;    branch: the next statement overwrites $R2 before anything reads it. Without that pop the
+;    closing Pops would restore the WRONG registers and leave one stray entry, which breaks any
+;    caller that brackets its own register around this macro (the install path, 38-16). The
+;    same discard follows the PID kill in NSIS_HOOK_PREINSTALL.
+;
+;    THE ARGUMENT LITERAL is `install_helper::STOP_ARG`; a lifecycle test compares them. It is
+;    a cross-version contract: the installer of one build runs the helper of the build already
+;    installed (38-16).
+;
+;    THE FOLDER IS PASSED AS `"$INSTDIR\."`, never as `"$INSTDIR"`. At a drive root `$INSTDIR`
+;    is `D:\`, and a backslash right before the closing quote escapes it on the Windows command
+;    line: the helper would receive `D:"`, reject it, and the uninstall would abort while the app
+;    runs. `\.` names the same folder, so no backslash ever precedes that quote; the helper
+;    treats a trailing `\.` as the folder itself, and older helpers resolve it the same way.
+;
+;    THE LABELS carry a per-insertion id from ${__LINE__}, as the template's macro does. The id
+;    has its own name so it never collides with the template's `UniqueID` define.
+!macro TT_STOP_INSTALL_PROCESSES
+  !define TT_SIP_ID ${__LINE__}
+  Push $R0
+  Push $R1
+  Push $R2
+
+  DetailPrint "$(ttStoppingOwnProcesses)"
+
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 tt_sip_run_${TT_SIP_ID}
+    ClearErrors
+    FileOpen $R0 "$INSTDIR\${MAINBINARYNAME}.exe" a
+    IfErrors 0 tt_sip_unlocked_${TT_SIP_ID}
+      IfSilent tt_sip_run_${TT_SIP_ID} 0
+      StrCmp $PassiveMode 1 tt_sip_run_${TT_SIP_ID} 0
+      nsis_tauri_utils::StrReplace "$(appRunning)" "{{product_name}}" "${PRODUCTNAME}"
+      Pop $R1
+      nsis_tauri_utils::StrReplace "$(appRunningOkKill)" "{{product_name}}" "${PRODUCTNAME}"
+      Pop $R2
+      MessageBox MB_OKCANCEL "$R2" IDOK tt_sip_run_${TT_SIP_ID}
+      Abort "$R1"
+    tt_sip_unlocked_${TT_SIP_ID}:
+      FileClose $R0
+
+  tt_sip_run_${TT_SIP_ID}:
+    ; The result is not read (lifecycle rule); the lock below is the judge. The Pop only
+    ; balances the stack: StrCpy overwrites $R2 before anything reads it.
+    nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\${MAINBINARYNAME}.exe" --tt-stop-install-processes "$INSTDIR\."'
+    Pop $R2
+    StrCpy $R2 0
+  tt_sip_wait_${TT_SIP_ID}:
+    IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 tt_sip_done_${TT_SIP_ID}
+    ClearErrors
+    FileOpen $R0 "$INSTDIR\${MAINBINARYNAME}.exe" a
+    IfErrors 0 tt_sip_free_${TT_SIP_ID}
+      IntOp $R2 $R2 + 1
+      IntCmp $R2 40 tt_sip_failed_${TT_SIP_ID} 0 tt_sip_failed_${TT_SIP_ID}
+      Sleep 250
+      Goto tt_sip_wait_${TT_SIP_ID}
+  tt_sip_free_${TT_SIP_ID}:
+    FileClose $R0
+    Goto tt_sip_done_${TT_SIP_ID}
+  tt_sip_failed_${TT_SIP_ID}:
+  !ifdef __UNINSTALL__
+    nsis_tauri_utils::StrReplace "$(failedToKillApp)" "{{product_name}}" "${PRODUCTNAME}"
+    Pop $R1
+    IfSilent tt_sip_abort_${TT_SIP_ID} 0
+    MessageBox MB_OK|MB_ICONSTOP "$R1"
+  tt_sip_abort_${TT_SIP_ID}:
+    Abort
+  !else
+    DetailPrint "$(legacyAppStillLocked)"
+  !endif
+  tt_sip_done_${TT_SIP_ID}:
+
+  Pop $R2
+  Pop $R1
+  Pop $R0
+  !undef TT_SIP_ID
+!macroend
+
+; ── D-08: erase this Windows account's saved passwords on request ───────────────────
+;
+;    WHAT IT DOES. When, and only when, the person ticked the erase checkbox and this is not a
+;    `uninstall.exe /UPDATE` run, the installed executable is started once in its erase mode
+;    (`install_helper::ERASE_ARG`). That mode deletes this account's folders with the secrets and
+;    with the snapshot of the system DNS, both in the protected tree, and every old Credential
+;    Manager entry ending in `.TrustTunnel` or `.trusttunnel-sshkey`, and nothing else. NSIS does the deciding, the executable does the
+;    deleting, because NSIS can neither decrypt, nor list Credential Manager, nor tell a folder
+;    from a link.
+;
+;    WHY THE TWO CONDITIONS ARE THIS MACRO'S FIRST TWO STATEMENTS. Section Uninstall runs this
+;    macro on EVERY uninstall, so position is no guard. `$DeleteAppDataCheckboxState` is 0 on
+;    every path that shows no pages (an update among them) and `$UpdateMode <> 1` covers a
+;    manual `/UPDATE`. They are the same two lines that open the TT_ERASE_DATA_ROOT region, and
+;    `lifecycle.rs` pins both shapes. Nothing may stand before them, between them or after the
+;    closing of the conjunction.
+;
+;    ONLY AN EXECUTABLE WITH THE HELPER IS RUN. Inside the conjunction, the helper runs only when
+;    `TT_STOP_APP_FOR_INSTALL` stopped the processes by image path in this run, which it does
+;    only when the capability record names the executable on disk. Any other executable (an
+;    older build the record does not describe) would take the erase argument for a normal launch
+;    and erase nothing, so the macro skips it and tells the person, in the details and in a
+;    message box, that the saved passwords stay.
+;
+;    WHERE IT IS INSERTED. Section Uninstall puts it right after TT_STOP_APP_FOR_INSTALL and
+;    before the first Delete of the executable: the helper IS the installed executable, so it
+;    must still exist, and nothing of it may be running or locked by then.
+;
+;    THE RESULT IS NOT READ (project rule, `the_uninstall_macros_never_branch_on_a_tool_s_output`):
+;    plain `nsExec::Exec`, no output capture. The helper's exit code exists for tests and manual
+;    runs only. `nsExec::Exec` leaves that code on the NSIS stack, so $R0 is saved first, the
+;    code is popped into it and overwritten at once without being read, and $R0 is restored:
+;    the stack and the caller's register are left as found (the stop macro does the same). The
+;    argument literal is `install_helper::ERASE_ARG`; a lifecycle test compares them and pins
+;    that the literal appears nowhere else in these files.
+!macro TT_ERASE_ACCOUNT_SECRETS
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    ${If} $TT_STOPPED_BY_IMAGE_PATH == "1"
+      Push $R0
+      DetailPrint "$(ttErasingSecrets)"
+      nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\${MAINBINARYNAME}.exe" --tt-erase-account-secrets'
+      Pop $R0
+      StrCpy $R0 0
+      Pop $R0
+    ${Else}
+      DetailPrint "$(ttEraseSecretsSkipped)"
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(ttEraseSecretsSkipped)" /SD IDOK
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+;  THE SHARED HOTSPOT IS GIVEN BACK (phase 41, D-21). A hotspot that shares the VPN is a change
+;    of Windows, not data of the app, so no checkbox is asked: it must not stay tied to a VPN
+;    program that is gone. The installed executable does it from its restore record and does
+;    nothing when there is none, so the line below shows at every uninstall.
+;
+;    ONLY AN EXECUTABLE THAT KNOWS THE ARGUMENT IS RUN: the same gate as for the erase helper,
+;    since any other build would take the argument for a normal launch. NOT ON AN UPDATE: the new
+;    version finds the record at its first start.
+;
+;    It can neither fail the uninstall nor hold it: plain `nsExec::Exec` with a time limit, the
+;    exit code taken off the stack unread, $R0 saved and restored. The limit is longer than the
+;    longest restore: each step of it waits for Windows with a limit of its own (85 seconds in
+;    all), and a helper that is ended between its stop and its start leaves off a hotspot that was
+;    on. An ordinary restore takes a few seconds. The argument literal is
+;    `install_helper::RESTORE_SHARING_ARG`; a lifecycle test compares them. Section Uninstall puts
+;    the macro before the first Delete of the executable.
+!macro TT_RESTORE_SHARING
+  ${If} $UpdateMode <> 1
+  ${AndIf} $TT_STOPPED_BY_IMAGE_PATH == "1"
+    Push $R0
+    DetailPrint "$(ttRestoringSharing)"
+    nsExec::Exec /TIMEOUT=100000 '"$INSTDIR\${MAINBINARYNAME}.exe" --tt-restore-sharing'
+    Pop $R0
+    StrCpy $R0 0
+    Pop $R0
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
 
-  ; ── 1. Kill only THIS edition's sidecar VPN process ────────────
-  ;    Read the PID from this edition's own pid file and kill only that process.
-  ;    Do NOT use KillProcess — it kills ALL trusttunnel_client.exe,
-  ;    including the other edition's (Pro/Light) active VPN connection.
-  ;
-  ;    $INSTDIR is elevation-proof in a way a $LOCALAPPDATA path is not: the
-  ;    uninstaller sits IN the install directory, so it resolves the right folder
-  ;    whichever account UAC elevated it to. A profile-relative root would resolve
-  ;    to the ELEVATING account's profile and find nothing.
-  ;
-  ;    Backstop either way: the Windows Job Object (`job_object.rs`,
-  ;    KILL_ON_JOB_CLOSE) terminates the sidecar when the app process ends, so no
-  ;    orphan survives the app itself.
-  IfFileExists "${TT_SIDECAR_PID_FILE}" 0 +5
-    FileOpen $R1 "${TT_SIDECAR_PID_FILE}" r
-    FileRead $R1 $R0
-    FileClose $R1
-    nsExec::Exec /TIMEOUT=5000 'taskkill /F /PID $R0'
-  Sleep 500
+  ; ── 1. Nothing is stopped here any more ────────────────────────
+  ;    D-09 (owner, 2026-11-05): this hook used to kill whatever process held the PID
+  ;    in the pid file. A PID is not an identity (it can be recycled onto an unrelated
+  ;    process), so the kill moved: after the usual close-the-app question,
+  ;    `TT_STOP_INSTALL_PROCESSES` (inserted by Section Uninstall right after this hook)
+  ;    ends only the TrustTunnel processes whose image lies in `$INSTDIR`. This hook
+  ;    deletes nothing in `$INSTDIR` either, so the order test can rely on it.
+  ;    The Windows Job Object (`job_object.rs`, KILL_ON_JOB_CLOSE) remains the backstop
+  ;    that ends the sidecar when the app process ends.
 
   !insertmacro TT_CLEANUP_OLD_NETWORK_RULES
 
@@ -2113,9 +2720,10 @@ Var TT_LEGACY_SURVIVOR_SEEN
   ; ── 5. Delete temp update files ───────────────────────────────
   DetailPrint "$(uninstallRemovingUpdateFiles)"
   Delete "$TEMP\trusttunnel_setup.exe"
-  ; Legacy cleanup (pre-2.1.0 ZIP-based updater)
+  ; Legacy cleanup (pre-2.1.0 ZIP-based updater). Its folder `trusttunnel_update` stays: any
+  ; program of the account can put a link in its place, and a recursive delete with administrator
+  ; rights would go where the link leads.
   Delete "$TEMP\trusttunnel_update.zip"
-  RMDir /r "$TEMP\trusttunnel_update"
   Delete "$TEMP\trusttunnel_updater.bat"
   Delete "$TEMP\trusttunnel_updater.vbs"
 
@@ -2138,16 +2746,24 @@ Var TT_LEGACY_SURVIVOR_SEEN
   ;    escalating the flag. If anything is left in it, the honest answer is that a file
   ;    was in use or belongs to a pre-32 layout — and a human looking in the folder is
   ;    what establishes that, not a comment here claiming it is empty.
+  ;
+  ;    38-16: A BINARY MOVED ASIDE FOR THE RESTART keeps the folder non-empty now, so the
+  ;    folder is scheduled after it (`TT_REMOVE_AT_RESTART_IF_HELD`). Still not recursive:
+  ;    Windows removes a scheduled folder at the restart only if it is empty by then.
   RMDir "$INSTDIR"
+  ${If} $TT_REMOVE_AT_RESTART == "1"
+    RMDir /REBOOTOK "$INSTDIR"
+  ${EndIf}
 
   ; ── WHAT ELSE THE ENUMERATION ASKED FOR, AND WHY NO LINE FOLLOWS ──────────────
   ;
-  ;    LIVE PROCESSES — already handled, ABOVE this macro. `NSIS_HOOK_PREUNINSTALL`
-  ;    step 1 reads this edition's pid file and terminates that process id and no
-  ;    other, deliberately never by image name, because that image name is the other
-  ;    edition's too and killing it would drop a stranger's live VPN session. The main
-  ;    executable is closed by the template before either hook runs. The Windows Job
-  ;    Object (KILL_ON_JOB_CLOSE) is the backstop behind both.
+  ;    LIVE PROCESSES — already handled, ABOVE this macro. Section Uninstall closes the
+  ;    app through `TT_STOP_APP_FOR_INSTALL` before its first Delete: by image path in
+  ;    `$INSTDIR` (the app and its VPN core, aborting the uninstall when the executable
+  ;    stays locked) when the capability record names the executable on disk, otherwise
+  ;    by the template's by-name `CheckIfAppIsRunning`, the standard fallback (owner,
+  ;    2026-11-10). No saved process id is killed any more (38-14). The Windows Job
+  ;    Object (KILL_ON_JOB_CLOSE) is the backstop that ends the core with the app.
   ;
   ;    FIREWALL RULES — none exist, measured twice rather than assumed. Every
   ;    rule-creating API and command (`netsh advfirewall`, `New-NetFirewallRule`,

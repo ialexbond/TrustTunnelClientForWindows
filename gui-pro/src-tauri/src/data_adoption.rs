@@ -53,10 +53,10 @@
 //!   manifest that is PRESENT and unreadable refuses before anything is copied rather than
 //!   defaulting to an empty list and writing that emptiness back over the user's `name`, `order`
 //!   and `last_used` (phase 32 review CR-02).
-//! * `tauri_plugin_single_instance` is registered inside `run()` (OPEN-5), so a second process
-//!   launched concurrently gets all the way through adoption before it is told to exit. The marker
-//!   gate cannot cover that — both processes can observe it absent. Hence: an exclusive
-//!   create-new lock file around the whole operation.
+//! * `tauri_plugin_single_instance` ends a second process only when it finds the window of the
+//!   first one (OPEN-5), so one that is launched at the same moment, or in another Windows session,
+//!   gets all the way through adoption. The marker gate cannot cover that — both processes can
+//!   observe it absent. Hence: an exclusive create-new lock file around the whole operation.
 //!
 //! # Shape
 //!
@@ -360,7 +360,9 @@ fn refuse_unreadable_manifest(emit: &mut dyn FnMut(&str), e: &str) -> AdoptionOu
 
 /// The lowercased filename of `p`, which is what "the same canonical filename" means on Windows.
 fn canonical_file_name(p: &Path) -> Option<String> {
-    p.file_name().and_then(|n| n.to_str()).map(|n| n.to_lowercase())
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_lowercase())
 }
 
 /// Lexical, case-insensitive directory equality after a best-effort canonicalisation.
@@ -440,6 +442,33 @@ fn copy_file_if_absent(src: &Path, dst: &Path, created: &mut Vec<PathBuf>) -> bo
         let _ = std::fs::create_dir_all(parent);
     }
     if std::fs::copy(src, dst).is_ok() {
+        created.push(dst.to_path_buf());
+        return true;
+    }
+    false
+}
+
+/// [`copy_file_if_absent`] for a connection profile: the bytes are written through
+/// `profile_store::create_new_in` (locked, atomic, confined to `data_root`) instead of a plain
+/// `fs::copy`, so an adopted profile can never be seen half-written (SEC-04).
+///
+/// The exclusive claim inside `create_new_in` IS the existence check, not a separate `exists()`
+/// beforehand: a file that appears between a check and the write would otherwise be overwritten
+/// and then recorded in `created`, and the rollback would delete a file the user had. Only a
+/// successful claim reaches `created`, which is what keeps the rollback safe by construction.
+fn copy_profile_if_absent(
+    data_root: &Path,
+    src: &Path,
+    dst: &Path,
+    created: &mut Vec<PathBuf>,
+) -> bool {
+    if !src.is_file() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(src) else {
+        return false;
+    };
+    if crate::profile_store::create_new_in(data_root, dst, &bytes).is_ok() {
         created.push(dst.to_path_buf());
         return true;
     }
@@ -621,9 +650,9 @@ pub fn adopt_into(
     let _ = std::fs::create_dir_all(data_root);
     let lock_path = data_root.join(ADOPTION_LOCK);
     let Some(_lock) = acquire_lock(&lock_path) else {
-        // Somebody else is doing it (OPEN-5: `single_instance` is registered later in `run()`, so a
-        // second process really does get this far). Let them finish, then report that this process
-        // performed nothing. The marker stays theirs to write.
+        // Somebody else is doing it (OPEN-5: `single_instance` does not end every second process, so
+        // one really can get this far). Let them finish, then report that this process performed
+        // nothing. The marker stays theirs to write.
         wait_for_holder(&marker, &lock_path);
         return AdoptionOutcome::ConcurrentlyAdopted;
     };
@@ -676,7 +705,7 @@ pub fn adopt_into(
         // can only be found by scanning, never by an allow-list.
         if is_server_config(&from) {
             if let Some(name) = from.file_name() {
-                if copy_file_if_absent(&from, &data_root.join(name), &mut created) {
+                if copy_profile_if_absent(data_root, &from, &data_root.join(name), &mut created) {
                     artifacts_copied += 1;
                 }
             }
@@ -684,7 +713,8 @@ pub fn adopt_into(
     }
     // The client configuration file is a `.toml` that may or may not satisfy the server predicate
     // depending on how it was written; copy it by name so it is adopted either way.
-    if copy_file_if_absent(
+    if copy_profile_if_absent(
+        data_root,
         &legacy.join("trusttunnel_client.toml"),
         &data_root.join("trusttunnel_client.toml"),
         &mut created,
@@ -933,7 +963,10 @@ pub fn run_first_launch_adoption() -> AdoptionOutcome {
 /// is present on every launch after the first, and a cached answer is a second source of truth for
 /// a fact the filesystem already holds.
 pub fn first_launch_offer_pending() -> bool {
-    offer_is_pending(discover_legacy_root().as_deref(), &crate::ssh::user_data_dir())
+    offer_is_pending(
+        discover_legacy_root().as_deref(),
+        &crate::ssh::user_data_dir(),
+    )
 }
 
 /// Does the window need to draw the migration offer?
@@ -984,6 +1017,10 @@ pub async fn resolve_migration_offer(accept: bool) -> Result<String, String> {
         if let AdoptionOutcome::Failed { reason, .. } = outcome {
             return Err(reason);
         }
+        // The start left this for after the answer: the adoption can bring pinned SSH keys and a
+        // snapshot of the system DNS. After this no program can hand in its own.
+        crate::ssh::take_over_pins();
+        crate::dns_guard::sweep_stale_dns_on_startup();
         Ok(match outcome {
             AdoptionOutcome::AlreadyDone => "already-done".to_string(),
             AdoptionOutcome::SameRoot => "same-root".to_string(),
@@ -1005,6 +1042,28 @@ mod tests {
     use super::*;
     use crate::commands::manifest::{read_manifest, write_manifest_atomic, Manifest};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Both looks at a place any program can write to wait for the answer, so the answer has to make
+    /// them. It cannot run here: the second one would restore the DNS of this PC.
+    #[test]
+    fn the_answer_closes_the_old_places_of_the_pins_and_of_the_dns() {
+        let source = include_str!("./data_adoption.rs").replace("\r\n", "\n");
+        let body = source
+            .split("pub async fn resolve_migration_offer(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the command");
+        let after_the_adoption = body
+            .split("return Err(reason);")
+            .nth(1)
+            .expect("the failed adoption");
+        for look in [
+            "\n        crate::ssh::take_over_pins();\n",
+            "\n        crate::dns_guard::sweep_stale_dns_on_startup();\n",
+        ] {
+            assert!(after_the_adoption.contains(look), "{look}");
+        }
+    }
 
     /// A body that satisfies the application's own `looks_like_config` predicate.
     const CONFIG_BODY: &str = "[endpoint]\nhostname = \"example.org\"\nusername = \"u\"\n";
@@ -1035,6 +1094,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("sandbox");
         p
+    }
+
+    /// WR-03: adoption never takes over a profile the user already had, so a later rollback can
+    /// never delete it.
+    #[test]
+    fn an_existing_profile_destination_is_left_alone_and_never_recorded() {
+        let data = sandbox("adopt-profile-existing");
+        let src = data.join("legacy.toml");
+        let dst = data.join("current.toml");
+        std::fs::write(
+            &src,
+            "from = \"legacy\"
+",
+        )
+        .unwrap();
+        std::fs::write(
+            &dst,
+            "mine = true
+",
+        )
+        .unwrap();
+        let mut created = Vec::new();
+        let copied = copy_profile_if_absent(&data, &src, &dst, &mut created);
+        let kept = std::fs::read_to_string(&dst).unwrap();
+        std::fs::remove_dir_all(&data).ok();
+        assert!(!copied, "an existing destination is not a copy");
+        assert_eq!(
+            kept,
+            "mine = true
+"
+        );
+        assert!(
+            created.is_empty(),
+            "the ledger must not claim the user's file: {created:?}"
+        );
+    }
+
+    #[test]
+    fn an_absent_profile_destination_is_created_and_recorded() {
+        let data = sandbox("adopt-profile-absent");
+        let src = data.join("legacy.toml");
+        let dst = data.join("current.toml");
+        std::fs::write(
+            &src,
+            "from = \"legacy\"
+",
+        )
+        .unwrap();
+        let mut created = Vec::new();
+        let copied = copy_profile_if_absent(&data, &src, &dst, &mut created);
+        let body = std::fs::read_to_string(&dst).unwrap();
+        std::fs::remove_dir_all(&data).ok();
+        assert!(copied);
+        assert_eq!(
+            body,
+            "from = \"legacy\"
+"
+        );
+        assert_eq!(created, vec![dst]);
+    }
+
+    #[test]
+    fn a_profile_destination_outside_the_data_root_is_refused_and_not_created() {
+        let data = sandbox("adopt-profile-root");
+        let elsewhere = sandbox("adopt-profile-elsewhere");
+        let src = data.join("legacy.toml");
+        let dst = elsewhere.join("current.toml");
+        std::fs::write(
+            &src,
+            "from = \"legacy\"
+",
+        )
+        .unwrap();
+        let mut created = Vec::new();
+        let copied = copy_profile_if_absent(&data, &src, &dst, &mut created);
+        let exists = dst.exists();
+        std::fs::remove_dir_all(&data).ok();
+        std::fs::remove_dir_all(&elsewhere).ok();
+        assert!(!copied);
+        assert!(!exists, "nothing may be written outside the data root");
+        assert!(created.is_empty());
     }
 
     /// A refusal is one-way and there is no surface that undoes it, so it may only be recorded in
@@ -1140,7 +1280,11 @@ mod tests {
     /// idempotence assertion: a returned "I did nothing" flag is the code's own opinion of itself,
     /// while this is the filesystem's.
     fn snapshot(dir: &Path) -> Vec<(String, u64, Option<std::time::SystemTime>)> {
-        fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>) {
+        fn walk(
+            dir: &Path,
+            base: &Path,
+            out: &mut Vec<(String, u64, Option<std::time::SystemTime>)>,
+        ) {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let p = e.path();
                 let rel = p
@@ -1212,9 +1356,15 @@ mod tests {
         let got = &out.entries[0];
         assert_eq!(got.name, src.name, "the user named this card");
         assert_eq!(got.order, src.order, "the user ordered this list");
-        assert_eq!(got.last_used, src.last_used, "the user last used this server");
+        assert_eq!(
+            got.last_used, src.last_used,
+            "the user last used this server"
+        );
         assert_eq!(got.copy, src.copy, "the user deliberately made this a copy");
-        assert_eq!(got.id, src.id, "the id is the card's React key and is never re-derived");
+        assert_eq!(
+            got.id, src.id,
+            "the id is the card's React key and is never re-derived"
+        );
     }
 
     #[test]
@@ -1236,9 +1386,19 @@ mod tests {
             &data,
         );
 
-        assert_eq!(out.entries.len(), 1, "one destination file cannot be two rows");
-        assert_eq!(out.dropped, 1, "the drop must be counted, not silently swallowed");
-        assert_eq!(out.entries[0].name, "first", "the first row wins; the later one is the dup");
+        assert_eq!(
+            out.entries.len(),
+            1,
+            "one destination file cannot be two rows"
+        );
+        assert_eq!(
+            out.dropped, 1,
+            "the drop must be counted, not silently swallowed"
+        );
+        assert_eq!(
+            out.entries[0].name, "first",
+            "the first row wins; the later one is the dup"
+        );
     }
 
     // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1267,7 +1427,10 @@ mod tests {
 
         let mut emit = |_: &str| {};
         let outcome = adopt_into(Some(&legacy), &data, &mut emit);
-        assert!(matches!(outcome, AdoptionOutcome::Adopted { .. }), "got {outcome:?}");
+        assert!(
+            matches!(outcome, AdoptionOutcome::Adopted { .. }),
+            "got {outcome:?}"
+        );
 
         let adopted = read_manifest(&data).expect("read adopted manifest");
         assert_eq!(
@@ -1303,7 +1466,10 @@ mod tests {
         adopt_into(Some(&legacy), &data, &mut emit);
 
         let adopted = read_manifest(&data).expect("read");
-        assert!(!adopted.configs.is_empty(), "nothing to measure means nothing was proven");
+        assert!(
+            !adopted.configs.is_empty(),
+            "nothing to measure means nothing was proven"
+        );
         for c in &adopted.configs {
             assert!(
                 Path::new(&c.path).starts_with(&data),
@@ -1343,7 +1509,10 @@ mod tests {
 
         let mut emit = |_: &str| {};
         let first = adopt_into(Some(&legacy), &data, &mut emit);
-        assert!(matches!(first, AdoptionOutcome::Adopted { .. }), "got {first:?}");
+        assert!(
+            matches!(first, AdoptionOutcome::Adopted { .. }),
+            "got {first:?}"
+        );
 
         let before = snapshot(&data);
         let mut lines: Vec<String> = Vec::new();
@@ -1353,7 +1522,11 @@ mod tests {
         };
 
         assert_eq!(second, AdoptionOutcome::AlreadyDone);
-        assert_eq!(snapshot(&data), before, "the second run wrote, copied or deleted something");
+        assert_eq!(
+            snapshot(&data),
+            before,
+            "the second run wrote, copied or deleted something"
+        );
         assert!(lines.is_empty(), "a no-op must not report a migration");
 
         let _ = std::fs::remove_dir_all(&legacy);
@@ -1378,8 +1551,15 @@ mod tests {
         };
 
         assert_eq!(outcome, AdoptionOutcome::SameRoot);
-        assert_eq!(snapshot(&root), before, "the same place must not be copied onto itself");
-        assert!(lines.is_empty(), "nothing happened, so nothing may be reported as having happened");
+        assert_eq!(
+            snapshot(&root),
+            before,
+            "the same place must not be copied onto itself"
+        );
+        assert!(
+            lines.is_empty(),
+            "nothing happened, so nothing may be reported as having happened"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1402,13 +1582,19 @@ mod tests {
 
         assert_eq!(none, AdoptionOutcome::NoLegacyRoot);
         assert_eq!(empty, AdoptionOutcome::NothingToAdopt);
-        assert_ne!(none, empty, "«not found» and «found but empty» are different facts");
+        assert_ne!(
+            none, empty,
+            "«not found» and «found but empty» are different facts"
+        );
         assert!(
             !matches!(none, AdoptionOutcome::Adopted { .. })
                 && !matches!(empty, AdoptionOutcome::Adopted { .. }),
             "neither may claim a migration"
         );
-        assert!(lines.is_empty(), "no migration happened, so no migration may be reported");
+        assert!(
+            lines.is_empty(),
+            "no migration happened, so no migration may be reported"
+        );
         assert!(
             !data.join(ADOPTION_MARKER).exists(),
             "an adoption that did not happen must not leave a marker suppressing the one that could"
@@ -1425,8 +1611,9 @@ mod tests {
     #[test]
     fn the_summary_reaches_the_emit_channel_and_carries_integer_counts_only() {
         // GUARDS: Repair 7. The previous implementation's D-29 summary line was UNREACHABLE for
-        // two independent reasons — `LOG_TX` was unset that early, and `init_logging()` itself
-        // early-returns unless the `.enable_logs` marker exists. So "it logged nothing" proved
+        // two independent reasons — the writer lanes (`APP_TX`, `CORE_TX`, `CONTROL_TX`) were unset
+        // that early, and `init_logging()` itself early-returns unless the `.enable_logs` marker
+        // exists. So "it logged nothing" proved
         // nothing, and OPEN-5 could not be closed even in principle. This test exercises the
         // CHANNEL rather than the return value, which is what turns the report into evidence.
         //
@@ -1458,12 +1645,20 @@ mod tests {
             adopt_into(Some(&legacy), &data, &mut emit)
         };
 
-        assert!(matches!(outcome, AdoptionOutcome::Adopted { .. }), "got {outcome:?}");
-        assert!(!lines.is_empty(), "the summary line must be REACHABLE, which is the whole point");
+        assert!(
+            matches!(outcome, AdoptionOutcome::Adopted { .. }),
+            "got {outcome:?}"
+        );
+        assert!(
+            !lines.is_empty(),
+            "the summary line must be REACHABLE, which is the whole point"
+        );
 
         let summary = lines.join("\n");
         assert!(
-            summary.contains("artifacts=") && summary.contains("entries=") && summary.contains("dropped="),
+            summary.contains("artifacts=")
+                && summary.contains("entries=")
+                && summary.contains("dropped="),
             "the summary must name what it did in integers: {summary}"
         );
         assert!(
@@ -1471,7 +1666,10 @@ mod tests {
             "the duplicate row was dropped and the report must say so: {summary}"
         );
         for line in &lines {
-            assert!(!line.contains(SECRET), "a password reached the report channel: {line}");
+            assert!(
+                !line.contains(SECRET),
+                "a password reached the report channel: {line}"
+            );
             assert!(
                 !line.contains('\\') && !line.contains('/') && !line.contains(':'),
                 "the report carries integer counts only — no path may appear in it (D-29): {line}"
@@ -1484,8 +1682,8 @@ mod tests {
 
     #[test]
     fn two_threads_entering_adoption_against_one_root_perform_exactly_one_adoption() {
-        // GUARDS: OPEN-5. `tauri_plugin_single_instance` is registered inside `run()`, so a second
-        // process launched concurrently executes its FULL adoption before it is told to exit. The
+        // GUARDS: OPEN-5. `tauri_plugin_single_instance` does not end a second process launched at
+        // the same moment or in another Windows session, so one executes its FULL adoption. The
         // marker gate cannot cover that — both processes can observe it absent at the same instant
         // — which is why this test exists: it is what forces the exclusive lock. Threads stand in
         // for processes; the lock is a filesystem object and does not care which it is.
@@ -1516,14 +1714,19 @@ mod tests {
                 })
             })
             .collect();
-        let outcomes: Vec<AdoptionOutcome> =
-            handles.into_iter().map(|h| h.join().expect("thread")).collect();
+        let outcomes: Vec<AdoptionOutcome> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect();
 
         let performed = outcomes
             .iter()
             .filter(|o| matches!(o, AdoptionOutcome::Adopted { .. }))
             .count();
-        assert_eq!(performed, 1, "exactly one adoption may run; got {outcomes:?}");
+        assert_eq!(
+            performed, 1,
+            "exactly one adoption may run; got {outcomes:?}"
+        );
         assert!(
             outcomes.iter().any(|o| matches!(
                 o,
@@ -1584,18 +1787,23 @@ mod tests {
         };
 
         assert_eq!(declined, AdoptionOutcome::DeclinedByUser);
-        assert!(matches!(adopted, AdoptionOutcome::Adopted { .. }), "got {adopted:?}");
+        assert!(
+            matches!(adopted, AdoptionOutcome::Adopted { .. }),
+            "got {adopted:?}"
+        );
         assert_eq!(
             snapshot(&declined_data),
             before_declined,
             "«Не переносить» must mean nothing was copied — not «copied, then not mentioned»"
         );
         assert!(
-            !declined_data.join("srv.toml").exists() && !declined_data.join("ssh_credentials.json").exists(),
+            !declined_data.join("srv.toml").exists()
+                && !declined_data.join("ssh_credentials.json").exists(),
             "the declined root must hold none of the legacy artifacts"
         );
         assert!(
-            asked_data.join("srv.toml").exists() && asked_data.join("ssh_credentials.json").exists(),
+            asked_data.join("srv.toml").exists()
+                && asked_data.join("ssh_credentials.json").exists(),
             "with no answer recorded the adoption must run, or an un-asked user is orphaned"
         );
         assert!(
@@ -1745,7 +1953,11 @@ mod tests {
             !matches!(same_outcome, AdoptionOutcome::Adopted { .. }),
             "and the adoption behind it copies nothing either; got {same_outcome:?}"
         );
-        assert_eq!(snapshot(&same), before, "the same place must not be copied onto itself");
+        assert_eq!(
+            snapshot(&same),
+            before,
+            "the same place must not be copied onto itself"
+        );
 
         for p in [&legacy, &empty_legacy, &same] {
             let _ = std::fs::remove_dir_all(p);
@@ -1762,8 +1974,12 @@ mod tests {
         let data = sandbox("decline-content");
         record_decline(&data).expect("record the refusal");
 
-        let body = std::fs::read_to_string(data.join(MIGRATION_DECLINED_MARKER)).expect("read it back");
-        assert!(!body.is_empty(), "an empty marker is indistinguishable from a failed write");
+        let body =
+            std::fs::read_to_string(data.join(MIGRATION_DECLINED_MARKER)).expect("read it back");
+        assert!(
+            !body.is_empty(),
+            "an empty marker is indistinguishable from a failed write"
+        );
         assert!(
             body.is_ascii(),
             "the marker is a machine fact, not a message to the user: {body:?}"
@@ -1832,8 +2048,14 @@ mod tests {
         )
         .expect("seed legacy");
         // A destination whose manifest READS fine, so the only thing that fails is the write.
-        write_manifest_atomic(&data, &Manifest { schema_version: 1, configs: vec![] })
-            .expect("seed destination");
+        write_manifest_atomic(
+            &data,
+            &Manifest {
+                schema_version: 1,
+                configs: vec![],
+            },
+        )
+        .expect("seed destination");
 
         let held = hold_undeletable(&data.join("configs.json"));
         let mut lines: Vec<String> = Vec::new();
@@ -1867,10 +2089,16 @@ mod tests {
             !data.join(ADOPTION_MARKER).exists(),
             "a failed adoption must leave no marker, or the retry that could recover never runs"
         );
-        assert!(!data.join(ADOPTION_LOCK).exists(), "the lock must be released on the failure leg");
+        assert!(
+            !data.join(ADOPTION_LOCK).exists(),
+            "the lock must be released on the failure leg"
+        );
 
         for line in &lines {
-            assert!(!line.contains(SECRET), "a password reached the report channel: {line}");
+            assert!(
+                !line.contains(SECRET),
+                "a password reached the report channel: {line}"
+            );
             assert!(
                 !line.contains('\\') && !line.contains('/'),
                 "no path may appear in the failure report either (D-29): {line}"
@@ -1944,7 +2172,11 @@ mod tests {
         )
         .expect("seed legacy");
         write(&data, "dest.toml", CONFIG_BODY);
-        write(&data, "configs.json", "{\"schema_version\": 1, \"configs\": [ truncated");
+        write(
+            &data,
+            "configs.json",
+            "{\"schema_version\": 1, \"configs\": [ truncated",
+        );
         let before = std::fs::read(data.join("configs.json")).expect("read the seeded manifest");
 
         let mut lines: Vec<String> = Vec::new();
@@ -1966,10 +2198,16 @@ mod tests {
             !data.join("srv.toml").exists(),
             "nothing may be copied into a destination whose own manifest could not be read"
         );
-        assert!(!data.join(ADOPTION_MARKER).exists(), "no marker, so the next launch retries");
+        assert!(
+            !data.join(ADOPTION_MARKER).exists(),
+            "no marker, so the next launch retries"
+        );
 
         for line in &lines {
-            assert!(!line.contains(SECRET), "a password reached the report channel: {line}");
+            assert!(
+                !line.contains(SECRET),
+                "a password reached the report channel: {line}"
+            );
             assert!(
                 !line.contains('\\') && !line.contains('/'),
                 "no path may appear in a refusal either (D-29): {line}"
@@ -1989,7 +2227,10 @@ mod tests {
 
     /// How many rows the APPLICATION's own reconciler mints for the configs in `dir`.
     fn configs_the_reconciler_sees(dir: &Path) -> usize {
-        let mut m = Manifest { schema_version: 1, configs: vec![] };
+        let mut m = Manifest {
+            schema_version: 1,
+            configs: vec![],
+        };
         crate::commands::manifest::adopt_orphans_in_dir(dir, &mut m);
         m.configs.len()
     }
@@ -2022,7 +2263,11 @@ mod tests {
         let plain = sandbox("helper-plain");
         write(&plain, "srv.toml", CONFIG_BODY);
         write(&plain, "notes.toml", "[ui]\ntheme = \"dark\"\n");
-        assert_eq!(config_files_on_disk(&plain), 1, "the ordinary case must still be 1");
+        assert_eq!(
+            config_files_on_disk(&plain),
+            1,
+            "the ordinary case must still be 1"
+        );
         assert_eq!(configs_the_reconciler_sees(&plain), 1);
 
         for d in [&upper, &cargoish, &plain] {
@@ -2055,7 +2300,11 @@ mod tests {
         write(&legacy, "Netherlands.toml", CONFIG_BODY);
         write(&legacy, "SHOUTY.TOML", CONFIG_BODY);
         // The likeliest inhabitant, in the shape that is not a server config.
-        write(&legacy, "trusttunnel_client.toml", "[client]\nmode = \"tun\"\n");
+        write(
+            &legacy,
+            "trusttunnel_client.toml",
+            "[client]\nmode = \"tun\"\n",
+        );
         // The junk a real folder holds.
         write(&legacy, "notes.toml", "[ui]\ntheme = \"dark\"\n");
         write(&legacy, "configs.json.4321.0.tmp", "{}");
@@ -2097,7 +2346,10 @@ mod tests {
 
         let mut emit = |_: &str| {};
         let outcome = adopt_into(Some(&legacy), &data, &mut emit);
-        assert!(matches!(outcome, AdoptionOutcome::Adopted { .. }), "got {outcome:?}");
+        assert!(
+            matches!(outcome, AdoptionOutcome::Adopted { .. }),
+            "got {outcome:?}"
+        );
 
         let adopted = read_manifest(&data).expect("read the adopted manifest");
         assert_eq!(
@@ -2107,7 +2359,9 @@ mod tests {
             adopted
                 .configs
                 .iter()
-                .map(|c| Path::new(&c.path).file_name().map(|n| n.to_string_lossy().to_string()))
+                .map(|c| Path::new(&c.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string()))
                 .collect::<Vec<_>>()
         );
 
@@ -2138,17 +2392,56 @@ mod tests {
             .find(|c| c.path.ends_with("SHOUTY.TOML"))
             .expect("an uppercase extension is a server config in production");
         assert_eq!(nl.name, "Нидерланды", "the user named this card");
-        assert!(nl.last_used, "the user last used this server, and the destination had no claim");
+        assert!(
+            nl.last_used,
+            "the user last used this server, and the destination had no claim"
+        );
         assert_eq!(shouty.name, "Shouty");
-        assert!(nl.order < shouty.order, "the user's ordering must survive the offset");
+        assert!(
+            nl.order < shouty.order,
+            "the user's ordering must survive the offset"
+        );
 
         // Nothing that was never meant to cross did.
-        assert!(!data.join("notes.toml").exists(), "a stray non-config .toml is not adoptable data");
-        assert!(!data.join("runtime").exists(), "runtime/ carries endpoint passwords and never crosses");
-        assert!(!data.join("logs").exists(), "logs/ is the previous install's diary, not its state");
-        assert!(!data.join("uninstall.exe").exists(), "the binaries follow the install, not the data");
+        assert!(
+            !data.join("notes.toml").exists(),
+            "a stray non-config .toml is not adoptable data"
+        );
+        assert!(
+            !data.join("runtime").exists(),
+            "runtime/ carries endpoint passwords and never crosses"
+        );
+        assert!(
+            !data.join("logs").exists(),
+            "logs/ is the previous install's diary, not its state"
+        );
+        assert!(
+            !data.join("uninstall.exe").exists(),
+            "the binaries follow the install, not the data"
+        );
 
         let _ = std::fs::remove_dir_all(&legacy);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// E-01: an adopted profile ends with no password in the file and the password in the store.
+    #[test]
+    fn an_adopted_profile_leaves_its_password_only_in_the_store_e01() {
+        let data = sandbox("adopt-profile-e01");
+        let root = crate::profile_store::TestProfileRoot::new(&data);
+        let src = data.join("legacy-e01.toml");
+        let dst = data.join(format!("e01-{}.toml", uuid::Uuid::new_v4().simple()));
+        std::fs::write(
+            &src,
+            "[endpoint]\nhostname = \"h.example\"\npassword = \"pw\"\n",
+        )
+        .unwrap();
+        let mut created = Vec::new();
+        let copied = copy_profile_if_absent(&data, &src, &dst, &mut created);
+        assert!(copied);
+        crate::profile_store::assert_stripped_and_stored(&dst, "pw");
+        // The guard removes the stored entry while the file still exists; then the folder goes.
+        drop(root);
+        std::fs::remove_dir_all(&data).ok();
     }
 }

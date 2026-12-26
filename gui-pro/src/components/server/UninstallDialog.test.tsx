@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, fireEvent, waitFor } from "@testing-library/react";
+import { screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import i18n from "../../shared/i18n";
 import { UninstallDialog } from "./UninstallDialog";
@@ -16,6 +16,8 @@ const L = {
   fail2ban: () => i18n.t("server.uninstall.components.fail2ban"),
   bbr: () => i18n.t("server.uninstall.components.bbr"),
   mtproto: () => i18n.t("server.uninstall.components.mtproto"),
+  // Phase 39 (D-21): literal on purpose, so the test also pins the copy.
+  site: () => "Сайт-маскировка",
 };
 
 interface MockOpts {
@@ -33,6 +35,8 @@ interface MockOpts {
   bbrPriorMarker?: boolean;
   bbrSnapshotRevertable?: boolean;
   onUninstall?: (args: Record<string, unknown> | undefined) => void;
+  /** Phase 39: what camouflage_get_status answers; "reject" = the probe fails, "pending" = never answers. */
+  camouflage?: { status: string; managedByUs: boolean } | "reject" | "pending";
 }
 
 function mockInvoke(opts: MockOpts = {}) {
@@ -59,6 +63,10 @@ function mockInvoke(opts: MockOpts = {}) {
           bbrPriorMarker: opts.bbrPriorMarker ?? false,
           bbrSnapshotRevertable: opts.bbrSnapshotRevertable ?? false,
         });
+      case "camouflage_get_status":
+        if (opts.camouflage === "reject") return Promise.reject(new Error("SSH_FAILED"));
+        if (opts.camouflage === "pending") return new Promise(() => {});
+        return Promise.resolve(opts.camouflage);
       case "uninstall_server":
         opts.onUninstall?.(args as Record<string, unknown> | undefined);
         return Promise.resolve(undefined);
@@ -100,6 +108,30 @@ describe("UninstallDialog", () => {
     expect(screen.queryByRole("checkbox", { name: L.fail2ban() })).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: L.bbr() })).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: L.mtproto() })).not.toBeInTheDocument();
+  });
+
+  it("says to remove the relay first, only when the server has one", async () => {
+    mockInvoke({ snapshot: null });
+    renderDialog({ hasRelay: true });
+    expect(await screen.findByText(/У сервера есть релей\. Сначала уберите его/)).toBeVisible();
+    // A hint, not a lock: the relay's server may be gone.
+    await waitFor(() => expect(screen.getByRole("button", { name: i18n.t("server.uninstall.confirm") })).toBeEnabled());
+  });
+
+  it("says that the list may lack a row, only when a part of the server could not be checked", async () => {
+    mockInvoke({ ufw: true, camouflage: "reject" });
+    renderDialog();
+    expect(await screen.findByText(i18n.t("server.uninstall.check_incomplete"))).toBeVisible();
+    // What was found is still offered, and the removal is still possible.
+    expect(screen.getByRole("checkbox", { name: L.ufw() })).toBeChecked();
+    expect(screen.getByRole("button", { name: i18n.t("server.uninstall.confirm") })).toBeEnabled();
+  });
+
+  it("does not doubt a list whose every check answered", async () => {
+    mockInvoke({ ufw: true });
+    renderDialog();
+    await screen.findByRole("checkbox", { name: L.protocol() });
+    expect(screen.queryByText(i18n.t("server.uninstall.check_incomplete"))).not.toBeInTheDocument();
   });
 
   it("(a2) the protocol row is fixed/disabled (always removed — cannot be unchecked)", async () => {
@@ -211,5 +243,202 @@ describe("UninstallDialog", () => {
     });
     // 18-UAT: the payload has NO userConfigs key — users are removed with the protocol backend-side.
     expect(captured?.selection).toEqual({ ufw: true, fail2ban: true, bbr: true, mtproto: true });
+  });
+
+  // ─── FIX-03 (D-09): a failed removal reports a PresentedError, never raw text ───
+
+  async function confirmUninstallFailing(error: string, overrides: Parameters<typeof renderDialog>[0] = {}) {
+    mockInvoke();
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === "uninstall_server") return Promise.reject(error);
+      return base(cmd, args as never) as Promise<unknown>;
+    });
+    const props = renderDialog(overrides);
+    fireEvent.click(await screen.findByRole("button", { name: i18n.t("server.uninstall.confirm") }));
+    return props;
+  }
+
+  it("FIX-03: unknown failure text calls onError with the removal sentence and the raw text as detail", async () => {
+    const props = await confirmUninstallFailing("rm: cannot remove '/opt/trusttunnel': Device busy");
+
+    await waitFor(() => {
+      expect(props.onError).toHaveBeenCalledWith({
+        text: "Не удалось удалить TrustTunnel с сервера",
+        detail: expect.stringContaining("Device busy"),
+      });
+    });
+    expect(screen.queryByText(/Device busy/)).not.toBeInTheDocument();
+  });
+
+  it("FIX-03: a known SSH code calls onError with the SSH translation", async () => {
+    const props = await confirmUninstallFailing("SSH_AUTH_FAILED");
+
+    await waitFor(() => {
+      expect(props.onError).toHaveBeenCalledWith({ text: i18n.t("sshErrors.authFailed") });
+    });
+  });
+
+  it("D-29: the typed SSH password never reaches the activity log from a failed removal", async () => {
+    const typed = "Sup3r-Secret-Pw";
+    const props = await confirmUninstallFailing(`sudo said no to ${typed}`, {
+      sshParams: { ...SSH, password: typed },
+    });
+
+    await waitFor(() => {
+      expect(props.onError).toHaveBeenCalled();
+    });
+    const logged = vi
+      .mocked(invoke)
+      .mock.calls.filter((c) => c[0] === "write_activity_log")
+      .map((c) => JSON.stringify(c[1]));
+    expect(logged.length).toBeGreaterThan(0);
+    expect(logged.join(" ")).not.toContain(typed);
+    expect(JSON.stringify(vi.mocked(props.onError).mock.calls)).not.toContain(typed);
+  });
+
+  it("D-29: the typed host and SSH user are removed from the copied detail of a failed removal", async () => {
+    const typed = { host: "vpn-host.example.net", user: "deploy_user", password: "Sup3r-Secret-Pw" };
+    const props = await confirmUninstallFailing(
+      `sudo: ${typed.user}@${typed.host} refused ${typed.password}: Device busy`,
+      { sshParams: { ...SSH, ...typed } },
+    );
+
+    await waitFor(() => {
+      expect(props.onError).toHaveBeenCalled();
+    });
+    const reported = vi.mocked(props.onError).mock.calls[0][0];
+    // The detail must still carry the unmatched remainder, otherwise the absence checks are vacuous.
+    expect(reported.detail).toContain("Device busy");
+    for (const value of Object.values(typed)) {
+      expect(JSON.stringify(reported)).not.toContain(value);
+    }
+  });
+});
+
+// Phase 37 (D-18): Cancel and the danger confirm sit in Modal's pinned footer, so the confirm
+// stays in view below a long checklist. Same buttons, same lock rules.
+describe("UninstallDialog: site row (Phase 39, D-21, E10)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.changeLanguage("ru");
+  });
+
+  it("lists a fixed, disabled, checked «Сайт-маскировка» row right after the protocol row when the app manages the site", async () => {
+    mockInvoke({ ufw: true, camouflage: { status: "on_builtin", managedByUs: true } });
+    renderDialog();
+
+    const site = await screen.findByRole("checkbox", { name: L.site() });
+    expect(site).toHaveAttribute("aria-checked", "true");
+    expect(site).toHaveAttribute("aria-disabled", "true");
+    const protocol = screen.getByRole("checkbox", { name: L.protocol() });
+    const ufw = screen.getByRole("checkbox", { name: L.ufw() });
+    expect(protocol.compareDocumentPosition(site) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(site.compareDocumentPosition(ufw) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("never lists a hand-made site", async () => {
+    mockInvoke({ camouflage: { status: "manual", managedByUs: false } });
+    renderDialog();
+    await screen.findByRole("checkbox", { name: L.protocol() });
+    expect(screen.queryByRole("checkbox", { name: L.site() })).not.toBeInTheDocument();
+  });
+
+  it("hides the row when there is no site", async () => {
+    mockInvoke({ camouflage: { status: "off", managedByUs: false } });
+    renderDialog();
+    await screen.findByRole("checkbox", { name: L.protocol() });
+    expect(screen.queryByRole("checkbox", { name: L.site() })).not.toBeInTheDocument();
+  });
+
+  it("hides the row when the ownership probe fails", async () => {
+    mockInvoke({ camouflage: "reject" });
+    renderDialog();
+    await screen.findByRole("checkbox", { name: L.protocol() });
+    expect(screen.queryByRole("checkbox", { name: L.site() })).not.toBeInTheDocument();
+  });
+
+  it("shows no placeholder row while the ownership probe is pending", async () => {
+    mockInvoke({ camouflage: "pending" });
+    renderDialog();
+    expect(await screen.findByText("Проверяем сервер…")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: L.site() })).not.toBeInTheDocument();
+  });
+
+  it("sends the same selection payload as before: the site has no checkbox of its own", async () => {
+    let payload: Record<string, unknown> | undefined;
+    mockInvoke({
+      ufw: true,
+      camouflage: { status: "on_builtin", managedByUs: true },
+      onUninstall: (args) => {
+        payload = args;
+      },
+    });
+    renderDialog();
+    await screen.findByRole("checkbox", { name: L.site() });
+    fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
+    await waitFor(() => expect(payload).toBeDefined());
+    expect(JSON.stringify(payload)).not.toMatch(/site|camouflage/i);
+  });
+});
+
+describe("UninstallDialog pinned footer", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    i18n.changeLanguage("ru");
+  });
+
+  it("keeps Cancel (ghost) and the danger confirm in the footer, the checklist in the body", async () => {
+    mockInvoke({ ufw: true, snapshot: null });
+    const props = renderDialog();
+
+    const footer = await screen.findByTestId("modal-footer");
+    const cancel = within(footer).getByRole("button", { name: i18n.t("buttons.cancel") });
+    const confirm = within(footer).getByRole("button", { name: i18n.t("server.uninstall.confirm") });
+    expect(cancel).toHaveAttribute("data-variant", "ghost");
+    expect(confirm).toHaveAttribute("data-variant", "danger");
+    expect(within(screen.getByTestId("modal-body")).getByRole("checkbox", { name: L.protocol() })).toBeInTheDocument();
+    expect(within(screen.getByTestId("modal-body")).queryByRole("button", { name: i18n.t("server.uninstall.confirm") }))
+      .not.toBeInTheDocument();
+    fireEvent.click(cancel);
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables Cancel and shows loading on the confirm while the removal runs", async () => {
+    mockInvoke({ ufw: true, snapshot: null });
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === "uninstall_server") return new Promise(() => {});
+      return base(cmd, args as never) as Promise<unknown>;
+    });
+    renderDialog();
+
+    const footer = await screen.findByTestId("modal-footer");
+    fireEvent.click(await within(footer).findByRole("button", { name: i18n.t("server.uninstall.confirm") }));
+
+    await waitFor(() => {
+      expect(within(footer).getByRole("button", { name: i18n.t("buttons.cancel") })).toBeDisabled();
+    });
+    expect(within(footer).getByRole("button", { name: i18n.t("server.uninstall.confirm") })).toBeDisabled();
+  });
+
+  it("disables the confirm in the footer while detection runs", async () => {
+    mockInvoke({ ufw: true, snapshot: null });
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(invoke).mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === "security_get_status") return held.then(() => base(cmd, args as never));
+      return base(cmd, args as never) as Promise<unknown>;
+    });
+    renderDialog();
+
+    const footer = await screen.findByTestId("modal-footer");
+    expect(within(footer).getByRole("button", { name: i18n.t("server.uninstall.confirm") })).toBeDisabled();
+    release();
+    await screen.findByRole("checkbox", { name: L.ufw() });
+    await waitFor(() => {
+      expect(within(footer).getByRole("button", { name: i18n.t("server.uninstall.confirm") })).toBeEnabled();
+    });
   });
 });

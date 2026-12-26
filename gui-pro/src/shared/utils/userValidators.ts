@@ -21,7 +21,7 @@
  * IN-01: charset and length were previously tighter than the backend (32 chars,
  * no `@`), so a username the backend `validate_vpn_username` accepts (up to 64
  * chars, or containing `@` — the backend test `username_accepts_normal` asserts
- * `user@domain.com` is OK) was blocked at the UI with no workaround. Widened to
+ * `user@example.com` is OK) was blocked at the UI with no workaround. Widened to
  * mirror the backend. STILL a whitelist (allowed-char set), only the set and cap
  * were widened — do NOT switch to blacklist or loosen further.
  */

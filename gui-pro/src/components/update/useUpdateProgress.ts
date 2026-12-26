@@ -62,18 +62,14 @@ export interface UpdateProgressState {
   phase: "idle" | "active" | "success" | "error";
   currentStep: number; // UI step index 0..3
   percent: number; // 0..100 — backend-emitted overall percent
-  errorMessage: string | null;
   errorCode: string | null;
-  cancelling: boolean; // local UX flag (set on cancel button click)
 }
 
 const INITIAL_STATE: UpdateProgressState = {
   phase: "idle",
   currentStep: 0,
   percent: 0,
-  errorMessage: null,
   errorCode: null,
-  cancelling: false,
 };
 
 // WR-02 (10.1 review): max gap between progress events before an active update is
@@ -93,7 +89,6 @@ export const WATCHDOG_MS = 120_000;
 export interface UseUpdateProgressResult {
   state: UpdateProgressState;
   startUpdate: (sshParams: SshParams, targetVersion: string) => Promise<void>;
-  cancelUpdate: () => Promise<void>;
   reset: () => void;
 }
 
@@ -107,16 +102,7 @@ export interface UseUpdateProgressResult {
  *   error   → idle     (on reset())
  *   success → idle     (on reset())
  *
- * D-29 invariant: messages from backend могут содержать i18n keys либо metadata.
- * Backend per Plan 18-05 static-grep test never logs paths/secrets, frontend
- * treats `message` strings as opaque (без parsing, без leaking в logs).
- *
- * Cancel infrastructure (cancelUpdate / cancelling flag) exists для future use —
- * backend Plan 18-05 ships `cancel_update_sidecar` Tauri command. UI consumer
- * (UpdateProgressModal) **does NOT expose cancel button** per UI-SPEC
- * D-DECISION-UI-4.1 (operation ≤30s, cancel adds complexity без real benefit).
- * Hook surface preserves the capability so it can be wired в Phase 19 polish
- * либо downstream consumer без backend changes.
+ * D-29: the message of an event is a code of `server_update.rs`, never a path or a secret.
  */
 export function useUpdateProgress(): UseUpdateProgressResult {
   const [state, setState] = useState<UpdateProgressState>(INITIAL_STATE);
@@ -159,8 +145,6 @@ export function useUpdateProgress(): UseUpdateProgressResult {
               ...prev,
               phase: "error",
               errorCode: "UPDATE_TIMEOUT",
-              errorMessage: "UPDATE_TIMEOUT",
-              cancelling: false,
             }
           : prev
       );
@@ -212,24 +196,16 @@ export function useUpdateProgress(): UseUpdateProgressResult {
                     ...prev,
                     phase: "success",
                     percent: 100,
-                    cancelling: false,
                   };
                 }
                 if (payload.status === "failed") {
-                  // WR-01 (10.1 review): set errorCode on the EVENT-driven failure too —
-                  // previously only the invoke-reject path set it, so a backend-emitted
-                  // failure left errorCode null. That broke the modal's onError callback
-                  // (never fired) and the cancelled-vs-error copy (couldn't distinguish).
-                  // The step payload carries no separate code field, so the message doubles
-                  // as the code (mirrors the invoke-reject path's String(err)); this also
-                  // lets a backend-emitted «UPDATE_CANCELLED» be recognised as a cancel.
+                  // WR-01 (10.1 review): the event carries the code too, the rejected command is
+                  // not the only way a failure arrives.
                   return {
                     ...prev,
                     phase: "error",
                     percent: 100,
-                    errorMessage: payload.message || null,
                     errorCode: payload.message || prev.errorCode || "UPDATE_FAILED",
-                    cancelling: false,
                   };
                 }
                 return prev;
@@ -240,11 +216,12 @@ export function useUpdateProgress(): UseUpdateProgressResult {
                 return prev;
               }
 
-              // Regular step — update UI position + percent.
+              // Regular step — update UI position + percent. The bar never goes back: a change
+              // whose connection broke before it began runs its first steps again.
               return {
                 ...prev,
-                currentStep: UI_STEP_INDEX[uiStep],
-                percent: payload.percent,
+                currentStep: Math.max(prev.currentStep, UI_STEP_INDEX[uiStep]),
+                percent: Math.max(prev.percent, payload.percent),
               };
             });
           }
@@ -292,7 +269,7 @@ export function useUpdateProgress(): UseUpdateProgressResult {
         if (isMountedRef.current) {
           setState((prev) =>
             prev.phase === "active"
-              ? { ...prev, phase: "success", percent: 100, cancelling: false }
+              ? { ...prev, phase: "success", percent: 100 }
               : prev
           );
         }
@@ -305,8 +282,6 @@ export function useUpdateProgress(): UseUpdateProgressResult {
             ...prev,
             phase: "error",
             errorCode,
-            errorMessage: errorCode,
-            cancelling: false,
           }));
         }
       }
@@ -314,21 +289,9 @@ export function useUpdateProgress(): UseUpdateProgressResult {
     []
   );
 
-  const cancelUpdate = useCallback(async () => {
-    setState((prev) =>
-      prev.phase === "active" ? { ...prev, cancelling: true } : prev
-    );
-    try {
-      await invoke<void>("cancel_update_sidecar");
-    } catch (err) {
-      // D-29: не логируем sensitive payload (cancel command has no args).
-      console.warn("[useUpdateProgress] cancel failed:", err);
-    }
-  }, []);
-
   const reset = useCallback(() => {
     setState(INITIAL_STATE);
   }, []);
 
-  return { state, startUpdate, cancelUpdate, reset };
+  return { state, startUpdate, reset };
 }

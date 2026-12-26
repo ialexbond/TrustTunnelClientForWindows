@@ -9,9 +9,8 @@ import { cn } from "../../../shared/lib/cn";
  * always mounted, only visibility-toggled):
  *   - Children mount ТОЛЬКО при первом open. Once mounted, stays mounted
  *     (sticky) so subsequent close→open animations are smooth and keep
- *     internal field state. Reduces first-paint cost — критичный для
- *     Phase 15.1 600ms budget when 4 accordions × 50+ fields = 200+
- *     SchemaFieldRenderer instances would otherwise render at mount.
+ *     internal field state. Reduces first-paint cost: closed sections
+ *     render nothing until the user opens them.
  *   - One file = one wrapper (вместо array of items shape).
  *   - Slot для inline badges в trigger (e.g. «N изменений» Badge для D-1.3
  *     dirty count, «ТОЛЬКО ЧТЕНИЕ» Badge для credentials.toml D-2.1).
@@ -20,9 +19,9 @@ import { cn } from "../../../shared/lib/cn";
  * как Accordion.tsx (Phase 9). Visibility: hidden when closed (НЕ display:none)
  * per CLAUDE.md §Testing Patterns — keeps DOM stable for Vitest queries.
  *
- * Usage в Plan 15.1-06 ConfigurationTab:
- *   <LazyAccordionSection title="vpn.toml" badge={<Badge>2 изменения</Badge>}>
- *     <SchemaFieldRenderer schema={...} />
+ * Usage in ConfigurationTab:
+ *   <LazyAccordionSection title="vpn.toml">
+ *     <pre className="text-mono">{content}</pre>
  *   </LazyAccordionSection>
  */
 export interface LazyAccordionSectionProps {

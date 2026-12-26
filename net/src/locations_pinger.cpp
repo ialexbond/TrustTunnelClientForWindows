@@ -174,6 +174,8 @@ static void finalize_location(LocationsPinger *pinger, FinalizeLocationInfo info
     } else {
         log_location(pinger, location->info->id, dbg, "None of the endpoints has been pinged successfully");
         result.ping_ms = -1;
+        result.no_network = location->ipv4_unavailable_errors_cnt + location->ipv6_unavailable_errors_cnt
+                >= location->info->endpoints.size;
     }
 
     LocationsPingerHandler handler = pinger->handler;

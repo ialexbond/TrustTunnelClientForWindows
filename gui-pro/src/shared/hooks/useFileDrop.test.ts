@@ -1,6 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { renderHook, act } from "@testing-library/react";
+import { createElement } from "react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { renderHook, render, cleanup, act } from "@testing-library/react";
 import { useFileDrop } from "./useFileDrop";
+import { Modal } from "../ui/Modal";
 
 // Mock @tauri-apps/api/core
 const mockInvoke = vi.fn();
@@ -455,5 +457,144 @@ describe("useFileDrop", () => {
     expect(spy).toHaveBeenCalledWith("dragover", expect.any(Function));
     expect(spy).toHaveBeenCalledWith("drop", expect.any(Function));
     spy.mockRestore();
+  });
+});
+
+// G-39-39b: a file dropped while a window is open must do nothing (it would import into a screen the
+// user cannot see), yet the webview must still never open the dropped file itself.
+describe("useFileDrop while a window is open", () => {
+  afterEach(() => cleanup());
+
+  function fire(type: "dragenter" | "dragover" | "drop", dataTransfer: unknown) {
+    const preventDefault = vi.fn();
+    const event = new Event(type, { bubbles: true }) as DragEvent;
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+    Object.defineProperty(event, "preventDefault", { value: preventDefault });
+    Object.defineProperty(event, "stopPropagation", { value: vi.fn() });
+    document.dispatchEvent(event);
+    return preventDefault;
+  }
+
+  function openModal(props: { acceptsFileDrop?: boolean } = {}) {
+    return render(
+      createElement(Modal, { isOpen: true, onClose: vi.fn(), children: createElement("p", null, "window"), ...props }),
+    );
+  }
+
+  it("shows no overlay on dragenter, but still prevents the browser default on dragover", () => {
+    const { result } = renderHook(() => useFileDrop(defaultOptions));
+    openModal();
+
+    act(() => {
+      fire("dragenter", { types: ["Files"] });
+    });
+    expect(result.current.isDragging).toBe(false);
+
+    let prevented: ReturnType<typeof vi.fn> | undefined;
+    act(() => {
+      prevented = fire("dragover", { types: ["Files"] });
+    });
+    expect(prevented).toHaveBeenCalled();
+  });
+
+  it("imports nothing and shows no message on drop, but prevents the browser default", async () => {
+    const pushSuccess = vi.fn();
+    renderHook(() => useFileDrop({ ...defaultOptions, pushSuccess }));
+    openModal();
+
+    const file = new File(["[endpoint]"], "config.toml", { type: "" });
+    let prevented: ReturnType<typeof vi.fn> | undefined;
+    await act(async () => {
+      prevented = fire("drop", { files: [file], types: ["Files"] });
+    });
+
+    expect(prevented).toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(pushSuccess).not.toHaveBeenCalled();
+  });
+
+  it("stays silent for a rejected format too (no message behind a window)", async () => {
+    const pushSuccess = vi.fn();
+    renderHook(() => useFileDrop({ ...defaultOptions, pushSuccess }));
+    openModal();
+
+    const file = new File(["x"], "image.png", { type: "image/png" });
+    await act(async () => {
+      fire("drop", { files: [file], types: ["Files"] });
+    });
+
+    expect(pushSuccess).not.toHaveBeenCalled();
+  });
+
+  it("imports again once the window is closed", async () => {
+    mockInvoke.mockResolvedValue({ file_type: "config", config_path: "C:/configs/a.toml" });
+    const onConfigImported = vi.fn();
+    renderHook(() => useFileDrop({ ...defaultOptions, onConfigImported }));
+    const view = openModal();
+    view.rerender(
+      createElement(Modal, { isOpen: false, onClose: vi.fn(), children: createElement("p", null, "window") }),
+    );
+
+    const file = new File(["[endpoint]"], "config.toml", { type: "" });
+    await act(async () => {
+      fire("drop", { files: [file], types: ["Files"] });
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("import_dropped_content", expect.anything());
+    expect(onConfigImported).toHaveBeenCalledWith("C:/configs/a.toml");
+  });
+
+  it("with no window open, dragenter shows the overlay and a drop imports as before", async () => {
+    mockInvoke.mockResolvedValue({ file_type: "config", config_path: "C:/configs/a.toml" });
+    const onConfigImported = vi.fn();
+    const { result } = renderHook(() => useFileDrop({ ...defaultOptions, onConfigImported }));
+
+    act(() => {
+      fire("dragenter", { types: ["Files"] });
+    });
+    expect(result.current.isDragging).toBe(true);
+
+    const file = new File(["[endpoint]"], "config.toml", { type: "" });
+    await act(async () => {
+      fire("drop", { files: [file], types: ["Files"] });
+    });
+    expect(onConfigImported).toHaveBeenCalledWith("C:/configs/a.toml");
+  });
+
+  it("keeps accepting drops while a window that opted in is open", async () => {
+    mockInvoke.mockResolvedValue({ file_type: "config", config_path: "C:/configs/a.toml" });
+    const onConfigImported = vi.fn();
+    const { result } = renderHook(() => useFileDrop({ ...defaultOptions, onConfigImported }));
+    openModal({ acceptsFileDrop: true });
+
+    act(() => {
+      fire("dragenter", { types: ["Files"] });
+    });
+    expect(result.current.isDragging).toBe(true);
+
+    const file = new File(["[endpoint]"], "config.toml", { type: "" });
+    await act(async () => {
+      fire("drop", { files: [file], types: ["Files"] });
+    });
+    expect(onConfigImported).toHaveBeenCalledWith("C:/configs/a.toml");
+  });
+
+  it("blocks drops when a window without the opt-in is open on top of one that opted in", async () => {
+    const pushSuccess = vi.fn();
+    const { result } = renderHook(() => useFileDrop({ ...defaultOptions, pushSuccess }));
+    openModal({ acceptsFileDrop: true });
+    openModal();
+
+    act(() => {
+      fire("dragenter", { types: ["Files"] });
+    });
+    expect(result.current.isDragging).toBe(false);
+
+    const file = new File(["[endpoint]"], "config.toml", { type: "" });
+    await act(async () => {
+      fire("drop", { files: [file], types: ["Files"] });
+    });
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(pushSuccess).not.toHaveBeenCalled();
   });
 });

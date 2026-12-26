@@ -153,6 +153,8 @@ export function UserFormFields({
                     placeholder={t("server.users.rotate_new_password_placeholder")}
                     aria-label={t("server.users.rotate_new_password_placeholder")}
                     aria-required="true"
+                    // The message sits under the row (below), so the field is marked here.
+                    aria-invalid={localNewPasswordError ? true : undefined}
                     disabled={isDisabled}
                     showLockIcon={false}
                     clearable

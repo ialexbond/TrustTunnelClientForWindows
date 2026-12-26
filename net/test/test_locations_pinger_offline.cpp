@@ -154,6 +154,43 @@ TEST_F(LocationsPingerOfflineTest, WholeLocationFailedOffline) {
     ASSERT_LT(test_ctx.results[location.id].ping_ms, 0);
 }
 
+// Without a network nothing has been sent, which is told apart from an endpoint that does not answer
+TEST_F(LocationsPingerOfflineTest, NoWayToAnyEndpointMeansNoNetwork) {
+    std::vector<VpnEndpoint> addresses = {
+            {sockaddr_from_str("[2001:db8::1]:443"), "nullptr"},
+            {sockaddr_from_str("192.0.2.1:443"), "nullptr"},
+    };
+    VpnLocation location = {"no-network", {addresses.data(), uint32_t(addresses.size())}};
+
+    for (int ipv4_error : {int(AG_ENETUNREACH), int(ag::utils::AG_ECONNREFUSED)}) {
+        test::mock_ping_sockets::set_tcp_error(SocketAddress(addresses[0].address), AG_EHOSTUNREACH);
+        test::mock_ping_sockets::set_tcp_error(SocketAddress(addresses[1].address), ipv4_error);
+
+        TestCtx test_ctx = generate_test_ctx();
+        test_ctx.info.locations = {&location, 1};
+        test_ctx.info.timeout_ms = 300;
+        test_ctx.pinger.reset(locations_pinger_start(&test_ctx.info,
+                {
+                        [](void *arg, const LocationsPingerResult *result) {
+                            auto *ctx = (TestCtx *) arg;
+                            if (result == nullptr) {
+                                vpn_event_loop_exit(ctx->loop, Millis{0});
+                                return;
+                            }
+                            ctx->results[result->id] = *result;
+                        },
+                        &test_ctx,
+                },
+                loop.get(), network_manager.get()));
+
+        run_event_loop();
+
+        ASSERT_EQ(test_ctx.results.size(), 1);
+        ASSERT_LT(test_ctx.results[location.id].ping_ms, 0);
+        ASSERT_EQ(test_ctx.results[location.id].no_network, ipv4_error == AG_ENETUNREACH);
+    }
+}
+
 TEST_F(LocationsPingerOfflineTest, MultipleOffline) {
     std::vector<VpnEndpoint> endpoints_1 = {
             {sockaddr_from_str("1.1.1.1:443"), "nullptr"},

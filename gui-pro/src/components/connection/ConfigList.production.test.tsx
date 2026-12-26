@@ -1,3 +1,4 @@
+import type React from "react";
 import { describe, it, expect, vi } from "vitest";
 import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -133,6 +134,32 @@ describe("ConfigList", () => {
   });
 
   // Truth: a single migrated config still renders as a full card (minimum populated list).
+  // A deleted profile has nothing to change, and a connect with it would fail.
+  it("the notice about a failed switch offers HTTP/3 only while its server is in the list", () => {
+    const list = (configs: ConfigSummary[]) => (
+      <ConfigList
+        configs={configs}
+        loading={false}
+        onImport={vi.fn()}
+        status="connected"
+        activeConfigPath={cfgDe.path}
+        revertNotice={{
+          failedName: cfgNl.name,
+          failedPath: "C:\\app\\trusttunnel_bold-eagle.toml",
+          name: cfgDe.name,
+          reason: "core-server-silent-http2",
+        }}
+        onTryHttp3={vi.fn()}
+      />
+    );
+    const offer = () => screen.queryByRole("button", { name: i18n.t("connection.enable_http3") });
+    const { rerender } = renderWithProviders(list([cfgDe, cfgNl]));
+    expect(offer()).toBeVisible();
+    rerender(list([cfgDe]));
+    expect(screen.getByTestId("switch-failed-notice")).toBeVisible();
+    expect(offer()).toBeNull();
+  });
+
   it("renders a single migrated config as a card", () => {
     renderWithProviders(
       <ConfigList configs={[cfgDe]} loading={false} onImport={vi.fn()} />,
@@ -670,5 +697,139 @@ describe("ConfigList", () => {
       });
       expect((primary as HTMLButtonElement).disabled).toBe(false);
     });
+  });
+});
+
+// Phase 36 (D-13, FAIL-02, E-21): «Подключение» is the add order. The live card is lifted to the top
+// by the DISPLAY only while a session is live, and goes back to its own place after the disconnect.
+// Nothing here writes: the lift is derived from props on every render.
+describe("ConfigList — the live lift is display-only (Phase 36)", () => {
+  const five: ConfigSummary[] = [1, 2, 3, 4, 5].map((n) => ({
+    id: `cfg-${n}`,
+    name: `Server ${n}`,
+    host: `s${n}.example.com`,
+    display_host: `s${n}.example.com`,
+    user: `user-${n}`,
+    path: `C:/app/TrustTunnel_user-${n}.toml`,
+    order: n - 1,
+    last_used: n === 3,
+  }));
+
+  const cardNames = () =>
+    screen.getAllByTestId("config-card").map((c) => /Server \d/.exec(c.textContent ?? "")?.[0]);
+
+  const list = (
+    props: Partial<React.ComponentProps<typeof ConfigList>> & { active?: ConfigSummary },
+  ) => {
+    const { active, ...rest } = props;
+    return (
+      <ConfigList
+        configs={five}
+        loading={false}
+        onImport={vi.fn()}
+        onConnect={vi.fn()}
+        activeConfigPath={active?.path}
+        {...rest}
+      />
+    );
+  };
+
+  it("lifts the connected server to the top and keeps the rest in the add order", () => {
+    renderWithProviders(list({ status: "connected", active: five[2] }));
+    expect(cardNames()).toEqual(["Server 3", "Server 1", "Server 2", "Server 4", "Server 5"]);
+    expect(screen.getAllByTestId("config-card")[0]).toBeVisible();
+  });
+
+  it("shows the plain add order once disconnected, even with a last-used server", () => {
+    renderWithProviders(list({ status: "disconnected", active: five[2] }));
+    expect(cardNames()).toEqual(["Server 1", "Server 2", "Server 3", "Server 4", "Server 5"]);
+  });
+
+  it("moves the lift from server 3 to server 4 when the active path changes", () => {
+    const { rerender } = renderWithProviders(list({ status: "connected", active: five[2] }));
+    rerender(list({ status: "connected", active: five[3] }));
+    expect(cardNames()).toEqual(["Server 4", "Server 1", "Server 2", "Server 3", "Server 5"]);
+  });
+
+  it.each([
+    ["reconnecting", false],
+    ["connecting", false],
+    ["disconnected", true],
+  ] as const)("keeps the lift while %s (isSwitching=%s)", (status, isSwitching) => {
+    renderWithProviders(list({ status, isSwitching, active: five[2] }));
+    expect(cardNames()[0]).toBe("Server 3");
+  });
+
+  it("keeps keyboard focus inside the same card when it leaves the top on disconnect", () => {
+    const { rerender } = renderWithProviders(list({ status: "connected", active: five[2] }));
+    const lead = screen.getAllByTestId("config-card")[0];
+    const control = within(lead).getAllByRole("button")[0];
+    control.focus();
+    expect(control).toHaveFocus();
+
+    rerender(list({ status: "disconnected", active: five[2] }));
+
+    const third = screen.getAllByTestId("config-card")[2];
+    expect(third).toHaveTextContent("Server 3");
+    expect(third.contains(document.activeElement)).toBe(true);
+    // The DOM (screen-reader) order is the visual order: the cards are real siblings, no CSS order.
+    expect(cardNames()).toEqual(["Server 1", "Server 2", "Server 3", "Server 4", "Server 5"]);
+  });
+
+  it("keeps keyboard focus inside the same card when it is lifted to the top", () => {
+    const { rerender } = renderWithProviders(list({ status: "disconnected", active: five[2] }));
+    const third = screen.getAllByTestId("config-card")[2];
+    within(third).getAllByRole("button")[0].focus();
+
+    rerender(list({ status: "connected", active: five[2] }));
+
+    const lead = screen.getAllByTestId("config-card")[0];
+    expect(lead).toHaveTextContent("Server 3");
+    expect(lead.contains(document.activeElement)).toBe(true);
+  });
+
+  it("restores focus by control identity: Connect never becomes the lifted card's Cancel (IN-02)", () => {
+    const { rerender } = renderWithProviders(list({ status: "disconnected", active: five[2] }));
+    const third = screen.getAllByTestId("config-card")[2];
+    const connect = within(third).getByRole("button", { name: /Подключить|Connect/ });
+    connect.focus();
+    expect(connect).toHaveFocus();
+
+    // The connect starts: the card is lifted and its first control is now «Отмена».
+    rerender(list({ status: "connecting", active: five[2] }));
+
+    const lead = screen.getAllByTestId("config-card")[0];
+    expect(lead).toHaveTextContent("Server 3");
+    const cancel = within(lead).getByRole("button", { name: /Отмена|Cancel/ });
+    expect(cancel).not.toHaveFocus();
+    // Focus stays in the card the user was on, on the card itself, not on another action.
+    expect(document.activeElement?.closest("[data-config-id]")).toBe(
+      lead.closest("[data-config-id]"),
+    );
+    expect(document.activeElement?.tagName).not.toBe("BUTTON");
+  });
+
+  it("restores focus to the same action when the card exposes it again (IN-02)", () => {
+    const { rerender } = renderWithProviders(list({ status: "connected", active: five[2] }));
+    const lead = screen.getAllByTestId("config-card")[0];
+    const menu = within(lead).getByRole("button", { name: /Действия|actions/i });
+    menu.focus();
+
+    rerender(list({ status: "disconnected", active: five[2] }));
+
+    const third = screen.getAllByTestId("config-card")[2];
+    expect(document.activeElement).toBe(
+      within(third).getByRole("button", { name: /Действия|actions/i }),
+    );
+  });
+
+  it("renders no lifted duplicate for an empty or a one-server list", () => {
+    const { rerender } = renderWithProviders(
+      list({ configs: [], status: "connected", active: five[0] }),
+    );
+    expect(screen.queryAllByTestId("config-card")).toHaveLength(0);
+
+    rerender(list({ configs: [five[0]], status: "connected", active: five[0] }));
+    expect(screen.getAllByTestId("config-card")).toHaveLength(1);
   });
 });

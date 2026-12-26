@@ -1,0 +1,1598 @@
+Subject: Fix endpoint abort in h2 flow control by moving to h2 0.4
+Upstream: https://github.com/TrustTunnel/TrustTunnel/commit/12d58dd645feea56ca1701655016f87bf7516dc1
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 618a50d..4e8ee73 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+ 
+ ### Fixed
+ 
++- [Fix] HTTP/2: the endpoint process no longer aborts with `assertion failed: self.window_size.0 >= sz as i32` (`h2` `flow_control.rs`) when a tunnel stream is dropped while waiting for flow-control capacity. Caused by [hyperium/h2#607](https://github.com/hyperium/h2/issues/607), fixed only in `h2` 0.4; the endpoint now uses `h2` 0.4 and `http` 1.x. See [#140](https://github.com/TrustTunnel/TrustTunnel/issues/140).
++
+ ### Security
+ 
+ ## [1.3.1] - 2026-11-19
+diff --git a/Cargo.lock b/Cargo.lock
+index 31b2419..a45467a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -178,45 +178,43 @@ dependencies = [
+ 
+ [[package]]
+ name = "axum"
+-version = "0.6.20"
++version = "0.8.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3b829e4e32b91e643de6eafe82b1d90675f5874230191a4ffbc1b336dec4d6bf"
++checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
+ dependencies = [
+- "async-trait",
+  "axum-core",
+- "bitflags 1.3.2",
+  "bytes",
+  "futures-util",
+- "http 0.2.12",
+- "http-body 0.4.6",
+- "hyper 0.14.32",
++ "http",
++ "http-body",
++ "http-body-util",
+  "itoa",
+  "matchit",
+  "memchr",
+  "mime",
+  "percent-encoding",
+  "pin-project-lite",
+- "rustversion",
+- "serde",
+- "sync_wrapper 0.1.2",
+- "tower 0.4.13",
++ "serde_core",
++ "sync_wrapper",
++ "tower",
+  "tower-layer",
+  "tower-service",
+ ]
+ 
+ [[package]]
+ name = "axum-core"
+-version = "0.3.4"
++version = "0.5.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "759fa577a247914fd3f7f76d62972792636412fbfd634cd452f6a385a74d2d2c"
++checksum = "08c78f31d7b1291f7ee735c1c6780ccde7785daae9a9206026862dab7d8792d1"
+ dependencies = [
+- "async-trait",
+  "bytes",
+- "futures-util",
+- "http 0.2.12",
+- "http-body 0.4.6",
++ "futures-core",
++ "http",
++ "http-body",
++ "http-body-util",
+  "mime",
+- "rustversion",
++ "pin-project-lite",
++ "sync_wrapper",
+  "tower-layer",
+  "tower-service",
+ ]
+@@ -260,10 +258,10 @@ version = "0.72.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "cexpr",
+  "clang-sys",
+- "itertools 0.13.0",
++ "itertools",
+  "proc-macro2",
+  "quote",
+  "regex",
+@@ -287,12 +285,6 @@ version = "0.8.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
+ 
+-[[package]]
+-name = "bitflags"
+-version = "1.3.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
+-
+ [[package]]
+ name = "bitflags"
+ version = "2.13.1"
+@@ -314,7 +306,7 @@ version = "4.22.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3b0e3bc837369e9e662d3845c374ac3771b054d4bc2dee5457591198d16d684c"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "boring-sys",
+  "foreign-types",
+  "libc",
+@@ -480,28 +472,32 @@ dependencies = [
+ 
+ [[package]]
+ name = "console-api"
+-version = "0.5.0"
++version = "0.9.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c2895653b4d9f1538a83970077cb01dfc77a4810524e51a110944688e916b18e"
++checksum = "e8599749b6667e2f0c910c1d0dff6901163ff698a52d5a39720f61b5be4b20d3"
+ dependencies = [
++ "futures-core",
+  "prost",
+  "prost-types",
+  "tonic",
++ "tonic-prost",
+  "tracing-core",
+ ]
+ 
+ [[package]]
+ name = "console-subscriber"
+-version = "0.1.10"
++version = "0.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d4cf42660ac07fcebed809cfe561dd8730bcd35b075215e6479c516bcd0d11cb"
++checksum = "fb4915b7d8dd960457a1b6c380114c2944f728e7c65294ab247ae6b6f1f37592"
+ dependencies = [
+  "console-api",
+  "crossbeam-channel",
+  "crossbeam-utils",
+- "futures",
++ "futures-task",
+  "hdrhistogram",
+  "humantime",
++ "hyper-util",
++ "prost",
+  "prost-types",
+  "serde",
+  "serde_json",
+@@ -579,7 +575,7 @@ version = "0.27.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f476fe445d41c9e991fd07515a6f463074b782242ccf4a5b7b1d1012e70824df"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "crossterm_winapi",
+  "libc",
+  "mio 0.8.11",
+@@ -697,7 +693,7 @@ version = "0.3.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "block2",
+  "libc",
+  "objc2",
+@@ -1003,48 +999,23 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+ 
+ [[package]]
+ name = "h2"
+-version = "0.3.27"
++version = "0.4.20"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0beca50380b1fc32983fc1cb4587bfa4bb9e78fc259aad4a0032d2080309222d"
+-dependencies = [
+- "bytes",
+- "fnv",
+- "futures-core",
+- "futures-sink",
+- "futures-util",
+- "http 0.2.12",
+- "indexmap 2.14.0",
+- "slab",
+- "tokio",
+- "tokio-util",
+- "tracing",
+-]
+-
+-[[package]]
+-name = "h2"
+-version = "0.4.15"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6cb093c84e8bd9b188d4c4a8cb6579fc016968d14c99882163cd3ff402a4f155"
++checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+ dependencies = [
+  "atomic-waker",
+  "bytes",
+  "fnv",
+  "futures-core",
+  "futures-sink",
+- "http 1.5.0",
+- "indexmap 2.14.0",
++ "http",
++ "indexmap",
+  "slab",
+  "tokio",
+  "tokio-util",
+  "tracing",
+ ]
+ 
+-[[package]]
+-name = "hashbrown"
+-version = "0.12.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
+-
+ [[package]]
+ name = "hashbrown"
+ version = "0.17.1"
+@@ -1081,17 +1052,6 @@ dependencies = [
+  "windows-link",
+ ]
+ 
+-[[package]]
+-name = "http"
+-version = "0.2.12"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "601cbb57e577e2f5ef5be8e7b83f0f63994f25aa94d673e54a92d5c516d101f1"
+-dependencies = [
+- "bytes",
+- "fnv",
+- "itoa",
+-]
+-
+ [[package]]
+ name = "http"
+ version = "1.5.0"
+@@ -1102,17 +1062,6 @@ dependencies = [
+  "itoa",
+ ]
+ 
+-[[package]]
+-name = "http-body"
+-version = "0.4.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7ceab25649e9960c0311ea418d17bee82c0dcec1bd053b5f9a66e265a693bed2"
+-dependencies = [
+- "bytes",
+- "http 0.2.12",
+- "pin-project-lite",
+-]
+-
+ [[package]]
+ name = "http-body"
+ version = "1.1.0"
+@@ -1120,7 +1069,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
+ dependencies = [
+  "bytes",
+- "http 1.5.0",
++ "http",
+ ]
+ 
+ [[package]]
+@@ -1131,8 +1080,8 @@ checksum = "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c"
+ dependencies = [
+  "bytes",
+  "futures-core",
+- "http 1.5.0",
+- "http-body 1.1.0",
++ "http",
++ "http-body",
+  "pin-project-lite",
+ ]
+ 
+@@ -1154,30 +1103,6 @@ version = "2.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+ 
+-[[package]]
+-name = "hyper"
+-version = "0.14.32"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "41dfc780fdec9373c01bae43289ea34c972e40ee3c9f6b3c8801a35f35586ce7"
+-dependencies = [
+- "bytes",
+- "futures-channel",
+- "futures-core",
+- "futures-util",
+- "h2 0.3.27",
+- "http 0.2.12",
+- "http-body 0.4.6",
+- "httparse",
+- "httpdate",
+- "itoa",
+- "pin-project-lite",
+- "socket2 0.5.10",
+- "tokio",
+- "tower-service",
+- "tracing",
+- "want",
+-]
+-
+ [[package]]
+ name = "hyper"
+ version = "1.11.0"
+@@ -1188,9 +1113,9 @@ dependencies = [
+  "bytes",
+  "futures-channel",
+  "futures-core",
+- "h2 0.4.15",
+- "http 1.5.0",
+- "http-body 1.1.0",
++ "h2",
++ "http",
++ "http-body",
+  "httparse",
+  "httpdate",
+  "itoa",
+@@ -1206,8 +1131,8 @@ version = "0.27.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "33ca68d021ef39cf6463ab54c1d0f5daf03377b70561305bb89a8f83aab66e0f"
+ dependencies = [
+- "http 1.5.0",
+- "hyper 1.11.0",
++ "http",
++ "hyper",
+  "hyper-util",
+  "rustls",
+  "rustls-native-certs 0.8.4",
+@@ -1219,14 +1144,15 @@ dependencies = [
+ 
+ [[package]]
+ name = "hyper-timeout"
+-version = "0.4.1"
++version = "0.5.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bbb958482e8c7be4bc3cf272a766a2b0bf1a6755e7a6ae777f017a31d11b13b1"
++checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
+ dependencies = [
+- "hyper 0.14.32",
++ "hyper",
++ "hyper-util",
+  "pin-project-lite",
+  "tokio",
+- "tokio-io-timeout",
++ "tower-service",
+ ]
+ 
+ [[package]]
+@@ -1239,9 +1165,9 @@ dependencies = [
+  "bytes",
+  "futures-channel",
+  "futures-util",
+- "http 1.5.0",
+- "http-body 1.1.0",
+- "hyper 1.11.0",
++ "http",
++ "http-body",
++ "hyper",
+  "ipnet",
+  "libc",
+  "percent-encoding",
+@@ -1385,16 +1311,6 @@ dependencies = [
+  "icu_properties",
+ ]
+ 
+-[[package]]
+-name = "indexmap"
+-version = "1.9.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bd070e393353796e801d209ad339e89596eb4c8d430d18ede6a1cced8fafbd99"
+-dependencies = [
+- "autocfg",
+- "hashbrown 0.12.3",
+-]
+-
+ [[package]]
+ name = "indexmap"
+ version = "2.14.0"
+@@ -1402,7 +1318,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
+ dependencies = [
+  "equivalent",
+- "hashbrown 0.17.1",
++ "hashbrown",
+ ]
+ 
+ [[package]]
+@@ -1414,10 +1330,10 @@ dependencies = [
+  "async-trait",
+  "base64 0.22.1",
+  "bytes",
+- "http 1.5.0",
+- "http-body 1.1.0",
++ "http",
++ "http-body",
+  "http-body-util",
+- "hyper 1.11.0",
++ "hyper",
+  "hyper-rustls",
+  "hyper-util",
+  "ring",
+@@ -1448,15 +1364,6 @@ version = "1.70.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+ 
+-[[package]]
+-name = "itertools"
+-version = "0.10.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b0fd2260e829bddf4cb6ea802289de2f86d6a7a690192fbe91b3f46e0f2c8473"
+-dependencies = [
+- "either",
+-]
+-
+ [[package]]
+ name = "itertools"
+ version = "0.13.0"
+@@ -1580,9 +1487,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "matchit"
+-version = "0.7.3"
++version = "0.8.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
++checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+ 
+ [[package]]
+ name = "memchr"
+@@ -1650,7 +1557,7 @@ version = "0.28.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ab2156c4fce2f8df6c499cc1c763e4394b7482525bf2a9701c9d79d215f519e4"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "cfg-if",
+  "cfg_aliases 0.1.1",
+  "libc",
+@@ -1662,7 +1569,7 @@ version = "0.31.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "cfg-if",
+  "cfg_aliases 0.2.2",
+  "libc",
+@@ -1780,7 +1687,7 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "objc2",
+  "objc2-foundation",
+ ]
+@@ -1801,7 +1708,7 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "dispatch2",
+  "objc2",
+ ]
+@@ -1812,7 +1719,7 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "dispatch2",
+  "objc2",
+  "objc2-core-foundation",
+@@ -1845,7 +1752,7 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "objc2",
+  "objc2-core-foundation",
+  "objc2-core-graphics",
+@@ -1863,7 +1770,7 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "block2",
+  "libc",
+  "objc2",
+@@ -1876,7 +1783,7 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "objc2",
+  "objc2-core-foundation",
+ ]
+@@ -1887,7 +1794,7 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "objc2",
+  "objc2-core-foundation",
+  "objc2-foundation",
+@@ -1899,7 +1806,7 @@ version = "0.3.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d87d638e33c06f577498cbcc50491496a3ed4246998a7fbba7ccb98b1e7eab22"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "block2",
+  "objc2",
+  "objc2-cloud-kit",
+@@ -2156,7 +2063,7 @@ version = "0.17.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cc5b72d8145275d844d4b5f6d4e1eef00c8cd889edb6035c21675d1bb1f45c9f"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "hex",
+  "procfs-core",
+  "rustix 0.38.44",
+@@ -2168,7 +2075,7 @@ version = "0.17.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "239df02d8349b06fc07398a3a1697b06418223b1c7725085e801e7c0fc6a12ec"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "hex",
+ ]
+ 
+@@ -2197,7 +2104,7 @@ checksum = "4b45fcc2344c680f5025fe57779faef368840d0bd1f42f216291f0dc4ace4744"
+ dependencies = [
+  "bit-set",
+  "bit-vec",
+- "bitflags 2.13.1",
++ "bitflags",
+  "num-traits",
+  "rand 0.9.5",
+  "rand_chacha 0.9.0",
+@@ -2210,9 +2117,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "prost"
+-version = "0.11.9"
++version = "0.14.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0b82eaa1d779e9a4bc1c3217db8ffbeabaae1dca241bf70183242128d48681cd"
++checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+ dependencies = [
+  "bytes",
+  "prost-derive",
+@@ -2220,22 +2127,22 @@ dependencies = [
+ 
+ [[package]]
+ name = "prost-derive"
+-version = "0.11.9"
++version = "0.14.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e5d2d8d10f3c6ded6da8b05b5fb3b8a5082514344d56c9f871412d29b4e075b4"
++checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+ dependencies = [
+  "anyhow",
+- "itertools 0.10.5",
++ "itertools",
+  "proc-macro2",
+  "quote",
+- "syn 1.0.109",
++ "syn 2.0.119",
+ ]
+ 
+ [[package]]
+ name = "prost-types"
+-version = "0.11.9"
++version = "0.14.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "213622a1460818959ac1181aaeb2dc9c7f63df720db7d788b3e24eacd1983e13"
++checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
+ dependencies = [
+  "prost",
+ ]
+@@ -2490,7 +2397,7 @@ version = "0.5.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+ ]
+ 
+ [[package]]
+@@ -2533,10 +2440,10 @@ dependencies = [
+  "futures-channel",
+  "futures-core",
+  "futures-util",
+- "http 1.5.0",
+- "http-body 1.1.0",
++ "http",
++ "http-body",
+  "http-body-util",
+- "hyper 1.11.0",
++ "hyper",
+  "hyper-rustls",
+  "hyper-util",
+  "js-sys",
+@@ -2549,10 +2456,10 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "serde_urlencoded",
+- "sync_wrapper 1.0.2",
++ "sync_wrapper",
+  "tokio",
+  "tokio-rustls",
+- "tower 0.5.3",
++ "tower",
+  "tower-http",
+  "tower-service",
+  "url",
+@@ -2612,7 +2519,7 @@ version = "0.38.44"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "errno",
+  "libc",
+  "linux-raw-sys 0.4.15",
+@@ -2625,7 +2532,7 @@ version = "1.1.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "errno",
+  "libc",
+  "linux-raw-sys 0.12.1",
+@@ -2758,7 +2665,7 @@ version = "2.11.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "core-foundation 0.9.4",
+  "core-foundation-sys",
+  "libc",
+@@ -2771,7 +2678,7 @@ version = "3.7.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "core-foundation 0.10.1",
+  "core-foundation-sys",
+  "libc",
+@@ -2867,7 +2774,7 @@ version = "0.46.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5b07eefe04486316c57aba08ab53dd44753c25102d1d3fe05775cc93a13262d9"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "sentry-backtrace",
+  "sentry-core",
+  "tracing-core",
+@@ -2927,7 +2834,7 @@ version = "1.0.151"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+ dependencies = [
+- "indexmap 2.14.0",
++ "indexmap",
+  "itoa",
+  "memchr",
+  "serde",
+@@ -3134,12 +3041,6 @@ dependencies = [
+  "unicode-ident",
+ ]
+ 
+-[[package]]
+-name = "sync_wrapper"
+-version = "0.1.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2047c6ded9c721764247e62cd3b03c09ffc529b2ba5b10ec482ae507a4a70160"
+-
+ [[package]]
+ name = "sync_wrapper"
+ version = "1.0.2"
+@@ -3320,16 +3221,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "tokio-io-timeout"
+-version = "1.2.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0bd86198d9ee903fedd2f9a2e72014287c0d9167e4ae43b5853007205dda1b76"
+-dependencies = [
+- "pin-project-lite",
+- "tokio",
+-]
+-
+ [[package]]
+ name = "tokio-macros"
+ version = "2.7.2"
+@@ -3412,7 +3303,7 @@ version = "0.19.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1b5bb770da30e5cbfde35a2d7b9b8a2c4b8ef89548a7a6aeab5c9a576e3e7421"
+ dependencies = [
+- "indexmap 2.14.0",
++ "indexmap",
+  "serde",
+  "serde_spanned",
+  "toml_datetime 0.6.11",
+@@ -3425,7 +3316,7 @@ version = "0.25.13+spec-1.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6975367e4d2ef766d86af01ffad14b622fecc8d4357a998fbc4deb6e9bacaf9b"
+ dependencies = [
+- "indexmap 2.14.0",
++ "indexmap",
+  "toml_datetime 1.1.1+spec-1.1.0",
+  "toml_parser",
+  "winnow 1.0.4",
+@@ -3442,50 +3333,43 @@ dependencies = [
+ 
+ [[package]]
+ name = "tonic"
+-version = "0.9.2"
++version = "0.14.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3082666a3a6433f7f511c7192923fa1fe07c69332d3c6a2e6bb040b569199d5a"
++checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+ dependencies = [
+  "async-trait",
+  "axum",
+- "base64 0.21.7",
++ "base64 0.22.1",
+  "bytes",
+- "futures-core",
+- "futures-util",
+- "h2 0.3.27",
+- "http 0.2.12",
+- "http-body 0.4.6",
+- "hyper 0.14.32",
++ "h2",
++ "http",
++ "http-body",
++ "http-body-util",
++ "hyper",
+  "hyper-timeout",
++ "hyper-util",
+  "percent-encoding",
+  "pin-project",
+- "prost",
++ "socket2 0.6.5",
++ "sync_wrapper",
+  "tokio",
+  "tokio-stream",
+- "tower 0.4.13",
++ "tokio-util",
++ "tower",
+  "tower-layer",
+  "tower-service",
+  "tracing",
+ ]
+ 
+ [[package]]
+-name = "tower"
+-version = "0.4.13"
++name = "tonic-prost"
++version = "0.14.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b8fa9be0de6cf49e536ce1851f987bd21a43b771b09473c3549a6c853db37c1c"
++checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+ dependencies = [
+- "futures-core",
+- "futures-util",
+- "indexmap 1.9.3",
+- "pin-project",
+- "pin-project-lite",
+- "rand 0.8.7",
+- "slab",
+- "tokio",
+- "tokio-util",
+- "tower-layer",
+- "tower-service",
+- "tracing",
++ "bytes",
++ "prost",
++ "tonic",
+ ]
+ 
+ [[package]]
+@@ -3496,11 +3380,15 @@ checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
+ dependencies = [
+  "futures-core",
+  "futures-util",
++ "indexmap",
+  "pin-project-lite",
+- "sync_wrapper 1.0.2",
++ "slab",
++ "sync_wrapper",
+  "tokio",
++ "tokio-util",
+  "tower-layer",
+  "tower-service",
++ "tracing",
+ ]
+ 
+ [[package]]
+@@ -3509,13 +3397,13 @@ version = "0.6.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
+ dependencies = [
+- "bitflags 2.13.1",
++ "bitflags",
+  "bytes",
+  "futures-util",
+- "http 1.5.0",
+- "http-body 1.1.0",
++ "http",
++ "http-body",
+  "pin-project-lite",
+- "tower 0.5.3",
++ "tower",
+  "tower-layer",
+  "tower-service",
+  "url",
+@@ -3592,11 +3480,14 @@ dependencies = [
+  "chrono",
+  "dynfmt",
+  "futures",
+- "h2 0.3.27",
++ "h2",
+  "hex",
+- "http 0.2.12",
++ "http",
++ "http-body",
++ "http-body-util",
+  "httparse",
+- "hyper 0.14.32",
++ "hyper",
++ "hyper-util",
+  "ipnet",
+  "lazy_static",
+  "libc",
+@@ -3667,7 +3558,7 @@ dependencies = [
+  "dialoguer",
+  "hex",
+  "http-body-util",
+- "hyper 1.11.0",
++ "hyper",
+  "hyper-util",
+  "instant-acme",
+  "ipnet",
+@@ -3752,7 +3643,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "da5f78b09e6941e1a0f2e30e695e4b120377b54d5e0aec11b594bb57b3971613"
+ dependencies = [
+  "base64 0.23.1",
+- "http 1.5.0",
++ "http",
+  "httparse",
+  "log",
+ ]
+diff --git a/endpoint/Cargo.toml b/endpoint/Cargo.toml
+index 34e9023..6387767 100644
+--- a/endpoint/Cargo.toml
++++ b/endpoint/Cargo.toml
+@@ -9,7 +9,7 @@ doctest = false
+ 
+ [dependencies]
+ clap = "4.5"
+-console-subscriber = { version = "0.1.9", optional = true }
++console-subscriber = { version = "0.5.0", optional = true }
+ hex = "0.4"
+ log = "0.4.19"
+ rustls = { version = "0.23.37", features = ["logging"] }
+diff --git a/lib/Cargo.toml b/lib/Cargo.toml
+index e9a7993..9ff7bcc 100644
+--- a/lib/Cargo.toml
++++ b/lib/Cargo.toml
+@@ -20,9 +20,9 @@ bytes = "1.4.0"
+ chrono = { version = "0.4.26", default-features = false, features = ["clock"] }
+ dynfmt = { version = "0.1.5", features = ["curly"], default-features = false }
+ futures = "0.3.28"
+-h2 = "0.3.26"
++h2 = "0.4.16"
+ hex = "0.4.3"
+-http = "0.2.9"
++http = "1.0"
+ httparse = "1.8.0"
+ ipnet = "2.9"
+ lazy_static = "1.4.0"
+@@ -48,7 +48,10 @@ boring = "4"
+ trusttunnel-deeplink = { path = "../deeplink" }
+ 
+ [dev-dependencies]
+-hyper = { version = "0.14.26", features = ["http1", "http2", "client", "server", "runtime", "stream"] }
++http-body = "1.1"
++http-body-util = "0.1.5"
++hyper = { version = "1.11", features = ["http1", "http2", "client", "server"] }
++hyper-util = { version = "0.1.20", features = ["tokio"] }
+ rustls = { version = "0.23.37", features = ["logging"] }
+ tempfile = "3"
+ toml = { version = "0.7.4", default-features = false, features = ["parse"] }
+diff --git a/lib/src/http2_codec.rs b/lib/src/http2_codec.rs
+index b4a68d1..0692b65 100644
+--- a/lib/src/http2_codec.rs
++++ b/lib/src/http2_codec.rs
+@@ -318,6 +318,10 @@ impl std::future::Future for WaitWritable<'_> {
+             return Poll::Ready(Ok(()));
+         }
+ 
++        // h2 assigns no capacity to a stream that requests none, and then
++        // poll_capacity() never wakes up
++        self.stream.reserve_capacity(16 * 1024);
++
+         Poll::Ready(match futures::ready!(self.stream.poll_capacity(cx)) {
+             None => Err(io::Error::from(ErrorKind::UnexpectedEof)),
+             Some(Ok(_)) => Ok(()),
+diff --git a/lib/tests/authentication.rs b/lib/tests/authentication.rs
+index 03466fe..52d7e26 100644
+--- a/lib/tests/authentication.rs
++++ b/lib/tests/authentication.rs
+@@ -173,10 +173,7 @@ async fn do_connect_request(
+     let stream =
+         common::establish_tls_connection(common::MAIN_DOMAIN_NAME, endpoint_address, None).await;
+ 
+-    let (mut request, conn_driver) = hyper::client::conn::Builder::new()
+-        .handshake(stream)
+-        .await
+-        .unwrap();
++    let (mut request, conn_driver) = common::connect_http1(stream).await;
+ 
+     let exchange = async move {
+         let mut rr = Request::builder()
+@@ -191,7 +188,7 @@ async fn do_connect_request(
+             );
+         }
+ 
+-        let rr = rr.body(hyper::Body::empty()).unwrap();
++        let rr = rr.body(common::EmptyBody::new()).unwrap();
+         let response = request.send_request(rr).await.unwrap();
+         info!("CONNECT response: {:?}", response);
+         response.status()
+diff --git a/lib/tests/common/mod.rs b/lib/tests/common/mod.rs
+index d784365..870a3d0 100644
+--- a/lib/tests/common/mod.rs
++++ b/lib/tests/common/mod.rs
+@@ -1,7 +1,9 @@
+ use bytes::{Buf, Bytes, BytesMut};
+ use futures::future;
+-use http::{Request, Response};
+-use hyper::body::HttpBody;
++use http_body_util::{BodyExt, Empty, Full};
++use hyper::body::{Body, Incoming};
++use hyper::http::{self, Request, Response};
++use hyper_util::rt::{TokioExecutor, TokioIo};
+ use log::{info, LevelFilter};
+ use quiche::h3;
+ use quiche::h3::NameValue;
+@@ -10,6 +12,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
+ use rustls::crypto::aws_lc_rs;
+ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+ use rustls::DigitallySignedStruct;
++use std::future::Future;
+ use std::io::{ErrorKind, Write};
+ use std::net::{Ipv4Addr, SocketAddr};
+ use std::ops::Deref;
+@@ -36,6 +39,9 @@ pub const MAIN_DOMAIN_NAME: &str = "localhost";
+ pub const ENDPOINT_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
+ pub static NEXT_ENDPOINT_PORT: AtomicU16 = AtomicU16::new(9128);
+ 
++pub type EmptyBody = Empty<Bytes>;
++pub type FullBody = Full<Bytes>;
++
+ pub fn set_up_logger() {
+     static ONCE: Once = Once::new();
+     ONCE.call_once(|| {
+@@ -372,10 +378,11 @@ impl Http3Session {
+         }
+     }
+ 
+-    pub async fn exchange(
+-        &mut self,
+-        request: Request<hyper::Body>,
+-    ) -> (http::response::Parts, Bytes) {
++    pub async fn exchange<B>(&mut self, request: Request<B>) -> (http::response::Parts, Bytes)
++    where
++        B: Body<Data = Bytes> + Unpin,
++        B::Error: std::fmt::Debug,
++    {
+         let method = request.method().clone();
+         self.send_request(request).await;
+         let response = self.recv_response_with_method(&method).await;
+@@ -398,7 +405,11 @@ impl Http3Session {
+         (response, content.freeze())
+     }
+ 
+-    pub async fn send_request(&mut self, mut request: Request<hyper::Body>) {
++    pub async fn send_request<B>(&mut self, mut request: Request<B>)
++    where
++        B: Body<Data = Bytes> + Unpin,
++        B::Error: std::fmt::Debug,
++    {
+         let uri = request.uri();
+         let req = iter::once(h3::Header::new(
+             b":method",
+@@ -434,7 +445,8 @@ impl Http3Session {
+         );
+         Self::flush_quic_data(&self.socket, &mut self.quic_conn);
+ 
+-        while let Some(mut chunk) = request.body_mut().data().await.map(Result::unwrap) {
++        while let Some(frame) = request.body_mut().frame().await {
++            let mut chunk = frame.unwrap().into_data().unwrap_or_default();
+             while !chunk.is_empty() {
+                 let stream_id = self.stream_id();
+                 match self
+@@ -734,6 +746,65 @@ impl Http3Session {
+     }
+ }
+ 
++pub enum ClientSender<B> {
++    Http1(hyper::client::conn::http1::SendRequest<B>),
++    Http2(hyper::client::conn::http2::SendRequest<B>),
++}
++
++impl<B> ClientSender<B>
++where
++    B: Body + 'static,
++{
++    pub async fn send_request(
++        &mut self,
++        request: Request<B>,
++    ) -> Result<Response<Incoming>, hyper::Error> {
++        match self {
++            Self::Http1(sender) => sender.send_request(request).await,
++            Self::Http2(sender) => sender.send_request(request).await,
++        }
++    }
++}
++
++pub type ConnDriver = Pin<Box<dyn Future<Output = Result<(), hyper::Error>> + Send>>;
++
++async fn connect<IO, B>(io: IO, http2_only: bool) -> (ClientSender<B>, ConnDriver)
++where
++    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
++    B: Body + Send + Unpin + 'static,
++    B::Data: Send,
++    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
++{
++    let io = TokioIo::new(io);
++    if http2_only {
++        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
++            .handshake(io)
++            .await
++            .unwrap();
++        (ClientSender::Http2(sender), Box::pin(conn))
++    } else {
++        let (sender, conn) = hyper::client::conn::http1::Builder::new()
++            .handshake(io)
++            .await
++            .unwrap();
++        (ClientSender::Http1(sender), Box::pin(conn.with_upgrades()))
++    }
++}
++
++pub async fn connect_http1<IO>(io: IO) -> (ClientSender<EmptyBody>, ConnDriver)
++where
++    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
++{
++    connect(io, false).await
++}
++
++pub async fn connect_http2<IO>(io: IO) -> (ClientSender<EmptyBody>, ConnDriver)
++where
++    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
++{
++    connect(io, true).await
++}
++
+ pub async fn do_get_request<IO>(
+     io: IO,
+     version: http::Version,
+@@ -743,26 +814,22 @@ pub async fn do_get_request<IO>(
+ where
+     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+-    let (mut request, conn) = hyper::client::conn::Builder::new()
+-        .http2_only(version == http::Version::HTTP_2)
+-        .handshake(io)
+-        .await
+-        .unwrap();
++    let (mut request, conn) = connect(io, version == http::Version::HTTP_2).await;
+ 
+-    let mut request_builder = hyper::Request::get(url).version(version);
++    let mut request_builder = Request::get(url).version(version);
+     for (n, v) in extra_headers {
+         request_builder = request_builder.header(*n, *v);
+     }
+ 
+     let exchange = async {
+         let response = request
+-            .send_request(request_builder.body(hyper::Body::empty()).unwrap())
++            .send_request(request_builder.body(EmptyBody::new()).unwrap())
+             .await
+             .unwrap();
+         info!("Received response: {:?}", response);
+ 
+         let (parts, body) = response.into_parts();
+-        (parts, hyper::body::to_bytes(body).await.unwrap())
++        (parts, body.collect().await.unwrap().to_bytes())
+     };
+ 
+     futures::pin_mut!(exchange);
+@@ -780,20 +847,16 @@ pub async fn do_post_request<IO>(
+     version: http::Version,
+     url: &str,
+     content_length: usize,
+-) -> Response<hyper::Body>
++) -> Response<Incoming>
+ where
+     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+ {
+-    let (mut request, conn) = hyper::client::conn::Builder::new()
+-        .http2_only(version == http::Version::HTTP_2)
+-        .handshake(io)
+-        .await
+-        .unwrap();
++    let (mut request, conn) = connect(io, version == http::Version::HTTP_2).await;
+ 
+     let exchange = async {
+-        let req = hyper::Request::post(url)
++        let req = Request::post(url)
+             .version(version)
+-            .body(hyper::Body::from(vec![0; content_length]))
++            .body(FullBody::from(vec![0; content_length]))
+             .unwrap();
+ 
+         let response = request.send_request(req).await.unwrap();
+diff --git a/lib/tests/ping.rs b/lib/tests/ping.rs
+index 09c1a75..8d76069 100644
+--- a/lib/tests/ping.rs
++++ b/lib/tests/ping.rs
+@@ -99,7 +99,7 @@ async fn sni_h3_client(endpoint_address: &SocketAddr) -> http::StatusCode {
+             common::MAIN_DOMAIN_NAME,
+             endpoint_address.port()
+         ))
+-        .body(hyper::Body::empty())
++        .body(common::EmptyBody::new())
+         .unwrap(),
+     )
+     .await;
+@@ -158,7 +158,7 @@ async fn path_h3_client(endpoint_address: &SocketAddr) -> http::StatusCode {
+             common::MAIN_DOMAIN_NAME,
+             endpoint_address.port()
+         ))
+-        .body(hyper::Body::empty())
++        .body(common::EmptyBody::new())
+         .unwrap(),
+     )
+     .await;
+diff --git a/lib/tests/reverse_proxy.rs b/lib/tests/reverse_proxy.rs
+index a39d65c..f83443f 100644
+--- a/lib/tests/reverse_proxy.rs
++++ b/lib/tests/reverse_proxy.rs
+@@ -1,9 +1,14 @@
+ use bytes::Bytes;
+ use futures::stream;
+ use http::{Request, Response};
++use http_body_util::combinators::BoxBody;
++use http_body_util::{BodyExt, StreamBody};
++use hyper::body::Incoming;
++use hyper_util::rt::TokioIo;
+ use log::info;
+ use once_cell::sync::Lazy;
+ use ring::digest::{digest, SHA256};
++use std::convert::Infallible;
+ use std::future::Future;
+ use std::net::{Ipv4Addr, SocketAddr};
+ use std::time::Duration;
+@@ -223,7 +228,7 @@ async fn sni_h3_client(endpoint_address: &SocketAddr) -> (http::response::Parts,
+             common::MAIN_DOMAIN_NAME,
+             endpoint_address.port()
+         ))
+-        .body(hyper::Body::empty())
++        .body(common::EmptyBody::new())
+         .unwrap(),
+     )
+     .await
+@@ -277,7 +282,7 @@ async fn path_h3_client(endpoint_address: &SocketAddr) -> (http::response::Parts
+             common::MAIN_DOMAIN_NAME,
+             endpoint_address.port()
+         ))
+-        .body(hyper::Body::empty())
++        .body(common::EmptyBody::new())
+         .unwrap(),
+     )
+     .await
+@@ -340,9 +345,11 @@ fn run_proxy() -> (SocketAddr, impl Future<Output = ()>) {
+             .await
+             .unwrap();
+         info!("New connection from {}", peer);
+-        hyper::server::conn::Http::new()
+-            .http1_only(true)
+-            .serve_connection(socket, hyper::service::service_fn(request_handler))
++        hyper::server::conn::http1::Builder::new()
++            .serve_connection(
++                TokioIo::new(socket),
++                hyper::service::service_fn(request_handler),
++            )
+             .await
+             .unwrap();
+     })
+@@ -359,34 +366,43 @@ fn run_proxy_chunked() -> (SocketAddr, impl Future<Output = ()>) {
+             .await
+             .unwrap();
+         info!("New connection from {}", peer);
+-        hyper::server::conn::Http::new()
+-            .http1_only(true)
+-            .serve_connection(socket, hyper::service::service_fn(request_handler_chunked))
++        hyper::server::conn::http1::Builder::new()
++            .serve_connection(
++                TokioIo::new(socket),
++                hyper::service::service_fn(request_handler_chunked),
++            )
+             .await
+             .unwrap();
+     })
+ }
+ 
++fn box_body<B>(body: B) -> BoxBody<Bytes, Infallible>
++where
++    B: http_body::Body<Data = Bytes, Error = Infallible> + Send + Sync + 'static,
++{
++    body.boxed()
++}
++
+ async fn request_handler(
+-    request: Request<hyper::Body>,
+-) -> Result<Response<hyper::Body>, hyper::Error> {
++    request: Request<Incoming>,
++) -> Result<Response<BoxBody<Bytes, Infallible>>, hyper::Error> {
+     info!("Received request: {:?}", request);
+     Ok(Response::builder()
+-        .body(hyper::Body::from(RESPONSE_BODY.clone()))
++        .body(box_body(http_body_util::Full::from(RESPONSE_BODY.clone())))
+         .unwrap())
+ }
+ 
+ async fn request_handler_chunked(
+-    request: Request<hyper::Body>,
+-) -> Result<Response<hyper::Body>, hyper::Error> {
++    request: Request<Incoming>,
++) -> Result<Response<BoxBody<Bytes, Infallible>>, hyper::Error> {
+     info!("Received request: {:?}", request);
+     let chunk_size = 16 * 1024;
+     let chunks = RESPONSE_BODY
+         .chunks(chunk_size)
+-        .map(|c| Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(c)))
++        .map(|c| Ok::<_, Infallible>(http_body::Frame::data(Bytes::copy_from_slice(c))))
+         .collect::<Vec<_>>();
+ 
+     Ok(Response::builder()
+-        .body(hyper::Body::wrap_stream(stream::iter(chunks)))
++        .body(box_body(StreamBody::new(stream::iter(chunks))))
+         .unwrap())
+ }
+diff --git a/lib/tests/speedtest.rs b/lib/tests/speedtest.rs
+index 6ead8ea..bc6fb8b 100644
+--- a/lib/tests/speedtest.rs
++++ b/lib/tests/speedtest.rs
+@@ -140,13 +140,13 @@ async fn sni_h3_download_client(
+ 
+     let (response, content) = conn
+         .exchange(
+-            Request::get(&format!(
++            Request::get(format!(
+                 "https://{}:{}/speed/{}mb.bin",
+                 common::MAIN_DOMAIN_NAME,
+                 endpoint_address.port(),
+                 body_size_mb
+             ))
+-            .body(hyper::Body::empty())
++            .body(common::EmptyBody::new())
+             .unwrap(),
+         )
+         .await;
+@@ -213,13 +213,13 @@ async fn path_h3_download_client(
+ 
+     let (response, content) = conn
+         .exchange(
+-            Request::get(&format!(
++            Request::get(format!(
+                 "https://{}:{}/speed/{}mb.bin",
+                 common::MAIN_DOMAIN_NAME,
+                 endpoint_address.port(),
+                 body_size_mb
+             ))
+-            .body(hyper::Body::empty())
++            .body(common::EmptyBody::new())
+             .unwrap(),
+         )
+         .await;
+@@ -279,13 +279,13 @@ async fn sni_h3_upload_client(endpoint_address: &SocketAddr, body_size: usize) -
+     )
+     .await;
+     conn.send_request(
+-        Request::post(&format!(
++        Request::post(format!(
+             "https://speed.{}:{}/upload.html",
+             common::MAIN_DOMAIN_NAME,
+             endpoint_address.port()
+         ))
+         .header(http::header::CONTENT_LENGTH, body_size.to_string())
+-        .body(hyper::Body::from(vec![0; body_size]))
++        .body(common::FullBody::from(vec![0; body_size]))
+         .unwrap(),
+     )
+     .await;
+@@ -346,13 +346,13 @@ async fn path_h3_upload_client(
+     let mut conn =
+         common::Http3Session::connect(endpoint_address, common::MAIN_DOMAIN_NAME, None).await;
+     conn.send_request(
+-        Request::post(&format!(
++        Request::post(format!(
+             "https://{}:{}/speed/upload.html",
+             common::MAIN_DOMAIN_NAME,
+             endpoint_address.port()
+         ))
+         .header(http::header::CONTENT_LENGTH, body_size.to_string())
+-        .body(hyper::Body::from(vec![0; body_size]))
++        .body(common::FullBody::from(vec![0; body_size]))
+         .unwrap(),
+     )
+     .await;
+diff --git a/lib/tests/subscription.rs b/lib/tests/subscription.rs
+index 5ef0bf5..41ff77f 100644
+--- a/lib/tests/subscription.rs
++++ b/lib/tests/subscription.rs
+@@ -142,6 +142,28 @@ async fn fetch(
+     common::do_get_request(stream, http::Version::HTTP_11, &url, &headers).await
+ }
+ 
++async fn fetch_h2(
++    endpoint_address: &SocketAddr,
++    auth: Option<&str>,
++) -> (http::response::Parts, bytes::Bytes) {
++    let stream = common::establish_tls_connection(
++        common::MAIN_DOMAIN_NAME,
++        endpoint_address,
++        Some(net_utils::HTTP2_ALPN.as_bytes()),
++    )
++    .await;
++    let url = format!(
++        "https://{}:{}/subscription",
++        common::MAIN_DOMAIN_NAME,
++        endpoint_address.port()
++    );
++    let mut headers: Vec<(&str, &str)> = Vec::new();
++    if let Some(a) = auth {
++        headers.push(("authorization", a));
++    }
++    common::do_get_request(stream, http::Version::HTTP_2, &url, &headers).await
++}
++
+ fn assert_content_length_zero(headers: &http::HeaderMap) {
+     assert_eq!(
+         headers
+@@ -281,15 +303,12 @@ async fn post_with_credentials_returns_405() {
+             common::MAIN_DOMAIN_NAME,
+             endpoint_address.port()
+         );
+-        let (mut request, conn) = hyper::client::conn::Builder::new()
+-            .handshake(stream)
+-            .await
+-            .unwrap();
++        let (mut request, conn) = common::connect_http1(stream).await;
+         let exchange = async {
+-            let req = hyper::Request::post(&url)
++            let req = http::Request::post(&url)
+                 .version(http::Version::HTTP_11)
+                 .header("authorization", ALICE_BASIC)
+-                .body(hyper::Body::empty())
++                .body(common::EmptyBody::new())
+                 .unwrap();
+             request.send_request(req).await.unwrap()
+         };
+@@ -432,42 +451,14 @@ async fn get_h2_authenticated_returns_json() {
+ 
+     let client_task = async {
+         tokio::time::sleep(Duration::from_secs(1)).await;
+-        let stream = common::establish_tls_connection(
+-            common::MAIN_DOMAIN_NAME,
+-            &endpoint_address,
+-            Some(net_utils::HTTP2_ALPN.as_bytes()),
+-        )
+-        .await;
+-        let url = format!(
+-            "https://{}:{}/subscription",
+-            common::MAIN_DOMAIN_NAME,
+-            endpoint_address.port()
+-        );
+-        // Verify the HTTP/2 path routes to the subscription handler and
+-        // authenticates. The test harness cannot read a streamed H2 response
+-        // body (the connection driver is an independent task), so body content
+-        // is asserted over HTTP/1.1 in get_with_valid_credentials_*.
+-        let (mut request_sender, conn) = hyper::client::conn::Builder::new()
+-            .http2_only(true)
+-            .handshake(stream)
+-            .await
+-            .unwrap();
+-        let exchange = async {
+-            let req = hyper::Request::builder()
+-                .method("GET")
+-                .uri(&url)
+-                .version(http::Version::HTTP_2)
+-                .header("authorization", ALICE_BASIC)
+-                .body(hyper::Body::empty())
+-                .unwrap();
+-            request_sender.send_request(req).await.unwrap()
+-        };
+-        futures::pin_mut!(exchange);
+-        let response = match future::select(conn, exchange).await {
+-            future::Either::Left((_r, exchange)) => exchange.await,
+-            future::Either::Right((response, _)) => response,
+-        };
+-        assert_eq!(response.status(), http::StatusCode::OK);
++        let (parts, body) = fetch_h2(&endpoint_address, Some(ALICE_BASIC)).await;
++        assert_eq!(parts.status, http::StatusCode::OK);
++        let body = String::from_utf8(body.to_vec()).unwrap();
++        assert!(body.contains("\"version\":1"));
++        assert!(body.contains("\"hostname\":\"localhost\""));
++        assert!(body.contains("\"address\":\"203.0.113.1:443\""));
++        assert!(body.contains("\"username\":\"alice\""));
++        assert!(body.contains("\"password\":\"secret\""));
+     };
+ 
+     tokio::select! {
+@@ -488,38 +479,10 @@ async fn get_h2_without_credentials_returns_401_with_content_length() {
+ 
+     let client_task = async {
+         tokio::time::sleep(Duration::from_secs(1)).await;
+-        let stream = common::establish_tls_connection(
+-            common::MAIN_DOMAIN_NAME,
+-            &endpoint_address,
+-            Some(net_utils::HTTP2_ALPN.as_bytes()),
+-        )
+-        .await;
+-        let url = format!(
+-            "https://{}:{}/subscription",
+-            common::MAIN_DOMAIN_NAME,
+-            endpoint_address.port()
+-        );
+-        let (mut request_sender, conn) = hyper::client::conn::Builder::new()
+-            .http2_only(true)
+-            .handshake(stream)
+-            .await
+-            .unwrap();
+-        let exchange = async {
+-            let req = hyper::Request::builder()
+-                .method("GET")
+-                .uri(&url)
+-                .version(http::Version::HTTP_2)
+-                .body(hyper::Body::empty())
+-                .unwrap();
+-            request_sender.send_request(req).await.unwrap()
+-        };
+-        futures::pin_mut!(exchange);
+-        let response = match future::select(conn, exchange).await {
+-            future::Either::Left((_r, exchange)) => exchange.await,
+-            future::Either::Right((response, _)) => response,
+-        };
+-        assert_eq!(response.status(), http::StatusCode::UNAUTHORIZED);
+-        assert_content_length_zero(response.headers());
++        let (parts, body) = fetch_h2(&endpoint_address, None).await;
++        assert_eq!(parts.status, http::StatusCode::UNAUTHORIZED);
++        assert_content_length_zero(&parts.headers);
++        assert!(!body.windows(6).any(|w| w == b"secret"));
+     };
+ 
+     tokio::select! {
+diff --git a/lib/tests/tunnel.rs b/lib/tests/tunnel.rs
+index d58d4e2..1cf51a1 100644
+--- a/lib/tests/tunnel.rs
++++ b/lib/tests/tunnel.rs
+@@ -1,6 +1,7 @@
+ use bytes::BufMut;
+ use futures::{future, FutureExt, StreamExt};
+ use http::Request;
++use hyper_util::rt::TokioIo;
+ use log::info;
+ use std::future::Future;
+ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+@@ -227,7 +228,7 @@ async fn h3_tcp_download() {
+         let (response, _) = conn
+             .exchange(
+                 Request::connect(server_address.to_string())
+-                    .body(hyper::Body::empty())
++                    .body(common::EmptyBody::new())
+                     .unwrap(),
+             )
+             .await;
+@@ -266,7 +267,7 @@ async fn h3_tcp_upload() {
+         let (response, _) = conn
+             .exchange(
+                 Request::connect(server_address.to_string())
+-                    .body(hyper::Body::empty())
++                    .body(common::EmptyBody::new())
+                     .unwrap(),
+             )
+             .await;
+@@ -300,7 +301,7 @@ async fn h3_udp_download() {
+         let (response, _) = conn
+             .exchange(
+                 Request::connect("_udp2")
+-                    .body(hyper::Body::empty())
++                    .body(common::EmptyBody::new())
+                     .unwrap(),
+             )
+             .await;
+@@ -343,7 +344,7 @@ async fn h3_udp_upload() {
+         let (response, _) = conn
+             .exchange(
+                 Request::connect("_udp2")
+-                    .body(hyper::Body::empty())
++                    .body(common::EmptyBody::new())
+                     .unwrap(),
+             )
+             .await;
+@@ -376,10 +377,7 @@ async fn make_h1_tunnel(
+     let stream =
+         common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &endpoint_address, None).await;
+ 
+-    let (mut request, conn) = hyper::client::conn::Builder::new()
+-        .handshake(stream)
+-        .await
+-        .unwrap();
++    let (mut request, conn) = common::connect_http1(stream).await;
+ 
+     let conn_driver = async move { conn.await.unwrap() }.boxed();
+ 
+@@ -388,13 +386,13 @@ async fn make_h1_tunnel(
+             .version(http::Version::HTTP_11)
+             .method(http::Method::CONNECT)
+             .uri(server_address)
+-            .body(hyper::Body::empty())
++            .body(common::EmptyBody::new())
+             .unwrap();
+         let response = request.send_request(rr).await.unwrap();
+         info!("CONNECT response: {:?}", response);
+         assert_eq!(response.status(), http::StatusCode::OK);
+ 
+-        hyper::upgrade::on(response).await.unwrap()
++        TokioIo::new(hyper::upgrade::on(response).await.unwrap())
+     }
+     .boxed();
+ 
+@@ -415,11 +413,7 @@ async fn make_h2_tunnel(
+     )
+     .await;
+ 
+-    let (mut request, conn) = hyper::client::conn::Builder::new()
+-        .http2_only(true)
+-        .handshake(stream)
+-        .await
+-        .unwrap();
++    let (mut request, conn) = common::connect_http2(stream).await;
+ 
+     let conn_driver = async move { conn.await.unwrap() }.boxed();
+ 
+@@ -428,13 +422,13 @@ async fn make_h2_tunnel(
+             .version(http::Version::HTTP_2)
+             .method(http::Method::CONNECT)
+             .uri(server_address)
+-            .body(hyper::Body::empty())
++            .body(common::EmptyBody::new())
+             .unwrap();
+         let response = request.send_request(rr).await.unwrap();
+         info!("CONNECT response: {:?}", response);
+         assert_eq!(response.status(), http::StatusCode::OK);
+ 
+-        hyper::upgrade::on(response).await.unwrap()
++        TokioIo::new(hyper::upgrade::on(response).await.unwrap())
+     }
+     .boxed();
+ 

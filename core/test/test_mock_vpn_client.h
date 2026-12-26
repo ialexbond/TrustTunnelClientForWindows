@@ -39,6 +39,7 @@ struct MockedVpnClient {
     std::vector<uint64_t> rejected_connect_requests;
     std::vector<uint64_t> reset_connections;
     bool is_dropping_non_app_initiated_dns_queries = false;
+    size_t bypass_availability_updates = 0;
 
     bool wait_called(ClientMethodId method, std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
         std::unique_lock l(this->guard);
@@ -57,6 +58,7 @@ struct MockedVpnClient {
 
     void reset() {
         this->error = {};
+        this->bypass_availability_updates = 0;
         this->last_client_method_called.reset();
         this->completed_connect_requests.clear();
         this->rejected_connect_requests.clear();

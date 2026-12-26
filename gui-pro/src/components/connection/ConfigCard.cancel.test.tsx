@@ -1,11 +1,12 @@
-import { describe, it, expect, vi } from "vitest";
-import { screen } from "@testing-library/react";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { act, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import i18n from "../../shared/i18n";
 import { renderWithProviders } from "../../test/test-utils";
 import { ConfigCard } from "./ConfigCard";
 import type { ConfigSummary } from "../../shared/hooks/useConfigList";
 import type { VpnStatus } from "../../shared/types";
+import { __resetAdguardWaitForTests, setAdguardWait } from "../../shared/hooks/useAdguardWait";
 
 // Phase 17 Wave 0 (17-01) — RED (GREEN by 17-07). BUG-A2 (17-uat) narrowed the live-cancel states.
 //
@@ -142,5 +143,27 @@ describe("ConfigCard — BUG-A2: cancel shows during a plain connect (connectPen
     expect(cancel).toBeEnabled();
     await userEvent.click(cancel);
     expect(onDisconnect).toHaveBeenCalledTimes(1);
+  });
+});
+
+// CONN-DNS-04: after a PC start the connect can wait for AdGuard, and the card says so.
+describe("ConfigCard — the wait for AdGuard", () => {
+  const WAIT = i18n.t("status.adguard_wait");
+  afterEach(() => __resetAdguardWaitForTests());
+
+  it("says under the badge that the connect waits, and keeps «Отмена» live", () => {
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connecting" onDisconnect={vi.fn()} />);
+    expect(screen.queryByText(WAIT)).not.toBeInTheDocument();
+    act(() => setAdguardWait(true));
+    expect(screen.getByText(WAIT)).toBeVisible();
+    expect(screen.getByRole("button", { name: CANCEL })).toBeEnabled();
+    act(() => setAdguardWait(false));
+    expect(screen.queryByText(WAIT)).not.toBeInTheDocument();
+  });
+
+  it("does not say it on a card that is not the one connecting", () => {
+    renderWithProviders(<ConfigCard config={cfg} status="connecting" />);
+    act(() => setAdguardWait(true));
+    expect(screen.queryByText(WAIT)).not.toBeInTheDocument();
   });
 });

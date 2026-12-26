@@ -50,21 +50,27 @@
   --color-success-400: #34d399;
   --color-success-500: #10b981;
   --color-success-600: #059669;
+  /* WR-22: light-theme green text; 4.5:1+ on the pale surfaces and their tints. */
+  --color-success-800: #065f46;
 
   /* ── Status — warning ──────────────────────────── */
   --color-warning-400: #fbbf24;
   --color-warning-500: #f59e0b;
   --color-warning-600: #d97706;
+  --color-warning-700: #b45309;
+  --color-warning-800: #92400e;
 
   /* ── Status — danger ───────────────────────────── */
   --color-danger-400: #f87171;
   --color-danger-500: #ef4444;
   --color-danger-600: #dc2626;
+  --color-danger-750: #a81c1c;
 
   /* ── Status — info ─────────────────────────────── */
   --color-info-400: #60a5fa;
   --color-info-500: #3b82f6;
   --color-info-600: #2563eb;
+  --color-info-800: #1e40af;
 
   /* ── Radius ────────────────────────────────────── */
   --radius-sm: 0.375rem;   /* 6px */
@@ -265,6 +271,12 @@
   --color-success-fg: var(--color-success-400);
   --color-accent-fg: var(--color-accent-400);
   --color-warning-fg: var(--color-warning-400);
+  /* A warning MARKER (the unsaved-changes dot) is not text: it needs 3:1, not 4.5:1, so the light
+     theme can use a clear amber instead of the brown text colour (owner UAT 2026-10-28). */
+  --color-warning-marker: var(--color-warning-400);
+  /* The title of a warning dialog: amber in the dark theme, the plain text colour in the light one,
+     where the readable warning text colour reads as brown. */
+  --color-warning-title: var(--color-warning-fg);
   --color-danger-fg: var(--color-danger-400);
 
   /* Text rendered ON AN ACCENT TINT (accent-tint-06…20) — the middle step between
@@ -356,6 +368,9 @@
   --color-warning-tint-30: rgba(245, 158, 11, 0.30);
   --color-warning-tint-40: rgba(245, 158, 11, 0.40);
 
+  /* Unfilled part of a ProgressBar inside a tinted notice (surface="tinted"); progressTrackContrast.test.ts keeps it >= 1.5:1 */
+  --color-progress-track-tinted: rgba(255, 255, 255, 0.16);
+
   /* Danger tints */
   --color-danger-tint-03: rgba(239, 68, 68, 0.03);
   --color-danger-tint-08: rgba(239, 68, 68, 0.08);
@@ -430,11 +445,14 @@
 
   /* Foreground (text/icon) status colours — THEME-AWARE (see the dark block for the
      rationale). Light theme picks the DARKER -600 so coloured text/icons clear WCAG on
-     the pale surfaces (accent-600 ≈ 5.73:1, success-600 ≈ 3.07:1 for icons). */
-  --color-success-fg: var(--color-success-600);
+     the pale surfaces (accent-600 ≈ 5.73:1). Success text uses -800 like warning and info
+     (WR-22: success-600 measured 2.6-3.6:1 on the light surfaces). */
+  --color-success-fg: var(--color-success-800);
   --color-accent-fg: var(--color-accent-600);
-  --color-warning-fg: var(--color-warning-600);
-  --color-danger-fg: var(--color-danger-600);
+  --color-warning-fg: var(--color-warning-800);
+  --color-warning-marker: var(--color-warning-700);
+  --color-warning-title: var(--color-text-primary);
+  --color-danger-fg: var(--color-danger-750);
 
   /* Text ON AN ACCENT TINT — THEME-SCOPED (see the dark block for the full rationale and the
      measured table). The light theme needs the DARKER accent-600: measured 4.98:1 on the
@@ -454,13 +472,14 @@
      here; the token exists in both themes so Button can reference it uniformly. */
   --color-danger-interactive: #b03020;
 
-  /* Status text */
-  --color-status-connected: var(--color-success-600);
-  --color-status-connecting: var(--color-warning-600);
-  --color-status-warning: var(--color-warning-600);
-  --color-status-error: var(--color-danger-600);
+  /* Status text. The warning/danger/info shades are darker (-800/-750) so the text clears WCAG AA
+     (4.5:1) on every light surface and on the tinted status banners (measured in tokens.contrast.test.ts). */
+  --color-status-connected: var(--color-success-800);
+  --color-status-connecting: var(--color-warning-800);
+  --color-status-warning: var(--color-warning-800);
+  --color-status-error: var(--color-danger-750);
   --color-status-disconnected: var(--color-text-muted);
-  --color-status-info: var(--color-info-600);
+  --color-status-info: var(--color-info-800);
 
   /* Status surfaces */
   --color-status-connected-bg: rgba(5, 150, 105, 0.08);
@@ -502,6 +521,9 @@
   --color-warning-tint-20: rgba(217, 119, 6, 0.20);
   --color-warning-tint-30: rgba(217, 119, 6, 0.30);
   --color-warning-tint-40: rgba(217, 119, 6, 0.40);
+
+  /* Unfilled part of a ProgressBar inside a tinted notice (surface="tinted"); progressTrackContrast.test.ts keeps it >= 1.5:1 */
+  --color-progress-track-tinted: rgba(0, 0, 0, 0.20);
 
   /* Danger tints */
   --color-danger-tint-03: rgba(220, 38, 38, 0.03);

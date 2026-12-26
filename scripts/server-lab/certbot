@@ -1,0 +1,50 @@
+#!/usr/bin/python3
+"""Lab stand-in for certbot: asks through the domain's own address on port 80, then signs with the lab's authority."""
+import http.server, os, pathlib, secrets, shutil, socket, subprocess, sys, threading, urllib.request
+a = sys.argv[1:]
+live = pathlib.Path('/etc/letsencrypt/live')
+def opt(n):
+    return a[a.index(n) + 1] if n in a else None
+if os.path.exists('/lab/certbot-fail'):
+    print(open('/lab/certbot-fail').read()); sys.exit(1)
+if a and a[0] == 'delete':
+    for k in ('live', 'archive'):
+        shutil.rmtree(f'/etc/letsencrypt/{k}/{opt("--cert-name")}', ignore_errors=True)
+    pathlib.Path(f'/etc/letsencrypt/renewal/{opt("--cert-name")}.conf').unlink(missing_ok=True); sys.exit(0)
+if a and a[0] == 'renew':
+    sys.exit(0)
+d = opt('-d')
+if (live / d / 'fullchain.pem').exists():
+    print('Certificate not yet due for renewal'); sys.exit(0)
+tok, val = secrets.token_hex(8), secrets.token_hex(16)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        ok = self.path == f'/.well-known/acme-challenge/{tok}'
+        self.send_response(200 if ok else 404); self.end_headers(); self.wfile.write(val.encode() if ok else b'')
+    def log_message(self, *x): pass
+class S(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0); super().server_bind()
+try:
+    s = S(('::', 80), H)
+except OSError:
+    print('Could not bind TCP port 80 because it is already in use'); sys.exit(1)
+threading.Thread(target=s.serve_forever, daemon=True).start()
+try:
+    got = urllib.request.urlopen(f'http://{d}/.well-known/acme-challenge/{tok}', timeout=20).read().decode()
+except Exception as e:
+    print('Timeout during connect (likely firewall problem)', e); sys.exit(1)
+if got != val:
+    print('unauthorized'); sys.exit(1)
+arch = pathlib.Path('/etc/letsencrypt/archive') / d; arch.mkdir(parents=True, exist_ok=True)
+(live / d).mkdir(parents=True, exist_ok=True); pathlib.Path('/etc/letsencrypt/renewal').mkdir(exist_ok=True)
+pathlib.Path(f'/etc/letsencrypt/renewal/{d}.conf').write_text('authenticator = standalone\n')
+run = lambda *c: subprocess.run(c, check=True, capture_output=True)
+run('openssl', 'req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', str(arch / 'privkey1.pem'), '-out', '/tmp/r.csr', '-subj', f'/CN={d}')
+open('/tmp/r.ext', 'w').write(f'subjectAltName=DNS:{d}\n')
+run('openssl', 'x509', '-req', '-in', '/tmp/r.csr', '-CA', '/lab/ca.pem', '-CAkey', '/lab/ca.key', '-CAcreateserial', '-days', '90', '-extfile', '/tmp/r.ext', '-out', '/tmp/r.pem')
+(arch / 'fullchain1.pem').write_text(open('/tmp/r.pem').read() + open('/lab/ca.pem').read())
+for n in ('fullchain', 'privkey'):
+    (live / d / f'{n}.pem').symlink_to(f'../../archive/{d}/{n}1.pem')
+print('Successfully received certificate.')

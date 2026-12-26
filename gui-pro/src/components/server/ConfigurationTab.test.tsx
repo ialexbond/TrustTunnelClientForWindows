@@ -123,6 +123,22 @@ describe("ConfigurationTab (raw-view)", () => {
     expect(screen.queryByText(/TOPSECRET123/)).not.toBeInTheDocument();
   });
 
+  // IN-12 (whole-phase review): the mask follows TOML string rules, so no part of a password
+  // with an escaped quote, a multi-line string or an inline-table entry stays visible.
+  it.each([
+    ["an escaped quote", 'password = "ab\\"TAILSECRET1"'],
+    ["a multi-line string", 'password = """\nTAILSECRET1\n"""'],
+    ["an inline table", 'users = [{ username = "u", password = "TAILSECRET1" }]'],
+  ])("masks a password with %s completely (D-11.1)", async (_label, credentialsToml) => {
+    mockInvoke.mockResolvedValueOnce(makeBundle({ credentialsToml }));
+    renderTab();
+    fireEvent.click(await screen.findByRole("button", { name: /credentials\.toml/i }));
+    await waitFor(() =>
+      expect(screen.getByText((content) => content.includes("••••••••"))).toBeInTheDocument(),
+    );
+    expect(document.body.textContent).not.toContain("TAILSECRET1");
+  });
+
   it("activity log NEVER receives raw credentials.toml content (D-29)", async () => {
     mockInvoke.mockResolvedValueOnce(MOCK_BUNDLE);
     renderTab();
@@ -182,6 +198,50 @@ describe("ConfigurationTab (raw-view)", () => {
     expect(retryBtn).toBeInTheDocument();
   });
 
+  it("FIX-03: a load failure shows the Russian sentence, not the raw text, with copyable details", async () => {
+    mockInvoke.mockRejectedValueOnce(new Error("raw english: connection reset by peer"));
+    renderTab();
+    expect(await screen.findByText("Не удалось загрузить настройки сервера")).toBeVisible();
+    expect(document.body.textContent).not.toContain("connection reset by peer");
+    expect(
+      screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
+    ).toBeVisible();
+  });
+
+  it("WR-17: the copied detail of a load failure holds neither the SSH password, host nor user", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    mockInvoke.mockRejectedValueOnce(
+      new Error("SSH_CONNECT_FAILED|admin@vpn.example.com Hunter2pw!"),
+    );
+    renderTab({
+      sshParams: { host: "vpn.example.com", port: "22", user: "admin", password: "Hunter2pw!" },
+    });
+    // A known SSH code reads as its own sentence; the test only needs the copy button.
+    fireEvent.click(await screen.findByRole("button", { name: i18n.t("errors.copy_details") }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const copied = String(writeText.mock.calls[0][0]);
+    expect(copied).not.toContain("Hunter2pw!");
+    expect(copied).not.toContain("vpn.example.com");
+    expect(copied).not.toContain("admin");
+    expect(document.body.textContent).not.toContain("Hunter2pw!");
+  });
+
+  it("SEC-01: the documentation link opens its https page through the shell", async () => {
+    const { open } = await import("@tauri-apps/plugin-shell");
+    vi.mocked(open).mockClear();
+    mockInvoke.mockResolvedValueOnce(MOCK_BUNDLE);
+    renderTab();
+    const docs = await screen.findByRole("button", { name: /Документация TrustTunnel/i });
+    fireEvent.click(docs);
+    expect(open).toHaveBeenCalledWith(
+      "https://github.com/TrustTunnel/TrustTunnel/blob/master/CONFIGURATION.md",
+    );
+  });
+
   it("Error retry button triggers a SECOND server_get_config_bundle invoke", async () => {
     // First load fails → error state; clicking Retry re-invokes the bundle load.
     mockInvoke.mockRejectedValueOnce(new Error("SSH_FAILED"));
@@ -219,6 +279,17 @@ describe("ConfigurationTab (raw-view)", () => {
     expect(
       screen.getByRole("button", { name: /Повторить|Попробовать снова/i }),
     ).toBeInTheDocument();
+  });
+
+  it("_forceError accepts a presented error and offers the copy button for its detail", async () => {
+    renderTab({
+      _storybook: true,
+      _forceError: { text: "Не удалось подключиться к серверу", detail: "redacted detail" },
+    });
+    expect(await screen.findByText("Не удалось подключиться к серверу")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
+    ).toBeVisible();
   });
 
   it("renders nothing meaningful when storybook bundle is null", () => {
@@ -289,6 +360,19 @@ describe("ConfigurationTab (raw-view)", () => {
     );
   });
 
+  // IN-09 (whole-phase review): the key exists in both locales, so English shows English.
+  it("empty file says so in English too", async () => {
+    await i18n.changeLanguage("en");
+    try {
+      mockInvoke.mockResolvedValueOnce(makeBundle({ vpnToml: "" }));
+      renderTab();
+      fireEvent.click(await screen.findByRole("button", { name: /vpn.toml/i }));
+      expect(await screen.findByText("The file is empty")).toBeInTheDocument();
+    } finally {
+      await i18n.changeLanguage("ru");
+    }
+  });
+
   it("empty file shows the empty-file body instead of a <pre>", async () => {
     mockInvoke.mockResolvedValueOnce(makeBundle({ vpnToml: "" }));
     renderTab();
@@ -297,7 +381,7 @@ describe("ConfigurationTab (raw-view)", () => {
     await waitFor(() =>
       expect(
         screen.getByText(
-          i18n.t("server.config.empty_file", { defaultValue: "Файл пуст" }),
+          i18n.t("server.config.empty_file"),
         ),
       ).toBeInTheDocument(),
     );
@@ -498,6 +582,23 @@ describe("ConfigurationTab (raw-view)", () => {
       );
       expect(calls.length).toBe(2);
     });
+  });
+
+  it("a silent refresh that works takes the error of the first load away", async () => {
+    mockInvoke.mockRejectedValueOnce(new Error("SSH_CONNECT_FAILED|cut"));
+    mockInvoke.mockResolvedValue(MOCK_BUNDLE);
+    const tab = (epoch: number) => (
+      <SnackBarProvider>
+        <ConfirmDialogProvider>
+          <ConfigurationTab sshParams={SSH_PARAMS} onNavigateToTab={vi.fn()} configEpoch={epoch} />
+        </ConfirmDialogProvider>
+      </SnackBarProvider>
+    );
+    const { rerender } = render(tab(0));
+    expect(await screen.findByRole("button", { name: "Попробовать снова" })).toBeVisible();
+    rerender(tab(1));
+    expect(await screen.findByRole("button", { name: /vpn\.toml/i })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Попробовать снова" })).toBeNull();
   });
 
   it("UAT-F01: a silent configEpoch refresh does NOT flash the skeleton", async () => {

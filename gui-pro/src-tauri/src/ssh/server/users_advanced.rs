@@ -35,8 +35,9 @@
 //! instances editing the same user will clobber each other; docs note
 //! this limitation (see 14.1-CONTEXT.md).
 
-use super::super::*;
 use super::super::sanitize::*;
+use super::super::*;
+use super::user_files::{read_file, replace_file, user_names};
 use russh::client;
 
 pub const USERS_ADVANCED_FILE: &str = "users-advanced.toml";
@@ -116,8 +117,21 @@ pub fn parse_all(content: &str) -> Vec<UserAdvanced> {
         .unwrap_or_default()
 }
 
+/// For a change: the entries, and whether the file has text that cannot be understood. A change
+/// keeps such a file as `users-advanced.toml.broken` and starts anew: the names in it belong to
+/// other users too, and nobody but the app can write the file.
+fn parse_for_change(content: Option<&str>) -> (Vec<UserAdvanced>, bool) {
+    let text = content.unwrap_or_default().trim();
+    match toml::from_str::<Wrapper>(text) {
+        Ok(wrapper) => (wrapper.user, false),
+        Err(_) => (Vec::new(), true),
+    }
+}
+
 pub fn serialize_all(users: &[UserAdvanced]) -> Result<String, String> {
-    let wrapper = Wrapper { user: users.to_vec() };
+    let wrapper = Wrapper {
+        user: users.to_vec(),
+    };
     toml::to_string(&wrapper).map_err(|e| format!("Serialize users-advanced.toml: {e}"))
 }
 
@@ -143,57 +157,25 @@ pub fn find_in_slice<'a>(users: &'a [UserAdvanced], username: &str) -> Option<&'
     users.iter().find(|u| u.username == username)
 }
 
-async fn read_remote_file(
-    handle: &client::Handle<SshHandler>,
-    app: &tauri::AppHandle,
-) -> Result<String, String> {
-    let sudo = detect_sudo(handle, app).await;
-    let (content, _) = exec_command(
-        handle, app,
-        &format!(
-            "{sudo}cat {dir}/{file} 2>/dev/null || echo ''",
-            dir = ENDPOINT_DIR,
-            file = USERS_ADVANCED_FILE,
-        ),
-    ).await?;
-    Ok(content)
-}
-
 async fn write_remote_file(
     handle: &client::Handle<SshHandler>,
-    app: &tauri::AppHandle,
-    content: &str,
+    users: &[UserAdvanced],
+    broken: bool,
 ) -> Result<(), String> {
-    let sudo = detect_sudo(handle, app).await;
-
-    // UUID-based heredoc delimiter (WR-04 pattern from server_install.rs):
-    // user-controlled values like `display_name` can't collide with a random
-    // per-write sentinel. Single-quoted heredoc does no expansion, so no
-    // escaping of $, `, or " is required inside the body. validate_*
-    // functions already rejected backslash in every user-supplied string so
-    // backslash-in-TOML is a non-issue.
-    let delim = format!("USERSADV_EOF_{}", uuid::Uuid::new_v4().simple());
-    let cmd = format!(
-        "{sudo}tee {dir}/{file} > /dev/null << '{delim}'\n{content}\n{delim}\n\
-         {sudo}chmod 644 {dir}/{file}",
-        dir = ENDPOINT_DIR,
-        file = USERS_ADVANCED_FILE,
-    );
-    let (_, code) = exec_command(handle, app, &cmd).await?;
-    if code != 0 {
-        return Err(format!("SSH_USERS_ADVANCED_WRITE_FAILED|{code}"));
-    }
-    Ok(())
+    let content = serialize_all(users)?;
+    replace_file(handle, USERS_ADVANCED_FILE, &content, broken)
+        .await?
+        .map_err(|code| format!("SSH_USERS_ADVANCED_WRITE_FAILED|{code}"))
 }
 
 pub async fn get_user_advanced(
-    app: &tauri::AppHandle,
+    _app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
     username: String,
 ) -> Result<Option<UserAdvanced>, String> {
     validate_vpn_username(&username)?;
-    let content = read_remote_file(handle, app).await?;
-    let users = parse_all(&content);
+    let content = read_file(handle, USERS_ADVANCED_FILE).await?;
+    let users = parse_all(content.as_deref().unwrap_or_default());
     Ok(find_in_slice(&users, &username).cloned())
 }
 
@@ -201,11 +183,11 @@ pub async fn get_user_advanced(
 /// roundtrip. Powers A-displayName list in UsersSection: N per-user reads
 /// would have been N SSH hops, this is 1.
 pub async fn list_user_advanced(
-    app: &tauri::AppHandle,
+    _app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
 ) -> Result<Vec<UserAdvanced>, String> {
-    let content = read_remote_file(handle, app).await?;
-    Ok(parse_all(&content))
+    let content = read_file(handle, USERS_ADVANCED_FILE).await?;
+    Ok(parse_all(content.as_deref().unwrap_or_default()))
 }
 
 /// M-11: сверяет users-advanced.toml с credentials.toml и удаляет orphan
@@ -220,34 +202,14 @@ pub async fn reconcile_users_advanced(
     app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
 ) -> Result<usize, String> {
-    // Cheap grep на credentials.toml — избегаем полноценного TOML parse,
-    // тут достаточно списка usernames. Same pattern как в server_install.rs.
-    let sudo = detect_sudo(handle, app).await;
-    let (creds_raw, _) = exec_command(
-        handle, app,
-        &format!(
-            "{sudo}grep -oP 'username\\s*=\\s*\"\\K[^\"]+' {dir}/credentials.toml 2>/dev/null || echo ''",
-            dir = ENDPOINT_DIR,
-        ),
-    ).await?;
-    let active_users: std::collections::HashSet<String> = creds_raw
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    let adv_content = read_remote_file(handle, app).await?;
-    let mut users = parse_all(&adv_content);
-    let before = users.len();
-    users.retain(|u| active_users.contains(&u.username));
-    let removed = before - users.len();
-
-    if removed == 0 {
+    let active = user_names(handle).await?;
+    let content = read_file(handle, USERS_ADVANCED_FILE).await?;
+    let (mut users, broken) = parse_for_change(content.as_deref());
+    let removed = drop_orphans(&mut users, &active);
+    if broken || removed == 0 {
         return Ok(0);
     }
-
-    let serialized = serialize_all(&users)?;
-    write_remote_file(handle, app, &serialized).await?;
+    write_remote_file(handle, &users, false).await?;
     emit_log(
         app,
         "info",
@@ -256,34 +218,43 @@ pub async fn reconcile_users_advanced(
     Ok(removed)
 }
 
+/// An endpoint without a single user does not run, so an empty list says that the names were not
+/// understood, and nobody is an orphan then.
+fn drop_orphans(users: &mut Vec<UserAdvanced>, active: &[String]) -> usize {
+    if active.is_empty() {
+        return 0;
+    }
+    let before = users.len();
+    users.retain(|u| active.contains(&u.username));
+    before - users.len()
+}
+
 pub async fn upsert_user_advanced(
-    app: &tauri::AppHandle,
+    _app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
     params: UserAdvanced,
 ) -> Result<(), String> {
     validate_user_advanced(&params)?;
-    let content = read_remote_file(handle, app).await?;
-    let mut users = parse_all(&content);
+    let content = read_file(handle, USERS_ADVANCED_FILE).await?;
+    let (mut users, broken) = parse_for_change(content.as_deref());
     upsert_in_place(&mut users, params);
-    let serialized = serialize_all(&users)?;
-    write_remote_file(handle, app, &serialized).await
+    write_remote_file(handle, &users, broken).await
 }
 
 pub async fn delete_user_advanced(
-    app: &tauri::AppHandle,
+    _app: &tauri::AppHandle,
     handle: &client::Handle<SshHandler>,
     username: String,
 ) -> Result<(), String> {
     validate_vpn_username(&username)?;
-    let content = read_remote_file(handle, app).await?;
-    let mut users = parse_all(&content);
+    let content = read_file(handle, USERS_ADVANCED_FILE).await?;
+    let (mut users, _) = parse_for_change(content.as_deref());
     if !remove_in_place(&mut users, &username) {
         // Nothing to delete — file missing, empty, or user never saved
         // advanced params. Idempotent no-op.
         return Ok(());
     }
-    let serialized = serialize_all(&users)?;
-    write_remote_file(handle, app, &serialized).await
+    write_remote_file(handle, &users, false).await
 }
 
 #[cfg(test)]
@@ -321,6 +292,26 @@ mod tests {
     fn parse_malformed_falls_back_to_empty() {
         // Intentional invariant: bad manual edits don't brick Edit/Reopen.
         assert!(parse_all("not = [valid toml").is_empty());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_understood_is_not_an_empty_one() {
+        assert_eq!(parse_for_change(None), (vec![], false));
+        assert_eq!(parse_for_change(Some(" \n")), (vec![], false));
+        assert_eq!(parse_for_change(Some("not = [valid toml")), (vec![], true));
+        let whole = serialize_all(&[sample("alice"), sample("bob")]).unwrap();
+        let cut_off = &whole[..whole.len() - 10];
+        assert_eq!(parse_for_change(Some(cut_off)), (vec![], true));
+        assert_eq!(parse_for_change(Some(&whole)).0.len(), 2);
+    }
+
+    #[test]
+    fn nobody_is_an_orphan_while_the_users_are_not_known() {
+        let mut users = vec![sample("alice"), sample("bob")];
+        assert_eq!(drop_orphans(&mut users, &[]), 0);
+        assert_eq!(users.len(), 2);
+        assert_eq!(drop_orphans(&mut users, &["bob".to_string()]), 1);
+        assert_eq!(users[0].username, "bob");
     }
 
     // ── Roundtrip ─────────────────────────────────────

@@ -43,13 +43,15 @@ static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 /// recovering the poison is always safe here and keeps a single panicking command from
 /// permanently breaking the config list.
 fn lock_manifest() -> std::sync::MutexGuard<'static, ()> {
-    MANIFEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    MANIFEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 // ─── PP-5: self-echo suppression window ──────────────────────────────────────
 //
-// Every in-app mutation (add/delete/duplicate/rename/reorder/import/save) writes through the atomic
-// writer. PA-4/17-07 made all six mutation commands return `Result<(), String>`/`Ok(())`; the FE
+// Every in-app mutation (add/delete/duplicate/rename/import/save) writes through the atomic
+// writer. PA-4/17-07 made all the mutation commands return `Result<(), String>`/`Ok(())`; the FE
 // RE-INVOKES `list_configs` right after each mutation (reload/refresh) — it does NOT get a fresh
 // `Vec<ConfigSummary>` handed back from the command. The data-dir fs-watcher (`start_configs_watcher`)
 // ALSO sees that same write and would emit a `configs-changed` echo, driving a SECOND, redundant
@@ -59,12 +61,12 @@ fn lock_manifest() -> std::sync::MutexGuard<'static, ()> {
 // still fires). The window is a coalescing debounce, not a correctness gate FOR THE MUTATORS THAT
 // SELF-REFETCH.
 //
-// F5 CAVEAT: two mutators — `set_last_used` and `reorder_configs` — have fire-and-forget FE callers
-// that do NOT re-fetch (`markLastUsed` resolves ids only; `persistOrder` is optimistic-local to the
-// Settings tab), and IN-49 removed the tab-SWITCH reload backstop (panels stay mounted). For those
-// two the suppressed echo WAS the only live refresh, so they now emit `configs-changed` THEMSELVES
-// after their write (see each command). Suppression must NOT be justified by a tab-switch/focus
-// backstop for tab switches — that backstop no longer exists.
+// F5 CAVEAT: `set_last_used` has a fire-and-forget FE caller that does NOT re-fetch (`markLastUsed`
+// resolves ids only), and IN-49 removed the tab-SWITCH reload backstop (panels stay mounted). For
+// that mutator the suppressed echo WAS the only live refresh, so it emits `configs-changed` ITSELF
+// after its write. The failover order is not a manifest write at all: `set_failover_order` writes
+// app_settings.json (phase 36). Suppression must NOT be justified by a tab-switch/focus backstop
+// for tab switches — that backstop no longer exists.
 
 use std::time::{Duration, Instant};
 
@@ -171,7 +173,8 @@ pub struct ConfigEntry {
     pub name: String,
     /// Absolute path to the per-config `.toml` inside the portable data dir.
     pub path: String,
-    /// Sort order in the list (lower = higher). Last-used is rendered on top.
+    /// Sort order in the list (lower = higher): the order servers were added. Connecting never
+    /// changes it; the live session's lead card is lifted for display only (phase 36, D-13).
     pub order: u32,
     /// Whether this is the last-used config (D-05 — no "favourite"/star concept).
     pub last_used: bool,
@@ -211,15 +214,16 @@ impl Default for Manifest {
 pub struct ConfigSummary {
     pub id: String,
     pub name: String,
-    /// The RAW `[endpoint].hostname` — the dedup / same-server IDENTITY key. Read by
+    /// The RAW `[endpoint].hostname` — what tells one server from another (`identity_host`), read by
     /// `find_duplicate_by_host_user` (D-13), `identity_key_of` (B6 copy-sweep), and the FE
-    /// `identityKey` (dedupeConfigsByIdentity.ts). MUST stay the raw hostname: re-keying it to the
-    /// IP would silently alter dedup/same-server-copy behavior (the round-2 DATA-LOSS surface).
+    /// `identityKey` (dedupeConfigsByIdentity.ts). MUST stay the raw hostname: the one name that
+    /// stands for no server at all is seen by its text.
     pub host: String,
     /// 16-07 (gap 5a): the value the Connection-tab card SHOWS. IP-preferring — for a bare-IP
     /// endpoint that carries a fake TLS-SNI hostname (e.g. `trusttunnel.local` +
     /// `addresses=["203.0.113.141:443"]`) this is the real IP, so the FE `isIpAddress` branch
-    /// renders the «IP» glyph instead of the globe. Display ONLY — never a dedup/identity key.
+    /// renders the «IP» glyph instead of the globe. For a server without a domain it is also the
+    /// identity (`identity_host`), because the hostname of all those servers is the same.
     /// Computed by `derive_display_host` (which reuses `ping::host_from_addr`). Plain snake_case so
     /// the FE `display_host` mirrors it 1:1.
     pub display_host: String,
@@ -227,6 +231,13 @@ pub struct ConfigSummary {
     pub path: String,
     pub order: u32,
     pub last_used: bool,
+    /// The manifest's durable copy flag (36 WR-02), carried to the frontend so its same-server
+    /// collapse (`isDeliberateCopy`) reads the flag first, as `failover_identity_of` does. Without
+    /// it a renamed copy collapsed in the settings list while the failover walk still visited it.
+    /// `summarize_unchecked` has no manifest entry and leaves it false; `list_configs_in_dir`
+    /// fills it from the entry.
+    #[serde(default)]
+    pub copy: bool,
 }
 
 // ─── Stable id derivation ────────────────────────────────────────────────────
@@ -235,7 +246,7 @@ pub struct ConfigSummary {
 /// renames (the name changes, the path/file does not) and is a filesystem-safe
 /// slug of the file stem plus a short hash of the full path so two files with the
 /// same stem in different states never collide.
-fn id_from_path(path: &Path) -> String {
+pub(crate) fn id_from_path(path: &Path) -> String {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -261,7 +272,7 @@ fn id_from_path(path: &Path) -> String {
 /// every newly-created config's id strictly unique, so it always renders as a brand-new card. The id
 /// is STORED in the manifest at creation and returned verbatim by list_configs (never re-derived), so
 /// it stays stable across reloads and renames. Migration keeps `id_from_path` (one-time, no recycle).
-fn creation_id(path: &Path) -> String {
+pub(crate) fn creation_id(path: &Path) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CREATION_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = CREATION_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -269,7 +280,12 @@ fn creation_id(path: &Path) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    format!("{}-{:011x}{:04x}", id_from_path(path), nanos & 0xffff_ffff_ffff, seq & 0xffff)
+    format!(
+        "{}-{:011x}{:04x}",
+        id_from_path(path),
+        nanos & 0xffff_ffff_ffff,
+        seq & 0xffff
+    )
 }
 
 /// Lower-case, keep ascii alphanumerics + dash/underscore, collapse the rest to `-`.
@@ -450,15 +466,14 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     }
     let content =
         std::fs::read_to_string(&path).map_err(|e| format!("Failed to read manifest: {e}"))?;
-    serde_json::from_str::<Manifest>(&content)
-        .map_err(|e| format!("Failed to parse manifest: {e}"))
+    serde_json::from_str::<Manifest>(&content).map_err(|e| format!("Failed to parse manifest: {e}"))
 }
 
 /// The path of the entry marked `last_used`, if the manifest marks one.
 ///
-/// The window lists the last-used config on top and `markLastUsed` keeps the marker current, so
-/// this is the Rust-visible answer to "which config does the window treat as current". The
-/// tray has no other way to know: it cannot read the window's localStorage.
+/// `markLastUsed` keeps the marker current (it flips only the flag, never the list order), so this
+/// is the Rust-visible answer to "which config does the window treat as current". The tray has no
+/// other way to know: it cannot read the window's localStorage.
 pub fn last_used_path_of(manifest: &Manifest) -> Option<String> {
     manifest
         .configs
@@ -495,14 +510,29 @@ pub fn last_used_config_path() -> Option<String> {
 /// with ITSELF rather than with the reconciler, and adoption disagreeing with the reconciler about
 /// what counts as a server is precisely how five servers became ten (30.1-REGRESSION.md § 2).
 pub(crate) fn looks_like_config(content: &str) -> bool {
-    content.contains("[endpoint]") || content.contains("[listener")
+    if content.contains("[endpoint]") || content.contains("[listener") {
+        return true;
+    }
+    // A table written inline has no header. The import accepts such a profile, so the list must
+    // know it too, or its file and its stored password stay behind without a card.
+    let Ok(doc) = toml::from_str::<toml::Value>(content) else {
+        return false;
+    };
+    ["endpoint", "listener"].iter().any(|key| {
+        doc.get(key)
+            .and_then(|table| table.as_table())
+            .is_some_and(|table| !table.is_empty())
+    })
 }
 
 /// Is `s` a bare IP literal? Accepts an unbracketed IPv4/IPv6, and a bracketed IPv6 literal
 /// (`[2001:db8::1]`) by stripping the surrounding brackets first. Used ONLY to decide whether a
 /// candidate host string is an address (→ drives the «IP» glyph); it is not a validator.
 fn is_bare_ip(s: &str) -> bool {
-    let unbracketed = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(s);
+    let unbracketed = s
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(s);
     unbracketed.parse::<std::net::IpAddr>().is_ok()
 }
 
@@ -524,21 +554,22 @@ const NO_DOMAIN_SNI_PLACEHOLDER: &str = "trusttunnel.local";
 ///   * else (hostname empty, itself an IP, or the `trusttunnel.local` placeholder) AND
 ///     `addresses[0]` yields a bare IP → that IP (so a `trusttunnel.local`-SNI-over-IP config
 ///     surfaces the real IP + the «IP» glyph — the gap-5a fix).
-///   * else fall back to the trimmed hostname, else the address host, else "".
+///   * else, for the placeholder or an empty hostname, the address host whatever it is: a server
+///     without a domain of its own may still be reached by a name.
+///   * else the trimmed hostname (an IP), else "".
 ///
 /// The `trusttunnel.local` test mirrors `server_config.rs::validated_server_host` (empty OR
 /// `trusttunnel.local` ⇒ no real host) so the two agree on what counts as a real domain. Reuses
 /// `ping::host_from_addr` for the address host — the SAME derivation the ping reader uses, so the
 /// two host derivations cannot drift (the 5a root_cause requires reuse, not a copy).
-fn derive_display_host(hostname: &str, first_addr: Option<&str>) -> String {
+pub(crate) fn derive_display_host(hostname: &str, first_addr: Option<&str>) -> String {
     let hostname = hostname.trim();
     let addr_host = first_addr.and_then(crate::commands::ping::host_from_addr);
     let addr_is_ip = addr_host.as_deref().map(is_bare_ip).unwrap_or(false);
     // A REAL domain wins → globe preserved. "Real" excludes empty, a bare IP, and the
     // no-domain `trusttunnel.local` placeholder (a fake SNI, not a routable name).
-    let hostname_is_real_domain = !hostname.is_empty()
-        && !is_bare_ip(hostname)
-        && !hostname.eq_ignore_ascii_case(NO_DOMAIN_SNI_PLACEHOLDER);
+    let hostname_is_real_domain =
+        !hostname.is_empty() && !is_bare_ip(hostname) && !is_no_domain_name(hostname);
     if hostname_is_real_domain {
         return hostname.to_string();
     }
@@ -548,12 +579,39 @@ fn derive_display_host(hostname: &str, first_addr: Option<&str>) -> String {
             return ip;
         }
     }
-    // No usable address IP: keep the hostname (may itself be an IP or the placeholder), else the
-    // address host, else "".
-    if !hostname.is_empty() {
-        return hostname.to_string();
+    // No usable address IP. The placeholder names no server, so the address host goes before it;
+    // any other hostname (itself an IP) stays, else "".
+    match addr_host.filter(|host| !host.is_empty()) {
+        Some(host) if hostname.is_empty() || is_no_domain_name(hostname) => host,
+        _ => hostname.to_string(),
     }
-    addr_host.unwrap_or_default()
+}
+
+/// Whether this hostname is the app's stand-in for «no domain».
+fn is_no_domain_name(hostname: &str) -> bool {
+    hostname
+        .trim()
+        .eq_ignore_ascii_case(NO_DOMAIN_SNI_PLACEHOLDER)
+}
+
+/// The host that tells one server from another. Every server without a domain carries the same
+/// stand-in name, so for those the host the profile connects to counts: two of them with one login
+/// used to look like one server, and «Удалить» on its card deleted both profiles.
+fn identity_host(hostname: &str, display_host: &str) -> String {
+    let host = if is_no_domain_name(hostname) {
+        display_host
+    } else {
+        hostname
+    };
+    host.trim().to_lowercase()
+}
+
+/// (host, login) of a summary, normalized: the identity every same-server rule compares.
+fn identity_of(summary: &ConfigSummary) -> (String, String) {
+    (
+        identity_host(&summary.host, &summary.display_host),
+        summary.user.trim().to_lowercase(),
+    )
 }
 
 /// Read name/host/user out of a config `.toml`. Name = TOML `name` → else `username`
@@ -575,8 +633,13 @@ pub fn summarize_config(path: String) -> Result<ConfigSummary, String> {
 fn summarize_unchecked(path: &str) -> Result<ConfigSummary, String> {
     let content =
         std::fs::read_to_string(path).map_err(|e| format!("Failed to read config: {e}"))?;
+    summarize_text(&content, path)
+}
+
+/// [`summarize_unchecked`] for a text that is already read, or not written yet.
+fn summarize_text(content: &str, path: &str) -> Result<ConfigSummary, String> {
     let v: toml::Value =
-        toml::from_str(&content).map_err(|e| format!("Failed to parse config: {e}"))?;
+        toml::from_str(content).map_err(|e| format!("Failed to parse config: {e}"))?;
     let ep = v.get("endpoint").and_then(|e| e.as_table());
     let host = ep
         .and_then(|e| e.get("hostname"))
@@ -622,12 +685,13 @@ fn summarize_unchecked(path: &str) -> Result<ConfigSummary, String> {
         path: path.to_string(),
         order: 0,
         last_used: false,
+        copy: false,
     })
 }
 
 // ─── PP-4: (mtime, len) summarize cache ──────────────────────────────────────
 //
-// `list_configs` runs on every refresh (import/delete/rename/reorder + the fs-watcher
+// `list_configs` runs on every refresh (import/delete/rename + the fs-watcher
 // `configs-changed` echo + tab-switch/focus backstop). Each call re-read + re-parsed EVERY
 // `.toml` even when nothing on disk changed. PP-4 keys a per-path cache on the file's
 // (mtime, len): if BOTH match the last parse, the stored name/host/display_host/user is
@@ -656,14 +720,18 @@ fn file_stamp(path: &str) -> Option<FileStamp> {
         Ok(d) => d.as_nanos() as i128,
         Err(e) => -(e.duration().as_nanos() as i128),
     };
-    Some(FileStamp { mtime_ns, len: meta.len() })
+    Some(FileStamp {
+        mtime_ns,
+        len: meta.len(),
+    })
 }
 
 /// Process-wide cache: path → (stamp, parsed summary). Reuses the parsed name/host/display_host/
 /// user when the file's (mtime, len) is unchanged since the last parse (PP-4). Poison-tolerant for
 /// the same reason as the manifest lock — a stale/rebuildable cache must never wedge the list.
-static SUMMARIZE_CACHE: Mutex<Option<std::collections::HashMap<String, (FileStamp, ConfigSummary)>>> =
-    Mutex::new(None);
+static SUMMARIZE_CACHE: Mutex<
+    Option<std::collections::HashMap<String, (FileStamp, ConfigSummary)>>,
+> = Mutex::new(None);
 
 /// `summarize_unchecked` with the PP-4 (mtime, len) cache in front. On a stamp hit the stored
 /// summary is cloned (no file read/parse); on a miss (or an unstat-able file) it falls through to
@@ -835,7 +903,7 @@ fn same_dir_lexical(a: &Path, b: &Path) -> bool {
 /// Canonicalize a path, falling back to the path itself if canonicalize fails (e.g. the
 /// file vanished between scan and read). Used only for dedup comparison.
 fn canonical_or_self(p: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    crate::commands::paths::canonical_file(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Derive the display name from config content: TOML `name` → else `username` → else the
@@ -876,7 +944,7 @@ fn derive_name(content: &str, path: &Path) -> String {
 fn remove_endpoint_name(content: &str) -> String {
     match content.parse::<toml_edit::DocumentMut>() {
         Ok(mut doc) => {
-            if let Some(ep) = doc.get_mut("endpoint").and_then(|e| e.as_table_mut()) {
+            if let Some(ep) = super::config::spelled_out(doc.as_table_mut(), "endpoint") {
                 ep.remove("name");
             }
             doc.to_string()
@@ -889,13 +957,35 @@ fn remove_endpoint_name(content: &str) -> String {
 /// disturbing the rest of the file (comments, key order, the other tables the sidecar reads).
 ///
 /// Real server configs carry the display name as `endpoint.name` (NOT top-level), so the rename
-/// must write it there for `summarize_unchecked` (and the server) to read it back. Line-based on
-/// purpose: re-serializing through the `toml` crate would drop the config's comments and reorder
-/// keys. If a `name = …` line already exists inside `[endpoint]` it is REPLACED in place;
+/// must write it there for `summarize_unchecked` (and the server) to read it back. A table written
+/// inline (`endpoint = { … }`) is spelled out for that: the core reads both, and the name of such a
+/// profile used to stay as it was.
+fn upsert_endpoint_name(content: &str, name: &str) -> String {
+    let Ok(mut doc) = content.parse::<toml_edit::DocumentMut>() else {
+        return upsert_endpoint_name_by_lines(content, name);
+    };
+    let Some(ep) = super::config::spelled_out(doc.as_table_mut(), "endpoint") else {
+        return content.to_string();
+    };
+    let mut value = toml_edit::Value::from(name);
+    if let Some(old) = ep.get("name").and_then(|item| item.as_value()) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    // Only the value is replaced: the lines above the key belong to the key.
+    match ep.get_mut("name") {
+        Some(item) => *item = toml_edit::Item::Value(value),
+        None => {
+            ep.insert("name", toml_edit::Item::Value(value));
+        }
+    }
+    doc.to_string()
+}
+
+/// [`upsert_endpoint_name`] for a text that does not parse. Line-based: if a `name = …` line already exists inside `[endpoint]` it is REPLACED in place;
 /// otherwise the key is INSERTED at the end of the `[endpoint]` section (just before the next
 /// table header, or at EOF). When there is no `[endpoint]` table at all (never, for a valid
 /// config), the content is returned unchanged. The value is escaped for a TOML basic string.
-fn upsert_endpoint_name(content: &str, name: &str) -> String {
+fn upsert_endpoint_name_by_lines(content: &str, name: &str) -> String {
     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
     let name_line = format!("name = \"{escaped}\"");
     let mut out: Vec<String> = Vec::new();
@@ -1076,7 +1166,21 @@ pub(crate) fn adopt_orphans_in_dir(dir: &Path, manifest: &mut Manifest) -> bool 
                 .and_then(|s| s.to_str())
                 .map(|x| x.eq_ignore_ascii_case("toml"))
                 .unwrap_or(false);
-            if !is_toml || p.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
+            if !is_toml {
+                // G-39-50: a pending marker whose `.toml` is gone is stale; drop it so a later file
+                // of that name is adopted normally.
+                if let Some(target) = wizard_pending_target(&p) {
+                    if matches!(target.try_exists(), Ok(false)) {
+                        std::fs::remove_file(&p).ok();
+                    }
+                }
+                continue;
+            }
+            if p.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml") {
+                continue;
+            }
+            // G-39-50: the wizard's file waits for «Добавить конфиг» (`add_config`); never adopt it.
+            if wizard_pending_marker(&p).is_some_and(|m| m.exists()) {
                 continue;
             }
             // Dedup by canonical path BEFORE reading the file — an already-tracked path needs no read,
@@ -1128,6 +1232,16 @@ pub(crate) fn adopt_orphans_in_dir(dir: &Path, manifest: &mut Manifest) -> bool 
 /// changed; best-effort (a failed persist just re-reconciles on the next list). MUST NOT be called
 /// while already holding the lock (it locks itself) — `migrate_configs` uses `list_configs_in_dir`.
 fn reconcile_folder_with_manifest(dir: &Path) {
+    reconcile_folder_with_manifest_at(dir, &crate::app_settings::app_settings_path());
+}
+
+/// Testable core of `reconcile_folder_with_manifest` with an explicit settings file.
+///
+/// A row pruned here is a server whose `.toml` the user deleted outside the app, so its id has to
+/// leave the failover order and exclusions too (36 FAIL-06): ids come from the file path, and the
+/// same file put back would otherwise return excluded or at its old position. The prune runs only
+/// after the manifest write succeeded; a failed write just re-reconciles on the next list.
+fn reconcile_folder_with_manifest_at(dir: &Path, settings_path: &Path) {
     let _guard = lock_manifest();
     let Ok(mut manifest) = read_manifest(dir) else {
         return;
@@ -1135,13 +1249,25 @@ fn reconcile_folder_with_manifest(dir: &Path) {
     let pruned = prune_missing(&mut manifest);
     let adopted = adopt_orphans_in_dir(dir, &mut manifest);
     if pruned || adopted {
-        let _ = write_manifest_atomic(dir, &manifest);
+        let written = write_manifest_atomic(dir, &manifest).is_ok();
+        if pruned && written {
+            prune_failover_ids_to_manifest(settings_path, &manifest);
+        }
     }
+}
+
+/// Drop every failover id (order, exclusions, DNS-dismissed) whose config is not in `manifest`.
+/// Best-effort: a failed prune only leaves an inert stale id, never a reason to fail the caller.
+/// The caller holds the manifest lock, so `manifest` is the in-hand copy, never a re-read.
+fn prune_failover_ids_to_manifest(settings_path: &Path, manifest: &Manifest) {
+    let live: Vec<String> = manifest.configs.iter().map(|c| c.id.clone()).collect();
+    crate::app_settings::prune_failover_ids_at(settings_path, &live).ok();
 }
 
 /// Return the manifest entries as non-secret summaries (id/name/host/user/path +
 /// order/last_used). Reads each entry's `.toml` for the fresh name/host/user (D-14);
-/// the manifest stores NO password. The last-used entry is surfaced first.
+/// the manifest stores NO password. Sorted by `order` (the add order) only: the live session's
+/// lead card is lifted in the frontend for display and never written back (E-02, D-13).
 #[tauri::command]
 pub fn list_configs() -> Result<Vec<ConfigSummary>, String> {
     let dir = user_data_dir();
@@ -1185,6 +1311,7 @@ fn list_configs_in_dir(dir: &Path) -> Result<Vec<ConfigSummary>, String> {
             path: entry.path.clone(),
             order: entry.order,
             last_used: entry.last_used,
+            copy: entry.copy,
         });
         out.push(ConfigSummary {
             id: entry.id.clone(),
@@ -1200,14 +1327,13 @@ fn list_configs_in_dir(dir: &Path) -> Result<Vec<ConfigSummary>, String> {
             path: entry.path.clone(),
             order: entry.order,
             last_used: entry.last_used,
+            copy: entry.copy,
         });
     }
-    // last-used first, then by order — the lead card renders on top (D-05 / D-18).
-    out.sort_by(|a, b| {
-        b.last_used
-            .cmp(&a.last_used)
-            .then(a.order.cmp(&b.order))
-    });
+    // By `order` only (E-02): the list keeps the add order. The live session's lead card is lifted
+    // to the top in the frontend for display (D-13) and never written back. Stable sort, so equal
+    // orders keep their manifest file order.
+    out.sort_by_key(|a| a.order);
     Ok(out)
 }
 
@@ -1218,25 +1344,104 @@ fn list_configs_in_dir(dir: &Path) -> Result<Vec<ConfigSummary>, String> {
 /// already discarded the returned `Vec<ConfigSummary>` and re-invoked `list_configs`
 /// afterwards (consume-and-drop-reload), so returning `Ok(())` makes the discard explicit in
 /// the type and drops one redundant manifest read per mutation. The convention decision was
-/// recorded in plan 17-04 and applied consistently to all six manifest MUTATION commands
-/// (add/delete/duplicate/rename/set_last_used/reorder); the READ commands (`list_configs`,
+/// recorded in plan 17-04 and applied consistently to all the manifest MUTATION commands
+/// (add/delete/duplicate/rename/set_last_used); the READ commands (`list_configs`,
 /// `migrate_configs`) keep their `Vec` return — their list IS consumed.
+///
+/// WR-02: takes only a profile file directly in the data root ([`add_config_path_allowed`]).
+/// Every app flow hands it a root `*.toml` (wizard, import, drop). A path anywhere else would be a
+/// saved connection whose password the store cannot hold. Refusing it is safer than moving a file
+/// behind a path the frontend still holds.
 #[tauri::command]
 pub fn add_config(app: tauri::AppHandle, path: String) -> Result<(), String> {
     use tauri::Emitter;
     validate_app_path(&path)?;
-    // WR-01: hold the funnel lock across read→mutate→write so a concurrent mutation
-    // cannot overwrite this add with a stale manifest copy (lost update).
-    let _guard = lock_manifest();
-    let dir = user_data_dir();
-    let mut manifest = read_manifest(&dir)?;
-    prune_missing(&mut manifest); // IN-55: drop ghosts so order/dedup are truthful
-    add_entry(&mut manifest, &path)?;
-    write_manifest_atomic(&dir, &manifest)?;
+    add_config_path_allowed(&path)?;
+    add_config_in_dir(&user_data_dir(), &path)?;
     // See `delete_config`: this write arms the PP-5 window that swallows the watcher echo, and the
     // calling screen refreshes only its own list. Every other manifest reader needs telling.
     app.emit("configs-changed", ()).ok();
     Ok(())
+}
+
+/// Testable core of `add_config` over an explicit dir (the caller has validated `path`).
+fn add_config_in_dir(dir: &Path, path: &str) -> Result<(), String> {
+    // WR-01: hold the funnel lock across read→mutate→write so a concurrent mutation
+    // cannot overwrite this add with a stale manifest copy (lost update).
+    let _guard = lock_manifest();
+    let mut manifest = read_manifest(dir)?;
+    prune_missing(&mut manifest); // IN-55: drop ghosts so order/dedup are truthful
+    add_entry(&mut manifest, path)?;
+    write_manifest_atomic(dir, &manifest)?;
+    // G-39-50: the card exists now, so the wizard's marker has done its job. Best-effort and after
+    // the write: a failed removal leaves a harmless marker on a tracked file.
+    if let Some(marker) = wizard_pending_marker(Path::new(path)) {
+        std::fs::remove_file(marker).ok();
+    }
+    Ok(())
+}
+
+/// Marker file next to a config: `<file name>.pending`, joined onto the file's own folder (never
+/// built from a full path string). While it exists, folder adoption leaves the `.toml` alone.
+fn wizard_pending_marker(config_path: &Path) -> Option<std::path::PathBuf> {
+    let mut name = config_path.file_name()?.to_os_string();
+    name.push(".pending");
+    Some(config_path.with_file_name(name))
+}
+
+/// G-39-50: the wizard writes its config straight into the folder the app adopts from on every
+/// list, so without a marker the file would turn into a «Подключение» card by itself (and again
+/// after a restart). The owner wants the card only from «Добавить конфиг» (`add_config`), which
+/// removes the marker. Written BEFORE the file, so no list can see the file unmarked.
+///
+/// A file the manifest already tracks keeps its card (the re-install refreshes it as before), so it
+/// is not marked. A failure returns a bare code: no path or content leaves here (D-29).
+pub(crate) fn mark_wizard_pending(dir: &Path, config_path: &Path) -> Result<(), String> {
+    let _guard = lock_manifest();
+    let canon = canonical_or_self(config_path);
+    // An unreadable manifest counts as "not tracked": marking is the safe side, the file just waits
+    // for «Добавить конфиг».
+    if let Ok(manifest) = read_manifest(dir) {
+        if manifest
+            .configs
+            .iter()
+            .any(|c| canonical_or_self(Path::new(&c.path)) == canon)
+        {
+            return Ok(());
+        }
+    }
+    let marker = wizard_pending_marker(config_path).ok_or("WIZARD_PENDING_MARK_FAILED")?;
+    // The marker is an empty sentinel, not a profile, so it takes the atomic writer directly like
+    // the adoption markers (SEC-04 lists this function as a non-profile writer).
+    write_bytes_atomic(&marker, b"").map_err(|_| "WIZARD_PENDING_MARK_FAILED".to_string())
+}
+
+/// The `.toml` a `<file>.toml.pending` marker belongs to; `None` for any other path.
+fn wizard_pending_target(p: &Path) -> Option<std::path::PathBuf> {
+    let is_pending = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|x| x.eq_ignore_ascii_case("pending"));
+    if !is_pending {
+        return None;
+    }
+    let target = p.with_extension("");
+    let is_toml = target
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|x| x.eq_ignore_ascii_case("toml"));
+    is_toml.then_some(target)
+}
+
+/// WR-02: is `path` a profile file directly in the data root, the only shape whose password the
+/// store holds? Anything else is `INVALID_SOURCE_PATH` (an existing bare code), and nothing is
+/// written. Pure over [`crate::profile_store::is_profile_file`].
+fn add_config_path_allowed(path: &str) -> Result<(), String> {
+    if crate::profile_store::is_profile_file(Path::new(path)) {
+        Ok(())
+    } else {
+        Err("INVALID_SOURCE_PATH".to_string())
+    }
 }
 
 /// Internal: append a config entry (deduped by canonical path). Shared by add_config +
@@ -1270,7 +1475,12 @@ fn add_entry_named(
     if !looks_like_config(&content) {
         return Err("File is not a TrustTunnel config (missing [endpoint])".into());
     }
-    let next_order = manifest.configs.iter().map(|c| c.order).max().map_or(0, |m| m + 1);
+    let next_order = manifest
+        .configs
+        .iter()
+        .map(|c| c.order)
+        .max()
+        .map_or(0, |m| m + 1);
     let name = match name_override {
         Some(n) => n.to_string(),
         None => derive_name(&content, p),
@@ -1284,6 +1494,252 @@ fn add_entry_named(
         copy, // B6 fix #5: durable copy marker (import same-server «Добавить копию» passes true)
     });
     Ok(())
+}
+
+// ─── WR-02 (38-20): saved connections that are not a root `*.toml` ───────────────────────
+//
+// Only a profile directly in the data root under a profile name keeps its VPN password in the
+// protected store (38-09, E-08). A connection a 3.2.0 import kept as `client.conf`, or one tracked
+// in a sub-folder, would keep its password in plain text for good, so the startup pass below gives
+// each such file a profile name in the data root (a rename, never a copy: D-07) and repoints its
+// manifest entry. The absorb that follows then moves the password like any other.
+
+/// This run's moves as `(old path, new path)` pairs, so the window can find a profile it had
+/// selected before the startup move renamed it (`moved_profile_path`). Poison-tolerant.
+static MOVED_PROFILES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Comparison form of a path string: `/` as `\`, lower case, no `\\?\` prefix.
+fn moved_key(path: &str) -> String {
+    path.trim_start_matches("\\\\?\\")
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
+/// Record a move under each name the old file was known by: the entry paths that pointed at it and
+/// its canonical path taken before the rename.
+fn record_move(old_entry_paths: &[String], old_canonical: &Path, new: &Path) {
+    let new = new.to_string_lossy().to_string();
+    let mut records = MOVED_PROFILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for old in old_entry_paths
+        .iter()
+        .cloned()
+        .chain(std::iter::once(old_canonical.to_string_lossy().to_string()))
+    {
+        records.push((moved_key(&old), new.clone()));
+    }
+}
+
+/// The new path of the profile recorded as moved from `path`, matched without regard to case,
+/// separators or a `\\?\` prefix on either side. Pure over the record, so it is testable.
+fn moved_profile_path_of(records: &[(String, String)], path: &str) -> Option<String> {
+    let wanted = moved_key(path);
+    records
+        .iter()
+        .find(|(old, _)| moved_key(old) == wanted)
+        .map(|(_, new)| new.clone())
+}
+
+/// Where the profile the window knew as `config_path` lives now, when the startup move renamed it
+/// in this run; `None` when it was not moved.
+///
+/// WR-02: the window restores its active profile from storage, and the move runs before the window
+/// exists. The answer is a data-root path `list_configs` already gives the webview. Read-only.
+#[tauri::command]
+pub fn moved_profile_path(config_path: String) -> Option<String> {
+    let records = MOVED_PROFILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    moved_profile_path_of(&records, &config_path)
+}
+
+// Test seam: make the manifest write of a move fail on this thread only.
+#[cfg(test)]
+thread_local! {
+    static MOVE_MANIFEST_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn set_move_manifest_write_fails_for_test(fails: bool) {
+    MOVE_MANIFEST_WRITE_FAILS.with(|f| f.set(fails));
+}
+
+/// The manifest write of a move. A failure is a fixed code: the writer's own text can name a path.
+fn write_manifest_for_move(dir: &Path, manifest: &Manifest) -> Result<(), String> {
+    let failed = || format!("{}|ManifestWrite", crate::profile_store::WRITE_FAILED);
+    #[cfg(test)]
+    if MOVE_MANIFEST_WRITE_FAILS.with(|f| f.get()) {
+        return Err(failed());
+    }
+    write_manifest_atomic(dir, manifest).map_err(|_| failed())
+}
+
+/// Rename the file `src` to a profile name in `dir`, repoint the manifest entries that tracked it
+/// and move its password into the store. The caller holds `MANIFEST_LOCK`; this never takes it.
+///
+/// Order, for D-04: rename (no replace), repoint the entries, write the manifest, and only then
+/// absorb the password (store, read back, strip). A manifest write that fails renames the file
+/// back first, so nothing was stripped and the file keeps its password and keeps connecting. The
+/// manifest is written only when an entry tracked `src` (a file picked from the data folder that no
+/// card knows about leaves `configs.json` alone). Only `path` of an entry changes: id, name, order,
+/// last_used and copy stay. Returns the new path. Logs nothing (D-29).
+fn move_entry_file_locked(
+    dir: &Path,
+    manifest: &mut Manifest,
+    src: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let old_canonical = canonical_or_self(src);
+    // Matched before the rename: afterwards the old path no longer resolves.
+    let tracked: Vec<usize> = manifest
+        .configs
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| canonical_or_self(Path::new(&e.path)) == old_canonical)
+        .map(|(i, _)| i)
+        .collect();
+    let new = crate::profile_store::rename_to_profile_name(dir, src)?;
+    let old_paths: Vec<String> = tracked
+        .iter()
+        .map(|&i| manifest.configs[i].path.clone())
+        .collect();
+    if !tracked.is_empty() {
+        let new_text = new.to_string_lossy().to_string();
+        for &i in &tracked {
+            manifest.configs[i].path = new_text.clone();
+        }
+        if let Err(error) = write_manifest_for_move(dir, manifest) {
+            for (&i, old) in tracked.iter().zip(&old_paths) {
+                manifest.configs[i].path = old.clone();
+            }
+            // Nothing was stripped yet: put the file back where the manifest still points.
+            let _ = crate::profile_store::rename_no_replace(&new, src);
+            return Err(error);
+        }
+    }
+    record_move(&old_paths, &old_canonical, &new);
+    match crate::profile_store::absorb_password(&new) {
+        // No password in the file: a stale entry under the new name (a deleted profile that had
+        // it) must not attach to this one.
+        Ok(None) => {
+            let _ = crate::profile_store::forget_password(&new);
+        }
+        Ok(Some(_)) => {}
+        Err(_) => crate::secret_store::note_migration_failure(
+            crate::secret_store::MigrationKind::Vpn,
+            crate::profile_store::READ_FAILED,
+        ),
+    }
+    Ok(new)
+}
+
+/// Is the tracked file at `path` one the startup pass moves: a regular file inside `root`
+/// (canonical) that is not already a profile file directly in it? That is a root file under another
+/// name (`client.conf`) or a file at any depth in a sub-folder. A link is not a regular file, and a
+/// file outside `root` is never touched.
+fn needs_move(root: &Path, path: &Path) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(canonical) = crate::commands::paths::canonical_file(path) else {
+        return false;
+    };
+    let is_root_profile = canonical.parent() == Some(root)
+        && canonical
+            .file_name()
+            .is_some_and(crate::profile_store::is_profile_name);
+    canonical.starts_with(root) && !is_root_profile
+}
+
+/// Rename a file directly in the data folder that is not under a profile name to one, for a file
+/// the user picked (`copy_config_to_app_dir_in`). Returns the new path.
+///
+/// Takes the manifest lock and runs [`move_entry_file_locked`]: an entry that tracked the file is
+/// repointed and the manifest written; with no entry the manifest is not written. A failed rename
+/// or manifest write is returned, not noted for the D-05 warning: its caller shows the error to the
+/// user. Once the file is moved, a failed password absorb is noted for the D-05 warning (its code
+/// only) and the move still succeeds: the file keeps any password it holds in plain text. Errors
+/// are stable codes (`INVALID_SOURCE_PATH`, `PROFILE_READ_FAILED|<kind>`, `PROFILE_WRITE_FAILED|<kind>`,
+/// `CONFIG_NAME_UNAVAILABLE`).
+pub(crate) fn move_into_profile_name_in(
+    dir: &Path,
+    src: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let _guard = lock_manifest();
+    let mut manifest = read_manifest(dir)
+        .map_err(|_| format!("{}|Manifest", crate::profile_store::READ_FAILED))?;
+    move_entry_file_locked(dir, &mut manifest, src)
+}
+
+/// SEC-07 / WR-02 at startup: give every saved connection whose file is not a profile file in the
+/// data root a `*.toml` name there (see [`move_tracked_profiles_into_root_in`]). Runs after
+/// `protected_dir::ensure` and before `profile_store::absorb_all_profiles`, before the window, the
+/// tray and the watcher exist, so no other manifest writer is active. Returns the failure count.
+pub fn move_tracked_profiles_into_root() -> usize {
+    move_tracked_profiles_into_root_in(&user_data_dir())
+}
+
+/// [`move_tracked_profiles_into_root`] against an explicit data folder.
+///
+/// Takes the manifest lock and moves each tracked regular file inside `dir` that is not a profile
+/// file directly in it (a root file named `client.conf`, or a file in a sub-folder) to the first
+/// free `<stem>.toml`, `<stem>-2.toml` ... in `dir`, through [`move_entry_file_locked`].
+///
+/// Case 3 (a profile tracked in a sub-folder): its stored password is keyed by file name alone
+/// (commit 1fa41de), so it would share a key with the root profile of the same name. Moving it into
+/// the root under a free name gives it a key of its own, and it keeps its card. Root-relative keys
+/// were rejected: they need a recursive orphan sweep over the whole data folder (`webview_data`,
+/// `logs`, `geodata`) and a second key scheme.
+///
+/// A file that is not a TrustTunnel profile is left alone, neither
+/// noted nor counted: it cannot be known to hold a password. Any other failure is noted for the
+/// D-05 warning (its code only) and counted, and the profile keeps its plain-text password and
+/// keeps connecting; the next start retries. Entries outside `dir` and missing files are left to
+/// `prune_missing`. Idempotent: a second run finds nothing to do and writes nothing. D-29: nothing
+/// is logged.
+pub(crate) fn move_tracked_profiles_into_root_in(dir: &Path) -> usize {
+    use crate::secret_store::{self, MigrationKind};
+    let _guard = lock_manifest();
+    let mut manifest = match read_manifest(dir) {
+        Ok(manifest) => manifest,
+        Err(_) => {
+            secret_store::note_migration_failure(
+                MigrationKind::Vpn,
+                crate::profile_store::READ_FAILED,
+            );
+            return 1;
+        }
+    };
+    let Ok(root) = std::fs::canonicalize(dir) else {
+        return 0;
+    };
+    let mut seen = Vec::new();
+    let mut sources = Vec::new();
+    for entry in &manifest.configs {
+        let path = std::path::PathBuf::from(&entry.path);
+        if needs_move(&root, &path) {
+            let canonical = canonical_or_self(&path);
+            if !seen.contains(&canonical) {
+                seen.push(canonical);
+                sources.push(path);
+            }
+        }
+    }
+    let mut failures = 0;
+    for src in sources {
+        match move_entry_file_locked(dir, &mut manifest, &src) {
+            Ok(_) => {}
+            Err(error) if error == "INVALID_SOURCE_PATH" => {}
+            Err(error) => {
+                secret_store::note_migration_failure(
+                    MigrationKind::Vpn,
+                    error.split('|').next().unwrap_or_default(),
+                );
+                failures += 1;
+            }
+        }
+    }
+    failures
 }
 
 // ─── Ghost pruning (IN-55) ───────────────────────────────────────────────────
@@ -1367,7 +1823,13 @@ fn existing_display_names(manifest: &Manifest) -> Vec<String> {
         .iter()
         .map(|e| {
             summarize_unchecked(&e.path)
-                .map(|s| if s.name.is_empty() { e.name.clone() } else { s.name })
+                .map(|s| {
+                    if s.name.is_empty() {
+                        e.name.clone()
+                    } else {
+                        s.name
+                    }
+                })
                 .unwrap_or_else(|_| e.name.clone())
         })
         .collect()
@@ -1389,6 +1851,32 @@ pub fn with_endpoint_name(content: &str, name: &str) -> String {
     upsert_endpoint_name(content, name)
 }
 
+/// SEC-07 (E-04): the profile files an event reports as created or changed directly in `dir`, the
+/// ones a copy in Explorer or a hand edit may have left with a plain-text password. Subfolders,
+/// removals and every other extension are not candidates. Pure, so the filter is testable.
+fn absorb_candidates(
+    kind: &notify::EventKind,
+    paths: &[std::path::PathBuf],
+    dir: &Path,
+) -> Vec<std::path::PathBuf> {
+    if !matches!(
+        kind,
+        notify::EventKind::Create(_) | notify::EventKind::Modify(_)
+    ) {
+        return Vec::new();
+    }
+    paths
+        .iter()
+        .filter(|p| {
+            p.parent() == Some(dir)
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+        })
+        .cloned()
+        .collect()
+}
+
 /// IN-31: watch the config data dir and emit `configs-changed` so the «Подключение» list
 /// refreshes the INSTANT a config `.toml` (or `configs.json`) is created/removed/changed on disk
 /// — e.g. a config deleted in the file manager disappears immediately instead of lingering until
@@ -1407,69 +1895,79 @@ pub fn start_configs_watcher(app: tauri::AppHandle) {
     }
     eprintln!("[configs] Starting file watcher on {}", dir.display());
 
+    let watched_dir = dir.clone();
     std::thread::spawn(move || {
         let app_handle = app.clone();
-        let mut watcher = match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-            let Ok(event) = res else { return };
-            if !matches!(
-                event.kind,
-                EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
-            ) {
-                return;
-            }
-            // Only our files (the per-config .toml + the manifest) — ignore unrelated writes so we
-            // don't spam refreshes. NEVER read or log file CONTENT (D-29): we react to path events
-            // only and the frontend re-reads via list_configs (which carries no password).
-            let relevant = event.paths.iter().any(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-                    || p.file_name().and_then(|n| n.to_str()) == Some(MANIFEST_FILENAME)
-            });
-            if relevant {
-                // PP-5: suppress the `configs-changed` echo of our OWN in-app write. After each
-                // mutation the FE re-invokes `list_configs` (PA-4/17-07 — the commands return
-                // `Ok(())`, not a list), so a watcher-driven second read would be redundant. A
-                // genuine EXTERNAL change lands outside the suppression window and still fires.
-                // F5: `set_last_used`/`reorder_configs` have fire-and-forget callers that do NOT
-                // re-fetch, so they self-emit `configs-changed` after their write — that explicit
-                // emit is what refreshes the list, NOT this suppressed echo.
-                if !within_self_echo_window() {
-                    app_handle.emit("configs-changed", ()).ok();
+        let mut watcher =
+            match notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+                let Ok(event) = res else { return };
+                if !matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_)
+                ) {
+                    return;
                 }
-            }
-            // PP-6: this SINGLE data-dir watcher also drives `config-file-changed` for the registered
-            // ACTIVE config path (retiring the second OS watcher that config.rs used to spawn). Emit
-            // it for a Create/Remove/Modify that touches the active file. NOT gated by the PP-5
-            // self-echo window: the active-file lifecycle (external delete/restore vs in-app delete)
-            // is disambiguated FE-side by the self-delete guard (useConfigLifecycle, B2/#8) exactly
-            // as before — collapsing the watcher must not change that timing. Payload shape is
-            // byte-identical to the old config.rs emit: `{ exists, path }`.
-            if let Some(active) = active_config_path() {
-                let active_path = std::path::Path::new(&active);
-                let active_name = active_path.file_name();
-                let touches_active = active_name.is_some()
-                    && event
-                        .paths
-                        .iter()
-                        .any(|p| p.file_name() == active_name);
-                if touches_active {
-                    let exists = active_path.is_file();
-                    app_handle
-                        .emit(
-                            "config-file-changed",
-                            serde_json::json!({ "exists": exists, "path": &active }),
-                        )
-                        .ok();
+                // SEC-07 (E-04): a profile that appears or changes with a password in it is moved to
+                // the protected store without waiting for a restart. On a worker thread because the
+                // absorb takes the profile lock and does file and store I/O. Its own strip write
+                // echoes back here as a change of a file with no password, which is a no-op read.
+                // The result is dropped on purpose: a failure is noted in the secret store for the
+                // D-05 warning, and nothing about the file is logged (D-29).
+                for path in absorb_candidates(&event.kind, &event.paths, &watched_dir) {
+                    std::thread::spawn(move || {
+                        let _ = crate::profile_store::absorb_password(&path);
+                    });
                 }
-            }
-        }) {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("[configs] Failed to create watcher: {e}");
-                return;
-            }
-        };
+                // Only our files (the per-config .toml + the manifest) — ignore unrelated writes so we
+                // don't spam refreshes. NEVER read or log file CONTENT (D-29): we react to path events
+                // only and the frontend re-reads via list_configs (which carries no password).
+                let relevant = event.paths.iter().any(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                        || p.file_name().and_then(|n| n.to_str()) == Some(MANIFEST_FILENAME)
+                });
+                if relevant {
+                    // PP-5: suppress the `configs-changed` echo of our OWN in-app write. After each
+                    // mutation the FE re-invokes `list_configs` (PA-4/17-07 — the commands return
+                    // `Ok(())`, not a list), so a watcher-driven second read would be redundant. A
+                    // genuine EXTERNAL change lands outside the suppression window and still fires.
+                    // F5: `set_last_used` has a fire-and-forget caller that does NOT re-fetch, so it
+                    // self-emits `configs-changed` after its write — that explicit emit is what
+                    // refreshes the list, NOT this suppressed echo.
+                    if !within_self_echo_window() {
+                        app_handle.emit("configs-changed", ()).ok();
+                    }
+                }
+                // PP-6: this SINGLE data-dir watcher also drives `config-file-changed` for the registered
+                // ACTIVE config path (retiring the second OS watcher that config.rs used to spawn). Emit
+                // it for a Create/Remove/Modify that touches the active file. NOT gated by the PP-5
+                // self-echo window: the active-file lifecycle (external delete/restore vs in-app delete)
+                // is disambiguated FE-side by the self-delete guard (useConfigLifecycle, B2/#8) exactly
+                // as before — collapsing the watcher must not change that timing. Payload shape is
+                // byte-identical to the old config.rs emit: `{ exists, path }`.
+                if let Some(active) = active_config_path() {
+                    let active_path = std::path::Path::new(&active);
+                    let active_name = active_path.file_name();
+                    let touches_active = active_name.is_some()
+                        && event.paths.iter().any(|p| p.file_name() == active_name);
+                    if touches_active {
+                        let exists = active_path.is_file();
+                        app_handle
+                            .emit(
+                                "config-file-changed",
+                                serde_json::json!({ "exists": exists, "path": &active }),
+                            )
+                            .ok();
+                    }
+                }
+            }) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("[configs] Failed to create watcher: {e}");
+                    return;
+                }
+            };
 
         if let Err(e) = watcher.watch(&dir, RecursiveMode::NonRecursive) {
             eprintln!("[configs] Failed to watch directory: {e}");
@@ -1557,22 +2055,34 @@ pub fn delete_config(app: tauri::AppHandle, id: String) -> Result<(), String> {
     use tauri::Emitter;
     // WR-01: serialize read→mutate→write against other manifest mutators.
     let _guard = lock_manifest();
-    let dir = user_data_dir();
-    delete_config_in_dir(&dir, &id)?;
-
-    // The manifest is the source of truth for WHICH configs exist, so anything keyed by config id
-    // and stored elsewhere has to follow it down. Read the survivors ONCE — still under the funnel
-    // lock, so `read_manifest` does not re-lock — and let the settings side drop what is gone.
-    // Best-effort: this must not fail a delete that already succeeded on disk.
-    if let Ok(manifest) = read_manifest(&dir) {
-        let live: Vec<String> = manifest.configs.iter().map(|c| c.id.clone()).collect();
-        crate::app_settings::prune_failover_exclusions(&live).ok();
-    }
+    let res = delete_config_and_prune(
+        &user_data_dir(),
+        &crate::app_settings::app_settings_path(),
+        &id,
+    );
 
     // PA-4 (17-07): return Ok(()) — the FE discarded the list and re-invoked list_configs. The emit
-    // is for every OTHER list in the window, which has no idea this happened.
+    // is for every OTHER list in the window, which has no idea this happened. It runs on the error
+    // path too: a sweep that failed on a later file has still removed rows from the manifest, and
+    // the Settings failover list must stop showing them.
     app.emit("configs-changed", ()).ok();
-    Ok(())
+    res
+}
+
+/// Delete plus the id-keyed follow-up, run as one unit: the manifest is the source of truth for
+/// WHICH configs exist, so anything keyed by config id and stored elsewhere has to follow it down.
+/// The prune runs whether or not the delete succeeded, because a sweep that fails on a later file
+/// has already written the rows it did remove (`delete_config_in_dir` persists the partial state
+/// before returning the error). The caller holds the manifest lock.
+fn delete_config_and_prune(dir: &Path, settings_path: &Path, id: &str) -> Result<(), String> {
+    let res = delete_config_in_dir(dir, id);
+    // Read the survivors ONCE, under the funnel lock (so `read_manifest` does not re-lock). An
+    // unreadable manifest skips the prune: wiping the lists against an empty live set would lose
+    // the user's order. Best-effort: this must not turn a finished delete into a failure.
+    if let Ok(manifest) = read_manifest(dir) {
+        prune_failover_ids_to_manifest(settings_path, &manifest);
+    }
+    res
 }
 
 /// Testable core of `delete_config` against an explicit dir (the command wraps this with
@@ -1598,7 +2108,11 @@ fn delete_config_in_dir(dir: &Path, id: &str) -> Result<(), String> {
     // (its identity is unknown then, but it is still the explicit delete). NEVER reads the password
     // (D-29).
     let target_is_copy = is_deliberate_copy(target.copy, &target.name, &target.path);
-    let target_identity = if target_is_copy { None } else { identity_key_of(&target.path) };
+    let target_identity = if target_is_copy {
+        None
+    } else {
+        identity_key_of(&target.path)
+    };
 
     // Collect the ids to delete: the target, plus non-copy siblings sharing its identity.
     let mut ids_to_delete: Vec<String> = vec![target.id.clone()];
@@ -1684,6 +2198,12 @@ fn delete_config_in_dir(dir: &Path, id: &str) -> Result<(), String> {
     let mut first_err: Option<String> = None;
     let mut reinsert: Vec<(usize, ConfigEntry)> = Vec::new();
     for (i, (_pos, entry)) in removed.iter().enumerate() {
+        // WR-02: hold the profile's lock across the removal so a save already running finishes
+        // first and cannot write the file back afterwards. MANIFEST_LOCK is held by the caller,
+        // which is the permitted order (MANIFEST_LOCK, then the profile lock).
+        let _held = crate::profile_store::lock_for(Path::new(&entry.path))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Err(e) = std::fs::remove_file(&entry.path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 first_err = Some(format!("Failed to delete config file: {e}"));
@@ -1693,6 +2213,10 @@ fn delete_config_in_dir(dir: &Path, id: &str) -> Result<(), String> {
                 break;
             }
         }
+        // E-03: the file is gone, so its stored password goes with it, inside the lock scope the
+        // removal ran in (the store takes no profile lock). A failure is left for the startup
+        // orphan sweep and never fails the delete.
+        let _ = crate::profile_store::forget_password(Path::new(&entry.path));
     }
     // Re-insert the entries whose files could not be removed, at their original positions (ascending
     // so earlier indices are filled first and later ones still land correctly).
@@ -1725,8 +2249,16 @@ pub fn duplicate_config(app: tauri::AppHandle, id: String) -> Result<(), String>
     use tauri::Emitter;
     // WR-01: serialize read→mutate→write against other manifest mutators.
     let _guard = lock_manifest();
-    let dir = user_data_dir();
-    let mut manifest = read_manifest(&dir)?;
+    duplicate_config_in_dir(&user_data_dir(), &id)?;
+    // PA-4 (17-07): return Ok(()) — the FE discarded the list and re-invoked list_configs. The emit
+    // is for the OTHER lists in the window (see `delete_config`).
+    app.emit("configs-changed", ()).ok();
+    Ok(())
+}
+
+/// Testable core of `duplicate_config` against an explicit dir; the caller holds the manifest lock.
+fn duplicate_config_in_dir(dir: &Path, id: &str) -> Result<(), String> {
+    let mut manifest = read_manifest(dir)?;
     prune_missing(&mut manifest); // IN-55: drop ghosts so the copy name/order are truthful
     let src = manifest
         .configs
@@ -1741,26 +2273,59 @@ pub fn duplicate_config(app: tauri::AppHandle, id: String) -> Result<(), String>
         .and_then(|s| s.to_str())
         .unwrap_or("config");
     // Allocate a unique destination filename so duplicate never overwrites (Pitfall 2).
-    let dest = unique_path(&dir, stem);
-    std::fs::copy(src_path, &dest).map_err(|e| format!("Failed to copy config: {e}"))?;
+    let dest = unique_path(dir, stem);
     // IN-26: label the copy «<base> (копия [N])» (incrementing), where <base> is the source's
     // DISPLAY name with any existing « (копия …)» stripped (so a copy-of-a-copy does not nest).
     // Bake the name INTO the copy's `.toml` as endpoint.name so list_configs surfaces it (the
     // file-derived name wins over the manifest label) and ConfigEditView shows the same title.
     let src_display = summarize_unchecked(&src.path)
-        .map(|s| if s.name.is_empty() { src.name.clone() } else { s.name })
+        .map(|s| {
+            if s.name.is_empty() {
+                src.name.clone()
+            } else {
+                s.name
+            }
+        })
         .unwrap_or_else(|_| src.name.clone());
     let copy_name = next_copy_name(
         &existing_display_names(&manifest),
         &copy_base_name(&src_display),
     );
-    let dest_content =
-        std::fs::read_to_string(&dest).map_err(|e| format!("Failed to read copied config: {e}"))?;
-    // PP-1: rewrite the copy's baked-in name atomically — a crash here must not leave the copy's
-    // password-bearing `.toml` truncated. dest lives inside `dir`, so split off its bare filename.
-    write_bytes_atomic(&dest, upsert_endpoint_name(&dest_content, &copy_name).as_bytes())
-        .map_err(|e| format!("Failed to write copy name: {e}"))?;
-    let next_order = manifest.configs.iter().map(|c| c.order).max().map_or(0, |m| m + 1);
+    // Read the source through the store (under its lock, so a save in flight is either fully in
+    // or fully out), bake the copy's name in memory and write the new file once. PP-1: the write
+    // is atomic — a crash here must not leave the copy's password-bearing `.toml` truncated. The
+    // file `unique_path` claimed for `dest` is replaced whole.
+    let written = crate::profile_store::read_text(src_path).and_then(|src_content| {
+        crate::profile_store::write_new(
+            &dest,
+            upsert_endpoint_name(&src_content, &copy_name).as_bytes(),
+        )
+    });
+    if let Err(e) = written {
+        // Do not leave the empty claimed file behind: reconcile would adopt it as a config. The
+        // name's store entry goes too (a stale one, or one the write stored before it failed): the
+        // copy does not exist, so nothing can own it.
+        let _ = std::fs::remove_file(&dest);
+        let _ = crate::profile_store::forget_password(&dest);
+        return Err(e);
+    }
+    // E-03: the stored password belongs to the file name, so the copy needs its own entry; a
+    // source without a password leaves the copy none (a stale entry under its name is removed).
+    // A failure here must not undo the duplicate. It is noted for the D-05 warning, but the
+    // frontend reads that warning once per start, so this run shows only the missing-password
+    // state of the copy (D-06), and the note is gone when the app exits.
+    if let Err(error) = crate::profile_store::copy_password(src_path, &dest) {
+        crate::secret_store::note_migration_failure(
+            crate::secret_store::MigrationKind::Vpn,
+            error.split('|').next().unwrap_or(""),
+        );
+    }
+    let next_order = manifest
+        .configs
+        .iter()
+        .map(|c| c.order)
+        .max()
+        .map_or(0, |m| m + 1);
     manifest.configs.push(ConfigEntry {
         id: creation_id(&dest), // IN-51: unique per creation, never recycled from a deleted copy
         name: copy_name,
@@ -1769,10 +2334,7 @@ pub fn duplicate_config(app: tauri::AppHandle, id: String) -> Result<(), String>
         last_used: false,
         copy: true, // B6 fix #5: card «Дублировать» is a deliberate copy — durably spare it from the sweep
     });
-    write_manifest_atomic(&dir, &manifest)?;
-    // PA-4 (17-07): return Ok(()) — the FE discarded the list and re-invoked list_configs. The emit
-    // is for the OTHER lists in the window (see `delete_config`).
-    app.emit("configs-changed", ()).ok();
+    write_manifest_atomic(dir, &manifest)?;
     Ok(())
 }
 
@@ -1815,39 +2377,33 @@ fn unique_path(dir: &Path, stem: &str) -> std::path::PathBuf {
 // surfaces a host+user collision (D-13) so the import modal can offer replace / add-copy
 // WITHOUT the write silently clobbering the first config.
 
-/// Allocate a unique `<stem>.toml` (or `<stem>-2.toml`, `<stem>-3.toml`, …) inside `dir`
-/// that does not yet exist. Used by the import write path so a second import never
-/// overwrites the first (Pitfall 2). The `stem` is a branded/derived base name; an empty
-/// or all-dots stem falls back to `config` so the allocator can never produce `.toml`.
-pub fn unique_import_path(dir: &Path, stem: &str) -> std::path::PathBuf {
+/// Write an imported profile under the first free name `<stem>.toml`, `<stem>-2.toml`, ...
+/// WR-01 (batch review): the file appears whole through [`crate::profile_store::create_new_in`]
+/// or not at all, so no empty claimed `.toml` is visible during the write or left by a crash, and
+/// an existing file is never replaced or removed, whatever error its name returns.
+pub fn create_unique_import(
+    dir: &Path,
+    stem: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
     let trimmed = stem.trim();
     let safe_stem = if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
         "config"
     } else {
         trimmed
     };
-    // IN-04: atomically CLAIM the filename with `create_new(true)` instead of the prior
-    // check-then-write `candidate.exists()` loop (a TOCTOU window). The import caller then
-    // OVERWRITES the freshly-created empty file. Advance to the next candidate on
-    // AlreadyExists; on any other IO error fall back to the unclaimed candidate so the caller's
-    // own write surfaces the real error.
     let mut candidate = dir.join(format!("{safe_stem}.toml"));
     let mut n = 2;
     loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        match crate::profile_store::create_new_in(dir, &candidate, bytes) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e == crate::profile_store::EXISTS => {
                 candidate = dir.join(format!("{safe_stem}-{n}.toml"));
                 n += 1;
             }
-            Err(_) => break,
+            Err(e) => return Err(e),
         }
     }
-    candidate
 }
 
 /// Find an existing manifest entry whose config `.toml` has the same (host, user) as the
@@ -1856,15 +2412,16 @@ pub fn unique_import_path(dir: &Path, stem: &str) -> std::path::PathBuf {
 /// never match (an unparseable/credential-less config is not a "duplicate" of another).
 /// Reads each entry's `.toml` via the unchecked summary reader (the manifest paths are
 /// already manifest-tracked through the validated add/migrate funnel). NEVER reads the
-/// password (D-29).
+/// password (D-29). `host` and `user` come from [`host_user_from_content`].
 pub fn find_duplicate_by_host_user(dir: &Path, host: &str, user: &str) -> Option<ConfigEntry> {
     if host.is_empty() && user.is_empty() {
         return None;
     }
+    let wanted = (host.trim().to_lowercase(), user.trim().to_lowercase());
     let manifest = read_manifest(dir).ok()?;
     manifest.configs.into_iter().find(|entry| {
         summarize_unchecked(&entry.path)
-            .map(|s| s.host == host && s.user == user)
+            .map(|s| identity_of(&s) == wanted)
             .unwrap_or(false)
     })
 }
@@ -1926,80 +2483,159 @@ fn is_deliberate_copy(copy: bool, name: &str, path: &str) -> bool {
 /// (host, user), matching the FE `identityKey`. `None` when the file is unreadable or has no host
 /// (an un-keyable entry is never collapsed/swept). NEVER reads the password (D-29).
 fn identity_key_of(path: &str) -> Option<(String, String)> {
-    let s = summarize_unchecked(path).ok()?;
-    let host = s.host.trim().to_lowercase();
-    if host.is_empty() {
+    let key = identity_of(&summarize_unchecked(path).ok()?);
+    (!key.0.is_empty()).then_some(key)
+}
+
+/// 36 O-5: the same-server identity the failover walk and the failover settings list share —
+/// normalized host + U+0000 + user, so two manifest rows of one server (the migration twin) are ONE
+/// walk step. `None` for a deliberate copy (it keeps its own step, as it keeps its own card) and for
+/// an entry whose `.toml` has no readable host (never collapsed). Mirrors the frontend
+/// `identityKey` / `isDeliberateCopy` rule in `dedupeConfigsByIdentity.ts`. NEVER reads the
+/// password (D-29).
+pub(crate) fn failover_identity_of(entry: &ConfigEntry) -> Option<String> {
+    if is_deliberate_copy(entry.copy, &entry.name, &entry.path) {
         return None;
     }
-    Some((host, s.user.trim().to_lowercase()))
+    let (host, user) = identity_key_of(&entry.path)?;
+    Some(format!("{host}\0{user}"))
 }
 
 /// Read the (host, user) pair out of a config's TOML CONTENT (not a path) — the D-13 dup
 /// key for an incoming import that has not been written to disk yet. NEVER reads the
-/// password (D-29). Returns empty strings for missing fields.
+/// password (D-29). Returns empty strings for missing fields. The host is the one that tells the
+/// server from another (`identity_host`), the login keeps its case for the file name.
 pub fn host_user_from_content(content: &str) -> (String, String) {
-    let Ok(v) = toml::from_str::<toml::Value>(content) else {
-        return (String::new(), String::new());
+    summarize_text(content, "")
+        .map(|s| (identity_host(&s.host, &s.display_host), s.user))
+        .unwrap_or_default()
+}
+
+/// What decides whether two profiles lead to the same account of the same server: the login as it is
+/// written, the name of the server and the hosts of its addresses.
+struct ProfileServer {
+    user: String,
+    name: Option<String>,
+    addresses: Vec<String>,
+}
+
+impl ProfileServer {
+    fn of(content: &str) -> Option<Self> {
+        let doc: toml::Value = toml::from_str(content).ok()?;
+        let endpoint = doc.get("endpoint")?.as_table()?;
+        let text = |key: &str| {
+            let value = endpoint.get(key).and_then(|v| v.as_str());
+            value.unwrap_or_default().trim().to_string()
+        };
+        let name = text("hostname").to_lowercase();
+        Some(Self {
+            user: text("username"),
+            name: (!name.is_empty() && !is_no_domain_name(&name)).then_some(name),
+            addresses: endpoint
+                .get("addresses")
+                .and_then(|list| list.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|address| address.as_str())
+                        .filter_map(crate::commands::ping::host_from_addr)
+                        .map(|host| host.trim().to_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    fn is_the_same_as(&self, other: &Self) -> bool {
+        self.user == other.user
+            && ((self.name.is_some() && self.name == other.name)
+                || self.addresses.iter().any(|a| other.addresses.contains(a)))
+    }
+}
+
+/// The file the wizard writes the profile of a server into: the branded name, or the next free
+/// `<stem>-<n>.toml` when that name holds the profile of another server.
+///
+/// The branded name knows the login and at most the country, so two servers with one login share
+/// it, and the second install used to replace the profile of the first one together with its stored
+/// password. The file of the same login on the same server is written anew as before: the same name
+/// or one address in common, where the address the wizard signs in to (`ssh_host`) counts as well,
+/// because a reinstall may turn an address into a domain. A file that does not read counts as
+/// another server, so nothing is ever written over it. Neither is a copy the user made on purpose:
+/// it holds the same login on the same server and is still a profile of its own.
+pub(crate) fn wizard_profile_path(
+    dir: &Path,
+    file_name: &str,
+    content: &str,
+    ssh_host: &str,
+) -> std::path::PathBuf {
+    let ours = ProfileServer::of(content).map(|mut server| {
+        server.addresses.push(ssh_host.trim().to_lowercase());
+        server
+    });
+    let is_ours = |path: &Path| {
+        let there = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| ProfileServer::of(&text));
+        matches!((&ours, &there), (Some(ours), Some(there)) if ours.is_the_same_as(there))
     };
-    let ep = v.get("endpoint").and_then(|e| e.as_table());
-    let host = ep
-        .and_then(|e| e.get("hostname"))
-        .and_then(|h| h.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let user = ep
-        .and_then(|e| e.get("username"))
-        .and_then(|u| u.as_str())
-        .unwrap_or_default()
-        .to_string();
-    (host, user)
-}
-
-/// Phase 19 UAT: extract the endpoint's REAL IP/host for a GeoIP lookup from config CONTENT —
-/// prefer `endpoint.addresses[0]` (the real `IP:port`, port stripped) over `endpoint.hostname`,
-/// which is often a self-signed SNI like `trusttunnel.local` that GeoIP cannot resolve. Used to
-/// brand a link/clipboard import's filename with the country prefix like every other add-path.
-/// `None` when neither is usable. D-29: never reads the password.
-pub fn geoip_host_from_content(content: &str) -> Option<String> {
-    let v = toml::from_str::<toml::Value>(content).ok()?;
-    let ep = v.get("endpoint")?.as_table()?;
-    // addresses = ["203.0.113.200:443", …] → first entry, strip the trailing :port (and IPv6 [] ).
-    if let Some(addr) = ep
-        .get("addresses")
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first())
-        .and_then(|x| x.as_str())
+    let stem = file_name.strip_suffix(".toml").unwrap_or(file_name);
+    let numbered = |n: u32| match n {
+        1 => dir.join(file_name),
+        _ => dir.join(format!("{stem}-{n}.toml")),
+    };
+    // A list that does not read names no copies: the wizard still has to put its profile somewhere.
+    let copies: Vec<std::path::PathBuf> = read_manifest(dir)
+        .map(|manifest| {
+            let copies = manifest.configs.iter().filter(|entry| entry.copy);
+            copies
+                .map(|entry| canonical_or_self(Path::new(&entry.path)))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The own file first, whatever its number: a name in front of it may have become free since.
+    let there: Vec<u32> = std::fs::read_dir(dir)
+        .map(|files| {
+            let names = files.flatten().map(|file| file.file_name());
+            names
+                .filter_map(|name| profile_number(name.to_str()?, stem))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(own) = there
+        .iter()
+        .copied()
+        .filter(|n| !copies.contains(&canonical_or_self(&numbered(*n))))
+        .filter(|n| is_ours(&numbered(*n)))
+        .min()
     {
-        let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr).trim();
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        if !host.is_empty() {
-            return Some(host.to_string());
-        }
+        return numbered(own);
     }
-    // Fallback: the SNI hostname (GeoIP best-effort — may not resolve).
-    ep.get("hostname")
-        .and_then(|h| h.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    (1..)
+        .map(numbered)
+        .find(|path| path.symlink_metadata().is_err())
+        .unwrap_or_else(|| dir.join(file_name))
 }
 
-/// Phase 19 UAT: the country-prefix rule shared by ALL add-paths — an optional 2-ASCII-letter code,
-/// uppercased, yields `<CC>_`, anything else yields `""`. Mirrors `client_config_filename` /
-/// `buildConfigFileName` so a link/clipboard import brands the same way as deploy / Users-tab.
-fn country_prefix(country: Option<&str>) -> String {
-    match country {
-        Some(c) if c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()) => {
-            format!("{}_", c.to_ascii_uppercase())
-        }
-        _ => String::new(),
+/// Which file of the series `<stem>.toml`, `<stem>-2.toml`, … is `file_name`? Windows does not tell
+/// upper from lower case in a file name.
+fn profile_number(file_name: &str, stem: &str) -> Option<u32> {
+    let lower = file_name.to_lowercase();
+    let rest = lower
+        .strip_suffix(".toml")?
+        .strip_prefix(&stem.to_lowercase())?;
+    if rest.is_empty() {
+        return Some(1);
     }
+    let number = rest.strip_prefix('-')?.parse().ok()?;
+    // Only the way the app itself writes it: no sign, no leading zero.
+    (number >= 2 && rest == format!("-{number}")).then_some(number)
 }
 
 /// Derive a filesystem-safe stem for an imported config from its content: TOML `name` →
 /// else `username` → else `config`. Slugified so the import filename is branded + readable
 /// (e.g. a config named «Германия» for user `swift-fox` → `swift-fox`/`config`). NEVER
 /// reads the password (D-29). Used by the import write path to brand the unique filename.
-pub fn import_stem_from_content(content: &str, country: Option<&str>) -> String {
+pub fn import_stem_from_content(content: &str) -> String {
     // user is the fallback stem when there is no top-level `name` (host is the dup key, not
     // the filename — D-14 naming order: name → username).
     let (_host, user) = host_user_from_content(content);
@@ -2026,11 +2662,9 @@ pub fn import_stem_from_content(content: &str, country: Option<&str>) -> String 
     if slug == "config" {
         "config".to_string()
     } else {
-        // Phase 19 UAT: UNIFY with the deploy/Users branded name «[<CC>_]TrustTunnel_<slug>» — prepend
-        // the country prefix (best-effort, from a GeoIP of the endpoint IP) so a link/clipboard import
-        // matches every other add-path. The prefix lives ONLY in the filename (never in the TOML), so
-        // the content-derived path used to drop it.
-        format!("{}TrustTunnel_{slug}", country_prefix(country))
+        // The branded name of deploy and Users without its country: a link does not carry one, and
+        // asking a service about the server would tie it to the address of this PC.
+        format!("TrustTunnel_{slug}")
     }
 }
 
@@ -2043,10 +2677,14 @@ pub fn import_stem_from_content(content: &str, country: Option<&str>) -> String 
 ///   - strips a trailing `.toml` (any case),
 ///   - rejects empty / all-dots / a remaining separator or NUL / a Windows reserved device name.
 ///
-/// `unique_import_path` still suffixes `-2`/`-3` on collision, so a re-import never overwrites.
+/// `create_unique_import` still suffixes `-2`/`-3` on collision, so a re-import never overwrites.
 pub fn safe_import_stem_from_filename(file_name: &str) -> Option<String> {
     // Basename only: last segment after either separator — never let a path traverse the dir.
-    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name).trim();
+    let base = file_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(file_name)
+        .trim();
     // Strip a single trailing `.toml` (case-insensitive: `.toml` is 5 bytes ASCII).
     let stem = if base.len() >= 5 && base[base.len() - 5..].eq_ignore_ascii_case(".toml") {
         base[..base.len() - 5].trim()
@@ -2062,8 +2700,8 @@ pub fn safe_import_stem_from_filename(file_name: &str) -> Option<String> {
     // Windows reserved device names (case-insensitive). Mirrors the guard in
     // deploy.rs::client_config_filename so an imported name can never be a reserved device.
     const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
         return None;
@@ -2104,7 +2742,7 @@ pub fn append_config_to_manifest(dir: &Path, path: &str) -> Result<(), String> {
 ///
 /// Returns `(destination path, is_copy)`. `is_copy` is true when a same-(host,user) config already
 /// existed (D-13 «add as copy»). D-29: never logs the content/password. All the sub-helpers used
-/// here (`prune_missing`, `find_duplicate_by_host_user`, `unique_import_path`, `next_copy_name_for`,
+/// here (`prune_missing`, `find_duplicate_by_host_user`, `next_copy_name_for`,
 /// `read_manifest`, `write_manifest_atomic`) are lock-FREE, so calling them under the held guard
 /// cannot re-enter the std `Mutex` and deadlock; the `append_config_to_manifest` wrapper (which
 /// DOES take the lock) is deliberately NOT used here.
@@ -2112,11 +2750,11 @@ pub fn import_config_under_lock(
     dir: &Path,
     content: &str,
     original_file_name: Option<&str>,
-    // Phase 19 UAT: best-effort country code (GeoIP of the endpoint IP, derived by the async caller
-    // OUTSIDE this lock) so a content-derived import filename gets the unified «[<CC>_]TrustTunnel_…»
-    // prefix. Ignored when `original_file_name` is used (that path preserves the branded name verbatim).
-    country: Option<&str>,
 ) -> Result<(String, bool), String> {
+    // A profile made for the console client may ask for a local proxy or for chosen sites only.
+    let taken_over = crate::commands::config::take_over(content);
+    let content = taken_over.text.as_deref().unwrap_or(content);
+
     // One continuous critical section — the whole point of PP-2.
     let _guard = lock_manifest();
 
@@ -2138,12 +2776,10 @@ pub fn import_config_under_lock(
     let (host, user) = host_user_from_content(content);
     let existing = find_duplicate_by_host_user(dir, &host, &user);
 
-    // Branded/derived unique destination filename (atomic create_new claim — never overwrites).
+    // Branded/derived stem; `create_unique_import` publishes under the first free name.
     let stem = original_file_name
         .and_then(safe_import_stem_from_filename)
-        .unwrap_or_else(|| import_stem_from_content(content, country));
-    let dest = unique_import_path(dir, &stem);
-    let dest_str = dest.to_string_lossy().to_string();
+        .unwrap_or_else(|| import_stem_from_content(content));
 
     match existing {
         Some(dup) => {
@@ -2154,8 +2790,9 @@ pub fn import_config_under_lock(
             let dup_base = current_display_name(&dup.path).unwrap_or(dup.name);
             let copy_name = next_copy_name_for(dir, &dup_base);
             let content_named = with_endpoint_name(content, &copy_name);
-            // PP-1: atomic write of the copy's password-bearing `.toml`.
-            write_bytes_atomic(&dest, content_named.as_bytes())?;
+            // PP-1: the copy's password-bearing `.toml` appears whole or not at all (WR-01).
+            let dest = create_unique_import(dir, &stem, content_named.as_bytes())?;
+            let dest_str = dest.to_string_lossy().to_string();
             // Append the copy entry to the (pruned) in-hand manifest and persist atomically — all
             // still under the single held lock, so no concurrent import can slip in a second twin.
             add_entry_named(&mut manifest, &dest_str, Some(&copy_name), true)?;
@@ -2164,7 +2801,9 @@ pub fn import_config_under_lock(
         }
         None => {
             // First import for this identity → plain original (name derived from content).
-            write_bytes_atomic(&dest, content.as_bytes())?;
+            // WR-01: the profile appears whole or not at all, never over an existing file.
+            let dest = create_unique_import(dir, &stem, content.as_bytes())?;
+            let dest_str = dest.to_string_lossy().to_string();
             add_entry(&mut manifest, &dest_str)?;
             write_manifest_atomic(dir, &manifest)?;
             Ok((dest_str, false))
@@ -2185,10 +2824,20 @@ pub fn import_config_under_lock(
 #[tauri::command]
 pub fn rename_config(app: tauri::AppHandle, id: String, name: String) -> Result<(), String> {
     use tauri::Emitter;
+    rename_config_in_dir(&user_data_dir(), &id, &name)?;
+    // PA-4 (17-07): return Ok(()) — the FE discarded the list and re-invoked list_configs. The emit
+    // is for the OTHER lists in the window: a rename must not leave the «Порядок переключения» row
+    // showing the old title (see `delete_config`).
+    app.emit("configs-changed", ()).ok();
+    Ok(())
+}
+
+/// The `AppHandle`-free body of `rename_config`, against an explicit data dir so tests can drive
+/// it. Takes the manifest funnel lock itself.
+pub(crate) fn rename_config_in_dir(dir: &Path, id: &str, name: &str) -> Result<(), String> {
     // WR-01: serialize read→mutate→write against other manifest mutators.
     let _guard = lock_manifest();
-    let dir = user_data_dir();
-    let mut manifest = read_manifest(&dir)?;
+    let mut manifest = read_manifest(dir)?;
     // WR-02: re-validate the frontend-supplied name at the trust boundary (V13 /
     // defence-in-depth). A direct `invoke("rename_config", {id, name})` bypasses the
     // ConfigCard client-side validation entirely, so an empty / oversized / control-char
@@ -2201,7 +2850,7 @@ pub fn rename_config(app: tauri::AppHandle, id: String, name: String) -> Result<
     let name = if name.trim().is_empty() {
         String::new()
     } else {
-        crate::ssh::sanitize::validate_config_name(&name)?
+        crate::ssh::sanitize::validate_config_name(name)?
     };
     let entry = manifest
         .configs
@@ -2214,31 +2863,53 @@ pub fn rename_config(app: tauri::AppHandle, id: String, name: String) -> Result<
     // of sync.
     let path = entry.path.clone();
     validate_app_path(&path)?;
-    let content =
-        std::fs::read_to_string(&path).map_err(|e| format!("Failed to read config: {e}"))?;
     // Empty → REMOVE endpoint.name (file-derived name becomes empty → list_configs uses the
-    // username). Non-empty → upsert it.
-    let updated = if name.is_empty() {
-        remove_endpoint_name(&content)
-    } else {
-        upsert_endpoint_name(&content, &name)
-    };
-    // PP-1: persist the renamed `endpoint.name` atomically — a crash mid-write must not truncate
-    // this password-bearing config `.toml`.
-    write_bytes_atomic(Path::new(&path), updated.as_bytes())
-        .map_err(|e| format!("Failed to write config: {e}"))?;
+    // username). Non-empty → upsert it. The rewrite is one locked read-modify-write through the
+    // profile store (lock order: manifest lock held here, then the profile lock), so a save that
+    // runs at the same time cannot be lost. PP-1: the write is atomic — a crash mid-write must not
+    // truncate this password-bearing config `.toml`.
+    crate::profile_store::update_text(Path::new(&path), |content| {
+        Ok(if name.is_empty() {
+            remove_endpoint_name(content)
+        } else {
+            upsert_endpoint_name(content, &name)
+        })
+    })?;
     // Keep the manifest label in sync as the fallback for an unreadable file.
     entry.name = name;
-    write_manifest_atomic(&dir, &manifest)?;
-    // PA-4 (17-07): return Ok(()) — the FE discarded the list and re-invoked list_configs. The emit
-    // is for the OTHER lists in the window: a rename must not leave the «Порядок переключения» row
-    // showing the old title (see `delete_config`).
-    app.emit("configs-changed", ()).ok();
-    Ok(())
+    write_manifest_atomic(dir, &manifest)
 }
 
-/// Mark a config as last-used: clear every other marker, set this one, move it to order 0
-/// (the lead card). D-05 — exactly one last-used at a time, no favourite/star concept.
+/// In-memory leg of `set_last_used`: flips only the `last_used` flag. Returns false when `id` is
+/// not in the manifest (nothing is changed then).
+///
+/// E-01 / FAIL-02: `order` is NEVER touched here. It used to move the selected row to 0, which
+/// reshuffled the «Подключение» list on every connect and fed the failover ping-pong; now the
+/// order is the add order and only an add, delete or import changes it.
+fn mark_last_used(manifest: &mut Manifest, id: &str) -> bool {
+    if !manifest.configs.iter().any(|c| c.id == id) {
+        return false;
+    }
+    // Mark exactly the selected config last-used (D-05).
+    for c in manifest.configs.iter_mut() {
+        c.last_used = c.id == id;
+    }
+    true
+}
+
+/// Read -> mark -> write leg of `set_last_used`, split out so a test can run the command's whole
+/// persisted path against a temp dir. The caller holds the manifest lock.
+fn set_last_used_in_dir(dir: &Path, id: &str) -> Result<(), String> {
+    let mut manifest = read_manifest(dir)?;
+    if !mark_last_used(&mut manifest, id) {
+        return Err("Config not found in manifest".into());
+    }
+    write_manifest_atomic(dir, &manifest)
+}
+
+/// Mark a config as last-used: clear every other marker and set this one. D-05 — exactly one
+/// last-used at a time, no favourite/star concept. The `order` is not touched (E-01): the live
+/// lead card is a display-only lift in the frontend (D-13).
 ///
 /// F5 (17-review): takes `app` so it can EXPLICITLY emit `configs-changed` after its write. The
 /// atomic writer arms the PP-5 self-echo window, which suppresses the fs-watcher's `configs-changed`
@@ -2252,34 +2923,7 @@ pub fn set_last_used(app: tauri::AppHandle, id: String) -> Result<(), String> {
     use tauri::Emitter;
     // WR-01: serialize read→mutate→write against other manifest mutators.
     let _guard = lock_manifest();
-    let dir = user_data_dir();
-    let mut manifest = read_manifest(&dir)?;
-    let exists = manifest.configs.iter().any(|c| c.id == id);
-    if !exists {
-        return Err("Config not found in manifest".into());
-    }
-    // Mark exactly the selected config last-used (D-05).
-    for c in manifest.configs.iter_mut() {
-        c.last_used = c.id == id;
-    }
-    // IN-01: re-normalize orders to a dense 0..n sequence instead of `saturating_add(1)`
-    // on every non-selected config. The old approach made the order values climb
-    // monotonically across switches (eventually saturating at u32::MAX) — only RELATIVE
-    // order matters, so behaviour was correct but the on-disk JSON accumulated large,
-    // non-intuitive numbers. Here we keep the selected config at 0 and reassign the rest
-    // 1,2,3,… in their existing relative order (stable sort by current order), so the
-    // values stay small and meaningful regardless of how many switches have happened.
-    let selected_id = id.clone();
-    manifest.configs.sort_by(|a, b| {
-        // Selected config first (order 0), then preserve the existing relative order.
-        let a_sel = a.id == selected_id;
-        let b_sel = b.id == selected_id;
-        b_sel.cmp(&a_sel).then(a.order.cmp(&b.order))
-    });
-    for (i, c) in manifest.configs.iter_mut().enumerate() {
-        c.order = i as u32;
-    }
-    write_manifest_atomic(&dir, &manifest)?;
+    set_last_used_in_dir(&user_data_dir(), &id)?;
     // F5: self-notify the FE. The write above armed the PP-5 window, so the watcher will SKIP its
     // `configs-changed` echo for this write; this explicit emit is the refresh that echo would have
     // driven. `markLastUsed` does not re-fetch, so without it the Connection list keeps a stale
@@ -2287,65 +2931,6 @@ pub fn set_last_used(app: tauri::AppHandle, id: String) -> Result<(), String> {
     // its silent `refresh()`. Best-effort like every emit here; a dropped emit is a UI-freshness
     // nicety, never a correctness gate (D-29: no config content crosses — the FE re-reads via
     // list_configs which carries no password).
-    app.emit("configs-changed", ()).ok();
-    // PA-4 (17-07): return Ok(()) — the FE discarded the list and re-invoked list_configs.
-    Ok(())
-}
-
-/// Persist the user-set priority order (D-02 / D-05). The «Авто-режим» priority list
-/// (drag / keyboard reorder) sends the manifest ids in the desired sequence; we assign
-/// `order = 0,1,2,…` in that sequence and persist atomically so the auto-switch engine
-/// reads the user's order on the next tick and across restarts.
-///
-/// Open Q1 split (per 12-RESEARCH): we do NOT special-case the last-used config here —
-/// the priority `order` drives ONLY the engine's switch-target search. `list_configs`
-/// already sorts `last_used DESC, order ASC`, so the last-used config still renders as
-/// the lead card on the Connection tab regardless of the priority order.
-///
-/// Inputs are manifest ids, never filesystem paths (there is no path parameter), so no
-/// path traversal is possible (V5/V12). The atomic writer guarantees no torn write.
-/// D-29: this command never reads `endpoint.password` and logs nothing.
-///
-/// F5 (17-review): takes `app` to EXPLICITLY emit `configs-changed` after the write — same reason as
-/// `set_last_used`. Its FE caller (`persistOrder` in AutoModeSettings) is optimistic-local to the
-/// Settings tab and does NOT re-fetch; with IN-49's tab-switch backstop gone, the PP-5-suppressed
-/// echo was the only path that refreshed the «Подключение» list, so a reorder on «Авто-режим» left
-/// «Подключение» showing the stale order indefinitely. The self-notify replaces that echo.
-#[tauri::command]
-pub fn reorder_configs(app: tauri::AppHandle, ids: Vec<String>) -> Result<(), String> {
-    use tauri::Emitter;
-    // WR-01: serialize read→mutate→write against other manifest mutators.
-    let _guard = lock_manifest();
-    let dir = user_data_dir();
-    let mut manifest = read_manifest(&dir)?;
-
-    // Rank each supplied id by its position in the sequence (0-based). Ids not present in
-    // the manifest are simply absent from this map — no error, no panic (T-12-02).
-    let rank: std::collections::HashMap<&str, u32> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.as_str(), i as u32))
-        .collect();
-    let supplied_count = ids.len() as u32;
-
-    // Sort: supplied ids first, in the given sequence; configs whose id is NOT in `ids`
-    // keep their existing relative order at the tail (stable sort by current `order`).
-    // Sorting by a (rank, existing-order) key gives a stable, deterministic result.
-    manifest.configs.sort_by(|a, b| {
-        let a_key = rank.get(a.id.as_str()).copied().unwrap_or(supplied_count);
-        let b_key = rank.get(b.id.as_str()).copied().unwrap_or(supplied_count);
-        a_key.cmp(&b_key).then(a.order.cmp(&b.order))
-    });
-    // Re-densify to a clean 0..n so the on-disk values stay small and meaningful.
-    for (i, c) in manifest.configs.iter_mut().enumerate() {
-        c.order = i as u32;
-    }
-
-    write_manifest_atomic(&dir, &manifest)?;
-    // F5: self-notify the FE (see the doc comment). The PP-5 window this write armed suppresses the
-    // watcher echo; `persistOrder` does not re-fetch, so this explicit emit is what refreshes the
-    // «Подключение» list to the new order. Same event/payload as the watcher → the FE listener runs
-    // its silent `refresh()`. Best-effort; D-29: no config content crosses.
     app.emit("configs-changed", ()).ok();
     // PA-4 (17-07): return Ok(()) — the FE discarded the list and re-invoked list_configs.
     Ok(())
@@ -2366,16 +2951,24 @@ mod tests {
         let p = Path::new("C:/app/TrustTunnel_swift-fox-copy.toml");
         let a = creation_id(p);
         let b = creation_id(p);
-        assert_ne!(a, b, "same path must yield distinct ids on two creations (no recycle)");
+        assert_ne!(
+            a, b,
+            "same path must yield distinct ids on two creations (no recycle)"
+        );
         let base = id_from_path(p);
-        assert!(a.starts_with(&base), "salted id keeps the readable path-derived prefix");
+        assert!(
+            a.starts_with(&base),
+            "salted id keeps the readable path-derived prefix"
+        );
         assert!(b.starts_with(&base));
     }
 
     /// A minimal but realistic TrustTunnel config `.toml`. Carries a password so the
     /// D-29 test can assert it never leaks into the manifest.
     fn sample_config(name: Option<&str>, host: &str, user: &str, password: &str) -> String {
-        let name_line = name.map(|n| format!("name = \"{n}\"\n")).unwrap_or_default();
+        let name_line = name
+            .map(|n| format!("name = \"{n}\"\n"))
+            .unwrap_or_default();
         format!(
             "# TrustTunnel Client Configuration\n\
              {name_line}loglevel = \"info\"\n\
@@ -2400,7 +2993,9 @@ mod tests {
     /// A realistic server config carrying the name INSIDE [endpoint] (where real configs put it),
     /// with comments + a following table — the layout `upsert_endpoint_name` must respect.
     fn endpoint_config(name: Option<&str>) -> String {
-        let name_line = name.map(|n| format!("name = \"{n}\"\n")).unwrap_or_default();
+        let name_line = name
+            .map(|n| format!("name = \"{n}\"\n"))
+            .unwrap_or_default();
         format!(
             "# TrustTunnel Client Configuration\n\
              loglevel = \"info\"\n\n\
@@ -2429,9 +3024,15 @@ included_routes = ["0.0.0.0/0"]
         let out = remove_endpoint_name(content);
         let parsed: toml::Value = toml::from_str(&out).unwrap();
         let ep = parsed.get("endpoint").and_then(|e| e.as_table()).unwrap();
-        assert!(ep.get("name").is_none(), "endpoint.name must be removed:\n{out}");
+        assert!(
+            ep.get("name").is_none(),
+            "endpoint.name must be removed:\n{out}"
+        );
         assert_eq!(ep.get("username").and_then(|v| v.as_str()), Some("alice"));
-        assert!(out.contains("included_routes"), "[listener.tun] preserved:\n{out}");
+        assert!(
+            out.contains("included_routes"),
+            "[listener.tun] preserved:\n{out}"
+        );
     }
 
     #[test]
@@ -2441,13 +3042,22 @@ included_routes = ["0.0.0.0/0"]
         let v: toml::Value = toml::from_str(&out).expect("valid toml");
         let ep = v.get("endpoint").unwrap();
         assert_eq!(ep.get("name").unwrap().as_str().unwrap(), "Новое");
-        assert!(v.get("name").is_none(), "name must stay inside [endpoint], not at root");
+        assert!(
+            v.get("name").is_none(),
+            "name must stay inside [endpoint], not at root"
+        );
         // Exactly one name line total (no duplicate appended). Count by line-prefix so the
         // "name = " substring inside "hostname = "/"username = " does not inflate the count.
-        let name_lines = out.lines().filter(|l| is_name_assignment(l.trim_start())).count();
+        let name_lines = out
+            .lines()
+            .filter(|l| is_name_assignment(l.trim_start()))
+            .count();
         assert_eq!(name_lines, 1);
         // [endpoint] data + the following table preserved.
-        assert_eq!(ep.get("hostname").unwrap().as_str().unwrap(), "getstarted.example.ru");
+        assert_eq!(
+            ep.get("hostname").unwrap().as_str().unwrap(),
+            "getstarted.example.ru"
+        );
         assert_eq!(ep.get("username").unwrap().as_str().unwrap(), "free-lion58");
         assert!(v.get("listener").is_some());
     }
@@ -2460,10 +3070,18 @@ included_routes = ["0.0.0.0/0"]
         let out = upsert_endpoint_name(&c, "Тестирование");
         let v: toml::Value = toml::from_str(&out).expect("valid toml");
         assert_eq!(
-            v.get("endpoint").unwrap().get("name").unwrap().as_str().unwrap(),
+            v.get("endpoint")
+                .unwrap()
+                .get("name")
+                .unwrap()
+                .as_str()
+                .unwrap(),
             "Тестирование"
         );
-        assert!(v.get("name").is_none(), "name must be folded INTO [endpoint], not at root");
+        assert!(
+            v.get("name").is_none(),
+            "name must be folded INTO [endpoint], not at root"
+        );
     }
 
     /// Truth: endpoint name as the LAST table (no following table) — inserted at EOF, still
@@ -2473,7 +3091,15 @@ included_routes = ["0.0.0.0/0"]
         let c = "[endpoint]\nhostname = \"h\"\nusername = \"u\"\n";
         let out = upsert_endpoint_name(c, "Конец");
         let v: toml::Value = toml::from_str(&out).expect("valid toml");
-        assert_eq!(v.get("endpoint").unwrap().get("name").unwrap().as_str().unwrap(), "Конец");
+        assert_eq!(
+            v.get("endpoint")
+                .unwrap()
+                .get("name")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "Конец"
+        );
     }
 
     /// Truth: a name with quotes/backslashes is escaped so the file stays valid TOML and the
@@ -2484,7 +3110,15 @@ included_routes = ["0.0.0.0/0"]
         let tricky = r#"a"b\c"#;
         let out = upsert_endpoint_name(&c, tricky);
         let v: toml::Value = toml::from_str(&out).expect("valid toml");
-        assert_eq!(v.get("endpoint").unwrap().get("name").unwrap().as_str().unwrap(), tricky);
+        assert_eq!(
+            v.get("endpoint")
+                .unwrap()
+                .get("name")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            tricky
+        );
     }
 
     /// WR-02: a multi-line array inside [endpoint] whose CONTINUATION lines start with `[`
@@ -2531,9 +3165,42 @@ included_routes = ["0.0.0.0/0"]
                  ]\n";
         let out = upsert_endpoint_name(c, "Новое");
         let v: toml::Value = toml::from_str(&out).expect("valid toml");
-        assert_eq!(v.get("endpoint").unwrap().get("name").unwrap().as_str().unwrap(), "Новое");
-        let name_lines = out.lines().filter(|l| is_name_assignment(l.trim_start())).count();
+        assert_eq!(
+            v.get("endpoint")
+                .unwrap()
+                .get("name")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "Новое"
+        );
+        let name_lines = out
+            .lines()
+            .filter(|l| is_name_assignment(l.trim_start()))
+            .count();
         assert_eq!(name_lines, 1, "exactly one name line (replaced in place)");
+    }
+
+    /// The core reads all these spellings of the table, so the name has to land in it as well.
+    #[test]
+    fn a_name_lands_in_an_endpoint_that_is_spelled_another_way() {
+        for text in [
+            "# mine\nendpoint = { hostname = \"h.example\", username = \"u\", name = \"Old\" }\n",
+            "[ endpoint ]\nhostname = \"h.example\"\nusername = \"u\"\n",
+            "[\"endpoint\"]\nhostname = \"h.example\"\nusername = \"u\" # who\n# above\nname = 'Old' # card\n",
+        ] {
+            let named = upsert_endpoint_name(text, "Новое");
+            assert_eq!(summarize_text(&named, "").unwrap().name, "Новое", "{named}");
+            for kept in ["# mine", "# who", "# above", "# card"] {
+                assert_eq!(text.contains(kept), named.contains(kept), "{named}");
+            }
+            let cleared = remove_endpoint_name(&named);
+            let summary = summarize_text(&cleared, "").unwrap();
+            assert_eq!((summary.name.as_str(), summary.user.as_str()), ("u", "u"));
+        }
+        // A text that does not parse is never rewritten through the parser.
+        let broken = "[endpoint]\nhostname = \"h.example\"\nname = \"Old\"\nbad line\n";
+        assert!(upsert_endpoint_name(broken, "New").contains("name = \"New\"\nbad line"));
     }
 
     /// Truth: summarize reads the name from endpoint.name (real-config layout), NOT just root.
@@ -2560,7 +3227,10 @@ included_routes = ["0.0.0.0/0"]
             Some("DE_TrustTunnel_swift-fox")
         );
         // An unbranded user file is kept as-is too (verbatim preserve, per the owner).
-        assert_eq!(safe_import_stem_from_filename("my-vpn.toml").as_deref(), Some("my-vpn"));
+        assert_eq!(
+            safe_import_stem_from_filename("my-vpn.toml").as_deref(),
+            Some("my-vpn")
+        );
     }
 
     /// Truth: a hostile path can never traverse — only the basename is used.
@@ -2600,7 +3270,12 @@ included_routes = ["0.0.0.0/0"]
         let extra1 = write_toml(
             &tmp,
             "TrustTunnel_bold-eagle.toml",
-            &sample_config(Some("Нидерланды"), "nl.example.com", "bold-eagle", "SECRET-B"),
+            &sample_config(
+                Some("Нидерланды"),
+                "nl.example.com",
+                "bold-eagle",
+                "SECRET-B",
+            ),
         );
         let extra2 = write_toml(
             &tmp,
@@ -2648,7 +3323,12 @@ included_routes = ["0.0.0.0/0"]
         write_toml(
             &tmp,
             "TrustTunnel_bold-eagle.toml",
-            &sample_config(Some("Нидерланды"), "nl.example.com", "bold-eagle", "SECRET-B"),
+            &sample_config(
+                Some("Нидерланды"),
+                "nl.example.com",
+                "bold-eagle",
+                "SECRET-B",
+            ),
         );
 
         let first = migrate_to_manifest(&tmp, Some(&active.to_string_lossy())).unwrap();
@@ -2698,17 +3378,30 @@ included_routes = ["0.0.0.0/0"]
         };
         let adopted = adopt_orphans_in_dir(&tmp, &mut manifest);
         assert!(adopted, "an untracked valid config must be adopted");
-        assert_eq!(manifest.configs.len(), 2, "only b.toml is adopted (junk skipped)");
+        assert_eq!(
+            manifest.configs.len(),
+            2,
+            "only b.toml is adopted (junk skipped)"
+        );
         assert!(
-            manifest.configs.iter().any(|e| e.path == b.to_string_lossy()),
+            manifest
+                .configs
+                .iter()
+                .any(|e| e.path == b.to_string_lossy()),
             "the untracked orphan b.toml is now tracked",
         );
         assert!(
-            !manifest.configs.iter().any(|e| e.path.ends_with("junk.toml")),
+            !manifest
+                .configs
+                .iter()
+                .any(|e| e.path.ends_with("junk.toml")),
             "a non-config .toml is never adopted",
         );
         // Idempotent: a second pass adopts nothing (both are now tracked).
-        assert!(!adopt_orphans_in_dir(&tmp, &mut manifest), "second pass adopts nothing");
+        assert!(
+            !adopt_orphans_in_dir(&tmp, &mut manifest),
+            "second pass adopts nothing"
+        );
         cleanup(&tmp);
     }
 
@@ -2723,41 +3416,56 @@ included_routes = ["0.0.0.0/0"]
         let manifest = Manifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
             configs: vec![
-                ConfigEntry { id: "present".into(), name: "Present".into(), path: present.to_string_lossy().to_string(), order: 0, last_used: true, copy: false },
-                ConfigEntry { id: "ghost".into(), name: "Ghost".into(), path: tmp.join("ghost.toml").to_string_lossy().to_string(), order: 1, last_used: false, copy: false },
+                ConfigEntry {
+                    id: "present".into(),
+                    name: "Present".into(),
+                    path: present.to_string_lossy().to_string(),
+                    order: 0,
+                    last_used: true,
+                    copy: false,
+                },
+                ConfigEntry {
+                    id: "ghost".into(),
+                    name: "Ghost".into(),
+                    path: tmp.join("ghost.toml").to_string_lossy().to_string(),
+                    order: 1,
+                    last_used: false,
+                    copy: false,
+                },
             ],
         };
         write_manifest_atomic(&tmp, &manifest).unwrap();
         reconcile_folder_with_manifest(&tmp);
         let back = read_manifest(&tmp).unwrap();
-        assert!(back.configs.iter().any(|e| e.path == present.to_string_lossy()), "present stays");
-        assert!(back.configs.iter().any(|e| e.path == orphan.to_string_lossy()), "orphan adopted");
-        assert!(!back.configs.iter().any(|e| e.id == "ghost"), "missing-file entry pruned");
-        assert_eq!(back.configs.len(), 2, "present + adopted orphan, ghost gone");
+        assert!(
+            back.configs
+                .iter()
+                .any(|e| e.path == present.to_string_lossy()),
+            "present stays"
+        );
+        assert!(
+            back.configs
+                .iter()
+                .any(|e| e.path == orphan.to_string_lossy()),
+            "orphan adopted"
+        );
+        assert!(
+            !back.configs.iter().any(|e| e.id == "ghost"),
+            "missing-file entry pruned"
+        );
+        assert_eq!(
+            back.configs.len(),
+            2,
+            "present + adopted orphan, ghost gone"
+        );
         cleanup(&tmp);
     }
 
-    /// Phase 19 UAT (#3 unified filename): the content-derived import stem gets the SAME
-    /// «[<CC>_]TrustTunnel_<slug>» country prefix every other add-path uses when a country is supplied.
     #[test]
-    fn import_stem_prefixes_country_when_provided() {
-        let cfg = "[endpoint]\nhostname = \"h\"\nusername = \"alice\"\naddresses = [\"1.2.3.4:443\"]\n";
-        assert_eq!(import_stem_from_content(cfg, Some("de")), "DE_TrustTunnel_alice");
-        assert_eq!(import_stem_from_content(cfg, None), "TrustTunnel_alice");
-        // Junk / non-2-letter country → no prefix (mirrors client_config_filename / buildConfigFileName).
-        assert_eq!(import_stem_from_content(cfg, Some("Germany")), "TrustTunnel_alice");
-        assert_eq!(import_stem_from_content(cfg, Some("D")), "TrustTunnel_alice");
-        assert_eq!(import_stem_from_content(cfg, Some("")), "TrustTunnel_alice");
-    }
-
-    /// Phase 19 UAT (#3): the GeoIP host for an import prefers the real IP in addresses[] over a
-    /// self-signed SNI hostname (which GeoIP cannot resolve).
-    #[test]
-    fn geoip_host_prefers_addresses_over_sni() {
-        let cfg = "[endpoint]\nhostname = \"trusttunnel.local\"\nusername = \"u\"\naddresses = [\"203.0.113.200:443\"]\n";
-        assert_eq!(geoip_host_from_content(cfg).as_deref(), Some("203.0.113.200"));
-        let no_addr = "[endpoint]\nhostname = \"vpn.example.com\"\nusername = \"u\"\n";
-        assert_eq!(geoip_host_from_content(no_addr).as_deref(), Some("vpn.example.com"));
+    fn an_import_without_a_file_name_is_branded_by_its_login() {
+        let cfg =
+            "[endpoint]\nhostname = \"h\"\nusername = \"alice\"\naddresses = [\"203.0.113.4:443\"]\n";
+        assert_eq!(import_stem_from_content(cfg), "TrustTunnel_alice");
     }
 
     /// Truth: importing a second config APPENDS — two adds → two distinct files
@@ -2786,6 +3494,31 @@ included_routes = ["0.0.0.0/0"]
         cleanup(&tmp);
     }
 
+    /// WR-01 (batch review): an import goes to the first free name; the existing file keeps its
+    /// bytes, and no empty claim or temp file is left in the folder.
+    #[test]
+    fn create_unique_import_never_touches_an_existing_file() {
+        let tmp = tempdir();
+        let existing = write_toml(&tmp, "config.toml", "existing = 1\n");
+
+        let dest = create_unique_import(&tmp, "config", b"imported = 1\n").unwrap();
+
+        assert_eq!(dest, tmp.join("config-2.toml"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"imported = 1\n");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing = 1\n");
+        let names: Vec<String> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "only the two profiles, no claim or temp: {names:?}"
+        );
+        cleanup(&tmp);
+    }
+
     /// Truth: a host+user collision is detectable from the summaries (D-13 duplicate key)
     /// so the UI can surface the in-modal replace/add-copy choice.
     #[test]
@@ -2804,7 +3537,10 @@ included_routes = ["0.0.0.0/0"]
         let sa = summarize_unchecked(&a.to_string_lossy()).unwrap();
         let sb = summarize_unchecked(&b.to_string_lossy()).unwrap();
         // The duplicate key is (host, user) — A and B collide.
-        assert_eq!((sa.host.as_str(), sa.user.as_str()), (sb.host.as_str(), sb.user.as_str()));
+        assert_eq!(
+            (sa.host.as_str(), sa.user.as_str()),
+            (sb.host.as_str(), sb.user.as_str())
+        );
         cleanup(&tmp);
     }
 
@@ -2834,13 +3570,18 @@ included_routes = ["0.0.0.0/0"]
         std::fs::write(tmp.join(MANIFEST_TMP_FILENAME), b"GARBAGE-PARTIAL").unwrap();
         write_manifest_atomic(&tmp, &m).unwrap();
         let back = read_manifest(&tmp).unwrap();
-        assert_eq!(m, back, "write_manifest_atomic then read_manifest round-trips");
+        assert_eq!(
+            m, back,
+            "write_manifest_atomic then read_manifest round-trips"
+        );
         let live_temps: Vec<_> = std::fs::read_dir(&tmp)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|f| {
-                f.starts_with(MANIFEST_FILENAME) && f.ends_with(".tmp") && f != MANIFEST_TMP_FILENAME
+                f.starts_with(MANIFEST_FILENAME)
+                    && f.ends_with(".tmp")
+                    && f != MANIFEST_TMP_FILENAME
             })
             .collect();
         assert!(
@@ -2884,7 +3625,11 @@ included_routes = ["0.0.0.0/0"]
         // Delete one `.toml` on disk (as a file manager would).
         std::fs::remove_file(&b).unwrap();
         let list = list_configs_in_dir(&tmp).unwrap();
-        assert_eq!(list.len(), 1, "the deleted-on-disk config is pruned from the returned list");
+        assert_eq!(
+            list.len(),
+            1,
+            "the deleted-on-disk config is pruned from the returned list"
+        );
         assert_eq!(list[0].path, a.to_string_lossy());
         cleanup(&tmp);
     }
@@ -2910,7 +3655,10 @@ included_routes = ["0.0.0.0/0"]
         );
         assert_eq!(
             next_copy_name(
-                &["Германия (копия)".to_string(), "Германия (копия 2)".to_string()],
+                &[
+                    "Германия (копия)".to_string(),
+                    "Германия (копия 2)".to_string()
+                ],
                 "Германия"
             ),
             "Германия (копия 3)"
@@ -2938,7 +3686,10 @@ included_routes = ["0.0.0.0/0"]
         assert_eq!(next_copy_name_for(&tmp, "Германия"), "Германия (копия)");
         // Stripping works: asking for a copy of «Германия (копия)» still yields the «(копия)»
         // family (and since «Германия (копия)» is not yet in the manifest, the first is free).
-        assert_eq!(next_copy_name_for(&tmp, "Германия (копия)"), "Германия (копия)");
+        assert_eq!(
+            next_copy_name_for(&tmp, "Германия (копия)"),
+            "Германия (копия)"
+        );
         cleanup(&tmp);
     }
 
@@ -2948,7 +3699,10 @@ included_routes = ["0.0.0.0/0"]
     fn current_display_name_reads_file() {
         let tmp = tempdir();
         let p = write_toml(&tmp, "x.toml", &endpoint_config(Some("Настя")));
-        assert_eq!(current_display_name(&p.to_string_lossy()).as_deref(), Some("Настя"));
+        assert_eq!(
+            current_display_name(&p.to_string_lossy()).as_deref(),
+            Some("Настя")
+        );
         cleanup(&tmp);
     }
 
@@ -3073,7 +3827,10 @@ included_routes = ["0.0.0.0/0"]
         );
         // (2) It NEVER carries the password — the D-29 leak the login row guards.
         assert!(
-            !username_for_config(&path).as_deref().unwrap_or_default().contains(secret),
+            !username_for_config(&path)
+                .as_deref()
+                .unwrap_or_default()
+                .contains(secret),
             "the plate login must never contain the password (D-29)",
         );
         // (3) An unreadable path yields None (the plate omits the row).
@@ -3081,54 +3838,230 @@ included_routes = ["0.0.0.0/0"]
         cleanup(&tmp);
     }
 
-    /// Truth: set_last_used marks exactly one config last-used and moves it to order 0.
-    #[test]
-    fn set_last_used_moves_to_top() {
-        let tmp = tempdir();
-        let mut manifest = Manifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
-            configs: vec![
+    /// A manifest of rows with the given (id, order); every row has a real `.toml` in `dir` so
+    /// `list_configs_in_dir` does not drop it as a ghost (IN-25).
+    fn manifest_with_files(dir: &Path, rows: &[(&str, u32)]) -> Manifest {
+        let configs = rows
+            .iter()
+            .map(|(id, order)| {
+                let p = write_toml(
+                    dir,
+                    &format!("{id}.toml"),
+                    &sample_config(
+                        Some(&id.to_uppercase()),
+                        &format!("{id}.example.com"),
+                        "u",
+                        "pw",
+                    ),
+                );
                 ConfigEntry {
-                    id: "a".into(),
-                    name: "A".into(),
-                    path: tmp.join("a.toml").to_string_lossy().to_string(),
-                    order: 0,
-                    last_used: true,
-                    copy: false,
-                },
-                ConfigEntry {
-                    id: "b".into(),
-                    name: "B".into(),
-                    path: tmp.join("b.toml").to_string_lossy().to_string(),
-                    order: 1,
+                    id: (*id).into(),
+                    name: id.to_uppercase(),
+                    path: p.to_string_lossy().to_string(),
+                    order: *order,
                     last_used: false,
                     copy: false,
-                },
-            ],
-        };
-        // Apply the same in-memory transform set_last_used uses.
-        for c in manifest.configs.iter_mut() {
-            c.last_used = c.id == "b";
-            if c.id == "b" {
-                c.order = 0;
-            } else {
-                c.order = c.order.saturating_add(1);
-            }
+                }
+            })
+            .collect();
+        manifest_of(configs)
+    }
+
+    fn orders_of(m: &Manifest) -> Vec<(String, u32)> {
+        m.configs.iter().map(|c| (c.id.clone(), c.order)).collect()
+    }
+
+    /// Truth (E-01 / FAIL-02): set_last_used flips only the last_used flag. A connect, a switch and
+    /// a failover landing (three calls in a row) leave every `order` value as it was, in the file
+    /// as well as in memory, and exactly one row carries the marker.
+    #[test]
+    fn set_last_used_never_changes_any_order() {
+        let tmp = tempdir();
+        let mut manifest = manifest_with_files(&tmp, &[("a", 0), ("b", 1), ("c", 2)]);
+        let before = orders_of(&manifest);
+
+        // connect to c, switch to b, failover lands on a
+        for id in ["c", "b", "a"] {
+            assert!(mark_last_used(&mut manifest, id));
+            assert_eq!(
+                orders_of(&manifest),
+                before,
+                "orders must not move after marking {id}"
+            );
+            assert_eq!(manifest.configs.iter().filter(|c| c.last_used).count(), 1);
+            assert!(
+                manifest
+                    .configs
+                    .iter()
+                    .find(|c| c.id == id)
+                    .unwrap()
+                    .last_used
+            );
         }
-        let b = manifest.configs.iter().find(|c| c.id == "b").unwrap();
-        assert!(b.last_used && b.order == 0, "b is last_used at order 0");
+
+        write_manifest_atomic(&tmp, &manifest).unwrap();
+        let reread = read_manifest(&tmp).unwrap();
         assert_eq!(
-            manifest.configs.iter().filter(|c| c.last_used).count(),
-            1,
-            "exactly one last_used (the marker is exclusive)"
+            orders_of(&reread),
+            before,
+            "the persisted orders are untouched too"
         );
+        assert!(
+            reread
+                .configs
+                .iter()
+                .find(|c| c.id == "a")
+                .unwrap()
+                .last_used
+        );
+        cleanup(&tmp);
+    }
+
+    /// Truth (E-01, command path): the read -> mark -> write leg the `set_last_used` command runs
+    /// (`set_last_used_in_dir`) leaves every persisted `order` alone, so a rewrite added between
+    /// the helper and the writer is caught here, not only in `mark_last_used`. Row order in the
+    /// file is checked too (a re-sort on write would reorder the rows).
+    #[test]
+    fn set_last_used_in_dir_never_changes_any_order() {
+        let tmp = tempdir();
+        write_manifest_atomic(
+            &tmp,
+            &manifest_with_files(&tmp, &[("a", 0), ("b", 1), ("c", 2)]),
+        )
+        .unwrap();
+        let before = orders_of(&read_manifest(&tmp).unwrap());
+
+        // connect to c, switch to b, failover lands on a
+        for id in ["c", "b", "a"] {
+            set_last_used_in_dir(&tmp, id).unwrap();
+            let reread = read_manifest(&tmp).unwrap();
+            assert_eq!(
+                orders_of(&reread),
+                before,
+                "orders must not move after marking {id}"
+            );
+            assert_eq!(reread.configs.iter().filter(|c| c.last_used).count(), 1);
+            assert!(
+                reread
+                    .configs
+                    .iter()
+                    .find(|c| c.id == id)
+                    .unwrap()
+                    .last_used
+            );
+        }
+
+        // An unknown id is an error and leaves the file as it was.
+        let err = set_last_used_in_dir(&tmp, "nope").unwrap_err();
+        assert_eq!(err, "Config not found in manifest");
+        assert_eq!(orders_of(&read_manifest(&tmp).unwrap()), before);
+        assert!(
+            read_manifest(&tmp)
+                .unwrap()
+                .configs
+                .iter()
+                .find(|c| c.id == "a")
+                .unwrap()
+                .last_used
+        );
+        cleanup(&tmp);
+    }
+
+    /// Truth (E-01): an unknown id changes nothing and reports it, so the command can answer
+    /// «Config not found in manifest» without touching the file.
+    #[test]
+    fn mark_last_used_ignores_an_unknown_id() {
+        let tmp = tempdir();
+        let mut manifest = manifest_with_files(&tmp, &[("a", 0), ("b", 1)]);
+        manifest.configs[1].last_used = true;
+        let before = manifest
+            .configs
+            .iter()
+            .map(|c| (c.id.clone(), c.order, c.last_used))
+            .collect::<Vec<_>>();
+        assert!(!mark_last_used(&mut manifest, "nope"));
+        let after = manifest
+            .configs
+            .iter()
+            .map(|c| (c.id.clone(), c.order, c.last_used))
+            .collect::<Vec<_>>();
+        assert_eq!(after, before);
+        cleanup(&tmp);
+    }
+
+    /// Truth (E-02 / D-13): the list is in manifest `order` only; the last-used row is not moved
+    /// first by the backend (the live lift is display-only in the frontend).
+    #[test]
+    fn list_configs_sorts_by_order_only_not_by_last_used() {
+        let tmp = tempdir();
+        let mut manifest = manifest_with_files(&tmp, &[("a", 0), ("b", 1), ("c", 2)]);
+        manifest.configs[2].last_used = true; // c is the last-used row
+        write_manifest_atomic(&tmp, &manifest).unwrap();
+        let ids: Vec<String> = list_configs_in_dir(&tmp)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        cleanup(&tmp);
+    }
+
+    /// Edge (FAIL-02): two rows with equal `order` keep their manifest file order (stable sort).
+    #[test]
+    fn list_configs_keeps_file_order_for_equal_orders() {
+        let tmp = tempdir();
+        let mut manifest = manifest_with_files(&tmp, &[("a", 0), ("z", 1), ("m", 1)]);
+        manifest.configs[2].last_used = true; // the marker must not break the tie either
+        write_manifest_atomic(&tmp, &manifest).unwrap();
+        let ids: Vec<String> = list_configs_in_dir(&tmp)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["a", "z", "m"]);
+        cleanup(&tmp);
+    }
+
+    /// Edge (FAIL-02): a newly added row takes max order + 1 and lands last, whichever row is
+    /// last-used.
+    #[test]
+    fn a_newly_added_row_lands_last() {
+        let tmp = tempdir();
+        let mut manifest = manifest_with_files(&tmp, &[("a", 0), ("b", 1)]);
+        manifest.configs[1].last_used = true;
+        let fresh = write_toml(
+            &tmp,
+            "n.toml",
+            &sample_config(Some("N"), "n.example.com", "u", "pw"),
+        );
+        add_entry(&mut manifest, &fresh.to_string_lossy()).unwrap();
+        write_manifest_atomic(&tmp, &manifest).unwrap();
+        let list = list_configs_in_dir(&tmp).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[2].path, fresh.to_string_lossy(), "the new row is last");
+        assert_eq!(list[2].order, 2);
+        cleanup(&tmp);
+    }
+
+    /// Edge (FAIL-02): an empty manifest lists nothing, a one-row manifest lists that row.
+    #[test]
+    fn list_configs_handles_empty_and_single_row_manifests() {
+        let tmp = tempdir();
+        write_manifest_atomic(&tmp, &manifest_of(vec![])).unwrap();
+        assert!(list_configs_in_dir(&tmp).unwrap().is_empty());
+
+        let one = manifest_with_files(&tmp, &[("only", 0)]);
+        write_manifest_atomic(&tmp, &one).unwrap();
+        let list = list_configs_in_dir(&tmp).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "only");
         cleanup(&tmp);
     }
 
     // ─── G-03.1-5 (03.1-05): the tray's «which config does the window show» answer ───────────
     //
-    // The window lists the last-used entry on top and `markLastUsed` keeps the marker current,
-    // so the manifest is the one Rust-visible record of the config the window treats as current.
+    // `markLastUsed` keeps the marker current (the list order is untouched), so the manifest is the
+    // one Rust-visible record of the config the window treats as current.
 
     fn marked_entry(id: &str, path: &Path, last_used: bool) -> ConfigEntry {
         ConfigEntry {
@@ -3153,7 +4086,10 @@ included_routes = ["0.0.0.0/0"]
         let tmp = tempdir();
         let a = tmp.join("a.toml");
         let b = tmp.join("b.toml");
-        let m = manifest_of(vec![marked_entry("a", &a, false), marked_entry("b", &b, true)]);
+        let m = manifest_of(vec![
+            marked_entry("a", &a, false),
+            marked_entry("b", &b, true),
+        ]);
         assert_eq!(
             last_used_path_of(&m),
             Some(b.to_string_lossy().to_string()),
@@ -3183,7 +4119,10 @@ included_routes = ["0.0.0.0/0"]
         let tmp = tempdir();
         let b = tmp.join("b.toml");
         std::fs::write(&b, "[endpoint]\n").unwrap();
-        let m = manifest_of(vec![marked_entry("a", &tmp.join("a.toml"), false), marked_entry("b", &b, true)]);
+        let m = manifest_of(vec![
+            marked_entry("a", &tmp.join("a.toml"), false),
+            marked_entry("b", &b, true),
+        ]);
         write_manifest_atomic(&tmp, &m).unwrap();
         assert_eq!(
             last_used_config_path_in(&tmp),
@@ -3207,87 +4146,6 @@ included_routes = ["0.0.0.0/0"]
     fn last_used_config_path_in_is_none_without_a_manifest() {
         let tmp = tempdir();
         assert_eq!(last_used_config_path_in(&tmp), None);
-        cleanup(&tmp);
-    }
-
-    /// The same in-memory order transform `reorder_configs` applies for a given id
-    /// sequence: supplied ids first in sequence order, the rest at the tail by existing
-    /// order, then re-densify to 0..n. Mirrors the production sort so the test asserts the
-    /// real behaviour without invoking the #[tauri::command] (which needs the data dir).
-    fn apply_reorder(configs: &mut [ConfigEntry], ids: &[&str]) {
-        let rank: std::collections::HashMap<&str, u32> = ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (*id, i as u32))
-            .collect();
-        let supplied = ids.len() as u32;
-        configs.sort_by(|a, b| {
-            let a_key = rank.get(a.id.as_str()).copied().unwrap_or(supplied);
-            let b_key = rank.get(b.id.as_str()).copied().unwrap_or(supplied);
-            a_key.cmp(&b_key).then(a.order.cmp(&b.order))
-        });
-        for (i, c) in configs.iter_mut().enumerate() {
-            c.order = i as u32;
-        }
-    }
-
-    fn entry(id: &str, order: u32) -> ConfigEntry {
-        ConfigEntry {
-            id: id.into(),
-            name: id.to_uppercase(),
-            path: format!("C:/app/{id}.toml"),
-            order,
-            last_used: false,
-            copy: false,
-        }
-    }
-
-    // Truth (D-02): reorder_configs assigns order by the given id sequence; atomic write.
-    #[test]
-    fn reorder_configs_applies_given_id_sequence() {
-        let mut configs = vec![entry("a", 0), entry("b", 1), entry("c", 2)];
-        apply_reorder(&mut configs, &["c", "a", "b"]);
-        let order_of = |id: &str| configs.iter().find(|c| c.id == id).unwrap().order;
-        assert_eq!(order_of("c"), 0, "c leads the sequence");
-        assert_eq!(order_of("a"), 1);
-        assert_eq!(order_of("b"), 2);
-    }
-
-    /// Truth (T-12-02): an unknown id in the sequence is ignored without panic; the known
-    /// id still takes its position and the un-mentioned config keeps a tail slot.
-    #[test]
-    fn reorder_configs_ignores_unknown_id() {
-        let mut configs = vec![entry("a", 0), entry("b", 1)];
-        apply_reorder(&mut configs, &["zzz", "a"]); // "zzz" not in manifest
-        let order_of = |id: &str| configs.iter().find(|c| c.id == id).unwrap().order;
-        // "zzz" is dropped from ranking; "a" leads, "b" trails — dense 0..n, no panic.
-        assert_eq!(order_of("a"), 0, "known id gets its position");
-        assert_eq!(order_of("b"), 1, "un-mentioned config keeps a tail slot");
-    }
-
-    /// D-29: a reorder must never surface the password. Build a manifest backed by a real
-    /// `.toml` carrying a secret, apply a reorder + atomic write, and assert the serialized
-    /// manifest JSON never contains the password (the manifest holds only non-secret metadata).
-    #[test]
-    fn reorder_configs_never_leaks_password() {
-        let tmp = tempdir();
-        let secret = "s3cr3t-pw-never-in-manifest";
-        let p = write_toml(&tmp, "x.toml", &sample_config(Some("X"), "h.win", "u", secret));
-        let mut manifest = Manifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
-            configs: vec![ConfigEntry {
-                id: "x".into(),
-                name: "X".into(),
-                path: p.to_string_lossy().to_string(),
-                order: 0,
-                last_used: true,
-                copy: false,
-            }],
-        };
-        apply_reorder(&mut manifest.configs, &["x"]);
-        write_manifest_atomic(&tmp, &manifest).unwrap();
-        let json = serde_json::to_string(&manifest).unwrap();
-        assert!(!json.contains(secret), "password must never appear in the manifest (D-29)");
         cleanup(&tmp);
     }
 
@@ -3383,7 +4241,10 @@ included_routes = ["0.0.0.0/0"]
             result.is_err(),
             "delete must fail (surface the error) when the file cannot be removed"
         );
-        assert!(dir_as_path.is_dir(), "the unremovable path must still exist");
+        assert!(
+            dir_as_path.is_dir(),
+            "the unremovable path must still exist"
+        );
 
         // The manifest on disk must STILL track the entry — no orphan.
         let after = read_manifest(&tmp).unwrap();
@@ -3428,7 +4289,10 @@ included_routes = ["0.0.0.0/0"]
             ],
         };
 
-        assert!(prune_missing(&mut manifest), "a missing-file entry must be removed");
+        assert!(
+            prune_missing(&mut manifest),
+            "a missing-file entry must be removed"
+        );
         assert_eq!(manifest.configs.len(), 1);
         assert_eq!(manifest.configs[0].id, "present");
         assert_eq!(manifest.configs[0].order, 0, "order compacted to 0..N");
@@ -3456,8 +4320,14 @@ included_routes = ["0.0.0.0/0"]
                 copy: false,
             }],
         };
-        assert!(!prune_missing(&mut manifest), "no missing files → no change");
-        assert_eq!(manifest.configs[0].order, 3, "order untouched when nothing pruned");
+        assert!(
+            !prune_missing(&mut manifest),
+            "no missing files → no change"
+        );
+        assert_eq!(
+            manifest.configs[0].order, 3,
+            "order untouched when nothing pruned"
+        );
         cleanup(&tmp);
     }
 
@@ -3494,6 +4364,238 @@ included_routes = ["0.0.0.0/0"]
         cleanup(&tmp);
     }
 
+    /// Writes a real `.toml` per `(id, file, host)` row plus the manifest, and a settings file that
+    /// holds the given failover order and exclusions. Returns `(data_dir, settings_dir, settings_path)`.
+    fn failover_fixture(
+        rows: &[(&str, &str, &str)],
+        order: &[&str],
+        excluded: &[&str],
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempdir();
+        let configs = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (id, file, host))| {
+                let p = write_toml(&tmp, file, &sample_config(Some(*id), host, "u", "pw"));
+                ConfigEntry {
+                    id: (*id).into(),
+                    name: (*id).into(),
+                    path: p.to_string_lossy().to_string(),
+                    order: i as u32,
+                    last_used: false,
+                    copy: false,
+                }
+            })
+            .collect();
+        write_manifest_atomic(&tmp, &manifest_of(configs)).unwrap();
+        let settings_dir = tempdir();
+        let settings_path = settings_dir.join("app_settings.json");
+        let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        crate::app_settings::set_failover_settings_at(&settings_path, true, ids(excluded)).unwrap();
+        crate::app_settings::set_failover_order_at(&settings_path, ids(order)).unwrap();
+        (tmp, settings_dir, settings_path)
+    }
+
+    fn stored_failover(settings_path: &Path) -> (Vec<String>, Vec<String>) {
+        let s = crate::app_settings::load_app_settings_from(settings_path);
+        (s.failover_order, s.failover_excluded_ids)
+    }
+
+    fn strs(l: &[&str]) -> Vec<String> {
+        l.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Truth (WR-03): a clean delete drops the id from the failover order and the exclusions.
+    #[test]
+    fn delete_prunes_the_failover_ids_of_the_removed_server() {
+        let (tmp, sdir, spath) = failover_fixture(
+            &[
+                ("a", "a.toml", "a.example.com"),
+                ("b", "b.toml", "b.example.com"),
+            ],
+            &["a", "b"],
+            &["a"],
+        );
+        delete_config_and_prune(&tmp, &spath, "a").unwrap();
+        assert_eq!(
+            stored_failover(&spath),
+            (strs(&["b"]), Vec::<String>::new())
+        );
+        cleanup(&tmp);
+        cleanup(&sdir);
+    }
+
+    /// Truth (WR-03): a sweep that removes some rows and then fails on a file that cannot be
+    /// deleted still prunes the ids of the rows that ARE gone from the manifest, and keeps the ids
+    /// of the row that stays. A sharing violation stands in for an editor or antivirus holding the
+    /// second twin open (the file is opened without FILE_SHARE_DELETE).
+    #[cfg(windows)]
+    #[test]
+    fn partial_delete_failure_still_prunes_the_failover_ids_of_removed_rows() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (tmp, sdir, spath) = failover_fixture(
+            &[
+                ("a", "a.toml", "same.example.com"),
+                ("b", "b.toml", "same.example.com"),
+                ("c", "c.toml", "other.example.com"),
+            ],
+            &["a", "b", "c"],
+            &["a", "b"],
+        );
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only: delete is refused
+            .open(tmp.join("b.toml"))
+            .unwrap();
+
+        // `a` and `b` are the same server, so deleting `a` sweeps both; `b` cannot be removed.
+        let res = delete_config_and_prune(&tmp, &spath, "a");
+        drop(held);
+        assert!(res.is_err(), "the failed file delete is still reported");
+
+        // Rows are compared by `order` (the list order); the re-inserted twin's slot in the file's
+        // row array is not part of the contract.
+        let mut rows = read_manifest(&tmp).unwrap().configs;
+        rows.sort_by_key(|c| c.order);
+        let ids: Vec<String> = rows.into_iter().map(|c| c.id).collect();
+        assert_eq!(
+            ids,
+            strs(&["b", "c"]),
+            "a is gone from the manifest, the held twin stays tracked"
+        );
+        assert_eq!(
+            stored_failover(&spath),
+            (strs(&["b", "c"]), strs(&["b"])),
+            "the removed row's id leaves both failover lists; the surviving rows keep theirs"
+        );
+        cleanup(&tmp);
+        cleanup(&sdir);
+    }
+
+    /// Truth (WR-03): a server whose `.toml` is deleted outside the app (the owner model) is pruned
+    /// from the manifest by the folder reconcile, and its id must leave the failover lists with it,
+    /// or it comes back excluded / at its old position when the same path is re-adopted.
+    #[test]
+    fn reconcile_prunes_the_failover_ids_of_externally_deleted_files() {
+        let (tmp, sdir, spath) = failover_fixture(
+            &[
+                ("a", "a.toml", "a.example.com"),
+                ("b", "b.toml", "b.example.com"),
+            ],
+            &["a", "b"],
+            &["a"],
+        );
+        std::fs::remove_file(tmp.join("a.toml")).unwrap();
+
+        reconcile_folder_with_manifest_at(&tmp, &spath);
+
+        let ids: Vec<String> = read_manifest(&tmp)
+            .unwrap()
+            .configs
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, strs(&["b"]));
+        assert_eq!(
+            stored_failover(&spath),
+            (strs(&["b"]), Vec::<String>::new())
+        );
+        cleanup(&tmp);
+        cleanup(&sdir);
+    }
+
+    /// Truth (WR-03): a reconcile that removes nothing leaves the settings file alone (the prune
+    /// is a no-op write anyway; this pins that stale ids of unrelated rows are not touched).
+    #[test]
+    fn reconcile_without_a_removed_row_does_not_touch_the_failover_lists() {
+        let (tmp, sdir, spath) = failover_fixture(
+            &[("a", "a.toml", "a.example.com")],
+            &["a", "never-added"],
+            &["never-added"],
+        );
+        reconcile_folder_with_manifest_at(&tmp, &spath);
+        assert_eq!(
+            stored_failover(&spath),
+            (strs(&["a", "never-added"]), strs(&["never-added"]))
+        );
+        cleanup(&tmp);
+        cleanup(&sdir);
+    }
+
+    /// Truth (WR-02 / SEC-04): a connection deleted while its profile is being saved stays
+    /// deleted. The delete must take the profile's lock before it removes the file, so the save
+    /// that is already running finishes first and the removal comes after it. Without the lock the
+    /// file vanishes mid-save and the save's atomic rename then writes it back as an orphan
+    /// `.toml` with no manifest entry.
+    #[test]
+    fn delete_waits_for_an_in_flight_profile_save_and_the_file_stays_gone() {
+        let tmp = tempdir();
+        let cfg = write_toml(
+            &tmp,
+            "TrustTunnel_saving.toml",
+            &sample_config(Some("Saving"), "host.example.com", "user", "SECRET"),
+        );
+        write_manifest_atomic(
+            &tmp,
+            &Manifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                configs: vec![ConfigEntry {
+                    id: "saving-1".into(),
+                    name: "Saving".into(),
+                    path: cfg.to_string_lossy().to_string(),
+                    order: 0,
+                    last_used: true,
+                    copy: false,
+                }],
+            },
+        )
+        .unwrap();
+
+        // The "save" holds the profile lock, exactly like `profile_store::update_text`.
+        let held = crate::profile_store::lock_for(&cfg)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tmp.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let deleter = std::thread::spawn(move || {
+            let result = delete_config_in_dir(&dir, "saving-1");
+            let _ = done_tx.send(());
+            result
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let still_there_during_save = cfg.exists();
+        let finished_during_save = done_rx.try_recv().is_ok();
+
+        // The in-flight save completes, then releases the lock.
+        write_bytes_atomic(
+            &cfg,
+            b"saved = 1
+",
+        )
+        .unwrap();
+        drop(held);
+        let result = deleter.join().expect("delete thread must not panic");
+
+        let exists_after = cfg.exists();
+        let after = read_manifest(&tmp);
+        cleanup(&tmp);
+
+        assert!(
+            still_there_during_save && !finished_during_save,
+            "THE DEFECT: delete removed the file while a save held the profile lock"
+        );
+        result.expect("delete succeeds once the save is done");
+        assert!(
+            !exists_after,
+            "the deleted connection's file must stay gone"
+        );
+        assert!(
+            after.unwrap().configs.is_empty(),
+            "the manifest must not track the deleted connection"
+        );
+    }
+
     // ─── B6 (16-UAT round 2): migration twin dedup + delete identity-sweep ───
 
     /// B6 fix #6: a FRESH migration of two same-identity twin files (legacy
@@ -3527,8 +4629,14 @@ included_routes = ["0.0.0.0/0"]
             "both same-identity twins must be TRACKED (fix #6 — no untracked orphan)"
         );
         // NEVER delete a file during migration (P11-02) — both twin files still on disk.
-        assert!(legacy.is_file(), "migration must not delete the legacy twin file");
-        assert!(branded.is_file(), "migration must not delete the branded twin file");
+        assert!(
+            legacy.is_file(),
+            "migration must not delete the legacy twin file"
+        );
+        assert!(
+            branded.is_file(),
+            "migration must not delete the branded twin file"
+        );
         // Both tracked entries point at the two twin paths.
         let paths: Vec<&str> = manifest.configs.iter().map(|c| c.path.as_str()).collect();
         assert!(paths.contains(&legacy.to_string_lossy().as_ref()));
@@ -3558,8 +4666,14 @@ included_routes = ["0.0.0.0/0"]
         // Delete via the first entry's id — the identity-sweep must take the sibling twin too.
         let target_id = manifest.configs[0].id.clone();
         delete_config_in_dir(&tmp, &target_id).expect("delete sweeps the identity");
-        assert!(!legacy.exists(), "legacy twin file must be removed by the sweep");
-        assert!(!branded.exists(), "branded twin file must be removed by the sweep");
+        assert!(
+            !legacy.exists(),
+            "legacy twin file must be removed by the sweep"
+        );
+        assert!(
+            !branded.exists(),
+            "branded twin file must be removed by the sweep"
+        );
         let after = read_manifest(&tmp).unwrap();
         assert!(
             after.configs.is_empty(),
@@ -3585,7 +4699,12 @@ included_routes = ["0.0.0.0/0"]
         write_toml(
             &tmp,
             "TrustTunnel_swift-fox-copy.toml",
-            &sample_config(Some("Россия (копия)"), "ru1.example.com", "swift-fox", "SECRET-A"),
+            &sample_config(
+                Some("Россия (копия)"),
+                "ru1.example.com",
+                "swift-fox",
+                "SECRET-A",
+            ),
         );
 
         let manifest = migrate_to_manifest(&tmp, None).expect("migration ok");
@@ -3618,8 +4737,22 @@ included_routes = ["0.0.0.0/0"]
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "twin-a".into(), name: "Россия".into(), path: a.to_string_lossy().to_string(), order: 0, last_used: true, copy: false },
-                    ConfigEntry { id: "twin-b".into(), name: "Россия".into(), path: b.to_string_lossy().to_string(), order: 1, last_used: false, copy: false },
+                    ConfigEntry {
+                        id: "twin-a".into(),
+                        name: "Россия".into(),
+                        path: a.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: true,
+                        copy: false,
+                    },
+                    ConfigEntry {
+                        id: "twin-b".into(),
+                        name: "Россия".into(),
+                        path: b.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: false,
+                        copy: false,
+                    },
                 ],
             },
         )
@@ -3630,7 +4763,10 @@ included_routes = ["0.0.0.0/0"]
         assert!(!a.exists(), "twin A file must be removed");
         assert!(!b.exists(), "twin B file must be removed (the sweep)");
         let after = read_manifest(&tmp).unwrap();
-        assert!(after.configs.is_empty(), "both twin entries must be gone (no orphan reappears)");
+        assert!(
+            after.configs.is_empty(),
+            "both twin entries must be gone (no orphan reappears)"
+        );
         cleanup(&tmp);
     }
 
@@ -3653,16 +4789,42 @@ included_routes = ["0.0.0.0/0"]
         let copy = write_toml(
             &tmp,
             "TrustTunnel_swift-fox-copy.toml",
-            &sample_config(Some("Россия (копия)"), "ru1.example.com", "swift-fox", "SECRET-A"),
+            &sample_config(
+                Some("Россия (копия)"),
+                "ru1.example.com",
+                "swift-fox",
+                "SECRET-A",
+            ),
         );
         write_manifest_atomic(
             &tmp,
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "orig".into(), name: "Россия".into(), path: original.to_string_lossy().to_string(), order: 0, last_used: true, copy: false },
-                    ConfigEntry { id: "twin".into(), name: "Россия".into(), path: twin.to_string_lossy().to_string(), order: 1, last_used: false, copy: false },
-                    ConfigEntry { id: "copy".into(), name: "Россия (копия)".into(), path: copy.to_string_lossy().to_string(), order: 2, last_used: false, copy: true },
+                    ConfigEntry {
+                        id: "orig".into(),
+                        name: "Россия".into(),
+                        path: original.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: true,
+                        copy: false,
+                    },
+                    ConfigEntry {
+                        id: "twin".into(),
+                        name: "Россия".into(),
+                        path: twin.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: false,
+                        copy: false,
+                    },
+                    ConfigEntry {
+                        id: "copy".into(),
+                        name: "Россия (копия)".into(),
+                        path: copy.to_string_lossy().to_string(),
+                        order: 2,
+                        last_used: false,
+                        copy: true,
+                    },
                 ],
             },
         )
@@ -3671,7 +4833,10 @@ included_routes = ["0.0.0.0/0"]
         delete_config_in_dir(&tmp, "orig").expect("delete sweeps twins, keeps the copy");
         assert!(!original.exists(), "the original must be removed");
         assert!(!twin.exists(), "the migration twin must be swept");
-        assert!(copy.exists(), "the deliberate copy must be PRESERVED (its own card)");
+        assert!(
+            copy.exists(),
+            "the deliberate copy must be PRESERVED (its own card)"
+        );
         let after = read_manifest(&tmp).unwrap();
         assert_eq!(after.configs.len(), 1, "only the copy entry remains");
         assert_eq!(after.configs[0].id, "copy");
@@ -3696,16 +4861,35 @@ included_routes = ["0.0.0.0/0"]
         let copy2 = write_toml(
             &tmp,
             "TrustTunnel_swift-fox-copy-2.toml",
-            &sample_config(Some("Россия (копия 2)"), "ru1.example.com", "swift-fox", "SECRET-A"),
+            &sample_config(
+                Some("Россия (копия 2)"),
+                "ru1.example.com",
+                "swift-fox",
+                "SECRET-A",
+            ),
         );
         write_manifest_atomic(
             &tmp,
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "orig".into(), name: "Россия".into(), path: original.to_string_lossy().to_string(), order: 0, last_used: true, copy: false },
+                    ConfigEntry {
+                        id: "orig".into(),
+                        name: "Россия".into(),
+                        path: original.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: true,
+                        copy: false,
+                    },
                     // No durable flag on this entry (legacy manifest) — the NAME heuristic must catch «(копия 2)».
-                    ConfigEntry { id: "copy2".into(), name: "Россия (копия 2)".into(), path: copy2.to_string_lossy().to_string(), order: 1, last_used: false, copy: false },
+                    ConfigEntry {
+                        id: "copy2".into(),
+                        name: "Россия (копия 2)".into(),
+                        path: copy2.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: false,
+                        copy: false,
+                    },
                 ],
             },
         )
@@ -3713,7 +4897,10 @@ included_routes = ["0.0.0.0/0"]
 
         delete_config_in_dir(&tmp, "orig").expect("delete sweeps the server, keeps the copy");
         assert!(!original.exists(), "the original server must be removed");
-        assert!(copy2.exists(), "the «(копия 2)» copy must be PRESERVED (data-loss fix #5)");
+        assert!(
+            copy2.exists(),
+            "the «(копия 2)» copy must be PRESERVED (data-loss fix #5)"
+        );
         let after = read_manifest(&tmp).unwrap();
         assert_eq!(after.configs.len(), 1, "only the copy remains");
         assert_eq!(after.configs[0].id, "copy2");
@@ -3737,22 +4924,42 @@ included_routes = ["0.0.0.0/0"]
         let renamed_copy = write_toml(
             &tmp,
             "TrustTunnel_swift-fox-backup.toml",
-            &sample_config(Some("Мой запасной"), "ru1.example.com", "swift-fox", "SECRET-A"),
+            &sample_config(
+                Some("Мой запасной"),
+                "ru1.example.com",
+                "swift-fox",
+                "SECRET-A",
+            ),
         );
         write_manifest_atomic(
             &tmp,
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "orig".into(), name: "Россия".into(), path: original.to_string_lossy().to_string(), order: 0, last_used: true, copy: false },
+                    ConfigEntry {
+                        id: "orig".into(),
+                        name: "Россия".into(),
+                        path: original.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: true,
+                        copy: false,
+                    },
                     // Durable flag set at creation; name/filename markers are gone → only the flag saves it.
-                    ConfigEntry { id: "renamed".into(), name: "Мой запасной".into(), path: renamed_copy.to_string_lossy().to_string(), order: 1, last_used: false, copy: true },
+                    ConfigEntry {
+                        id: "renamed".into(),
+                        name: "Мой запасной".into(),
+                        path: renamed_copy.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: false,
+                        copy: true,
+                    },
                 ],
             },
         )
         .unwrap();
 
-        delete_config_in_dir(&tmp, "orig").expect("delete sweeps the server, keeps the flagged copy");
+        delete_config_in_dir(&tmp, "orig")
+            .expect("delete sweeps the server, keeps the flagged copy");
         assert!(!original.exists(), "the original server must be removed");
         assert!(
             renamed_copy.exists(),
@@ -3779,23 +4986,46 @@ included_routes = ["0.0.0.0/0"]
         let import_copy = write_toml(
             &tmp,
             "RU_TrustTunnel_swift-fox.toml",
-            &sample_config(Some("Россия (копия)"), "ru1.example.com", "swift-fox", "SECRET-A"),
+            &sample_config(
+                Some("Россия (копия)"),
+                "ru1.example.com",
+                "swift-fox",
+                "SECRET-A",
+            ),
         );
         write_manifest_atomic(
             &tmp,
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "orig".into(), name: "Россия".into(), path: original.to_string_lossy().to_string(), order: 0, last_used: true, copy: false },
-                    ConfigEntry { id: "imported".into(), name: "Россия (копия)".into(), path: import_copy.to_string_lossy().to_string(), order: 1, last_used: false, copy: true },
+                    ConfigEntry {
+                        id: "orig".into(),
+                        name: "Россия".into(),
+                        path: original.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: true,
+                        copy: false,
+                    },
+                    ConfigEntry {
+                        id: "imported".into(),
+                        name: "Россия (копия)".into(),
+                        path: import_copy.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: false,
+                        copy: true,
+                    },
                 ],
             },
         )
         .unwrap();
 
-        delete_config_in_dir(&tmp, "orig").expect("delete sweeps the server, keeps the import copy");
+        delete_config_in_dir(&tmp, "orig")
+            .expect("delete sweeps the server, keeps the import copy");
         assert!(!original.exists(), "the original server must be removed");
-        assert!(import_copy.exists(), "the import auto-copy must be PRESERVED (data-loss fix #5)");
+        assert!(
+            import_copy.exists(),
+            "the import auto-copy must be PRESERVED (data-loss fix #5)"
+        );
         cleanup(&tmp);
     }
 
@@ -3819,8 +5049,22 @@ included_routes = ["0.0.0.0/0"]
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "orig".into(), name: "Россия".into(), path: original.to_string_lossy().to_string(), order: 0, last_used: true, copy: false },
-                    ConfigEntry { id: "twin".into(), name: "Россия".into(), path: twin.to_string_lossy().to_string(), order: 1, last_used: false, copy: false },
+                    ConfigEntry {
+                        id: "orig".into(),
+                        name: "Россия".into(),
+                        path: original.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: true,
+                        copy: false,
+                    },
+                    ConfigEntry {
+                        id: "twin".into(),
+                        name: "Россия".into(),
+                        path: twin.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: false,
+                        copy: false,
+                    },
                 ],
             },
         )
@@ -3828,9 +5072,15 @@ included_routes = ["0.0.0.0/0"]
 
         delete_config_in_dir(&tmp, "orig").expect("delete sweeps the genuine twin");
         assert!(!original.exists(), "the original must be removed");
-        assert!(!twin.exists(), "a genuine non-copy twin MUST still be swept (no over-protection)");
+        assert!(
+            !twin.exists(),
+            "a genuine non-copy twin MUST still be swept (no over-protection)"
+        );
         let after = read_manifest(&tmp).unwrap();
-        assert!(after.configs.is_empty(), "both non-copy twin entries are gone");
+        assert!(
+            after.configs.is_empty(),
+            "both non-copy twin entries are gone"
+        );
         cleanup(&tmp);
     }
 
@@ -3839,15 +5089,35 @@ included_routes = ["0.0.0.0/0"]
     #[test]
     fn is_deliberate_copy_covers_numbered_label_and_flag() {
         // Durable flag wins regardless of name/path.
-        assert!(is_deliberate_copy(true, "Мой запасной", "C:/app/TrustTunnel_swift-fox-backup.toml"));
+        assert!(is_deliberate_copy(
+            true,
+            "Мой запасной",
+            "C:/app/TrustTunnel_swift-fox-backup.toml"
+        ));
         // Numbered «(копия 2)» label (the old .contains("(копия)") missed this).
-        assert!(is_deliberate_copy(false, "Россия (копия 2)", "C:/app/whatever.toml"));
+        assert!(is_deliberate_copy(
+            false,
+            "Россия (копия 2)",
+            "C:/app/whatever.toml"
+        ));
         // Plain «(копия)» label still flagged.
-        assert!(is_deliberate_copy(false, "Россия (копия)", "C:/app/whatever.toml"));
+        assert!(is_deliberate_copy(
+            false,
+            "Россия (копия)",
+            "C:/app/whatever.toml"
+        ));
         // Filename `-copy` suffix still flagged.
-        assert!(is_deliberate_copy(false, "Россия", "C:/app/TrustTunnel_swift-fox-copy.toml"));
+        assert!(is_deliberate_copy(
+            false,
+            "Россия",
+            "C:/app/TrustTunnel_swift-fox-copy.toml"
+        ));
         // A genuine twin: no flag, no label marker, no suffix → NOT a copy.
-        assert!(!is_deliberate_copy(false, "Россия", "C:/app/trusttunnel_client.toml"));
+        assert!(!is_deliberate_copy(
+            false,
+            "Россия",
+            "C:/app/trusttunnel_client.toml"
+        ));
     }
 
     /// B6 DELETE + WR-03: the orphan-on-failure safety survives inside the identity-sweep path — if
@@ -3876,24 +5146,47 @@ included_routes = ["0.0.0.0/0"]
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "locked".into(), name: "Россия".into(), path: dir_as_path.to_string_lossy().to_string(), order: 0, last_used: true, copy: false },
-                    ConfigEntry { id: "sibling".into(), name: "Россия".into(), path: sibling.to_string_lossy().to_string(), order: 1, last_used: false, copy: false },
+                    ConfigEntry {
+                        id: "locked".into(),
+                        name: "Россия".into(),
+                        path: dir_as_path.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: true,
+                        copy: false,
+                    },
+                    ConfigEntry {
+                        id: "sibling".into(),
+                        name: "Россия".into(),
+                        path: sibling.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: false,
+                        copy: false,
+                    },
                 ],
             },
         )
         .unwrap();
 
         let result = delete_config_in_dir(&tmp, "locked");
-        assert!(result.is_err(), "delete must surface the error when the target file cannot be removed");
+        assert!(
+            result.is_err(),
+            "delete must surface the error when the target file cannot be removed"
+        );
         // The unremovable file must STILL be tracked (no orphaned password-bearing file).
-        assert!(dir_as_path.is_dir(), "the unremovable path must still exist");
+        assert!(
+            dir_as_path.is_dir(),
+            "the unremovable path must still exist"
+        );
         let after = read_manifest(&tmp).unwrap();
         assert!(
             after.configs.iter().any(|c| c.id == "locked"),
             "the entry for the file we could not remove must be re-inserted (no orphan)"
         );
         // The readable sibling was untouched (the failed target has no identity, so no sweep).
-        assert!(sibling.exists(), "an unrelated sibling must not be swept when the target fails");
+        assert!(
+            sibling.exists(),
+            "an unrelated sibling must not be swept when the target fails"
+        );
         cleanup(&tmp);
     }
 
@@ -3948,8 +5241,22 @@ included_routes = ["0.0.0.0/0"]
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "stale".into(), name: "Россия".into(), path: outside.to_string_lossy().to_string(), order: 0, last_used: false, copy: false },
-                    ConfigEntry { id: "live".into(), name: "Россия".into(), path: inside.to_string_lossy().to_string(), order: 1, last_used: true, copy: false },
+                    ConfigEntry {
+                        id: "stale".into(),
+                        name: "Россия".into(),
+                        path: outside.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: false,
+                        copy: false,
+                    },
+                    ConfigEntry {
+                        id: "live".into(),
+                        name: "Россия".into(),
+                        path: inside.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: true,
+                        copy: false,
+                    },
                 ],
             },
         )
@@ -4024,8 +5331,22 @@ included_routes = ["0.0.0.0/0"]
             &Manifest {
                 schema_version: MANIFEST_SCHEMA_VERSION,
                 configs: vec![
-                    ConfigEntry { id: "locked".into(), name: "Россия".into(), path: locked.to_string_lossy().to_string(), order: 0, last_used: false, copy: false },
-                    ConfigEntry { id: "target".into(), name: "Россия".into(), path: target.to_string_lossy().to_string(), order: 1, last_used: true, copy: false },
+                    ConfigEntry {
+                        id: "locked".into(),
+                        name: "Россия".into(),
+                        path: locked.to_string_lossy().to_string(),
+                        order: 0,
+                        last_used: false,
+                        copy: false,
+                    },
+                    ConfigEntry {
+                        id: "target".into(),
+                        name: "Россия".into(),
+                        path: target.to_string_lossy().to_string(),
+                        order: 1,
+                        last_used: true,
+                        copy: false,
+                    },
                 ],
             },
         )
@@ -4054,7 +5375,10 @@ included_routes = ["0.0.0.0/0"]
         drop(_lock);
         cleanup(&tmp);
 
-        assert!(result.is_err(), "a sweep with an undeletable member must fail");
+        assert!(
+            result.is_err(),
+            "a sweep with an undeletable member must fail"
+        );
         assert!(
             target_survived,
             "THE DEFECT, with no migration involved: the loop walked past the file it could not \
@@ -4070,75 +5394,102 @@ included_routes = ["0.0.0.0/0"]
         );
     }
 
-    /// Truth (IN-01): repeated last-used switches keep orders dense (0..n), never climbing
-    /// monotonically. Replicates the NEW set_last_used transform and asserts the order set
-    /// is exactly {0,1,...,n-1} after each switch, with the selected config at 0.
+    /// E-04 (update from 3.2.0): a 3.2.0 install has a manifest whose orders were rewritten
+    /// last-used-first on every connect, and an app_settings.json that predates `failover_order`.
+    /// With no migration step «Подключение» shows the CURRENT manifest order, and the failover
+    /// order (stored list empty) is that same order.
     #[test]
-    fn set_last_used_keeps_orders_dense() {
-        let mut configs = vec![
-            ConfigEntry { id: "a".into(), name: "A".into(), path: "a".into(), order: 0, last_used: true, copy: false },
-            ConfigEntry { id: "b".into(), name: "B".into(), path: "b".into(), order: 1, last_used: false, copy: false },
-            ConfigEntry { id: "c".into(), name: "C".into(), path: "c".into(), order: 2, last_used: false, copy: false },
-        ];
-
-        // The NEW dense re-normalize transform (mirrors set_last_used).
-        let apply = |configs: &mut Vec<ConfigEntry>, id: &str| {
-            for c in configs.iter_mut() {
-                c.last_used = c.id == id;
-            }
-            let sel = id.to_string();
-            configs.sort_by(|a, b| {
-                let a_sel = a.id == sel;
-                let b_sel = b.id == sel;
-                b_sel.cmp(&a_sel).then(a.order.cmp(&b.order))
-            });
-            for (i, c) in configs.iter_mut().enumerate() {
-                c.order = i as u32;
-            }
-        };
-
-        // Switch many times — orders must stay {0,1,2}, never grow.
-        for id in ["b", "c", "a", "b", "c", "a", "b"] {
-            apply(&mut configs, id);
-            let mut orders: Vec<u32> = configs.iter().map(|c| c.order).collect();
-            orders.sort_unstable();
-            assert_eq!(orders, vec![0, 1, 2], "orders must be dense after switching to {id}");
-            // Exactly one last_used, and it is at order 0.
-            assert_eq!(configs.iter().filter(|c| c.last_used).count(), 1);
-            let lead = configs.iter().find(|c| c.last_used).unwrap();
-            assert_eq!(lead.order, 0, "last-used config must be at order 0");
-            assert_eq!(lead.id, id, "the switched-to config is last-used");
+    fn a_3_2_0_install_starts_both_lists_in_the_current_manifest_order() {
+        let tmp = tempdir();
+        let mut paths = Vec::new();
+        for id in ["x", "y", "z"] {
+            let p = write_toml(
+                &tmp,
+                &format!("{id}.toml"),
+                &sample_config(Some(id), &format!("{id}.example.com"), "u", "pw"),
+            );
+            paths.push(p.to_string_lossy().replace('\\', "/"));
         }
+        // configs.json as 3.2.0 left it: x was connected last, so it sits at order 0.
+        let configs_json = format!(
+            r#"{{"schema_version":{ver},"configs":[
+                {{"id":"x","name":"X","path":"{px}","order":0,"last_used":true}},
+                {{"id":"y","name":"Y","path":"{py}","order":1,"last_used":false}},
+                {{"id":"z","name":"Z","path":"{pz}","order":2,"last_used":false}}]}}"#,
+            ver = MANIFEST_SCHEMA_VERSION,
+            px = paths[0],
+            py = paths[1],
+            pz = paths[2],
+        );
+        std::fs::write(tmp.join(MANIFEST_FILENAME), configs_json).unwrap();
+        // app_settings.json from 3.2.0: the master switch and the exclusions, no failover_order.
+        let settings: crate::app_settings::AppSettings = serde_json::from_str(
+            r#"{"geodata_auto_update":true,"failover_enabled":true,"failover_excluded_ids":["z"]}"#,
+        )
+        .unwrap();
+        assert!(
+            settings.failover_order.is_empty(),
+            "a 3.2.0 file carries no stored order"
+        );
+
+        let listed: Vec<String> = list_configs_in_dir(&tmp)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["x", "y", "z"],
+            "«Подключение» shows the current manifest order"
+        );
+
+        let manifest_ids: Vec<String> = read_manifest(&tmp)
+            .unwrap()
+            .configs
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(
+            crate::lifecycle::effective_failover_order(&manifest_ids, &settings.failover_order),
+            vec!["x", "y", "z"],
+            "the failover order is the same current order, with no migration"
+        );
+        assert_eq!(
+            settings.failover_excluded_ids,
+            vec!["z"],
+            "the existing exclusions carry over"
+        );
+        cleanup(&tmp);
     }
 
-    /// F5 (17-review) — SELF-NOTIFY CONTRACT. `set_last_used` and `reorder_configs` MUST explicitly
-    /// emit `configs-changed` after their write, because the PP-5 window their atomic write arms
-    /// suppresses the fs-watcher echo AND their FE callers (`markLastUsed`, `persistOrder`) are
-    /// fire-and-forget with no list re-fetch, with IN-49's tab-switch reload backstop gone — so the
-    /// suppressed echo was the ONLY live refresh. A real emit needs a Tauri runtime + data dir (the
-    /// same reason the reorder tests use in-memory transforms — line ~2766), so we assert the
+    /// F5 (17-review) — SELF-NOTIFY CONTRACT. `set_last_used` MUST explicitly emit
+    /// `configs-changed` after its write, because the PP-5 window its atomic write arms suppresses
+    /// the fs-watcher echo AND its FE caller (`markLastUsed`) is fire-and-forget with no list
+    /// re-fetch, with IN-49's tab-switch reload backstop gone — so the suppressed echo was the ONLY
+    /// live refresh. A real emit needs a Tauri runtime + data dir (the
+    /// same reason the order tests use in-memory transforms), so we assert the
     /// contract at the SOURCE level: each command takes `app: tauri::AppHandle` and, inside its body,
-    /// calls `app.emit("configs-changed", ())`. A future edit dropping either the param or the emit
-    /// (re-stranding the Connection list — the F5 regression) fails this test. Mirrors the existing
-    /// D-29 source-discipline spy shape (`..._never_logs_the_password_d29`).
+    /// emits the `configs-changed` event on `app`. A future edit dropping either the param or the
+    /// emit (re-stranding the Connection list — the F5 regression) fails this test. Mirrors the
+    /// existing D-29 source-discipline spy shape (`..._never_logs_the_password_d29`).
     #[test]
-    fn f5_set_last_used_and_reorder_self_emit_configs_changed() {
+    fn f5_set_last_used_self_emits_configs_changed() {
         let src = include_str!("manifest.rs");
 
-        // Extract a function's body slice: from its `pub fn <name>(` to the start of the NEXT
-        // `#[tauri::command]` (both commands are the last two commands before the tests module, and
-        // each is immediately followed by another `#[tauri::command]` or the tests boundary).
+        // A function's body slice: from its `pub fn <name>(` to its closing brace, which is the
+        // first line that is exactly `}` after the signature (top-level fns close at column 0,
+        // nested blocks are indented). Cutting at the next `#[tauri::command]` instead let the
+        // slice run on into this tests module whenever the command was the last one in the file,
+        // so the needle below matched text in the test's own comments and the guard went vacuous.
         fn body_after<'a>(src: &'a str, sig_needle: &str) -> &'a str {
             let start = src.find(sig_needle).unwrap_or_else(|| {
                 panic!("expected to find `{sig_needle}` — did the signature change?")
             });
             let rest = &src[start..];
-            // Cut at the next command attribute (or the tests module) so we scan only THIS body.
-            let end = rest[sig_needle.len()..]
-                .find("#[tauri::command]")
-                .or_else(|| rest.find("mod tests"))
-                .map(|i| i + sig_needle.len())
-                .unwrap_or(rest.len());
+            let end = rest
+                .find("\n}\n")
+                .map(|i| i + 3)
+                .unwrap_or_else(|| panic!("no closing brace found after `{sig_needle}`"));
             &rest[..end]
         }
 
@@ -4149,7 +5500,6 @@ included_routes = ["0.0.0.0/0"]
         // add a manifest mutator and this test does not mention it, that is the bug, not the test.
         for sig in [
             "pub fn set_last_used(app: tauri::AppHandle, id: String)",
-            "pub fn reorder_configs(app: tauri::AppHandle, ids: Vec<String>)",
             "pub fn delete_config(app: tauri::AppHandle, id: String)",
             "pub fn add_config(app: tauri::AppHandle, path: String)",
             "pub fn duplicate_config(app: tauri::AppHandle, id: String)",
@@ -4222,7 +5572,24 @@ included_routes = ["0.0.0.0/0"]
     /// Truth: an EMPTY hostname + a bare-IP addresses[0] → the IP.
     #[test]
     fn derive_display_host_empty_hostname_uses_ip() {
-        assert_eq!(derive_display_host("", Some("203.0.113.7:443")), "203.0.113.7");
+        assert_eq!(
+            derive_display_host("", Some("203.0.113.7:443")),
+            "203.0.113.7"
+        );
+    }
+
+    /// A server without a domain of its own that is reached by a name shows that name, not the
+    /// stand-in every such server carries.
+    #[test]
+    fn the_stand_in_name_never_goes_before_an_address() {
+        assert_eq!(
+            derive_display_host("trusttunnel.local", Some("vpn.example.com:443")),
+            "vpn.example.com"
+        );
+        assert_eq!(
+            derive_display_host("trusttunnel.local", None),
+            "trusttunnel.local"
+        );
     }
 
     /// Truth: a REAL domain hostname wins over the address (globe preserved) — the domain is
@@ -4230,7 +5597,7 @@ included_routes = ["0.0.0.0/0"]
     #[test]
     fn derive_display_host_real_domain_wins() {
         assert_eq!(
-            derive_display_host("vpn.example.com", Some("1.2.3.4:443")),
+            derive_display_host("vpn.example.com", Some("203.0.113.4:443")),
             "vpn.example.com"
         );
     }
@@ -4277,10 +5644,20 @@ included_routes = ["0.0.0.0/0"]
 
         // 3a. The rewritten TOML is a FULL-TUNNEL TUN config — no SOCKS listener remains, and the
         //     synthesized tun block routes everything (0.0.0.0/0).
-        let doc: toml::Value = toml::from_str(&normalized).expect("normalized config is valid TOML");
-        let listener = doc.get("listener").and_then(|l| l.as_table()).expect("[listener] present");
-        assert!(listener.get("socks").is_none(), "the SOCKS listener must be gone:\n{normalized}");
-        let tun = listener.get("tun").and_then(|t| t.as_table()).expect("[listener.tun] synthesized");
+        let doc: toml::Value =
+            toml::from_str(&normalized).expect("normalized config is valid TOML");
+        let listener = doc
+            .get("listener")
+            .and_then(|l| l.as_table())
+            .expect("[listener] present");
+        assert!(
+            listener.get("socks").is_none(),
+            "the SOCKS listener must be gone:\n{normalized}"
+        );
+        let tun = listener
+            .get("tun")
+            .and_then(|t| t.as_table())
+            .expect("[listener.tun] synthesized");
         let routes: Vec<&str> = tun
             .get("included_routes")
             .and_then(|r| r.as_array())
@@ -4292,9 +5669,18 @@ included_routes = ["0.0.0.0/0"]
         );
 
         // 3b. The endpoint + credentials are preserved verbatim through the conversion.
-        let ep = doc.get("endpoint").and_then(|e| e.as_table()).expect("[endpoint] preserved");
-        assert_eq!(ep.get("hostname").and_then(|v| v.as_str()), Some("de1.example.com"));
-        assert_eq!(ep.get("username").and_then(|v| v.as_str()), Some("swift-fox"));
+        let ep = doc
+            .get("endpoint")
+            .and_then(|e| e.as_table())
+            .expect("[endpoint] preserved");
+        assert_eq!(
+            ep.get("hostname").and_then(|v| v.as_str()),
+            Some("de1.example.com")
+        );
+        assert_eq!(
+            ep.get("username").and_then(|v| v.as_str()),
+            Some("swift-fox")
+        );
         assert_eq!(
             ep.get("password").and_then(|v| v.as_str()),
             Some("legacy-SOCKS-secret"),
@@ -4303,7 +5689,8 @@ included_routes = ["0.0.0.0/0"]
 
         // 4. The SUMMARIZE path reads the now-TUN config as a normal card (host/user survive; the
         //    password is never surfaced in the summary — D-29).
-        let summary = summarize_unchecked(&path.to_string_lossy()).expect("summarize normalized config");
+        let summary =
+            summarize_unchecked(&path.to_string_lossy()).expect("summarize normalized config");
         assert_eq!(summary.host, "de1.example.com");
         assert_eq!(summary.display_host, "de1.example.com"); // real domain → globe (no IP glyph)
         assert_eq!(summary.user, "swift-fox");
@@ -4354,7 +5741,10 @@ included_routes = ["0.0.0.0/0"]
         );
         let s = summarize_unchecked(&p.to_string_lossy()).expect("summary");
         assert_eq!(s.host, "trusttunnel.local", "host stays the RAW dedup key");
-        assert_eq!(s.display_host, "203.0.113.141", "display_host is the real IP");
+        assert_eq!(
+            s.display_host, "203.0.113.141",
+            "display_host is the real IP"
+        );
         cleanup(&tmp);
     }
 
@@ -4365,7 +5755,7 @@ included_routes = ["0.0.0.0/0"]
         let p = write_toml(
             &tmp,
             "cfg.toml",
-            &config_with_addresses("vpn.example.com", "u", &["1.2.3.4:443"]),
+            &config_with_addresses("vpn.example.com", "u", &["203.0.113.4:443"]),
         );
         let s = summarize_unchecked(&p.to_string_lossy()).expect("summary");
         assert_eq!(s.host, "vpn.example.com");
@@ -4373,28 +5763,83 @@ included_routes = ["0.0.0.0/0"]
         cleanup(&tmp);
     }
 
-    /// REGRESSION (gap 5a, threat T-16-07-01): adding display_host must NOT re-key dedup/identity.
-    /// Two entries with the SAME fake SNI (hostname="trusttunnel.local") + SAME user + SAME IP still
-    /// key IDENTICALLY on ("trusttunnel.local","u") — proving identity_key_of and
-    /// find_duplicate_by_host_user still read the RAW host, not the IP (no DATA-LOSS re-keying).
+    /// 40-25 (D-25, E-16): the five shapes of `[endpoint] addresses` a profile may carry once the
+    /// wizard writes a second, IPv6 address. Documentation-range values only. Columns: shape name,
+    /// hostname, addresses, display host. Index 0 keeps today's meaning, so a pair
+    /// written as [IPv4, IPv6] reads exactly like the IPv4-only profile it replaces.
+    #[allow(clippy::type_complexity)]
+    const TWO_ADDRESS_SHAPES: &[(&str, &str, &[&str], &str)] = &[
+        (
+            "A [IPv4, IPv6]",
+            "trusttunnel.local",
+            &["203.0.113.10:443", "[2001:db8::10]:443"],
+            "203.0.113.10",
+        ),
+        (
+            "B [IPv6, IPv4]",
+            "trusttunnel.local",
+            &["[2001:db8::10]:443", "203.0.113.10:443"],
+            "[2001:db8::10]",
+        ),
+        (
+            "C [IPv6]",
+            "trusttunnel.local",
+            &["[2001:db8::10]:443"],
+            "[2001:db8::10]",
+        ),
+        (
+            "D [name]",
+            "vpn.example.com",
+            &["vpn.example.com:443"],
+            "vpn.example.com",
+        ),
+        (
+            "E [IPv4]",
+            "trusttunnel.local",
+            &["203.0.113.10:443"],
+            "203.0.113.10",
+        ),
+    ];
+
+    /// 40-25 (E-16): the card display value of every shape reads the first entry (brackets kept); a raw
+    /// hostname stays the dedup key.
     #[test]
-    fn dedup_identity_unchanged_after_display_host() {
+    fn two_address_profiles_show_the_first_entry() {
+        for (shape, hostname, addresses, display) in TWO_ADDRESS_SHAPES {
+            let content = config_with_addresses(hostname, "u", addresses);
+            assert_eq!(
+                derive_display_host(hostname, addresses.first().copied()),
+                *display,
+                "display host, shape {shape}"
+            );
+            let tmp = tempdir();
+            let p = write_toml(&tmp, "cfg.toml", &content);
+            let summary = summarize_unchecked(&p.to_string_lossy()).expect("summary");
+            assert_eq!(
+                summary.display_host, *display,
+                "summary display host, shape {shape}"
+            );
+            assert_eq!(summary.host, *hostname, "raw host stays, shape {shape}");
+            cleanup(&tmp);
+        }
+    }
+
+    /// REGRESSION (gap 5a, threat T-16-07-01): two files of ONE server without a domain (the same
+    /// stand-in hostname, the same address, the same login) stay one server for the list, the
+    /// import and the delete sweep.
+    #[test]
+    fn two_files_of_one_server_without_a_domain_stay_one_server() {
         let tmp = tempdir();
         let content = config_with_addresses("trusttunnel.local", "u", &["203.0.113.141:443"]);
         let a = write_toml(&tmp, "a.toml", &content);
         let b = write_toml(&tmp, "b.toml", &content);
 
-        // identity_key_of keys off the RAW host + user — NOT the IP display_host.
         let ka = identity_key_of(&a.to_string_lossy()).expect("key a");
         let kb = identity_key_of(&b.to_string_lossy()).expect("key b");
         assert_eq!(ka, kb, "same-SNI+user copies still key identically");
-        assert_eq!(
-            ka,
-            ("trusttunnel.local".to_string(), "u".to_string()),
-            "the identity key is the RAW host+user, never the IP"
-        );
+        assert_eq!(ka, ("203.0.113.141".to_string(), "u".to_string()));
 
-        // find_duplicate_by_host_user still matches on the RAW host, not the IP display value.
+        // The import finds the entry by what it reads out of the incoming text.
         let manifest = Manifest {
             configs: vec![ConfigEntry {
                 id: "id-a".to_string(),
@@ -4407,14 +5852,215 @@ included_routes = ["0.0.0.0/0"]
             ..Default::default()
         };
         write_manifest_atomic(&tmp, &manifest).unwrap();
-        assert!(
-            find_duplicate_by_host_user(&tmp, "trusttunnel.local", "u").is_some(),
-            "dup match still keys on the RAW host (trusttunnel.local), not the IP"
+        let (host, user) = host_user_from_content(&content);
+        assert!(find_duplicate_by_host_user(&tmp, &host, &user).is_some());
+        // The same login on another server without a domain is not a copy.
+        let other = config_with_addresses("trusttunnel.local", "u", &["198.51.100.7:443"]);
+        let (host, user) = host_user_from_content(&other);
+        assert!(find_duplicate_by_host_user(&tmp, &host, &user).is_none());
+        cleanup(&tmp);
+    }
+
+    /// Every server without a domain carries the same stand-in hostname. With one login on two of
+    /// them the second card was hidden and «Удалить» on the first one deleted both profiles.
+    #[test]
+    fn deleting_a_server_without_a_domain_leaves_the_other_one_alone() {
+        let tmp = tempdir();
+        let text = |address| config_with_addresses("trusttunnel.local", "u", &[address]);
+        let first = write_toml(&tmp, "DE_TrustTunnel_u.toml", &text("203.0.113.141:443"));
+        let twin = write_toml(&tmp, "trusttunnel_client.toml", &text("203.0.113.141:443"));
+        let other = write_toml(&tmp, "NL_TrustTunnel_u.toml", &text("198.51.100.7:443"));
+        for path in [&first, &twin, &other] {
+            append_config_to_manifest(&tmp, &path.to_string_lossy()).unwrap();
+        }
+        let entries = read_manifest(&tmp).unwrap().configs;
+        assert_ne!(
+            failover_identity_of(&entries[0]),
+            failover_identity_of(&entries[2]),
+            "the walk visits both servers"
         );
+
+        delete_config_in_dir(&tmp, &entries[0].id).unwrap();
+
         assert!(
-            find_duplicate_by_host_user(&tmp, "203.0.113.141", "u").is_none(),
-            "the IP is NOT the dedup key — it must not match"
+            !first.exists() && !twin.exists(),
+            "both files of one server"
         );
+        assert!(other.exists(), "the other server keeps its profile");
+        let left = read_manifest(&tmp).unwrap().configs;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, entries[2].id);
+        cleanup(&tmp);
+    }
+
+    // ─── The file the wizard writes a profile into ──────────────────────────────────────────
+
+    /// The branded name holds the login only, so a second server with the same login must get a
+    /// file of its own: the first profile and its stored password stay.
+    #[test]
+    fn the_wizard_never_writes_over_the_profile_of_another_server() {
+        let tmp = tempdir();
+        let name = "TrustTunnel_u.toml";
+        let path_for = |host: &str, addresses: &[&str], ssh: &str| {
+            wizard_profile_path(
+                &tmp,
+                name,
+                &config_with_addresses(host, "u", addresses),
+                ssh,
+            )
+        };
+        let first = ("one.example.com", ["one.example.com:443"], "203.0.113.1");
+        assert_eq!(
+            path_for(first.0, &first.1, first.2),
+            tmp.join(name),
+            "a free name is taken"
+        );
+        write_toml(&tmp, name, &config_with_addresses(first.0, "u", &first.1));
+
+        // Another server: with a domain, and without one.
+        let second = tmp.join("TrustTunnel_u-2.toml");
+        assert_eq!(
+            path_for("two.example.com", &["two.example.com:443"], "203.0.113.2"),
+            second
+        );
+        let bare = ("trusttunnel.local", ["203.0.113.2:443"], "203.0.113.2");
+        assert_eq!(path_for(bare.0, &bare.1, bare.2), second);
+        write_toml(
+            &tmp,
+            "TrustTunnel_u-2.toml",
+            &config_with_addresses(bare.0, "u", &bare.1),
+        );
+        assert_eq!(
+            path_for("trusttunnel.local", &["203.0.113.3:443"], "203.0.113.3"),
+            tmp.join("TrustTunnel_u-3.toml"),
+            "the stand-in name is no proof of the same server"
+        );
+
+        // The export that follows an install meets the file the install wrote.
+        assert_eq!(path_for(first.0, &first.1, first.2), tmp.join(name));
+        assert_eq!(path_for(bare.0, &bare.1, bare.2), second);
+        cleanup(&tmp);
+    }
+
+    /// The same server set up again keeps its file, also when it got a domain or another port.
+    #[test]
+    fn a_server_set_up_again_keeps_its_file() {
+        let tmp = tempdir();
+        let name = "TrustTunnel_u.toml";
+        let before = config_with_addresses("trusttunnel.local", "u", &["203.0.113.1:443"]);
+        write_toml(&tmp, name, &before);
+        for (host, address) in [
+            ("trusttunnel.local", "203.0.113.1:8443"),
+            ("new.example.com", "new.example.com:443"),
+        ] {
+            let after = config_with_addresses(host, "u", &[address]);
+            assert_eq!(
+                wizard_profile_path(&tmp, name, &after, "203.0.113.1"),
+                tmp.join(name),
+                "{host}"
+            );
+        }
+        cleanup(&tmp);
+    }
+
+    /// The server with the numbered file is set up again after the one with the plain name is gone.
+    #[test]
+    fn a_numbered_file_stays_the_file_of_its_server() {
+        let tmp = tempdir();
+        let name = "TrustTunnel_u.toml";
+        let server = |host: &str| config_with_addresses(host, "u", &[&format!("{host}:443")]);
+        write_toml(&tmp, name, &server("one.example.com"));
+        write_toml(&tmp, "TrustTunnel_u-2.toml", &server("two.example.com"));
+        let file_of = |host: &str| {
+            let path = wizard_profile_path(&tmp, name, &server(host), host);
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        assert_eq!(file_of("two.example.com"), "TrustTunnel_u-2.toml");
+        assert_eq!(file_of("new.example.com"), "TrustTunnel_u-3.toml");
+        std::fs::remove_file(tmp.join(name)).unwrap();
+        assert_eq!(file_of("two.example.com"), "TrustTunnel_u-2.toml");
+        assert_eq!(file_of("new.example.com"), name, "a free name is taken");
+        cleanup(&tmp);
+
+        for (file, number) in [
+            ("TrustTunnel_u.toml", Some(1)),
+            ("trusttunnel_U-12.TOML", Some(12)),
+            ("TrustTunnel_u-1.toml", None),
+            ("TrustTunnel_u-02.toml", None),
+            ("TrustTunnel_u-+2.toml", None),
+            ("TrustTunnel_u2.toml", None),
+            ("TrustTunnel_user.toml", None),
+            ("TrustTunnel_u-2.toml.bak", None),
+        ] {
+            assert_eq!(profile_number(file, "TrustTunnel_u"), number, "{file}");
+        }
+    }
+
+    /// A copy holds the same login on the same server, and it is the user's own all the same.
+    #[test]
+    fn the_wizard_never_writes_over_a_copy_made_on_purpose() {
+        let tmp = tempdir();
+        let name = "TrustTunnel_u.toml";
+        let text = config_with_addresses("one.example.com", "u", &["one.example.com:443"]);
+        let second = write_toml(&tmp, "TrustTunnel_u-2.toml", &text);
+        for (copy, expected) in [(true, name), (false, "TrustTunnel_u-2.toml")] {
+            let manifest = Manifest {
+                configs: vec![ConfigEntry {
+                    id: "second".into(),
+                    name: "u".into(),
+                    path: second.to_string_lossy().to_string(),
+                    order: 0,
+                    last_used: true,
+                    copy,
+                }],
+                ..Manifest::default()
+            };
+            write_manifest_atomic(&tmp, &manifest).unwrap();
+            assert_eq!(
+                wizard_profile_path(&tmp, name, &text, "one.example.com"),
+                tmp.join(expected),
+                "copy: {copy}"
+            );
+        }
+        cleanup(&tmp);
+    }
+
+    /// A file that does not read, and one with another spelling of the login (Windows sees one name
+    /// there), are never written over.
+    #[test]
+    fn a_damaged_file_and_another_login_are_never_written_over() {
+        let ours = config_with_addresses("one.example.com", "u", &["one.example.com:443"]);
+        let other_login = config_with_addresses("one.example.com", "U", &["one.example.com:443"]);
+        for there in ["this is = not valid ][", other_login.as_str()] {
+            let tmp = tempdir();
+            write_toml(&tmp, "TrustTunnel_u.toml", there);
+            assert_eq!(
+                wizard_profile_path(&tmp, "TrustTunnel_u.toml", &ours, "one.example.com"),
+                tmp.join("TrustTunnel_u-2.toml")
+            );
+            cleanup(&tmp);
+        }
+    }
+
+    /// A profile with its tables written inline used to be stored and then refused: a file without
+    /// a card and a password nobody could reach.
+    #[test]
+    fn a_profile_with_inline_tables_is_a_profile_for_the_list_too() {
+        for text in [
+            "endpoint = { hostname = \"one.example.com\", username = \"u\" }\n",
+            "listener = { tun = { mtu_size = 1350 } }\n",
+            "[ endpoint ]\nhostname = \"one.example.com\"\n",
+        ] {
+            assert!(looks_like_config(text), "{text}");
+        }
+        for text in ["", "endpoint = {}\n", "name = \"x\"\n", "not = valid ]["] {
+            assert!(!looks_like_config(text), "{text}");
+        }
+        let tmp = tempdir();
+        let text = "endpoint = { hostname = \"one.example.com\", username = \"u\" }\n";
+        let (path, copy) = import_config_under_lock(&tmp, text, None).expect("imported");
+        assert!(!copy && Path::new(&path).exists());
+        assert_eq!(read_manifest(&tmp).unwrap().configs.len(), 1);
         cleanup(&tmp);
     }
 
@@ -4496,7 +6142,11 @@ included_routes = ["0.0.0.0/0"]
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|f| f.starts_with(&format!("{name}.")) && f.ends_with(".tmp") && f != &format!("{name}.tmp"))
+            .filter(|f| {
+                f.starts_with(&format!("{name}."))
+                    && f.ends_with(".tmp")
+                    && f != &format!("{name}.tmp")
+            })
             .collect();
         assert!(
             live_temps.is_empty(),
@@ -4519,7 +6169,10 @@ included_routes = ["0.0.0.0/0"]
         let bytes = b"[endpoint]\nhostname = \"de.example.com\"\n";
         atomic_write(&tmp, name, bytes).unwrap();
         let back = std::fs::read(tmp.join(name)).unwrap();
-        assert_eq!(back, bytes, "write completes through the parent-dir fsync leg and lands the file");
+        assert_eq!(
+            back, bytes,
+            "write completes through the parent-dir fsync leg and lands the file"
+        );
         cleanup(&tmp);
     }
 
@@ -4539,7 +6192,10 @@ included_routes = ["0.0.0.0/0"]
         std::fs::write(final_as_dir.join("blocker"), b"x").unwrap();
 
         let result = atomic_write(&tmp, name, b"[endpoint]\npassword = \"leak-me\"\n");
-        assert!(result.is_err(), "rename over a non-empty dir must fail the write");
+        assert!(
+            result.is_err(),
+            "rename over a non-empty dir must fail the write"
+        );
         assert!(
             !tmp.join(format!("{name}.tmp")).exists(),
             "F14: the partial `<name>.tmp` must be removed on the rename-failure path (no lingering secret)"
@@ -4563,13 +6219,19 @@ included_routes = ["0.0.0.0/0"]
         let content = format!(
             "[endpoint]\nhostname = \"de.example.com\"\nusername = \"swift-fox\"\npassword = \"{secret}\"\n"
         );
-        assert!(content.contains(secret), "fixture must carry the secret, else the spy is vacuous");
+        assert!(
+            content.contains(secret),
+            "fixture must carry the secret, else the spy is vacuous"
+        );
 
         atomic_write(&tmp, "client.toml", content.as_bytes()).unwrap();
 
         // The bytes land verbatim (the writer does not mangle or drop the content)…
         let back = std::fs::read_to_string(tmp.join("client.toml")).unwrap();
-        assert!(back.contains(secret), "the content is written verbatim to disk");
+        assert!(
+            back.contains(secret),
+            "the content is written verbatim to disk"
+        );
 
         // …and the writer's own source never interpolates the content into a log macro
         // (D-29): no `eprintln!`/`println!`/log line on the atomic-write path may reference
@@ -4603,7 +6265,11 @@ included_routes = ["0.0.0.0/0"]
     fn pp4_summarize_cache_reuses_parse_until_the_file_stamp_changes() {
         clear_summarize_cache();
         let tmp = tempdir();
-        let path = write_toml(&tmp, "TrustTunnel_cache.toml", &sample_config(Some("First"), "h.win", "u1", "pw1"));
+        let path = write_toml(
+            &tmp,
+            "TrustTunnel_cache.toml",
+            &sample_config(Some("First"), "h.win", "u1", "pw1"),
+        );
         let path_s = path.to_string_lossy().to_string();
 
         // First call: cold cache → parses "First".
@@ -4612,11 +6278,18 @@ included_routes = ["0.0.0.0/0"]
 
         // Overwrite with DIFFERENT content AND a different length (name len differs) so the stamp
         // changes; the cache must invalidate and re-parse the new name.
-        std::fs::write(&path, sample_config(Some("Second-longer-name"), "h.win", "u2", "pw2")).unwrap();
+        std::fs::write(
+            &path,
+            sample_config(Some("Second-longer-name"), "h.win", "u2", "pw2"),
+        )
+        .unwrap();
         // Some filesystems have coarse mtime granularity; the length change alone flips the stamp
         // (FileStamp compares BOTH mtime and len), so this is deterministic regardless of clock res.
         let b = summarize_cached(&path_s).unwrap();
-        assert_eq!(b.name, "Second-longer-name", "a changed stamp must re-parse, not serve the stale cache");
+        assert_eq!(
+            b.name, "Second-longer-name",
+            "a changed stamp must re-parse, not serve the stale cache"
+        );
         assert_eq!(b.user, "u2");
 
         // Third call, no change since `b`: same stamp → the cache serves the parsed `b` verbatim.
@@ -4635,7 +6308,10 @@ included_routes = ["0.0.0.0/0"]
         let tmp = tempdir();
         let missing = tmp.join("does_not_exist.toml");
         let r = summarize_cached(&missing.to_string_lossy());
-        assert!(r.is_err(), "a missing file errors (no cache entry, no panic)");
+        assert!(
+            r.is_err(),
+            "a missing file errors (no cache entry, no panic)"
+        );
         cleanup(&tmp);
     }
 
@@ -4663,7 +6339,9 @@ included_routes = ["0.0.0.0/0"]
         cleanup(&tmp);
 
         // Expired direction: force the last write far into the past → treated as external → emit.
-        force_last_expected_write(Some(Instant::now() - (SELF_ECHO_SUPPRESS + Duration::from_secs(1))));
+        force_last_expected_write(Some(
+            Instant::now() - (SELF_ECHO_SUPPRESS + Duration::from_secs(1)),
+        ));
         assert!(
             !within_self_echo_window(),
             "an expired window is treated as an external change (echo emitted)"
@@ -4677,8 +6355,1146 @@ included_routes = ["0.0.0.0/0"]
     #[test]
     fn pp6_active_config_path_registers_and_clears() {
         set_active_config_path("C:/app/configs/germany.toml".to_string());
-        assert_eq!(active_config_path().as_deref(), Some("C:/app/configs/germany.toml"));
+        assert_eq!(
+            active_config_path().as_deref(),
+            Some("C:/app/configs/germany.toml")
+        );
         clear_active_config_path();
-        assert_eq!(active_config_path(), None, "unwatch clears the active path (watcher stops emitting)");
+        assert_eq!(
+            active_config_path(),
+            None,
+            "unwatch clears the active path (watcher stops emitting)"
+        );
+    }
+
+    // ─── Phase 36 (O-5): the failover walk's «one server» identity ────────────────────────────
+
+    fn failover_entry(id: &str, path: &Path, copy: bool) -> ConfigEntry {
+        ConfigEntry {
+            id: id.into(),
+            name: id.to_uppercase(),
+            path: path.to_string_lossy().into_owned(),
+            order: 0,
+            last_used: false,
+            copy,
+        }
+    }
+
+    /// Two migration twins (same host + user, neither a copy) share one identity, so the walk
+    /// treats them as one server; the key is normalized the same way as the frontend's.
+    #[test]
+    fn failover_identity_is_shared_by_a_migration_twin_pair() {
+        let tmp = tempdir();
+        let a = write_toml(
+            &tmp,
+            "trusttunnel_client.toml",
+            &config_with_addresses("Vpn.Example.com", "User", &["203.0.113.4:443"]),
+        );
+        let b = write_toml(
+            &tmp,
+            "TrustTunnel_user.toml",
+            &config_with_addresses("vpn.example.com", " user ", &["203.0.113.4:443"]),
+        );
+        let ia = failover_identity_of(&failover_entry("a", &a, false));
+        let ib = failover_identity_of(&failover_entry("b", &b, false));
+        assert_eq!(ia, Some("vpn.example.com\0user".to_string()));
+        assert_eq!(ia, ib, "twins must key identically");
+        cleanup(&tmp);
+    }
+
+    /// A deliberate copy (durable flag, or the copy name / filename markers) has no identity: it is
+    /// its own walk step, exactly as it is its own card in «Подключение».
+    #[test]
+    fn failover_identity_is_none_for_a_deliberate_copy() {
+        let tmp = tempdir();
+        let content = config_with_addresses("vpn.example.com", "u", &["203.0.113.4:443"]);
+        let flagged = write_toml(&tmp, "plain.toml", &content);
+        assert_eq!(
+            failover_identity_of(&failover_entry("f", &flagged, true)),
+            None
+        );
+        let by_name = write_toml(&tmp, "server-copy.toml", &content);
+        assert_eq!(
+            failover_identity_of(&failover_entry("n", &by_name, false)),
+            None
+        );
+        cleanup(&tmp);
+    }
+
+    /// WR-02 (manifest review): an imported same-server copy keeps the branded filename, and the
+    /// owner then renames it, so neither the name nor the filename carries a marker any more. The
+    /// stored flag alone makes it a copy, and `list_configs` must hand that flag to the frontend so
+    /// the settings list keeps the row the walk keeps (O-5: one identity for both).
+    #[test]
+    fn a_renamed_imported_copy_is_its_own_step_and_the_list_exposes_the_flag() {
+        let tmp = tempdir();
+        let content = config_with_addresses("vpn.example.com", "u", &["203.0.113.4:443"]);
+        let original = write_toml(&tmp, "TrustTunnel_u.toml", &content);
+        let copy = write_toml(&tmp, "other.toml", &content);
+        let mut renamed = failover_entry("copy", &copy, true);
+        renamed.name = "Запасной".into();
+        renamed.order = 1;
+        let mut base = failover_entry("orig", &original, false);
+        base.name = "Россия".into();
+        assert_eq!(
+            failover_identity_of(&renamed),
+            None,
+            "the walk keeps the copy as a step"
+        );
+        assert!(failover_identity_of(&base).is_some());
+
+        write_manifest_atomic(&tmp, &manifest_of(vec![base, renamed])).unwrap();
+        let listed = list_configs_in_dir(&tmp).unwrap();
+        let flags: Vec<(&str, bool)> = listed.iter().map(|c| (c.id.as_str(), c.copy)).collect();
+        assert_eq!(flags, vec![("orig", false), ("copy", true)]);
+        cleanup(&tmp);
+    }
+
+    /// No readable host means no identity (never collapsed): a missing file and a host-less config.
+    #[test]
+    fn failover_identity_is_none_without_a_readable_host() {
+        let tmp = tempdir();
+        let missing = tmp.join("missing.toml");
+        assert_eq!(
+            failover_identity_of(&failover_entry("m", &missing, false)),
+            None
+        );
+        let hostless = write_toml(&tmp, "hostless.toml", "[endpoint]\nusername = \"u\"\n");
+        assert_eq!(
+            failover_identity_of(&failover_entry("h", &hostless, false)),
+            None
+        );
+        cleanup(&tmp);
+    }
+
+    // ── SEC-07 watcher absorb (38-09, E-04) ────────────────────────────────────────────────────
+
+    fn event(
+        kind: notify::EventKind,
+        paths: &[&str],
+    ) -> (notify::EventKind, Vec<std::path::PathBuf>) {
+        (kind, paths.iter().map(std::path::PathBuf::from).collect())
+    }
+
+    #[test]
+    fn the_watcher_absorbs_only_created_or_changed_toml_files_directly_in_the_data_root() {
+        use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind};
+        use notify::EventKind;
+        let dir = Path::new("C:/data");
+        let created = EventKind::Create(CreateKind::File);
+        let modified = EventKind::Modify(ModifyKind::Data(DataChange::Any));
+        let removed = EventKind::Remove(RemoveKind::File);
+        let pick = |kind: &EventKind, paths: &[&str]| {
+            let (_, paths) = event(*kind, paths);
+            absorb_candidates(kind, &paths, dir)
+        };
+        let profile = std::path::PathBuf::from("C:/data/home.toml");
+        assert_eq!(
+            pick(&created, &["C:/data/home.toml"]),
+            vec![profile.clone()]
+        );
+        assert_eq!(
+            pick(&modified, &["C:/data/home.toml"]),
+            vec![profile.clone()]
+        );
+        assert_eq!(pick(&modified, &["C:/data/HOME.TOML"]).len(), 1);
+        assert!(pick(&removed, &["C:/data/home.toml"]).is_empty());
+        assert!(pick(&modified, &["C:/data/configs.json"]).is_empty());
+        assert!(pick(&modified, &["C:/data/home.toml.tmp-1"]).is_empty());
+        assert!(pick(&modified, &["C:/data/sub/home.toml"]).is_empty());
+        assert!(pick(&modified, &["C:/elsewhere/home.toml"]).is_empty());
+        assert_eq!(
+            pick(
+                &created,
+                &["C:/data/a.toml", "C:/data/skip.txt", "C:/data/b.toml"]
+            )
+            .len(),
+            2
+        );
+    }
+
+    /// The watcher callback must hand those candidates to the absorb, on a worker thread.
+    #[test]
+    fn the_configs_watcher_calls_absorb_password() {
+        let source = include_str!("manifest.rs").replace("\r\n", "\n");
+        let watcher = source
+            .split("pub fn start_configs_watcher(")
+            .nth(1)
+            .expect("the watcher")
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        assert!(
+            watcher.contains("absorb_candidates("),
+            "candidates are not filtered"
+        );
+        assert!(
+            watcher.contains("profile_store::absorb_password("),
+            "the watcher does not absorb"
+        );
+        let absorb_at = watcher.find("profile_store::absorb_password(").unwrap();
+        let spawn_at = watcher[..absorb_at]
+            .rfind("thread::spawn")
+            .expect("worker thread");
+        assert!(
+            absorb_at - spawn_at < 200,
+            "the absorb runs inline, not on a worker thread"
+        );
+    }
+
+    // ── E-03 (38-11): duplicate, rename and delete keep a profile's stored password in step ──
+
+    /// A folder of its own inside the sandbox data root, made the profile root of this thread, so
+    /// the files in it count as data-root profiles while the shared sandbox root is never swept
+    /// or listed. Whatever the test stored is removed on drop, also after a panic.
+    struct SecretSandbox {
+        dir: std::path::PathBuf,
+        tag: String,
+    }
+
+    impl SecretSandbox {
+        fn new() -> Self {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let tag = format!("e03p{}n{n}", std::process::id());
+            let dir = user_data_dir().join(format!("mf-{tag}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::profile_store::set_profile_root_for_test(Some(dir.clone()));
+            SecretSandbox { dir, tag }
+        }
+
+        fn profile(&self, name: &str, password_line: &str) -> std::path::PathBuf {
+            write_toml(
+                &self.dir,
+                &format!("{}-{name}.toml", self.tag),
+                &format!(
+                    "# TrustTunnel Client Configuration\n\n[endpoint]\n\
+                     hostname = \"{name}.example\"\nusername = \"u-{name}\"\n{password_line}\n\
+                     [listener.tun]\nmtu_size = 1280\n"
+                ),
+            )
+        }
+
+        fn store(&self, path: &Path, value: &str) {
+            crate::secret_store::put_verified(
+                crate::secret_store::SecretKind::VpnPassword,
+                &crate::profile_store::vpn_secret_key(path),
+                value,
+            )
+            .expect("the sandbox store accepts the value");
+        }
+
+        fn stored(&self, path: &Path) -> crate::secret_store::Lookup {
+            crate::secret_store::get(
+                crate::secret_store::SecretKind::VpnPassword,
+                &crate::profile_store::vpn_secret_key(path),
+            )
+        }
+
+        fn manifest_with(&self, id: &str, path: &Path) {
+            write_manifest_atomic(
+                &self.dir,
+                &manifest_of(vec![ConfigEntry {
+                    id: id.into(),
+                    name: id.into(),
+                    path: path.to_string_lossy().to_string(),
+                    order: 0,
+                    last_used: true,
+                    copy: false,
+                }]),
+            )
+            .unwrap();
+        }
+
+        /// The path of the one manifest entry that is not `known_id`.
+        fn other_entry(&self, known_id: &str) -> std::path::PathBuf {
+            let manifest = read_manifest(&self.dir).unwrap();
+            let entry = manifest
+                .configs
+                .iter()
+                .find(|c| c.id != known_id)
+                .expect("the manifest has a second entry");
+            std::path::PathBuf::from(&entry.path)
+        }
+    }
+
+    impl Drop for SecretSandbox {
+        fn drop(&mut self) {
+            // Forget while the root is still set: `forget_password` acts only on data-root
+            // profiles.
+            if let Ok(entries) = std::fs::read_dir(&self.dir) {
+                for entry in entries.flatten() {
+                    let _ = crate::profile_store::forget_password(&entry.path());
+                }
+            }
+            crate::profile_store::set_profile_root_for_test(None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn file_has_password_key(path: &Path) -> bool {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .any(|l| l.trim_start().starts_with("password"))
+    }
+
+    #[test]
+    fn duplicate_gives_the_copy_its_own_stored_password_e03() {
+        let sb = SecretSandbox::new();
+        let src = sb.profile("dup", "");
+        sb.store(&src, "x");
+        sb.manifest_with("src-1", &src);
+
+        duplicate_config_in_dir(&sb.dir, "src-1").expect("duplicate succeeds");
+
+        let copy = sb.other_entry("src-1");
+        assert_ne!(copy, src);
+        assert!(
+            !file_has_password_key(&copy),
+            "the copy file holds no password"
+        );
+        assert_eq!(
+            crate::profile_store::resolve_password(&copy),
+            Ok(Some("x".to_string()))
+        );
+        assert_eq!(
+            sb.stored(&src),
+            crate::secret_store::Lookup::Found("x".to_string()),
+            "the source keeps its secret"
+        );
+    }
+
+    #[test]
+    fn duplicate_of_a_plain_text_source_leaves_neither_file_with_a_password_e03() {
+        let sb = SecretSandbox::new();
+        let src = sb.profile("dupplain", "password = \"pw\"");
+        sb.manifest_with("src-1", &src);
+
+        duplicate_config_in_dir(&sb.dir, "src-1").expect("duplicate succeeds");
+
+        let copy = sb.other_entry("src-1");
+        for path in [&src, &copy] {
+            assert!(
+                !file_has_password_key(path),
+                "a profile file holds the password"
+            );
+            assert_eq!(
+                crate::profile_store::resolve_password(path),
+                Ok(Some("pw".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_without_a_password_never_inherits_a_stale_entry_of_the_copy_name_e03() {
+        let sb = SecretSandbox::new();
+        let src = sb.profile("dupstale", "");
+        sb.manifest_with("src-1", &src);
+        // A deleted profile once had the name the copy is about to get.
+        let stale = sb.dir.join(format!("{}-dupstale-copy.toml", sb.tag));
+        sb.store(&stale, "deleted-profile-pw");
+
+        duplicate_config_in_dir(&sb.dir, "src-1").expect("duplicate succeeds");
+
+        let copy = sb.other_entry("src-1");
+        assert_eq!(copy, stale, "the copy took the planted name");
+        assert_eq!(crate::profile_store::resolve_password(&copy), Ok(None));
+        assert_eq!(sb.stored(&copy), crate::secret_store::Lookup::Missing);
+    }
+
+    #[test]
+    fn duplicate_of_a_profile_without_a_password_succeeds_and_copies_nothing_e03() {
+        let sb = SecretSandbox::new();
+        let src = sb.profile("dupnone", "");
+        sb.manifest_with("src-1", &src);
+
+        duplicate_config_in_dir(&sb.dir, "src-1").expect("duplicate succeeds");
+
+        let copy = sb.other_entry("src-1");
+        assert_eq!(crate::profile_store::resolve_password(&copy), Ok(None));
+        assert_eq!(sb.stored(&copy), crate::secret_store::Lookup::Missing);
+    }
+
+    #[test]
+    fn rename_keeps_the_stored_password_e03() {
+        let sb = SecretSandbox::new();
+        let src = sb.profile("ren", "");
+        sb.store(&src, "x");
+        sb.manifest_with("src-1", &src);
+
+        rename_config_in_dir(&sb.dir, "src-1", "Renamed").expect("rename succeeds");
+
+        assert!(std::fs::read_to_string(&src).unwrap().contains("Renamed"));
+        assert_eq!(
+            crate::profile_store::resolve_password(&src),
+            Ok(Some("x".to_string()))
+        );
+    }
+
+    #[test]
+    fn delete_removes_the_file_and_its_stored_password_e03() {
+        let sb = SecretSandbox::new();
+        let src = sb.profile("del", "");
+        sb.store(&src, "x");
+        sb.manifest_with("src-1", &src);
+
+        delete_config_in_dir(&sb.dir, "src-1").expect("delete succeeds");
+
+        assert!(!src.exists(), "the file is gone");
+        assert_eq!(sb.stored(&src), crate::secret_store::Lookup::Missing);
+    }
+
+    #[test]
+    fn deleting_a_sub_folder_profile_keeps_the_root_twins_password_e08() {
+        let sb = SecretSandbox::new();
+        let root_profile = sb.profile("twin", "");
+        sb.store(&root_profile, "root-pw");
+        // A profile of another server in a sub-folder of the data root under the same file name
+        // (another server, so the same-server twin sweep leaves the root profile alone). Its store
+        // key is the root profile's key, but only a profile directly in the data root has a
+        // stored password (E-08), so the delete must not touch that entry.
+        let sub = sb.dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let twin = write_toml(
+            &sub,
+            &root_profile.file_name().unwrap().to_string_lossy(),
+            "[endpoint]\nhostname = \"other.example\"\nusername = \"u-other\"\n\
+             password = \"sub-pw\"\n\n[listener.tun]\nmtu_size = 1280\n",
+        );
+        let entry = |id: &str, path: &Path, order: u32| ConfigEntry {
+            id: id.into(),
+            name: id.into(),
+            path: path.to_string_lossy().to_string(),
+            order,
+            last_used: false,
+            copy: false,
+        };
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![
+                entry("root-1", &root_profile, 0),
+                entry("sub-1", &twin, 1),
+            ]),
+        )
+        .unwrap();
+
+        delete_config_in_dir(&sb.dir, "sub-1").expect("delete succeeds");
+
+        assert!(!twin.exists(), "the sub-folder file is gone");
+        assert!(root_profile.exists(), "the root profile stays");
+        assert_eq!(
+            sb.stored(&root_profile),
+            crate::secret_store::Lookup::Found("root-pw".to_string()),
+            "the root profile keeps its stored password"
+        );
+    }
+
+    // ── E-01 (38-11): the profile writers of this module end with the password in the store ──
+
+    const E01_PROFILE: &str = "[endpoint]\nhostname = \"e01.example\"\nusername = \"e01-user\"\npassword = \"pw\"\n\n[listener.tun]\nmtu_size = 1280\n";
+
+    #[test]
+    fn create_unique_import_leaves_the_password_only_in_the_store_e01() {
+        let sb = SecretSandbox::new();
+        let dest =
+            create_unique_import(&sb.dir, &format!("{}-imp", sb.tag), E01_PROFILE.as_bytes())
+                .expect("the import is written");
+        crate::profile_store::assert_stripped_and_stored(&dest, "pw");
+    }
+
+    #[test]
+    fn import_config_under_lock_leaves_the_password_only_in_the_store_e01() {
+        let sb = SecretSandbox::new();
+        let name = format!("{}-deep.toml", sb.tag);
+        let (dest, _was_copy) =
+            import_config_under_lock(&sb.dir, E01_PROFILE, Some(&name)).expect("import");
+        crate::profile_store::assert_stripped_and_stored(Path::new(&dest), "pw");
+    }
+
+    #[test]
+    fn an_imported_profile_for_a_local_proxy_is_kept_as_one_for_the_adapter() {
+        let sb = SecretSandbox::new();
+        let proxy = E01_PROFILE.replace(
+            "[listener.tun]\nmtu_size = 1280",
+            "[listener.socks]\naddress = \"127.0.0.1:1080\"",
+        );
+        assert_ne!(proxy, E01_PROFILE);
+        let name = format!("{}-proxy.toml", sb.tag);
+        for copy in [false, true] {
+            let (dest, was_copy) =
+                import_config_under_lock(&sb.dir, &proxy, Some(&name)).expect("import");
+            assert_eq!(was_copy, copy);
+            let text = std::fs::read_to_string(&dest).unwrap();
+            assert!(!text.contains("socks"), "{text}");
+            assert!(text.contains("[listener.tun]"), "{text}");
+        }
+    }
+
+    /// E-01 names `adopt_orphans_in_dir` and `migrate_to_manifest`, but neither writes profile
+    /// text: they read profiles and write the manifest. A plain-text password in a file they scan
+    /// is moved by the startup absorb and the watcher absorb, which cover the files they track.
+    fn file_state(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
+        (
+            std::fs::read(path).unwrap(),
+            std::fs::metadata(path).unwrap().modified().unwrap(),
+        )
+    }
+
+    #[test]
+    fn adopt_orphans_in_dir_writes_no_profile_text_e01() {
+        let sb = SecretSandbox::new();
+        let p = write_toml(&sb.dir, &format!("{}-a.toml", sb.tag), E01_PROFILE);
+        let before = file_state(&p);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let mut manifest = manifest_of(vec![]);
+        adopt_orphans_in_dir(&sb.dir, &mut manifest);
+
+        assert_eq!(manifest.configs.len(), 1, "the profile was adopted");
+        assert_eq!(file_state(&p), before, "the profile file was rewritten");
+    }
+
+    #[test]
+    fn migrate_to_manifest_writes_no_profile_text_e01() {
+        let sb = SecretSandbox::new();
+        let p = write_toml(&sb.dir, &format!("{}-a.toml", sb.tag), E01_PROFILE);
+        let before = file_state(&p);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let manifest = migrate_to_manifest(&sb.dir, None).expect("migrates");
+
+        assert_eq!(manifest.configs.len(), 1, "the profile was listed");
+        assert_eq!(file_state(&p), before, "the profile file was rewritten");
+    }
+
+    // ── WR-02 (38-20): a saved connection that is not a root `*.toml` becomes one ──
+
+    const WR02_PROFILE: &str = "[endpoint]\nhostname = \"h.example\"\nusername = \"u-wr02\"\npassword = \"pw-1\"\n\n[listener.tun]\nmtu_size = 1280\n";
+
+    fn wr02_entry(id: &str, name: &str, path: &Path, order: u32) -> ConfigEntry {
+        ConfigEntry {
+            id: id.into(),
+            name: name.into(),
+            path: path.to_string_lossy().to_string(),
+            order,
+            last_used: true,
+            copy: false,
+        }
+    }
+
+    fn migration_guard() -> std::sync::MutexGuard<'static, ()> {
+        crate::secret_store::MIGRATION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_client_conf_import_from_3_2_0_becomes_a_toml_profile_at_startup() {
+        let sb = SecretSandbox::new();
+        let conf = write_toml(&sb.dir, &format!("{}-client.conf", sb.tag), WR02_PROFILE);
+        let entry = wr02_entry("id-wr02", "Мой сервер", &conf, 2);
+        write_manifest_atomic(&sb.dir, &manifest_of(vec![entry.clone()])).unwrap();
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        let toml = sb.dir.join(format!("{}-client.toml", sb.tag));
+        assert!(!conf.exists(), "the old file is gone: renamed, not copied");
+        assert!(toml.exists());
+        assert_eq!(
+            read_manifest(&sb.dir).unwrap().configs,
+            vec![ConfigEntry {
+                path: toml.to_string_lossy().to_string(),
+                ..entry
+            }],
+            "only the path changed"
+        );
+        crate::profile_store::assert_stripped_and_stored(&toml, "pw-1");
+        assert_eq!(
+            crate::profile_store::resolve_password(&toml),
+            Ok(Some("pw-1".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_moved_profile_never_replaces_a_root_profile_of_the_same_stem() {
+        let sb = SecretSandbox::new();
+        let root_toml = sb.dir.join(format!("{}-client.toml", sb.tag));
+        crate::profile_store::create_new_in(
+            &sb.dir,
+            &root_toml,
+            WR02_PROFILE.replace("pw-1", "pw-0").as_bytes(),
+        )
+        .unwrap();
+        let root_bytes = std::fs::read(&root_toml).unwrap();
+        let conf = write_toml(&sb.dir, &format!("{}-client.conf", sb.tag), WR02_PROFILE);
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("id-wr02", "A", &conf, 0)]),
+        )
+        .unwrap();
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        let second = sb.dir.join(format!("{}-client-2.toml", sb.tag));
+        assert!(second.exists() && !conf.exists());
+        assert_eq!(std::fs::read(&root_toml).unwrap(), root_bytes);
+        assert_eq!(
+            crate::profile_store::resolve_password(&root_toml),
+            Ok(Some("pw-0".to_string()))
+        );
+        crate::profile_store::assert_stripped_and_stored(&second, "pw-1");
+        assert_eq!(
+            std::path::PathBuf::from(&read_manifest(&sb.dir).unwrap().configs[0].path),
+            second
+        );
+    }
+
+    #[test]
+    fn a_tracked_file_that_is_not_a_profile_is_never_renamed() {
+        let sb = SecretSandbox::new();
+        let conf = write_toml(&sb.dir, &format!("{}-notes.conf", sb.tag), "hello");
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("id-x", "X", &conf, 0)]),
+        )
+        .unwrap();
+        let manifest_before = std::fs::read(sb.dir.join("configs.json")).unwrap();
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), "hello");
+        assert_eq!(
+            std::fs::read(sb.dir.join("configs.json")).unwrap(),
+            manifest_before
+        );
+        // Valid TOML without an [endpoint] table is not a profile either.
+        let other = write_toml(
+            &sb.dir,
+            &format!("{}-other.conf", sb.tag),
+            "[log]\nlevel = 1\n",
+        );
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("id-y", "Y", &other, 0)]),
+        )
+        .unwrap();
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn a_failed_rename_keeps_the_file_its_password_and_the_manifest_and_notes_d05() {
+        let _m = migration_guard();
+        let _ = crate::secret_store::take_secret_migration_warning();
+        let sb = SecretSandbox::new();
+        let conf = write_toml(&sb.dir, &format!("{}-client.conf", sb.tag), WR02_PROFILE);
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("id-wr02", "A", &conf, 0)]),
+        )
+        .unwrap();
+        let manifest_before = std::fs::read(sb.dir.join("configs.json")).unwrap();
+
+        crate::profile_store::set_rename_fails_for_test(true);
+        let failures = move_tracked_profiles_into_root_in(&sb.dir);
+        crate::profile_store::set_rename_fails_for_test(false);
+
+        assert_eq!(failures, 1);
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), WR02_PROFILE);
+        assert_eq!(
+            std::fs::read(sb.dir.join("configs.json")).unwrap(),
+            manifest_before
+        );
+        let toml = sb.dir.join(format!("{}-client.toml", sb.tag));
+        assert!(!toml.exists());
+        assert_eq!(sb.stored(&toml), crate::secret_store::Lookup::Missing);
+        let warning = crate::secret_store::take_secret_migration_warning().expect("D-05 noted");
+        assert!(
+            warning
+                .starts_with("SECRET_MIGRATION_INCOMPLETE|vpn=1,ssh=0,cause=PROFILE_WRITE_FAILED"),
+            "{warning}"
+        );
+        // The next start retries and succeeds.
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+        crate::profile_store::assert_stripped_and_stored(&toml, "pw-1");
+    }
+
+    #[test]
+    fn a_failed_manifest_write_after_the_rename_puts_the_file_back_with_its_password() {
+        let _m = migration_guard();
+        let _ = crate::secret_store::take_secret_migration_warning();
+        let sb = SecretSandbox::new();
+        let conf = write_toml(&sb.dir, &format!("{}-client.conf", sb.tag), WR02_PROFILE);
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("id-wr02", "A", &conf, 0)]),
+        )
+        .unwrap();
+        let manifest_before = std::fs::read(sb.dir.join("configs.json")).unwrap();
+
+        set_move_manifest_write_fails_for_test(true);
+        let failures = move_tracked_profiles_into_root_in(&sb.dir);
+        set_move_manifest_write_fails_for_test(false);
+
+        assert_eq!(failures, 1);
+        let toml = sb.dir.join(format!("{}-client.toml", sb.tag));
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), WR02_PROFILE);
+        assert!(!toml.exists(), "the new name is gone again");
+        assert_eq!(sb.stored(&toml), crate::secret_store::Lookup::Missing);
+        assert_eq!(
+            std::fs::read(sb.dir.join("configs.json")).unwrap(),
+            manifest_before
+        );
+        let _ = crate::secret_store::take_secret_migration_warning();
+    }
+
+    #[test]
+    fn a_second_run_changes_nothing() {
+        let sb = SecretSandbox::new();
+        let conf = write_toml(&sb.dir, &format!("{}-client.conf", sb.tag), WR02_PROFILE);
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("id-wr02", "A", &conf, 0)]),
+        )
+        .unwrap();
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+        let toml = sb.dir.join(format!("{}-client.toml", sb.tag));
+        let manifest_path = sb.dir.join("configs.json");
+        let before = (file_state(&toml), file_state(&manifest_path));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        assert_eq!((file_state(&toml), file_state(&manifest_path)), before);
+    }
+
+    #[test]
+    fn a_moved_profile_without_a_password_does_not_pick_up_a_stale_stored_one() {
+        let sb = SecretSandbox::new();
+        let conf = write_toml(
+            &sb.dir,
+            &format!("{}-client.conf", sb.tag),
+            &WR02_PROFILE.replace("password = \"pw-1\"\n", ""),
+        );
+        let toml = sb.dir.join(format!("{}-client.toml", sb.tag));
+        sb.store(&toml, "left-by-a-deleted-profile");
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("id-wr02", "A", &conf, 0)]),
+        )
+        .unwrap();
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        assert!(toml.exists());
+        assert_eq!(crate::profile_store::resolve_password(&toml), Ok(None));
+    }
+
+    // ── WR-02 (38-20): a sub-folder profile moves into the root; add_config takes root profiles only ──
+
+    #[test]
+    fn a_sub_folder_profile_moves_into_the_root_beside_a_same_named_root_profile() {
+        let sb = SecretSandbox::new();
+        let root_toml = sb.dir.join(format!("{}-twin.toml", sb.tag));
+        crate::profile_store::create_new_in(
+            &sb.dir,
+            &root_toml,
+            WR02_PROFILE.replace("pw-1", "pw-root").as_bytes(),
+        )
+        .unwrap();
+        let root_bytes = std::fs::read(&root_toml).unwrap();
+        let sub = sb.dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_toml = write_toml(
+            &sub,
+            &format!("{}-twin.toml", sb.tag),
+            &WR02_PROFILE.replace("pw-1", "pw-sub"),
+        );
+        let mut entry = wr02_entry("sub-1", "Sub", &sub_toml, 3);
+        entry.copy = true;
+        write_manifest_atomic(&sb.dir, &manifest_of(vec![entry.clone()])).unwrap();
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        let moved = sb.dir.join(format!("{}-twin-2.toml", sb.tag));
+        assert!(!sub_toml.exists(), "the sub-folder file is gone");
+        assert_eq!(
+            read_manifest(&sb.dir).unwrap().configs,
+            vec![ConfigEntry {
+                path: moved.to_string_lossy().to_string(),
+                ..entry
+            }]
+        );
+        crate::profile_store::assert_stripped_and_stored(&moved, "pw-sub");
+        assert_eq!(std::fs::read(&root_toml).unwrap(), root_bytes);
+        assert_eq!(
+            crate::profile_store::resolve_password(&root_toml),
+            Ok(Some("pw-root".to_string())),
+            "the root profile keeps its own stored password"
+        );
+    }
+
+    #[test]
+    fn a_profile_in_a_deeper_sub_folder_moves_into_the_root() {
+        let sb = SecretSandbox::new();
+        let deep = sb.dir.join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_toml = write_toml(&deep, &format!("{}-deep.toml", sb.tag), WR02_PROFILE);
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("deep-1", "Deep", &deep_toml, 0)]),
+        )
+        .unwrap();
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        let moved = sb.dir.join(format!("{}-deep.toml", sb.tag));
+        assert!(!deep_toml.exists());
+        crate::profile_store::assert_stripped_and_stored(&moved, "pw-1");
+        assert_eq!(
+            std::path::PathBuf::from(&read_manifest(&sb.dir).unwrap().configs[0].path),
+            moved
+        );
+    }
+
+    #[test]
+    fn a_sub_folder_profile_without_a_password_does_not_pick_up_a_stale_stored_one() {
+        let sb = SecretSandbox::new();
+        let sub = sb.dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_toml = write_toml(
+            &sub,
+            &format!("{}-nopw.toml", sb.tag),
+            &WR02_PROFILE.replace("password = \"pw-1\"\n", ""),
+        );
+        let moved = sb.dir.join(format!("{}-nopw.toml", sb.tag));
+        sb.store(&moved, "left-by-a-deleted-profile");
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("sub-2", "Sub", &sub_toml, 0)]),
+        )
+        .unwrap();
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        assert!(moved.exists());
+        assert_eq!(crate::profile_store::resolve_password(&moved), Ok(None));
+    }
+
+    #[test]
+    fn an_untracked_data_root_file_is_renamed_on_demand_and_the_manifest_is_left_alone() {
+        let sb = SecretSandbox::new();
+        let conf = write_toml(&sb.dir, &format!("{}-pick.conf", sb.tag), WR02_PROFILE);
+
+        let moved = move_into_profile_name_in(&sb.dir, &conf).expect("renamed");
+
+        assert_eq!(moved, sb.dir.join(format!("{}-pick.toml", sb.tag)));
+        assert!(!conf.exists());
+        crate::profile_store::assert_stripped_and_stored(&moved, "pw-1");
+        assert!(
+            !sb.dir.join("configs.json").exists(),
+            "no entry tracked the file, so the manifest is not written"
+        );
+    }
+
+    #[test]
+    fn add_config_takes_only_profile_files_directly_in_the_data_root() {
+        let sb = SecretSandbox::new();
+        let root_toml = write_toml(&sb.dir, &format!("{}-x.toml", sb.tag), WR02_PROFILE);
+        let recovered = write_toml(
+            &sb.dir,
+            &format!("{}-y.toml.recovered", sb.tag),
+            WR02_PROFILE,
+        );
+        let conf = write_toml(&sb.dir, &format!("{}-x.conf", sb.tag), WR02_PROFILE);
+        let sub = sb.dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_toml = write_toml(&sub, &format!("{}-x.toml", sb.tag), WR02_PROFILE);
+
+        for ok in [&root_toml, &recovered] {
+            assert_eq!(add_config_path_allowed(&ok.to_string_lossy()), Ok(()));
+        }
+        for refused in [&conf, &sub_toml] {
+            assert_eq!(
+                add_config_path_allowed(&refused.to_string_lossy()),
+                Err("INVALID_SOURCE_PATH".to_string())
+            );
+        }
+    }
+
+    // ── WR-02 (38-20): the window finds a profile the startup move renamed ──
+
+    #[test]
+    fn moved_profile_path_of_ignores_case_separators_and_the_extended_prefix() {
+        let records = vec![(
+            r"C:\data\client.conf".to_string(),
+            r"C:\data\client.toml".to_string(),
+        )];
+        for asked in [
+            "C:/Data/Client.conf",
+            r"C:\data\client.conf",
+            r"\\?\C:\data\client.conf",
+        ] {
+            assert_eq!(
+                moved_profile_path_of(&records, asked),
+                Some(r"C:\data\client.toml".to_string()),
+                "{asked}"
+            );
+        }
+        // The prefix on the recorded side is ignored too.
+        let canonical = vec![(
+            r"\\?\C:\data\client.conf".to_string(),
+            r"C:\data\client.toml".to_string(),
+        )];
+        assert_eq!(
+            moved_profile_path_of(&canonical, "c:/data/client.conf"),
+            Some(r"C:\data\client.toml".to_string())
+        );
+        assert_eq!(moved_profile_path_of(&records, "C:/data/other.conf"), None);
+        assert_eq!(moved_profile_path_of(&records, ""), None);
+        assert_eq!(moved_profile_path_of(&[], "C:/data/client.conf"), None);
+    }
+
+    #[test]
+    fn a_move_in_this_run_is_found_by_the_entry_path_and_the_command_logs_nothing() {
+        let sb = SecretSandbox::new();
+        let conf = write_toml(&sb.dir, &format!("{}-find.conf", sb.tag), WR02_PROFILE);
+        write_manifest_atomic(
+            &sb.dir,
+            &manifest_of(vec![wr02_entry("id-find", "Find", &conf, 0)]),
+        )
+        .unwrap();
+
+        assert_eq!(move_tracked_profiles_into_root_in(&sb.dir), 0);
+
+        let expected = sb
+            .dir
+            .join(format!("{}-find.toml", sb.tag))
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            moved_profile_path(conf.to_string_lossy().to_string()),
+            Some(expected.clone())
+        );
+        // The canonical form of the old path, as the window may hold it, finds it too.
+        let canonical = format!("\\\\?\\{}", conf.to_string_lossy().replace('/', "\\"));
+        assert_eq!(moved_profile_path(canonical), Some(expected));
+        assert_eq!(
+            moved_profile_path(
+                sb.dir
+                    .join(format!("{}-never-moved.conf", sb.tag))
+                    .to_string_lossy()
+                    .to_string()
+            ),
+            None
+        );
+
+        let source = include_str!("manifest.rs").replace("\r\n", "\n");
+        let body = source
+            .split("pub fn moved_profile_path(")
+            .nth(1)
+            .expect("the command")
+            .split("\n}\n")
+            .next()
+            .unwrap();
+        for forbidden in ["eprintln!(", "println!(", "log::", "log_app("] {
+            assert!(!body.contains(forbidden), "the command logs: {forbidden}");
+        }
+    }
+
+    // ─── G-39-50: the wizard's config becomes a card only through «Добавить конфиг» ───────
+
+    fn pending_marker_of(config: &Path) -> std::path::PathBuf {
+        let mut name = config.file_name().unwrap().to_os_string();
+        name.push(".pending");
+        config.with_file_name(name)
+    }
+
+    fn pending_fixture() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempdir();
+        let sdir = tempdir();
+        let spath = sdir.join("app-settings.json");
+        (tmp, sdir, spath)
+    }
+
+    fn manifest_len(dir: &Path) -> usize {
+        read_manifest(dir).unwrap().configs.len()
+    }
+
+    /// Truth (G-39-50): a config with a pending marker is never adopted, on any number of lists
+    /// (an app restart is just another list).
+    #[test]
+    fn wizard_pending_file_is_not_adopted() {
+        let (tmp, sdir, spath) = pending_fixture();
+        let cfg = write_toml(
+            &tmp,
+            "TrustTunnel_wiz.toml",
+            &sample_config(None, "h.example.com", "wiz", "pw"),
+        );
+        std::fs::write(pending_marker_of(&cfg), b"").unwrap();
+        reconcile_folder_with_manifest_at(&tmp, &spath);
+        reconcile_folder_with_manifest_at(&tmp, &spath);
+        assert_eq!(
+            manifest_len(&tmp),
+            0,
+            "a pending config must stay out of the manifest"
+        );
+        cleanup(&tmp);
+        cleanup(&sdir);
+    }
+
+    /// Truth (G-39-50): folder-as-truth is unchanged for a config without a marker.
+    #[test]
+    fn wizard_pending_plain_config_is_still_adopted() {
+        let (tmp, sdir, spath) = pending_fixture();
+        write_toml(
+            &tmp,
+            "TrustTunnel_plain.toml",
+            &sample_config(None, "h.example.com", "plain", "pw"),
+        );
+        reconcile_folder_with_manifest_at(&tmp, &spath);
+        assert_eq!(manifest_len(&tmp), 1);
+        cleanup(&tmp);
+        cleanup(&sdir);
+    }
+
+    /// Truth (G-39-50): add_config takes the pending file exactly once and clears the marker.
+    #[test]
+    fn wizard_pending_add_config_takes_it_once() {
+        let (tmp, sdir, spath) = pending_fixture();
+        let cfg = write_toml(
+            &tmp,
+            "TrustTunnel_wiz.toml",
+            &sample_config(None, "h.example.com", "wiz", "pw"),
+        );
+        let marker = pending_marker_of(&cfg);
+        std::fs::write(&marker, b"").unwrap();
+        let path = cfg.to_string_lossy().to_string();
+
+        add_config_in_dir(&tmp, &path).unwrap();
+        assert_eq!(manifest_len(&tmp), 1);
+        assert!(!marker.exists(), "add_config must remove the marker");
+
+        add_config_in_dir(&tmp, &path).unwrap();
+        reconcile_folder_with_manifest_at(&tmp, &spath);
+        let m = read_manifest(&tmp).unwrap();
+        assert_eq!(
+            m.configs.len(),
+            1,
+            "a second add and a reconcile add nothing"
+        );
+        assert_eq!(m.configs[0].path, path);
+        cleanup(&tmp);
+        cleanup(&sdir);
+    }
+
+    /// Truth (G-39-50): the marker is written for a new file only; a file the manifest already
+    /// tracks keeps its card and is refreshed as before.
+    #[test]
+    fn wizard_pending_mark_skips_a_tracked_file() {
+        let tmp = tempdir();
+        let tracked = write_toml(
+            &tmp,
+            "TrustTunnel_old.toml",
+            &sample_config(None, "h.example.com", "old", "pw"),
+        );
+        let fresh = tmp.join("TrustTunnel_new.toml");
+        write_manifest_atomic(
+            &tmp,
+            &Manifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                configs: vec![ConfigEntry {
+                    id: "old".into(),
+                    name: "old".into(),
+                    path: tracked.to_string_lossy().to_string(),
+                    order: 0,
+                    last_used: false,
+                    copy: false,
+                }],
+            },
+        )
+        .unwrap();
+
+        mark_wizard_pending(&tmp, &tracked).unwrap();
+        assert!(
+            !pending_marker_of(&tracked).exists(),
+            "tracked file: no marker"
+        );
+
+        mark_wizard_pending(&tmp, &fresh).unwrap();
+        let marker = pending_marker_of(&fresh);
+        assert!(marker.exists(), "untracked file: marker created");
+        assert_eq!(
+            marker.file_name().unwrap().to_string_lossy(),
+            "TrustTunnel_new.toml.pending"
+        );
+        assert_eq!(marker.parent(), Some(tmp.as_path()));
+        cleanup(&tmp);
+    }
+
+    /// Truth (G-39-50): a marker whose .toml is gone is removed, so a later file of that name is
+    /// adopted normally.
+    #[test]
+    fn wizard_pending_stale_marker_is_removed() {
+        let (tmp, sdir, spath) = pending_fixture();
+        let cfg = tmp.join("TrustTunnel_gone.toml");
+        let marker = pending_marker_of(&cfg);
+        std::fs::write(&marker, b"").unwrap();
+
+        reconcile_folder_with_manifest_at(&tmp, &spath);
+        assert!(!marker.exists(), "a marker without its .toml is removed");
+
+        write_toml(
+            &tmp,
+            "TrustTunnel_gone.toml",
+            &sample_config(None, "h.example.com", "gone", "pw"),
+        );
+        reconcile_folder_with_manifest_at(&tmp, &spath);
+        assert_eq!(manifest_len(&tmp), 1, "the later file is adopted normally");
+        cleanup(&tmp);
+        cleanup(&sdir);
+    }
+
+    /// Truth (G-39-50): both wizard writers mark BEFORE the file exists, and the Users-tab
+    /// staging download never marks.
+    #[test]
+    fn wizard_pending_marks_before_write() {
+        let deploy = include_str!("../ssh/deploy.rs").replace("\r\n", "\n");
+        let start = deploy
+            .find("fn deploy_export_config")
+            .expect("deploy_export_config exists");
+        let body = &deploy[start..];
+        let mark = body
+            .find("mark_wizard_pending(")
+            .expect("deploy_export_config marks the file pending");
+        let write = body
+            .find("write_new(&client_config_path")
+            .expect("deploy_export_config writes the file");
+        assert!(mark < write, "the marker must come before the file");
+
+        let sc = include_str!("../ssh/server/server_config.rs").replace("\r\n", "\n");
+        let start = sc
+            .find("fn save_exported_client_config(")
+            .expect("save_exported_client_config exists");
+        let body = &sc[start..];
+        let end = body.find("\n}\n").expect("function end");
+        let body = &body[..end];
+        let create = body.find("create_file_in(").expect("it writes the file");
+        let guard = body
+            .find("if !stage_to_temp {")
+            .expect("marking is limited to the data-root path");
+        let mark = body
+            .find("mark_wizard_pending(")
+            .expect("the data-root path marks the file pending");
+        assert!(
+            guard < mark && mark < create,
+            "mark in the guard, before the file"
+        );
+        let staging = body.find("if stage_to_temp {").expect("staging branch");
+        let else_at = body.find("} else {").expect("data-root branch");
+        assert!(
+            !body[staging..else_at].contains("mark_wizard_pending"),
+            "the staging branch must not mark"
+        );
     }
 }

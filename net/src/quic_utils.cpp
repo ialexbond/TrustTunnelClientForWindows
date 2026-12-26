@@ -150,11 +150,18 @@ std::optional<std::vector<uint8_t>> quic_utils::decrypt_initial(
     size_t token_length_size = 1 << (initial_packet[token_length_offset] >> 6);
     // Parse length offset
     size_t payload_length_offset = token_length_offset + token_length_size + hd.token_len;
+    if (payload_length_offset >= initial_packet.size()) {
+        return std::nullopt;
+    }
     size_t payload_length_size = 1 << (initial_packet[payload_length_offset] >> 6);
     // get packet number offset
     size_t pn_offset = 7 + hd.dcid_len + hd.scid_len + payload_length_size + token_length_size + hd.token_len;
     // get sample offset
     size_t sample_offset = pn_offset + 4;
+    // The header can end where the packet does: the packet number and the sample have to be there.
+    if (sample_offset + QUIC_HPMASKLEN > initial_packet.size()) {
+        return std::nullopt;
+    }
     // create hp mask
     std::array<uint8_t, QUIC_HPMASKLEN> hp_mask{};
     if (!create_hp_mask(hp_mask.data(), hp_key.data(), initial_packet.data() + sample_offset)) {
@@ -186,7 +193,7 @@ std::optional<std::vector<uint8_t>> quic_utils::decrypt_initial(
                 payload_offset, &max_overhead)) {
         return std::nullopt;
     }
-    if (max_overhead > payload_len + payload_offset) {
+    if (max_overhead > payload_len) {
         return std::nullopt;
     }
     // decrypted packet size

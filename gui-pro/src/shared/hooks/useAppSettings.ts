@@ -478,7 +478,9 @@ export function useAppSettings(): UseAppSettings {
    */
   const reconcileFailoverFromRust = async () => {
     try {
-      const actual = await invoke<{ enabled: boolean; excluded_ids: string[] }>(
+      // `order` is part of the answer but not stored here: the failover list in AutoModeSettings
+      // owns its arrangement and seeds it from the same command.
+      const actual = await invoke<{ enabled: boolean; excluded_ids: string[]; order: string[] }>(
         "get_failover_settings",
       );
       persistBoolean(APP_SETTINGS_KEYS.masterOn, actual.enabled);

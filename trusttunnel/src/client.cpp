@@ -1,7 +1,10 @@
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -16,6 +19,7 @@
 #include "net/tls.h"
 #include "net/utils.h"
 #include "process_socket_owner.h"
+#include "vpn/internal/direct_stats.h"
 #include "vpn/trusttunnel/client.h"
 #include "vpn/trusttunnel/config.h"
 #include "vpn/vpn.h"
@@ -117,8 +121,72 @@ static std::vector<ProcessSocketOwner> process_socket_rows(const std::vector<uin
     return result;
 }
 
-static std::string resolve_app_name_from_socket(
-        const sockaddr *src, const VpnAddress *dst, int proto, ProcessSocketContext context) {
+// How one attempt to find the program behind a connection ended.
+enum class OwnerLookupOutcome { FOUND, BAD_INPUT, NO_SNAPSHOT, NO_ROW, AMBIGUOUS, SYSTEM_PID, EXE_NAME_FAILED };
+
+namespace {
+// Lookup statistics for the whole process. Only integers are kept: a program name, port, PID or address must
+// never reach the log (D-29).
+struct OwnerCountersState {
+    std::mutex mutex;
+    OwnerLookupCounts counts;
+    uint64_t logged_lookups = 0;
+    std::optional<std::chrono::steady_clock::time_point> last_line;
+};
+OwnerCountersState g_owner_counters;
+} // namespace
+
+static void record_owner_lookup(OwnerLookupOutcome outcome) {
+    std::scoped_lock lock(g_owner_counters.mutex);
+    auto &counts = g_owner_counters.counts;
+    ++counts.lookups;
+    if (outcome != OwnerLookupOutcome::FOUND) {
+        ++counts.unknown;
+    }
+    switch (outcome) {
+    case OwnerLookupOutcome::FOUND:
+        break;
+    case OwnerLookupOutcome::BAD_INPUT:
+        ++counts.bad_input;
+        break;
+    case OwnerLookupOutcome::NO_SNAPSHOT:
+        ++counts.no_snapshot;
+        break;
+    case OwnerLookupOutcome::NO_ROW:
+        ++counts.no_row;
+        break;
+    case OwnerLookupOutcome::AMBIGUOUS:
+        ++counts.ambiguous;
+        break;
+    case OwnerLookupOutcome::SYSTEM_PID:
+        ++counts.system_pid;
+        break;
+    case OwnerLookupOutcome::EXE_NAME_FAILED:
+        ++counts.exe_name_failed;
+        break;
+    }
+}
+
+// The line to log now, if a counter changed and a minute has passed since the previous one.
+static std::optional<std::string> take_owner_counters_line() {
+    std::scoped_lock lock(g_owner_counters.mutex);
+    const auto now = std::chrono::steady_clock::now();
+    const bool changed = g_owner_counters.counts.lookups != g_owner_counters.logged_lookups;
+    std::optional<std::chrono::steady_clock::duration> since_last_line;
+    if (g_owner_counters.last_line) {
+        since_last_line = now - *g_owner_counters.last_line;
+    }
+    if (!owner_counters_log_due(changed, since_last_line)) {
+        return std::nullopt;
+    }
+    g_owner_counters.logged_lookups = g_owner_counters.counts.lookups;
+    g_owner_counters.last_line = now;
+    return format_owner_counters_line(g_owner_counters.counts);
+}
+
+static std::string find_app_name_from_socket(const sockaddr *src, const VpnAddress *dst, int proto,
+        ProcessSocketContext context, OwnerLookupOutcome &outcome) {
+    outcome = OwnerLookupOutcome::BAD_INPUT;
     ProcessSocketAddress source = owner_socket_address(src);
     ProcessSocketProtocol protocol = proto == IPPROTO_TCP ? ProcessSocketProtocol::TCP
             : proto == IPPROTO_UDP                       ? ProcessSocketProtocol::UDP
@@ -136,6 +204,10 @@ static std::string resolve_app_name_from_socket(
     }
     const auto buffer = read_process_socket_table(
             *family == ProcessSocketFamily::IPV4 ? AF_INET : AF_INET6, protocol);
+    if (buffer.empty()) {
+        outcome = OwnerLookupOutcome::NO_SNAPSHOT;
+        return {};
+    }
     std::vector<ProcessSocketOwner> rows;
     if (protocol == ProcessSocketProtocol::TCP && *family == ProcessSocketFamily::IPV4) {
         rows = process_socket_rows<MIB_TCPTABLE_OWNER_PID>(buffer, [](const auto &row) {
@@ -162,8 +234,38 @@ static std::string resolve_app_name_from_socket(
                     {}, row.dwOwningPid};
         });
     }
-    uint32_t pid = select_process_socket_owner(source, destination, protocol, rows, context);
-    return pid == 0 ? std::string{} : pid_to_exe_name(pid);
+    ProcessSocketOwnerReason reason = ProcessSocketOwnerReason::BAD_INPUT;
+    uint32_t pid = select_process_socket_owner(source, destination, protocol, rows, context, &reason);
+    if (pid == 0) {
+        switch (reason) {
+        case ProcessSocketOwnerReason::NO_ROW:
+            outcome = OwnerLookupOutcome::NO_ROW;
+            break;
+        case ProcessSocketOwnerReason::AMBIGUOUS:
+            outcome = OwnerLookupOutcome::AMBIGUOUS;
+            break;
+        case ProcessSocketOwnerReason::SYSTEM_PID:
+            outcome = OwnerLookupOutcome::SYSTEM_PID;
+            break;
+        case ProcessSocketOwnerReason::FOUND:
+        case ProcessSocketOwnerReason::BAD_INPUT:
+            outcome = OwnerLookupOutcome::BAD_INPUT;
+            break;
+        }
+        return {};
+    }
+    std::string exe = pid_to_exe_name(pid);
+    outcome = exe.empty() ? OwnerLookupOutcome::EXE_NAME_FAILED : OwnerLookupOutcome::FOUND;
+    return exe;
+}
+
+// Returns an empty string on any failure and counts every attempt by outcome.
+static std::string resolve_app_name_from_socket(
+        const sockaddr *src, const VpnAddress *dst, int proto, ProcessSocketContext context) {
+    OwnerLookupOutcome outcome = OwnerLookupOutcome::BAD_INPUT;
+    std::string result = find_app_name_from_socket(src, dst, proto, context, outcome);
+    record_owner_lookup(outcome);
+    return result;
 }
 #endif
 
@@ -214,8 +316,9 @@ TrustTunnelClient::~TrustTunnelClient() {
     }
 }
 
-Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect(ListenerSettings listener_settings) {
-    return connect_impl(std::move(listener_settings));
+Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect(
+        ListenerSettings listener_settings, ConnectOptions options) {
+    return connect_impl(std::move(listener_settings), options);
 }
 
 int TrustTunnelClient::disconnect() {
@@ -283,7 +386,8 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::set_system_dns()
     return {};
 }
 
-Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(ListenerSettings listener_settings) {
+Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(
+        ListenerSettings listener_settings, ConnectOptions options) {
     VpnSettings settings = {
             .handler = {static_vpn_handler, this},
             .mode = m_config.mode,
@@ -304,7 +408,7 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(Lis
         return make_error(ConnectResultError{}, "Failed on create VPN instance");
     }
 
-    auto r = vpn_runner(std::move(listener_settings));
+    auto r = vpn_runner(std::move(listener_settings), options);
 
     if (r) {
         disconnect();
@@ -312,8 +416,9 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(Lis
     return r;
 }
 
-Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::vpn_runner(ListenerSettings listener_settings) {
-    if (auto r = connect_to_server(); r) {
+Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::vpn_runner(
+        ListenerSettings listener_settings, ConnectOptions options) {
+    if (auto r = connect_to_server(options); r) {
         return r;
     }
     VpnListener *listener = std::holds_alternative<TrustTunnelConfig::TunListener>(m_config.listener)
@@ -346,7 +451,7 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::vpn_runner(Liste
     return {};
 }
 
-Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_server() {
+Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_server(ConnectOptions options) {
     std::vector<VpnEndpoint> endpoints;
     std::vector<VpnRelay> relays;
     std::vector<std::string> hostnames;
@@ -421,11 +526,16 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_serve
         if (target.is_relay) {
             // Use only the first resolved address for relay
             auto &relay = relays.emplace_back(resolved.front());
+            // A relay connection used the endpoint profile before relays had their own one: keep it.
+            relay.tls_profile = m_config.location.tls_profile;
             if (!m_config.location.client_random.empty()) {
                 copy_to_c_buffer(relay.tls_client_random, m_config.location.client_random);
             }
             if (!m_config.location.client_random_mask.empty()) {
                 copy_to_c_buffer(relay.tls_client_random_mask, m_config.location.client_random_mask);
+            }
+            if (!m_config.location.client_random_auth_key.empty()) {
+                copy_to_c_buffer(relay.tls_client_random_auth_key, m_config.location.client_random_auth_key);
             }
             continue;
         }
@@ -435,12 +545,16 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_serve
                     .name = hostnames[target.host_index].c_str(),
                     .remote_id = remote_ids[target.host_index].c_str(),
                     .has_ipv6 = m_config.location.has_ipv6,
+                    .tls_profile = m_config.location.tls_profile,
             });
             if (!m_config.location.client_random.empty()) {
                 copy_to_c_buffer(last_el.tls_client_random, m_config.location.client_random);
             }
             if (!m_config.location.client_random_mask.empty()) {
                 copy_to_c_buffer(last_el.tls_client_random_mask, m_config.location.client_random_mask);
+            }
+            if (!m_config.location.client_random_auth_key.empty()) {
+                copy_to_c_buffer(last_el.tls_client_random_auth_key, m_config.location.client_random_auth_key);
             }
         }
     }
@@ -468,6 +582,11 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_serve
                                     },
                             .anti_dpi = m_config.location.anti_dpi,
                     },
+            // A caller that asks for recovery (upstream ConnectOptions) wins; otherwise the fork's
+            // `connect_retry` config option decides, as before the option existed upstream.
+            .retry_info = options.fall_into_recovery
+                    ? VpnConnectRetryInfo{.policy = VPN_CRP_FALL_INTO_RECOVERY}
+                    : TrustTunnelConfig::connect_retry_info(m_config.connect_retry),
     };
 
     {
@@ -529,7 +648,10 @@ VpnListener *TrustTunnelClient::make_tun_listener(ListenerSettings listener_sett
 
     std::vector<std::string> complete_excluded_routes = effective_config.excluded_routes;
     for (const auto &endpoint : m_config.location.endpoints) {
-        auto resolved = resolve_endpoint_address(endpoint.address.c_str());
+        // R-12: a relay entry keeps its leading pipe marker here; the resolver cannot parse it, so without
+        // stripping every relay profile failed to build its TUN listener.
+        auto resolved = resolve_endpoint_address(
+                std::string(TrustTunnelConfig::endpoint_exclusion_address(endpoint.address)).c_str());
         if (resolved.empty()) {
             errlog(m_logger, "Failed to resolve endpoint address for excluded routes: {}", endpoint.address);
             return nullptr;
@@ -556,6 +678,10 @@ VpnListener *TrustTunnelClient::make_tun_listener(ListenerSettings listener_sett
             .device_name = !config.device_name.empty() ? config.device_name.c_str() : defaults->device_name,
             .use_existing = config.use_existing};
 
+    // One numbers-only fact per connect: a capture with all-zero system-DNS counters under sysdns=0 is the normal
+    // case (the system DNS is not changed), not a failure.
+    infolog(m_logger, "{}", format_dns_session_line(config.change_system_dns));
+
     m_tunnel = ag::make_vpn_tunnel();
     if (m_tunnel == nullptr) {
         errlog(m_logger, "Tunnel create error");
@@ -581,6 +707,7 @@ VpnListener *TrustTunnelClient::make_tun_listener(ListenerSettings listener_sett
     win_settings.wintun_lib = m_wintun;
     win_settings.block_untunneled = m_config.killswitch_enabled;
     win_settings.block_untunneled_exclude_ports = m_config.killswitch_allow_ports.c_str();
+    win_settings.block_outside_dns = config.block_outside_dns;
     VpnError res = m_tunnel->init(&tunnel_settings, &win_settings);
 #else
 #ifdef __linux__
@@ -712,6 +839,9 @@ void TrustTunnelClient::vpn_handler(void *, VpnEvent what, void *data) {
         VpnConnectAction action = VPN_CA_DEFAULT;
         // Process-based routing
         std::string resolved_app;
+        // Set only when the program lookup really ran and found nothing; the core reads it in selective mode
+        // only, after the site rules (the lookup decides, not Kill Switch).
+        bool owner_lookup_failed = false;
         if (action == VPN_CA_DEFAULT
                 && (!m_process_direct.empty() || !m_process_proxy.empty() || !m_process_block.empty())) {
             // Use app_name from event if available
@@ -728,6 +858,10 @@ void TrustTunnelClient::vpn_handler(void *, VpnEvent what, void *data) {
                         ? ProcessSocketContext::SOCKS
                         : ProcessSocketContext::TUN;
                 resolved_app = resolve_app_name_from_socket(event->src, event->dst, event->proto, context);
+                owner_lookup_failed = resolved_app.empty();
+                if (auto line = take_owner_counters_line()) {
+                    infolog(m_logger, "{}", *line);
+                }
             }
 #endif
             if (!resolved_app.empty()) {
@@ -761,6 +895,9 @@ void TrustTunnelClient::vpn_handler(void *, VpnEvent what, void *data) {
                 log_app);
 
         info->action = action;
+        if (owner_lookup_failed) {
+            info->owner_unknown = true;
+        }
         if (!resolved_app.empty()) {
             task_context->owned_appname = std::move(resolved_app);
         } else if (event->app_name != nullptr && event->app_name[0] != '\0') {
@@ -791,6 +928,11 @@ void TrustTunnelClient::vpn_handler(void *, VpnEvent what, void *data) {
                 });
         break;
     }
+#ifdef __APPLE__
+    case VPN_EVENT_CHECK_LOCAL_NETWORK_PERMISSION:
+        // do nothing
+        break;
+#endif // __APPLE__
     case VPN_EVENT_CONNECTION_INFO:
         auto *info = (VpnConnectionInfoEvent *) data;
         if (m_callbacks.connection_info_handler) {

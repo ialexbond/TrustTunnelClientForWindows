@@ -16,8 +16,25 @@ export interface SettingsRowProps {
    * one such row.
    */
   iconAlign?: "center" | "label";
+  /**
+   * Where the control sits against the label+description block.
+   *
+   * `center` (the default, and what every «Настройки» row uses) centres it on the whole block,
+   * which is right for a one- or two-line row.
+   *
+   * `label` pins it to the title line. That is right when the description runs to several lines:
+   * a switch centred on the block floats beside the middle of the text instead of next to the
+   * title it belongs to (39-UAT G-39-20). A 20 px box (the label's own line height) holds the
+   * control, so a short one (a switch, a mono value) is centred on the title; a taller one (a
+   * 32 px button) stays top-aligned with it.
+   */
+  controlAlign?: "center" | "label";
   label: string;
   description?: string;
+  /** For the `aria-describedby` of a control whose state the description explains. */
+  descriptionId?: string;
+  /** `warning`: the description says that the setting does not work right now. */
+  descriptionTone?: "muted" | "warning";
   /** Usually a `HelpHint`. Sits immediately after the last word of the label. */
   labelExtra?: ReactNode;
   /** The switch / segmented control / action that this row operates. */
@@ -49,8 +66,11 @@ export interface SettingsRowProps {
 export function SettingsRow({
   icon,
   iconAlign = "center",
+  controlAlign = "center",
   label,
   description,
+  descriptionId,
+  descriptionTone = "muted",
   labelExtra,
   control,
   separated = false,
@@ -89,12 +109,23 @@ export function SettingsRow({
           )}
         </div>
         {description && (
-          <p className="mt-0.5 text-xs" style={{ color: "var(--color-text-muted)" }}>
+          <p
+            id={descriptionId}
+            className="mt-0.5 text-xs"
+            style={{
+              color:
+                descriptionTone === "warning"
+                  ? "var(--color-warning-fg)"
+                  : "var(--color-text-muted)",
+            }}
+          >
             {description}
           </p>
         )}
       </div>
-      <div className="shrink-0">{control}</div>
+      <div className={controlAlign === "label" ? "flex min-h-5 shrink-0 items-center self-start" : "shrink-0"}>
+        {control}
+      </div>
     </div>
   );
 }

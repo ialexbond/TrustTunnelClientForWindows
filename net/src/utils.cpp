@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <set>
 #include <span>
 #include <tuple>
@@ -30,25 +31,19 @@
 #include "common/guid_utils.h"
 #endif
 
-#include <brotli/decode.h>
 #include <magic_enum/magic_enum.hpp>
 #include <openssl/ssl.h>
 
 #include "common/cache.h"
 #include "common/logger.h"
 #include "common/net_utils.h"
+#include "common/tls/make_ssl.h"
 #include "common/utils.h"
 #include "net/http_header.h"
 #include "net/http_session.h"
+#include "net/tls_client_random_auth_key.h"
 #include "vpn/platform.h"
 #include "vpn/utils.h"
-
-#ifdef OPENSSL_IS_BORINGSSL
-#include <ngtcp2/ngtcp2_crypto_boringssl.h>
-#else
-// The quictls backend is incompatible with OpenSSL 4.0 (OSSL_ENCRYPTION_LEVEL removed).
-#include <ngtcp2/ngtcp2_crypto_ossl.h>
-#endif
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
 namespace ag {
@@ -165,41 +160,32 @@ int http_version_get_minor(HttpVersion v) {
 }
 
 // NOLINTBEGIN(cppcoreguidelines-no-malloc,hicpp-no-malloc)
+// Duplicate an AG_ARRAY_OF byte array; a null/empty source produces a null/empty
+// destination. AG_ARRAY_OF(T) expands to a fresh anonymous struct at every use,
+// so the field types across different structs are unrelated — a template over the
+// {data, size} shape is the only way to accept them without (ptr, size) argument pairs.
+template <typename BytesArray>
+static void array_of_copy(BytesArray &dst, const BytesArray &src) {
+    if (src.size == 0 || src.data == nullptr) {
+        dst.data = nullptr;
+        dst.size = 0;
+        return;
+    }
+    dst.data = static_cast<uint8_t *>(std::malloc(src.size));
+    std::memcpy(dst.data, src.data, src.size);
+    dst.size = src.size;
+}
+
 AutoVpnEndpoint vpn_endpoint_clone(const VpnEndpoint *src) {
     AutoVpnEndpoint dst;
     std::memcpy(dst.get(), src, sizeof(*src));
     dst->name = safe_strdup(src->name);
     dst->remote_id = safe_strdup(src->remote_id);
 
-    auto data_len = src->additional_data.size;
-    if (data_len > 0 && src->additional_data.data != nullptr) {
-        dst->additional_data.data = static_cast<uint8_t *>(std::malloc(data_len));
-        std::memcpy(dst->additional_data.data, src->additional_data.data, data_len);
-        dst->additional_data.size = data_len;
-    } else {
-        dst->additional_data.data = nullptr;
-        dst->additional_data.size = 0;
-    }
-
-    data_len = src->tls_client_random.size;
-    if (data_len > 0 && src->tls_client_random.data != nullptr) {
-        dst->tls_client_random.data = static_cast<uint8_t *>(std::malloc(data_len));
-        std::memcpy(dst->tls_client_random.data, src->tls_client_random.data, data_len);
-        dst->tls_client_random.size = data_len;
-    } else {
-        dst->tls_client_random.data = nullptr;
-        dst->tls_client_random.size = 0;
-    }
-
-    data_len = src->tls_client_random_mask.size;
-    if (data_len > 0 && src->tls_client_random_mask.data != nullptr) {
-        dst->tls_client_random_mask.data = static_cast<uint8_t *>(std::malloc(data_len));
-        std::memcpy(dst->tls_client_random_mask.data, src->tls_client_random_mask.data, data_len);
-        dst->tls_client_random_mask.size = data_len;
-    } else {
-        dst->tls_client_random_mask.data = nullptr;
-        dst->tls_client_random_mask.size = 0;
-    }
+    array_of_copy(dst->additional_data, src->additional_data);
+    array_of_copy(dst->tls_client_random, src->tls_client_random);
+    array_of_copy(dst->tls_client_random_mask, src->tls_client_random_mask);
+    array_of_copy(dst->tls_client_random_auth_key, src->tls_client_random_auth_key);
 
     return dst;
 }
@@ -214,13 +200,31 @@ void vpn_endpoint_destroy(VpnEndpoint *endpoint) {
     free(endpoint->additional_data.data);
     free(endpoint->tls_client_random.data);
     free(endpoint->tls_client_random_mask.data);
+    if (endpoint->tls_client_random_auth_key.data != nullptr) {
+        // The auth key is a secret credential used for derivation, cleanse it before freeing
+        OPENSSL_cleanse(endpoint->tls_client_random_auth_key.data, endpoint->tls_client_random_auth_key.size);
+        free(endpoint->tls_client_random_auth_key.data);
+    }
     std::memset(endpoint, 0, sizeof(*endpoint));
+}
+
+template <typename BytesArray>
+static bool array_of_equals(const BytesArray &lh, const BytesArray &rh) {
+    if (lh.size == 0 || rh.size == 0) {
+        return lh.size == rh.size;
+    }
+    // Uint8View::operator== is size + memcmp. The empty/null guard above keeps
+    // a potential memcmp(nullptr, ...) of length zero unreachable.
+    return Uint8View{lh.data, lh.size} == Uint8View{rh.data, rh.size};
 }
 
 bool vpn_endpoint_equals(const VpnEndpoint *lh, const VpnEndpoint *rh) {
     return SocketAddress(lh->address) == SocketAddress(rh->address)
             && ((lh->name == nullptr && rh->name == lh->name) || 0 == strcmp(lh->name, rh->name))
-            && ((lh->remote_id == nullptr && rh->remote_id == nullptr) || 0 == strcmp(lh->remote_id, rh->remote_id));
+            && ((lh->remote_id == nullptr && rh->remote_id == nullptr) || 0 == strcmp(lh->remote_id, rh->remote_id))
+            && array_of_equals(lh->tls_client_random, rh->tls_client_random)
+            && array_of_equals(lh->tls_client_random_mask, rh->tls_client_random_mask)
+            && array_of_equals(lh->tls_client_random_auth_key, rh->tls_client_random_auth_key);
 }
 
 void vpn_relay_destroy(VpnRelay *relay) {
@@ -236,6 +240,13 @@ void vpn_relay_destroy(VpnRelay *relay) {
     free(relay->tls_client_random_mask.data);
     relay->tls_client_random_mask.data = nullptr;
     relay->tls_client_random_mask.size = 0;
+    if (relay->tls_client_random_auth_key.data != nullptr) {
+        // The auth key is a secret credential used for derivation, cleanse it before freeing
+        OPENSSL_cleanse(relay->tls_client_random_auth_key.data, relay->tls_client_random_auth_key.size);
+        free(relay->tls_client_random_auth_key.data);
+        relay->tls_client_random_auth_key.data = nullptr;
+        relay->tls_client_random_auth_key.size = 0;
+    }
     std::memset(&relay->address, 0, sizeof(relay->address));
 }
 
@@ -244,35 +255,11 @@ using AutoVpnRelay = AutoPod<VpnRelay, vpn_relay_destroy>;
 AutoVpnRelay vpn_relay_clone(const VpnRelay *src) {
     AutoVpnRelay dst;
     std::memcpy(&dst.get()->address, &src->address, sizeof(SocketAddressStorage));
-    size_t data_len = src->additional_data.size;
-    if (data_len > 0 && src->additional_data.data != nullptr) {
-        dst->additional_data.data = (uint8_t *) std::malloc(data_len);
-        std::memcpy(dst->additional_data.data, src->additional_data.data, data_len);
-        dst->additional_data.size = data_len;
-    } else {
-        dst->additional_data.data = nullptr;
-        dst->additional_data.size = 0;
-    }
-
-    data_len = src->tls_client_random.size;
-    if (data_len > 0 && src->tls_client_random.data != nullptr) {
-        dst->tls_client_random.data = (uint8_t *) std::malloc(data_len);
-        std::memcpy(dst->tls_client_random.data, src->tls_client_random.data, data_len);
-        dst->tls_client_random.size = data_len;
-    } else {
-        dst->tls_client_random.data = nullptr;
-        dst->tls_client_random.size = 0;
-    }
-
-    data_len = src->tls_client_random_mask.size;
-    if (data_len > 0 && src->tls_client_random_mask.data != nullptr) {
-        dst->tls_client_random_mask.data = (uint8_t *) std::malloc(data_len);
-        std::memcpy(dst->tls_client_random_mask.data, src->tls_client_random_mask.data, data_len);
-        dst->tls_client_random_mask.size = data_len;
-    } else {
-        dst->tls_client_random_mask.data = nullptr;
-        dst->tls_client_random_mask.size = 0;
-    }
+    array_of_copy(dst->additional_data, src->additional_data);
+    array_of_copy(dst->tls_client_random, src->tls_client_random);
+    array_of_copy(dst->tls_client_random_mask, src->tls_client_random_mask);
+    array_of_copy(dst->tls_client_random_auth_key, src->tls_client_random_auth_key);
+    dst->tls_profile = src->tls_profile;
 
     return dst;
 }
@@ -878,27 +865,6 @@ void load_session_cache(const std::string &path) {
     SessionStorage(path).load_ssl_cache();
 }
 
-#ifdef OPENSSL_IS_BORINGSSL
-static int DecompressBrotliCert(
-        SSL *ssl, CRYPTO_BUFFER **out, size_t uncompressed_len, const uint8_t *in, size_t in_len) {
-    uint8_t *data;
-    CRYPTO_BUFFER *decompressed = CRYPTO_BUFFER_alloc(&data, uncompressed_len);
-    if (!decompressed) {
-        return 0;
-    }
-
-    size_t output_size = uncompressed_len;
-    if (BROTLI_DECODER_RESULT_SUCCESS != BrotliDecoderDecompress(in_len, in, &output_size, data)
-            || output_size != uncompressed_len) {
-        CRYPTO_BUFFER_free(decompressed);
-        return 0;
-    }
-
-    *out = decompressed;
-    return 1;
-}
-#endif
-
 /* Converts group NID in library-independent way */
 std::string kex_group_name_by_nid(int kex_group_nid) {
     switch (kex_group_nid) {
@@ -921,167 +887,136 @@ std::string kex_group_name_by_nid(int kex_group_nid) {
     }
 }
 
+// `VpnTlsProfile` mirrors `ag::tls::TlsClientProfile` member for member and in the same order, so
+// that the two enums can be read side by side in `to_tls_client_profile()`. These assertions make
+// an out-of-order or one-sided addition fail the build instead of silently renumbering the C enum,
+// which external consumers compile against.
+static_assert(static_cast<int>(VPN_TLS_PROFILE_CHROME) == static_cast<int>(ag::tls::TlsClientProfile::CHROME));
+static_assert(
+        static_cast<int>(VPN_TLS_PROFILE_CHROME_CANARY) == static_cast<int>(ag::tls::TlsClientProfile::CHROME_CANARY));
+static_assert(static_cast<int>(VPN_TLS_PROFILE_SAFARI) == static_cast<int>(ag::tls::TlsClientProfile::SAFARI));
+static_assert(static_cast<int>(VPN_TLS_PROFILE_FIREFOX) == static_cast<int>(ag::tls::TlsClientProfile::FIREFOX));
+static_assert(static_cast<int>(VPN_TLS_PROFILE_OKHTTP) == static_cast<int>(ag::tls::TlsClientProfile::OKHTTP));
+static_assert(static_cast<int>(VPN_TLS_PROFILE_OPENSSL_DEFAULT)
+        == static_cast<int>(ag::tls::TlsClientProfile::OPENSSL_DEFAULT));
+static_assert(static_cast<int>(VPN_TLS_PROFILE_BORINGSSL_DEFAULT)
+        == static_cast<int>(ag::tls::TlsClientProfile::BORINGSSL_DEFAULT));
+
+ag::tls::TlsClientProfile to_tls_client_profile(VpnTlsProfile profile) {
+    switch (profile) {
+    case VPN_TLS_PROFILE_CHROME_CANARY:
+        return ag::tls::TlsClientProfile::CHROME_CANARY;
+    case VPN_TLS_PROFILE_SAFARI:
+        return ag::tls::TlsClientProfile::SAFARI;
+    case VPN_TLS_PROFILE_FIREFOX:
+        return ag::tls::TlsClientProfile::FIREFOX;
+    case VPN_TLS_PROFILE_OKHTTP:
+        return ag::tls::TlsClientProfile::OKHTTP;
+    case VPN_TLS_PROFILE_OPENSSL_DEFAULT:
+        return ag::tls::TlsClientProfile::OPENSSL_DEFAULT;
+    case VPN_TLS_PROFILE_BORINGSSL_DEFAULT:
+        return ag::tls::TlsClientProfile::BORINGSSL_DEFAULT;
+    case VPN_TLS_PROFILE_CHROME:
+        break;
+    }
+    return ag::tls::TlsClientProfile::CHROME;
+}
+
+// Return the ex_data index that holds the TLS ClientHello profile of an SSL object.
+static int tls_client_profile_ex_index() {
+    static const int INDEX = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return INDEX;
+}
+
+// Return a pointer to static storage that holds the profile, to keep in the SSL ex_data,
+// which stores a pointer and does not own it.
+static void *tls_client_profile_ex_data(ag::tls::TlsClientProfile profile) {
+    static auto profiles = magic_enum::enum_values<ag::tls::TlsClientProfile>();
+    std::optional<size_t> index = magic_enum::enum_index(profile);
+    return index.has_value() ? &profiles[*index] : nullptr;
+}
+
+std::string_view ssl_get_tls_client_profile_name(const SSL *ssl) {
+    const auto *profile = static_cast<const ag::tls::TlsClientProfile *>(
+            (ssl != nullptr) ? SSL_get_ex_data(ssl, tls_client_profile_ex_index()) : nullptr);
+    return (profile != nullptr) ? magic_enum::enum_name(*profile) : "unknown";
+}
+
 std::variant<SslPtr, std::string> make_ssl(int (*verification_callback)(X509_STORE_CTX *, void *), void *arg,
         U8View alpn_protos, const char *sni, MakeSslProtocolType type, U8View endpoint_data, U8View tls_client_random,
-        U8View tls_client_random_mask) {
+        U8View tls_client_random_mask, U8View tls_client_random_auth_key, ag::tls::TlsClientProfile profile) {
     bool quic = type == MSPT_NGTCP2;
-    DeclPtr<SSL_CTX, SSL_CTX_free> ctx{SSL_CTX_new(TLS_client_method())};
-    if (verification_callback && arg) {
-        SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
-        SSL_CTX_set_cert_verify_callback(ctx.get(), verification_callback, arg);
-    }
-    if (0 != SSL_CTX_set_alpn_protos(ctx.get(), alpn_protos.data(), alpn_protos.size())) {
-        return "Failed to set ALPN protocols";
-    }
 
-    SSL_CTX_set_session_cache_mode(ctx.get(), SSL_SESS_CACHE_CLIENT);
-    SSL_CTX_sess_set_new_cb(ctx.get(), quic ? cache_session_quic_cb : cache_session_tcp_cb);
+    // Session resumption persistence stays in the client;
+    // the shared factory only needs the new-session callback and, if any, a session to resume.
+    // The popped session must outlive the make_ssl() call: SSL_set_session() up-refs it.
+    auto resume_session = pop_session_from_cache(sni, quic);
 
-// Mimic Chrome's ClientHello if we are using BoringSSL.
-#ifdef OPENSSL_IS_BORINGSSL
-    if (SSL_CTX_add_cert_compression_alg(ctx.get(), TLSEXT_cert_compression_brotli, nullptr, DecompressBrotliCert)
-            != 1) {
-        return "Failed to add certificate compression algorithm";
-    }
-
-    SSL_CTX_set_permute_extensions(ctx.get(), true);
-
-    if (!quic) {
-        SSL_CTX_set_grease_enabled(ctx.get(), 1);
-    }
-#endif // OPENSSL_IS_BORINGSSL
-
-    if (type == MSPT_NGTCP2) {
-#ifdef OPENSSL_IS_BORINGSSL
-        if (0 != ngtcp2_crypto_boringssl_configure_client_context(ctx.get())) {
-            return "Couldn't configure SSL object for QUIC";
-        }
-#endif
-    }
-
-    SslPtr ssl{SSL_new(ctx.get())};
-#ifndef OPENSSL_IS_BORINGSSL
-    // The ossl backend configures the SSL session, not the context.
-    if (type == MSPT_NGTCP2) {
-        if (0 != ngtcp2_crypto_ossl_configure_client_session(ssl.get())) {
-            return "Couldn't configure SSL object for QUIC";
-        }
-    }
-#endif
-    if (!SocketAddress{sni}.valid()) {
-        if (0 == SSL_set_tlsext_host_name(ssl.get(), sni)) {
-            return "Failed to set SNI";
-        }
-    }
-
-#ifdef SSL_set_user_data
-    if (!endpoint_data.empty()) {
-        SSL_set_user_data(ssl.get(), endpoint_data.data(), endpoint_data.size());
-    }
-#endif
-
+    // auth-key mode takes priority over the raw tls_client_random/mask: derive the full
+    // 32-byte ClientRandom from the key and the SNI and feed it to the shared
+    // factory as a plain custom ClientRandom. With no mask, ag::tls::make_ssl()
+    // passes it through to SSL_set_custom_client_random() byte-for-byte.
+    // The derived buffer must outlive the ag::tls::make_ssl() call below: the
+    // factory only copies it when building the SSL object.
+    U8View client_random = tls_client_random;
+    U8View client_random_mask = tls_client_random_mask;
 #ifdef SSL_set_custom_client_random
-    if (!tls_client_random.empty()) {
-        std::vector<uint8_t> client_random_data(tls_client_random.size());
-        std::vector<uint8_t> mask_data(client_random_data.size(), 0xff);
-
-        std::copy(tls_client_random.data(), tls_client_random.data() + tls_client_random.size(),
-                client_random_data.begin());
-
-        const size_t mask_size = std::min<size_t>(tls_client_random_mask.size(), mask_data.size());
-        if (mask_size > 0) {
-            std::copy_n(tls_client_random_mask.data(), mask_size, mask_data.begin());
+    std::optional<std::array<uint8_t, SSL3_RANDOM_SIZE>> derived_random;
+    if (!tls_client_random_auth_key.empty()) {
+        if (!tls_client_random.empty()) {
+            warnlog(g_logger,
+                    "Both tls_client_random and tls_client_random_auth_key are set; "
+                    "auth key takes priority, tls_client_random will be ignored");
         }
-
-        // Generate random bytes for the parts not covered by the mask
-        std::vector<uint8_t> rand_bytes(mask_size);
-        if (1 != RAND_bytes(rand_bytes.data(), mask_size)) {
-            return "Failed to generate random bytes for SSL";
+        derived_random = derive_client_random_from_auth_key(tls_client_random_auth_key, sni);
+        if (!derived_random.has_value()) {
+            return "Failed to derive client_random from auth key";
         }
-
-        for (size_t i = 0; i < mask_size; ++i) {
-            client_random_data[i] = (client_random_data[i] & mask_data[i]) | (rand_bytes[i] & ~mask_data[i]);
-        }
-
-        SSL_set_custom_client_random(ssl.get(), client_random_data.data(), client_random_data.size());
+        client_random = Uint8View{derived_random->data(), derived_random->size()};
+        client_random_mask = {};
+    }
+#else
+    if (!tls_client_random_auth_key.empty()) {
+        warnlog(g_logger,
+                "tls_client_random_auth_key is set but SSL_set_custom_client_random is unavailable "
+                "in this build; auth key-derived client_random authentication will not work");
     }
 #endif
 
-// Mimic Chrome's ClientHello if we are using BoringSSL.
-#ifdef OPENSSL_IS_BORINGSSL
-    SSL_set_enable_ech_grease(ssl.get(), 1);
+    ag::tls::SslInitParameters params{
+            .profile = profile,
+            .protocol = quic ? ag::tls::SslProtocol::NGTCP2 : ag::tls::SslProtocol::TLS,
+            .alpn_protos = alpn_protos,
+            .sni = sni,
+            .verify_callback = verification_callback,
+            .verify_arg = arg,
+            .post_quantum = vpn_post_quantum_group_enabled(),
+            .tls_client_random = client_random,
+            .tls_client_random_mask = client_random_mask,
+            .endpoint_data = endpoint_data,
+            .new_session_cb = quic ? cache_session_quic_cb : cache_session_tcp_cb,
+            .resume_session = resume_session.get(),
+    };
 
-    const char *alps = quic ? "h3" : "h2";
-    if (SSL_add_application_settings(ssl.get(), (uint8_t *) alps, 2, nullptr, 0) != 1) {
-        return "Failed to add ALPS extension";
+    auto result = ag::tls::make_ssl(params);
+    if (std::holds_alternative<std::string>(result)) {
+        return std::move(std::get<std::string>(result));
     }
-    SSL_set_alps_use_new_codepoint(ssl.get(), 1);
+    SslPtr ssl{std::get<ag::tls::SslPtr>(result).release()};
+    SSL_set_ex_data(ssl.get(), tls_client_profile_ex_index(), tls_client_profile_ex_data(profile));
 
-    // Specify it manually here until dev-1.2 isn't merged into master.
-    static constexpr char CHROME_CIPHERS[] = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
-                                             "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
-                                             "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
-                                             "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:"
-                                             "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
-    if (!SSL_set_strict_cipher_list(ssl.get(), CHROME_CIPHERS)) {
-        return "Failed to set strict cipher list";
-    }
-
-    if (!SSL_set_min_proto_version(ssl.get(), TLS1_2_VERSION)
-            || !SSL_set_max_proto_version(ssl.get(), TLS1_3_VERSION)) {
-        return "Failed to set SSL versions";
-    }
-
-    static constexpr uint16_t GROUPS[] = {
-            SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1};
-    bool pq_enabled = vpn_post_quantum_group_enabled();
-    if (pq_enabled && !SSL_set1_group_ids(ssl.get(), GROUPS, std::size(GROUPS))) {
-        return "Failed to set groups";
-    }
-
-    if (!quic) {
-        SSL_enable_signed_cert_timestamps(ssl.get());
-
-        // Request OCSP stapling.
-        if (SSL_set_tlsext_status_type(ssl.get(), TLSEXT_STATUSTYPE_ocsp) != 1) {
-            return "Failed to set OCSP state extension";
-        }
-
-        // Chrome 150 signature_algorithms: ML-DSA codepoints prepended, SHA1 omitted.
-        // clang-format off
-        static constexpr uint16_t SIGALGS[] = { 0x0904, 0x0905, 0x0906, // ML-DSA (mldsa44, mldsa65, mldsa87)
-                                        SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256,
-                                        SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_ECDSA_SECP384R1_SHA384,
-                                        SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PKCS1_SHA384,
-                                        SSL_SIGN_RSA_PSS_RSAE_SHA512, SSL_SIGN_RSA_PKCS1_SHA512, };
-        // clang-format on
-        // The ML-DSA codepoints are unknown to BoringSSL; the raw setter skips the
-        // supported-algorithm check so they can be advertised (never actually selected).
-        SSL_set_raw_verify_algorithm_prefs(ssl.get(), SIGALGS, std::size(SIGALGS));
+#ifdef SSL_set_grease_sigalgs_enabled
+    // Chrome puts a GREASE value before its signature algorithms over TCP only, the factory does so for QUIC as well.
+    // Whoever watches the line can open the first QUIC packet, and no browser sends one like that.
+    if (quic) {
+        SSL_set_grease_sigalgs_enabled(ssl.get(), 0);
     }
 #endif
-
-    SSL_set_connect_state(ssl.get());
-
-    if (auto session = pop_session_from_cache(sni, quic)) {
-        SSL_set_session(ssl.get(), session.get()); // Callee uprefs session.
-    }
 
 #ifdef __mips__
     if (!SSL_set_cipher_list(ssl.get(), "CHACHA20")
             || !SSL_set_ciphersuites(ssl.get(), "TLS_CHACHA20_POLY1305_SHA256")) {
         return "Failed to set CHACHA20 cipher";
-    }
-#endif
-
-#if 0
-    if (char *ssl_keylog_file = getenv("SSLKEYLOGFILE"); ssl_keylog_file != nullptr) {
-        static DeclPtr<std::FILE, &std::fclose> handle{ std::fopen(ssl_keylog_file, "a") };
-        SSL_CTX_set_keylog_callback(ctx.get(),
-                [] (const SSL *, const char *line) {
-                    fprintf(handle.get(), "%s\n", line);
-                    fflush(handle.get());
-                });
     }
 #endif
 

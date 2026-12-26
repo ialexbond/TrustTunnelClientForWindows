@@ -18,12 +18,12 @@ interface ActionPasswordInputProps extends Omit<InputHTMLAttributes<HTMLInputEle
   /** Called when eye-toggle clicked (for activity logging — D-28). */
   onVisibilityToggle?: () => void;
   /**
-   * i18n aria-labels; shared/ui may not import useTranslation (layer separation).
-   * Defaults are English fallbacks so Storybook usage without i18n still passes A11y.
+   * i18n aria-labels; shared/ui may not import useTranslation (layer separation). The eye labels
+   * are required, so no English default can reach a Russian user (WR-06).
    */
   clearAriaLabel?: string;
-  showPasswordAriaLabel?: string;
-  hidePasswordAriaLabel?: string;
+  showPasswordAriaLabel: string;
+  hidePasswordAriaLabel: string;
 }
 
 export const ActionPasswordInput = forwardRef<HTMLInputElement, ActionPasswordInputProps>(
@@ -120,6 +120,7 @@ export const ActionPasswordInput = forwardRef<HTMLInputElement, ActionPasswordIn
               paddingRight: rightPadding,
               ...style,
             }}
+            aria-invalid={error ? true : undefined}
             {...rest}
           />
           <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
@@ -149,20 +150,15 @@ export const ActionPasswordInput = forwardRef<HTMLInputElement, ActionPasswordIn
             ))}
             <Tooltip
               text={
-                visible
-                  ? hidePasswordAriaLabel ?? "Hide password"
-                  : showPasswordAriaLabel ?? "Show password"
+                visible ? hidePasswordAriaLabel : showPasswordAriaLabel
               }
             >
               <button
                 type="button"
-                tabIndex={-1}
                 onClick={handleVisibilityClick}
                 disabled={rest.disabled}
                 aria-label={
-                  visible
-                    ? hidePasswordAriaLabel ?? "Hide password"
-                    : showPasswordAriaLabel ?? "Show password"
+                  visible ? hidePasswordAriaLabel : showPasswordAriaLabel
                 }
                 className={cn(
                   "p-1 rounded",

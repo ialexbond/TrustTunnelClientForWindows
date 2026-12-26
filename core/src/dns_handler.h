@@ -12,6 +12,7 @@
 #include "net/dns_manager.h"
 #include "vpn/event_loop.h"
 #include "vpn/internal/client_listener.h"
+#include "vpn/internal/direct_stats.h"
 #include "vpn/internal/dns_proxy_accessor.h"
 #include "vpn/internal/server_upstream.h"
 
@@ -218,6 +219,26 @@ private:
     bool raise_read(Connection &conn);
 };
 
+/** The resolver class a DNS query is counted under in the "[DNSSTAT]" line. */
+enum class DnsStatClass : uint8_t {
+    VPN,    // the user DNS proxy or the VPN endpoint
+    SYS4,   // the system DNS proxy of the IPv4 servers
+    SYS6,   // the system DNS proxy of the IPv6 servers
+    PUB,    // the first step of the public DNS chain (not sent by this code yet)
+    PUB_CF, // the second step of the public DNS chain (not sent by this code yet)
+    RES,    // a query of the core's own pre-resolve; counted apart whichever route it takes
+};
+
+/**
+ * A query that waits for its answer. The class and the direct flag are fixed when the query is sent,
+ * so a change of the exclusions before the answer cannot move the count into another class.
+ */
+struct PendingDnsQuery {
+    uint64_t upstream_conn_id;
+    DnsStatClass cls;
+    bool direct; // the name is not routed through the VPN; never set for `DnsStatClass::RES`
+};
+
 struct DnsHandlerParameters {
     /** Address of the SOCKS5 listener to be used as outbound proxy for the DNS proxy. */
     SocketAddress dns_proxy_listener_address;
@@ -234,6 +255,8 @@ struct DnsHandlerParameters {
      * their original destination instead of being redirected to the system DNS proxy.
      */
     bool alt_exclusions_route = false;
+    /** Counters for the numbers-only "[DNSSTAT]" line; owned by `Tunnel`, outlives the handler. */
+    DnsStats *stats = nullptr;
 };
 
 class DnsHandler : public DnsHandlerServerUpstreamBase, public DnsHandlerClientListenerBase {
@@ -267,9 +290,12 @@ private:
     std::unique_ptr<DnsProxyAccessor> m_system_dns_proxy_ipv6;
     std::unique_ptr<DnsClient> m_system_client_ipv6;
 
-    std::unordered_map<uint16_t, uint64_t> m_upstream_conn_id_by_client_id;
-    std::unordered_map<uint16_t, uint64_t> m_upstream_conn_id_by_system_client_id;
-    std::unordered_map<uint16_t, uint64_t> m_upstream_conn_id_by_system_client_ipv6_id;
+    using PendingByClientId = std::unordered_map<uint16_t, PendingDnsQuery>;
+    PendingByClientId m_upstream_conn_id_by_client_id;
+    PendingByClientId m_upstream_conn_id_by_system_client_id;
+    PendingByClientId m_upstream_conn_id_by_system_client_ipv6_id;
+    /** Queries sent through the listener path (no user DNS), by upstream connection and DNS message ID. */
+    std::unordered_map<uint64_t, std::unordered_map<uint16_t, PendingDnsQuery>> m_pending_listener_queries;
 
     bool start_dns_proxy();
     bool start_system_dns_proxy();
@@ -278,14 +304,34 @@ private:
     static void system_client_handler(void *arg, DnsClientEvent what, void *data);
     static void system_client_ipv6_handler(void *arg, DnsClientEvent what, void *data);
 
-    void client_handler(std::unordered_map<uint16_t, uint64_t> &map, DnsClientEvent what, void *data);
+    void client_handler(PendingByClientId &map, DnsClientEvent what, void *data);
+
+    // Counters of the "[DNSSTAT]" line. All of them do nothing without `DnsHandlerParameters::stats`.
+    DnsClassCounters *stat_class(DnsStatClass cls);
+    void stat_sent(const PendingDnsQuery &query);
+    void stat_unsent(const PendingDnsQuery &query);
+    void stat_answered(const PendingDnsQuery &query, U8View message);
+    void stat_lost(const PendingDnsQuery &query);
+    void stat_lost_all(PendingByClientId &map);
+    void stat_listener_answered(uint64_t upstream_conn_id, U8View message);
+    void stat_listener_closed(uint64_t upstream_conn_id);
 
     static void on_dns_change(void *arg);
 
+#ifdef __APPLE__
+    /**
+     * Raise `VPN_EVENT_CHECK_LOCAL_NETWORK_PERMISSION` when a DNS query fails in a way that may
+     * indicate that the application is missing the Local Network permission.
+     */
+    void raise_check_local_network_permission();
+#endif // __APPLE__
+
     void on_upstream_connection_closed(uint64_t upstream_conn_id) override;
 
-    void send_request(bool system_proxy, bool ipv6, bool tcp, uint64_t upstream_conn_id, U8View message);
+    void send_request(bool system_proxy, bool ipv6, bool tcp, uint64_t upstream_conn_id, U8View message, bool direct,
+            bool res);
     void send_request_as_listener(const ConnectionInfo &info, U8View message, bool force_bypass);
+    void forward_response(uint64_t upstream_conn_id, U8View message);
 
     void shutdown();
 

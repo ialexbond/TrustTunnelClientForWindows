@@ -31,8 +31,8 @@
 //! 15-02 fills them in and turns B-01..B-09 green (B-10 is a guard, green from
 //! the start).
 
+use trusttunnel_deeplink::{cert, DeepLinkConfig, Protocol, TlsProfile};
 use trusttunnel_settings::{trusttunnel_deeplink, Endpoint};
-use trusttunnel_deeplink::{cert, DeepLinkConfig, Protocol};
 
 /// Practical scannable ceiling for the `tt://` payload length (chars). Above
 /// this the QR gets dense enough that phone cameras struggle, so an oversized
@@ -57,6 +57,9 @@ pub const QR_LINK_BUDGET: usize = 1800;
 ///   as a broken-config `Err` rather than ship a silently-degraded link.
 /// - `upstream_protocol`: stored as `String`; `"http3" → Http3`, everything else
 ///   (`""`, `"http2"`, or any legacy value) → `Http2` (the TOML default — Pitfall 3).
+/// - `anti_dpi`: stays out of the link. The official apps answer the flag by cutting every TLS hello
+///   after its first byte, which no browser does; here it only allows a second try, and the import
+///   allows that by itself.
 /// - `certificate`: PEM text → DER bytes via `cert::pem_to_der`; a malformed PEM
 ///   propagates as `Err` (an unusable cert should surface, not silently drop).
 fn endpoint_to_deeplink_config(ep: Endpoint) -> Result<DeepLinkConfig, String> {
@@ -101,23 +104,45 @@ fn endpoint_to_deeplink_config(ep: Endpoint) -> Result<DeepLinkConfig, String> {
     } else {
         Some(ep.custom_sni)
     };
+    // Empty means absent, as for the prefix above.
+    let client_random_auth_key = if ep.client_random_auth_key.is_empty() {
+        None
+    } else {
+        Some(ep.client_random_auth_key)
+    };
+    // As upstream `deeplink_config_from_endpoint`: the deprecated `default` alias the core still
+    // accepts becomes `boringssl`, `""` and `chrome` (the default) stay out of the link, and any
+    // other value must be a known profile, otherwise the receiver's import would reject the link.
+    let tls_profile = match ep.tls_profile.as_str() {
+        "" => None,
+        other => {
+            let parsed = Endpoint::canonical_tls_profile(other)
+                .parse::<TlsProfile>()
+                .map_err(|e| e.to_string())?;
+            (parsed != TlsProfile::Chrome).then_some(parsed)
+        }
+    };
 
     // Struct-literal form (like the reverse map at lib.rs:124-138); rows 1-4, 7, 8,
-    // 11, 12, 13 are direct.
+    // 12, 13 are direct.
     let mut cfg = DeepLinkConfig {
-        hostname: ep.hostname,
+        hostname: Some(ep.hostname),
         addresses: ep.addresses,
-        username: ep.username,
-        password: ep.password,
+        username: Some(ep.username),
+        password: Some(ep.password),
         client_random_prefix,
+        client_random_auth_key,
+        tls_profile,
         custom_sni,
         has_ipv6: ep.has_ipv6,
         skip_verification: ep.skip_verification,
         certificate,
         upstream_protocol,
-        anti_dpi: ep.anti_dpi,
+        anti_dpi: false,
         name: ep.name,
         dns_upstreams: ep.dns_upstreams,
+        // A stored endpoint has no subscription, so `encode_link` writes format version 1.
+        subscription_url: None,
     };
 
     // Enforce the 4 required fields (hostname/addresses/username/password) before
@@ -155,7 +180,9 @@ pub async fn export_config_deeplink_local(config_path: String) -> Result<String,
     // `config_path` is untrusted. Confine reads to `user_data_dir`. First line.
     crate::commands::paths::validate_app_path(&config_path)?;
 
-    let content = std::fs::read_to_string(&config_path)
+    // E-02: the password may live only in the protected store, so the text comes from the
+    // profile store with it filled in. Errors are stable codes without a path.
+    let content = crate::profile_store::read_text_with_password(std::path::Path::new(&config_path))
         .map_err(|e| format!("Failed to read config: {e}"))?;
 
     // Parse ONLY the [endpoint] table (the full client TOML also carries
@@ -173,11 +200,11 @@ pub async fn export_config_deeplink_local(config_path: String) -> Result<String,
 
     let cfg = endpoint_to_deeplink_config(ep)?;
 
-    // encode() ALONE is wire-identical to the CP/server link (it writes the version
-    // tag + every optional field with the same omission rules). Do NOT layer
-    // `append_missing_tlvs` (Pitfall 1). The QR-budget cert degrade already happened
-    // inside `endpoint_to_deeplink_config`.
-    let link = trusttunnel_deeplink::encode(&cfg).map_err(|e| e.to_string())?;
+    // `encode_link` alone is wire-identical to the CP/server link (it writes the version
+    // tag, lowered for older clients where the link allows it, and every optional field
+    // with the same omission rules). Do NOT layer `append_missing_tlvs` (Pitfall 1). The
+    // QR-budget cert degrade already happened inside `endpoint_to_deeplink_config`.
+    let link = crate::ssh::server::tlv_encoder::encode_link(&cfg)?;
 
     // D-29: the link CARRIES the password (D-04); logging it (or the file content)
     // is forbidden. This log line references only the non-sensitive config path.
@@ -204,7 +231,7 @@ ampleExampleExampleExampleExampleExampleQ==\n\
 
     /// Build a fully-populated `Endpoint` with every field set to a NON-default
     /// value, so the field-map coverage test (B-01) proves each of the 13 fields
-    /// is carried, not silently dropped. Individual tests mutate the fields they
+    /// is carried, not silently dropped (`anti_dpi` on purpose). Individual tests mutate the fields they
     /// exercise (empty client_random/custom_sni, missing hostname, oversized cert).
     fn full_endpoint() -> Endpoint {
         Endpoint {
@@ -214,10 +241,12 @@ ampleExampleExampleExampleExampleExampleQ==\n\
             username: "alice".to_string(),
             password: "s3cr3t".to_string(),
             client_random: "aabb".to_string(),
+            client_random_auth_key: String::new(),
             skip_verification: true, // non-default → forces the 0x07 TLV
             certificate: None,
             upstream_protocol: "http3".to_string(), // non-default → forces the 0x09 TLV
-            anti_dpi: true,                          // non-default → forces the 0x0A TLV
+            tls_profile: String::new(),
+            anti_dpi: true, // non-default, left out of the link
             custom_sni: "sni.example.com".to_string(),
             dns_upstreams: vec!["tls://dns.adguard-dns.com".to_string()],
             name: Some("Example VPN".to_string()),
@@ -231,10 +260,10 @@ ampleExampleExampleExampleExampleExampleQ==\n\
             .expect("forward map must succeed for a fully-populated endpoint");
 
         // 1 hostname · 2 addresses · 3 username · 4 password
-        assert_eq!(cfg.hostname, "vpn.example.com");
+        assert_eq!(cfg.hostname.as_deref(), Some("vpn.example.com"));
         assert_eq!(cfg.addresses, vec!["1.2.3.4:443".to_string()]);
-        assert_eq!(cfg.username, "alice");
-        assert_eq!(cfg.password, "s3cr3t");
+        assert_eq!(cfg.username.as_deref(), Some("alice"));
+        assert_eq!(cfg.password.as_deref(), Some("s3cr3t"));
         // 5 client_random (String) → client_random_prefix (Option<String>)
         assert_eq!(cfg.client_random_prefix, Some("aabb".to_string()));
         // 6 custom_sni (String) → Option<String>
@@ -246,10 +275,13 @@ ampleExampleExampleExampleExampleExampleQ==\n\
         assert!(cfg.certificate.is_none());
         // 10 upstream_protocol (String) → Protocol (enum)
         assert_eq!(cfg.upstream_protocol, Protocol::Http3);
-        // 11 anti_dpi (direct)
-        assert!(cfg.anti_dpi);
+        // 11 anti_dpi (left out)
+        assert!(!cfg.anti_dpi);
         // 12 dns_upstreams (direct)
-        assert_eq!(cfg.dns_upstreams, vec!["tls://dns.adguard-dns.com".to_string()]);
+        assert_eq!(
+            cfg.dns_upstreams,
+            vec!["tls://dns.adguard-dns.com".to_string()]
+        );
         // 13 name (direct)
         assert_eq!(cfg.name, Some("Example VPN".to_string()));
     }
@@ -282,7 +314,9 @@ ampleExampleExampleExampleExampleExampleQ==\n\
 
         ep.upstream_protocol = String::new(); // "" → Http2 (TOML default)
         assert_eq!(
-            endpoint_to_deeplink_config(ep).expect("map").upstream_protocol,
+            endpoint_to_deeplink_config(ep)
+                .expect("map")
+                .upstream_protocol,
             Protocol::Http2,
             "empty upstream_protocol must default to Http2"
         );
@@ -290,14 +324,18 @@ ampleExampleExampleExampleExampleExampleQ==\n\
         let mut ep = full_endpoint();
         ep.upstream_protocol = "http2".to_string();
         assert_eq!(
-            endpoint_to_deeplink_config(ep).expect("map").upstream_protocol,
+            endpoint_to_deeplink_config(ep)
+                .expect("map")
+                .upstream_protocol,
             Protocol::Http2
         );
 
         let mut ep = full_endpoint();
         ep.upstream_protocol = "http3".to_string();
         assert_eq!(
-            endpoint_to_deeplink_config(ep).expect("map").upstream_protocol,
+            endpoint_to_deeplink_config(ep)
+                .expect("map")
+                .upstream_protocol,
             Protocol::Http3
         );
     }
@@ -325,7 +363,10 @@ ampleExampleExampleExampleExampleExampleQ==\n\
         assert_eq!(ep2.username, "alice");
         assert_eq!(ep2.password, "s3cr3t");
         assert_eq!(ep2.name, Some("Example VPN".to_string()));
-        assert_eq!(ep2.dns_upstreams, vec!["tls://dns.adguard-dns.com".to_string()]);
+        assert_eq!(
+            ep2.dns_upstreams,
+            vec!["tls://dns.adguard-dns.com".to_string()]
+        );
         assert_eq!(ep2.addresses, vec!["1.2.3.4:443".to_string()]);
     }
 
@@ -351,6 +392,57 @@ ampleExampleExampleExampleExampleExampleQ==\n\
             !endpoint.is_empty(),
             "the [endpoint] table must be non-empty (is_trusttunnel_client_config)"
         );
+        // The link does not carry the flag; the imported connection has its second try anyway.
+        assert_eq!(endpoint["anti_dpi"].as_bool(), Some(true));
+    }
+
+    // ── E-16 / D-24: a dual-stack address list keeps both entries, IPv4 first ──
+    fn two_address_endpoint() -> Endpoint {
+        let mut ep = full_endpoint();
+        ep.addresses = vec![
+            "203.0.113.10:443".to_string(),
+            "[2001:db8::10]:443".to_string(),
+        ];
+        ep
+    }
+
+    fn two_addresses() -> Vec<String> {
+        vec![
+            "203.0.113.10:443".to_string(),
+            "[2001:db8::10]:443".to_string(),
+        ]
+    }
+
+    #[test]
+    fn two_address_link_round_trips_in_order() {
+        let cfg = endpoint_to_deeplink_config(two_address_endpoint()).expect("forward map");
+        assert_eq!(cfg.addresses, two_addresses());
+        let link = trusttunnel_deeplink::encode(&cfg).expect("encode");
+        let ep2 = trusttunnel_settings::endpoint_from_deeplink_config(
+            trusttunnel_deeplink::decode(&link).expect("decode"),
+        )
+        .expect("reverse map");
+        assert_eq!(ep2.addresses, two_addresses());
+    }
+
+    #[tokio::test]
+    async fn two_address_link_imports_in_order() {
+        let cfg = endpoint_to_deeplink_config(two_address_endpoint()).expect("forward map");
+        let link = trusttunnel_deeplink::encode(&cfg).expect("encode");
+        let toml_out = crate::commands::deeplink::decode_deeplink(link)
+            .await
+            .expect("decode_deeplink must accept a two-address link");
+        let value: toml::Value =
+            toml::from_str(&toml_out).expect("importer output must be valid TOML");
+        let addresses: Vec<String> = value
+            .get("endpoint")
+            .and_then(|e| e.get("addresses"))
+            .and_then(|a| a.as_array())
+            .expect("importer output must contain [endpoint] addresses")
+            .iter()
+            .map(|v| v.as_str().expect("address is a string").to_string())
+            .collect();
+        assert_eq!(addresses, two_addresses());
     }
 
     // ── B-06: small cert PEM embeds as DER ───────────────────────────────────
@@ -448,11 +540,9 @@ ampleExampleExampleExampleExampleExampleQ==\n\
     async fn path_outside_data_dir_rejected() {
         // An absolute path outside the app data dir must be rejected by the
         // validate_app_path guard the command applies to its untrusted arg.
-        let result =
-            export_config_deeplink_local("C:/Users/x/secret.txt".to_string()).await;
-        let err = result.expect_err(
-            "a path outside user_data_dir must be rejected (validate_app_path)",
-        );
+        let result = export_config_deeplink_local("C:/Users/x/secret.txt".to_string()).await;
+        let err =
+            result.expect_err("a path outside user_data_dir must be rejected (validate_app_path)");
         // Assert the SPECIFIC path-guard rejection, not just any Err — otherwise the
         // 15-01 `unimplemented` stub (which also returns Err) would false-green this.
         // 15-02 wires `validate_app_path` as the command's first line, whose message
@@ -461,6 +551,80 @@ ampleExampleExampleExampleExampleExampleQ==\n\
         assert!(
             err.contains("outside the application data directory"),
             "the rejection must come from validate_app_path, got: {err}"
+        );
+    }
+
+    // ── 38-05: the link carries a password that lives only in the store (E-02) ──────────
+
+    /// A profile inside the data dir plus its store entry; both removed on drop. While it lives, the
+    /// profile's folder is the data root of this thread: only a profile directly in the data root
+    /// has a stored password (E-08).
+    struct StoredProfile {
+        path: std::path::PathBuf,
+    }
+
+    impl StoredProfile {
+        fn new(tag: &str, text: &str) -> Self {
+            let dir = crate::ssh::user_data_dir().join(format!("dl-tests-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{tag}.toml"));
+            std::fs::write(&path, text).unwrap();
+            crate::profile_store::set_profile_root_for_test(Some(dir));
+            let me = Self { path };
+            me.forget();
+            me
+        }
+
+        fn arg(&self) -> String {
+            self.path.to_string_lossy().to_string()
+        }
+
+        fn store(&self, value: &str) {
+            crate::secret_store::put_verified(
+                crate::secret_store::SecretKind::VpnPassword,
+                &crate::profile_store::vpn_secret_key(&self.path),
+                value,
+            )
+            .expect("the test store must accept the value");
+        }
+
+        fn forget(&self) {
+            crate::profile_store::drop_stored_for_test(&self.path);
+        }
+    }
+
+    impl Drop for StoredProfile {
+        fn drop(&mut self) {
+            self.forget();
+            let _ = std::fs::remove_file(&self.path);
+            crate::profile_store::set_profile_root_for_test(None);
+        }
+    }
+
+    const LINK_PROFILE: &str = "[endpoint]\nhostname = \"vpn.example.com\"\naddresses = [\"1.2.3.4:443\"]\nusername = \"alice\"\n";
+
+    #[tokio::test]
+    async fn export_carries_a_password_that_lives_only_in_the_store() {
+        let profile = StoredProfile::new("dl-store", LINK_PROFILE);
+        profile.store("store-only-pass");
+        let link = export_config_deeplink_local(profile.arg())
+            .await
+            .expect("a store-only password must still export");
+        let ep = trusttunnel_settings::endpoint_from_deeplink_config(
+            trusttunnel_deeplink::decode(&link).expect("decode"),
+        )
+        .expect("reverse map");
+        assert_eq!(ep.password, "store-only-pass");
+        assert_eq!(ep.username, "alice");
+    }
+
+    #[tokio::test]
+    async fn export_without_any_password_returns_an_error_not_an_empty_password_link() {
+        let profile = StoredProfile::new("dl-nopass", LINK_PROFILE);
+        let result = export_config_deeplink_local(profile.arg()).await;
+        assert!(
+            result.is_err(),
+            "a profile with no password anywhere must not export a link: {result:?}"
         );
     }
 

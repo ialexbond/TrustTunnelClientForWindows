@@ -48,6 +48,11 @@ interface NumberInputProps {
    *   error appears (WR-14.1-UAT-06 CIDRPicker layout).
    */
   errorDisplay?: "block" | "none";
+  /**
+   * Marks the input wrong (aria-invalid and the red border) without a message of its own, for a
+   * parent that shows the message elsewhere. CIDRPicker uses it when the whole CIDR is invalid.
+   */
+  invalid?: boolean;
   "aria-label"?: string;
 }
 
@@ -66,6 +71,7 @@ export const NumberInput = forwardRef<HTMLInputElement, NumberInputProps>(
       className,
       maxLength,
       errorDisplay = "block",
+      invalid = false,
       onErrorChange,
       onPaste,
       onKeyDown,
@@ -141,7 +147,7 @@ export const NumberInput = forwardRef<HTMLInputElement, NumberInputProps>(
           disabled={disabled}
           placeholder={placeholder}
           aria-label={ariaLabel}
-          aria-invalid={displayError ? true : undefined}
+          aria-invalid={displayError || invalid ? true : undefined}
           maxLength={maxLength}
           className={cn(
             "h-8 w-full rounded-[var(--radius-md)]",
@@ -157,7 +163,7 @@ export const NumberInput = forwardRef<HTMLInputElement, NumberInputProps>(
             // FIX-E: only color the border red — dropping the red bg because it
             // was visually heavy for a simple "Max: 255" hint and fought with
             // tokens-based theming in dark mode.
-            displayError && "border-[var(--color-danger-fg)]",
+            (displayError || invalid) && "border-[var(--color-danger-fg)]",
             className
           )}
         />

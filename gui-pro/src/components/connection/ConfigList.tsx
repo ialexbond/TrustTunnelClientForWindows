@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties } from "react";
+import { useLayoutEffect, useMemo, useRef, type CSSProperties, type FocusEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Inbox, Plus, RotateCw } from "lucide-react";
 import { Card } from "../../shared/ui/Card";
@@ -7,8 +7,10 @@ import { Tooltip } from "../../shared/ui/Tooltip";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { Skeleton } from "../../shared/ui/Skeleton";
 import { samePath } from "../../shared/utils/samePath";
+import { placeFocus } from "../../shared/hooks/usePointerPresence";
 import { ConfigCard } from "./ConfigCard";
 import type { ConfigPing } from "./ConfigPingPill";
+import type { RevertNotice } from "./SwitchFailedNotice";
 import type { ConfigSummary } from "../../shared/hooks/useConfigList";
 import type { VpnStatus, ReconnectProgress } from "../../shared/types";
 
@@ -70,8 +72,10 @@ interface ConfigListProps {
    * it renders EMBEDDED inside the active card (not a floating window-level banner). Only the lead
    * card shows it; set/cleared by App.
    */
-  revertNotice?: string | null;
+  revertNotice?: RevertNotice | null;
   onRevertDismiss?: () => void;
+  /** The notice's «Включить HTTP/3 и подключиться», with the path of the server that did not connect. */
+  onTryHttp3?: (path: string) => void;
   /**
    * F20 (14-UAT round 2): the live reconnect attempt progress {attempt, max}, shown ONLY on the LEAD
    * card as «Переподключение · Попытка N из M» (a resting inactive card has no reconnect state). `null`
@@ -97,9 +101,9 @@ function isTunnelLive(status: VpnStatus): boolean {
  *   - `empty-no-configs` — `EmptyState` with ONE clear CTA «Импортировать конфиг».
  *   - populated — a `ConfigCard` per config. The CONNECTED config (matched to
  *     `activeConfigPath` by normalized path) is the LEAD card on top (sticky), hoisted there
- *     regardless of manifest order and carrying the live status; when nothing is connected the
- *     manifest last-used entry (configs[0], sorted last-used-first by Rust) leads. The rest
- *     are resting (inactive) rows.
+ *     regardless of manifest order and carrying the live status, ONLY while a session is live.
+ *     The hoist is display-only (36 D-13): nothing is written, and once the session ends every
+ *     card is back in manifest (add) order with no lead. The rest are resting (inactive) rows.
  *
  * 11-UAT fix (gaps B/C/D): the active card used to be whichever entry happened to be
  * configs[0], with the live status reaching it only through a raw path `===`. Now the live
@@ -133,6 +137,7 @@ export function ConfigList({
   pendingConnectPath = null,
   revertNotice,
   onRevertDismiss,
+  onTryHttp3,
   reconnectProgress,
 }: ConfigListProps) {
   const { t } = useTranslation();
@@ -172,7 +177,7 @@ export function ConfigList({
   // serializer (3.3), an action cannot start until the teardown settles.
   const listLocked =
     isSwitching ||
-    // F28: a connect was just clicked and is in its pre-`connecting` window (awaited pre-connect probe).
+    // F28: a connect was just clicked and is in its pre-`connecting` window.
     // Lock the whole list instantly so no rival action can start (same D-21 idiom) and every card reads
     // as busy — the target card also gets a spinner via `connectPending` below.
     Boolean(pendingConnectPath) ||
@@ -193,9 +198,65 @@ export function ConfigList({
   // active-config change in a View Transition (see component doc + runViewTransition).
   const order = useMemo(() => {
     if (configs.length === 0 || !leadIsLive) return configs;
-    const leadCfg = configs.find((c) => c.id === activeMatchId) ?? configs[0];
+    const leadCfg = configs.find((c) => c.id === activeMatchId);
+    // `leadIsLive` already requires a matched id, so a miss cannot happen today; if it ever does,
+    // the add order stands rather than promoting an unrelated server.
+    if (!leadCfg) return configs;
     return [leadCfg, ...configs.filter((c) => c.id !== leadCfg.id)];
   }, [configs, activeMatchId, leadIsLive]);
+
+  // E-21: the live card sits in a different branch of the tree on top than it does in its own place
+  // (the frosted hero versus the plain row), so React remounts it when the lift starts or ends and
+  // the keyboard focus falls to <body>. The last focused control is remembered as «card id + the
+  // control's identity» and put back right after the commit that moved the card, so a keyboard user
+  // keeps their place across a connect, a disconnect and a failover adoption.
+  //
+  // IN-02: identity, not position. The live card and a resting row render different control sets
+  // (the lead card has «Отмена» where a row has «Подключить»), so an index could land a keyboard
+  // user on another action, and a second Enter would then cancel the connect they just started.
+  // A control is named by its `data-focus-key`, else its `aria-label`; when the new card has no
+  // control of that identity, focus goes to the card itself and the user continues from there.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const lastFocus = useRef<{ id: string; key: string | null } | null>(null);
+  const focusKeyOf = (el: HTMLElement) =>
+    el.dataset.focusKey ?? el.getAttribute("aria-label") ?? null;
+  const FOCUSABLE = "button, a[href], input, select, textarea, [tabindex]:not([tabindex='-1'])";
+  const rememberFocus = (event: FocusEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement;
+    const holder = target.closest<HTMLElement>("[data-config-id]");
+    if (!holder) return;
+    // The card holder itself (focused by this very restore) keeps the identity it had.
+    if (target === holder) return;
+    lastFocus.current = { id: holder.dataset.configId ?? "", key: focusKeyOf(target) };
+  };
+  const forgetFocus = (event: FocusEvent<HTMLDivElement>) => {
+    // A blur caused by the node being removed is not the user leaving; only a blur that left a
+    // still-mounted control to nowhere clears the memory.
+    if (event.relatedTarget === null && (event.target as HTMLElement).isConnected) {
+      lastFocus.current = null;
+    }
+  };
+  useLayoutEffect(() => {
+    const remembered = lastFocus.current;
+    if (!remembered || !rootRef.current) return;
+    // Only a focus that fell is put back: one that sits elsewhere (an open dialog) is not taken.
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const holder = Array.from(
+      rootRef.current.querySelectorAll<HTMLElement>("[data-config-id]"),
+    ).find((el) => el.dataset.configId === remembered.id);
+    if (!holder) return;
+    const same =
+      remembered.key === null
+        ? undefined
+        : Array.from(holder.querySelectorAll<HTMLElement>(FOCUSABLE)).find(
+            (el) => focusKeyOf(el) === remembered.key,
+          );
+    // The app moved the card, so it is the app putting focus back, not the user navigating.
+    placeFocus(same ?? holder);
+    // Runs after every commit that changes the order, not on every render: the ref guard above
+    // makes a settled list a no-op.
+  }, [order, leadIsLive]);
 
   // F13 (17-review): PP-8's `React.memo(ConfigCard)` only skips a render if the card's props keep
   // STABLE identity. Previously each card got FRESH inline arrows (`() => onConnect(config)` …) and
@@ -304,7 +365,12 @@ export function ConfigList({
   const vtName = (id: string): CSSProperties => ({ viewTransitionName: `cfg-${id}` }) as CSSProperties;
 
   return (
-    <div className="mx-auto flex w-full max-w-[1000px] flex-col gap-[var(--space-3)]">
+    <div
+      ref={rootRef}
+      onFocusCapture={rememberFocus}
+      onBlurCapture={forgetFocus}
+      className="mx-auto flex w-full max-w-[1000px] flex-col gap-[var(--space-3)]"
+    >
       <div className="flex flex-col gap-[var(--space-2)]">
         {leadIsLive ? (
           <>
@@ -325,7 +391,9 @@ export function ConfigList({
                 card's rounded box exactly. This supersedes the old IN-38 «square frost fills the
                 corner triangles» treatment. No gap mask above (owner dropped it, IN-52). */}
             <div
-              className="sticky top-0 z-10 overflow-hidden rounded-[var(--radius-lg)]"
+              data-config-id={lead.id}
+              tabIndex={-1}
+              className="sticky top-0 z-10 overflow-hidden rounded-[var(--radius-lg)] outline-none"
               style={{
                 ...vtName(lead.id),
                 backgroundColor: "var(--color-glass-bg-strong)",
@@ -344,6 +412,12 @@ export function ConfigList({
                 // F6 (14-UAT): the switch-failed-reverted notice renders EMBEDDED inside this lead card.
                 revertNotice={revertNotice}
                 onRevertDismiss={onRevertDismiss}
+                // The profile can be deleted while the notice stands: there is nothing to change then.
+                onTryHttp3={
+                  revertNotice && configs.some((c) => samePath(c.path, revertNotice.failedPath))
+                    ? onTryHttp3
+                    : undefined
+                }
                 // F20 (14-UAT round 2): the reconnect attempt counter — only the lead card is ever
                 // in a reconnecting state.
                 reconnectProgress={reconnectProgress}
@@ -378,7 +452,7 @@ export function ConfigList({
               />
             </div>
             {rest.map((config) => (
-              <div key={config.id} className="mx-[10px]" style={vtName(config.id)}>
+              <div key={config.id} data-config-id={config.id} tabIndex={-1} className="mx-[10px] outline-none" style={vtName(config.id)}>
                 <ConfigCard
                   config={config}
                   ping={pings[config.id]}
@@ -407,7 +481,7 @@ export function ConfigList({
              is the SAME full width in manifest sort order, so a freshly-added config lands at the
              BOTTOM and no card looks "active". All primaries read «Подключить» (activeElsewhere=false). */
           order.map((config) => (
-            <div key={config.id} style={vtName(config.id)}>
+            <div key={config.id} data-config-id={config.id} tabIndex={-1} className="outline-none" style={vtName(config.id)}>
               <ConfigCard
                 config={config}
                 ping={pings[config.id]}

@@ -26,6 +26,8 @@ describe("GeoDataStatusCard", () => {
   // whether the persisted auto-update setting is ON. Tests set them before rendering.
   let updateAvailable: boolean;
   let autoUpdateEnabled: boolean;
+  // Plan 35-12: the text lists the backend refused for size, as `get_text_list_issues` returns them.
+  let listIssues: Array<{ list: string; had_previous: boolean }>;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -33,6 +35,7 @@ describe("GeoDataStatusCard", () => {
     onDownload = vi.fn().mockResolvedValue(undefined);
     updateAvailable = false;
     autoUpdateEnabled = true;
+    listIssues = [];
     // Reset the event mock per test: the WR-01 case below replaces the implementation to capture a
     // handler, and a leaked implementation would make the neighbouring tests depend on its order.
     vi.mocked(listen).mockResolvedValue(() => {});
@@ -45,6 +48,7 @@ describe("GeoDataStatusCard", () => {
         };
       }
       if (cmd === "get_geodata_auto_update") return autoUpdateEnabled;
+      if (cmd === "get_text_list_issues") return listIssues;
       return null;
     });
   });
@@ -621,5 +625,75 @@ describe("GeoDataStatusCard", () => {
     const missing = await renderCard(makeStatus());
     expect(shapeOf("Не загружено")).toEqual({ hasIcon: true, filled: false });
     missing.unmount();
+  });
+
+  // ─── Plan 35-12 (D-11, E-08): a list refused for size is stated on the card ───
+
+  const TOO_LARGE_WITH_PREVIOUS =
+    "Список не обновлён: файл слишком большой, используется предыдущий";
+  const TOO_LARGE_NO_PREVIOUS =
+    "Список недоступен: файл слишком большой. Маршрутизация работает без него";
+
+  it("says nothing about lists while no list was refused", async () => {
+    await renderCard(downloadedStatus());
+    expect(screen.queryByText(TOO_LARGE_WITH_PREVIOUS)).not.toBeInTheDocument();
+    expect(screen.queryByText(TOO_LARGE_NO_PREVIOUS)).not.toBeInTheDocument();
+  });
+
+  it("tells the user the previous list stays in use when a list was too large", async () => {
+    listIssues = [{ list: "ru_whitelist", had_previous: true }];
+    await renderCard(downloadedStatus());
+    expect(screen.getByText(TOO_LARGE_WITH_PREVIOUS)).toBeVisible();
+    expect(screen.queryByText(TOO_LARGE_NO_PREVIOUS)).not.toBeInTheDocument();
+  });
+
+  it("tells the user the list is unavailable when there is no previous one", async () => {
+    listIssues = [{ list: "games", had_previous: false }];
+    await renderCard(downloadedStatus());
+    expect(screen.getByText(TOO_LARGE_NO_PREVIOUS)).toBeVisible();
+    expect(screen.queryByText(TOO_LARGE_WITH_PREVIOUS)).not.toBeInTheDocument();
+  });
+
+  it("never prints a list id or a raw code on the card", async () => {
+    listIssues = [{ list: "ru_whitelist", had_previous: true }];
+    await renderCard(downloadedStatus());
+    expect(screen.queryByText(/ru_whitelist/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/GEODATA_LIST_TOO_LARGE/)).not.toBeInTheDocument();
+  });
+
+  it("follows the geodata-list-issue event: appears on a refusal and clears on success", async () => {
+    let onIssue: ((e: { payload: unknown }) => void) | null = null;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === "geodata-list-issue") {
+        onIssue = handler as unknown as (e: { payload: unknown }) => void;
+      }
+      return () => {};
+    });
+
+    await renderCard(downloadedStatus());
+    expect(onIssue).not.toBeNull();
+    expect(screen.queryByText(TOO_LARGE_WITH_PREVIOUS)).not.toBeInTheDocument();
+
+    await act(async () => {
+      onIssue!({ payload: [{ list: "ru_whitelist", had_previous: true }] });
+      await Promise.resolve();
+    });
+    expect(screen.getByText(TOO_LARGE_WITH_PREVIOUS)).toBeVisible();
+
+    // The next successful update leaves no issue in the full list the backend sends.
+    await act(async () => {
+      onIssue!({ payload: [] });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(TOO_LARGE_WITH_PREVIOUS)).not.toBeInTheDocument();
+  });
+
+  it("tolerates a backend that answers the issue query with nothing", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "get_geodata_auto_update") return true;
+      return null;
+    });
+    await renderCard(downloadedStatus());
+    expect(screen.getByText("Геоданные")).toBeVisible();
   });
 });

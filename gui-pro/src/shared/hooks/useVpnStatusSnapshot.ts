@@ -26,7 +26,7 @@ export function useVpnStatusSnapshot({
   localizeError,
 }: UseVpnStatusSnapshotParams) {
   useEffect(() => {
-    // Codex MEDIUM: a window that mounts AFTER an `error` event must recover BOTH the status AND
+    // a window that mounts AFTER an `error` event must recover BOTH the status AND
     // its reason. check_vpn_status_full returns the same { status, error } shape as the
     // "vpn-status" event (the backend persists last_error alongside vpn_status), so we restore the
     // reason here too. `error` is the already-sanitized backend string (D-29) — never a raw secret.
@@ -54,7 +54,7 @@ export function useVpnStatusSnapshot({
           setStatus(status);
           setConnectedSince(null);
         } else if (status === "disconnecting") {
-          // F-9 (Fable-5): a window mounting mid-teardown (the 3.4 Disconnecting transient can be in
+          // F-9: a window mounting mid-teardown (the 3.4 Disconnecting transient can be in
           // flight up to ~7s under 3.2) must render «Отключение», not collapse to «Отключено».
           setStatus("disconnecting");
           setConnectedSince(null);

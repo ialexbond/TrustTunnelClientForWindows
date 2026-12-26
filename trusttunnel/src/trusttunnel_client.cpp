@@ -3,9 +3,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -21,12 +23,18 @@
 #include "endpoint_probe.h"
 #include "net/network_manager.h"
 #include "net/tls.h"
+#include "trusttunnel_client_ffi.h"
+#include "trusttunnel_deeplink.h"
 #include "utils.h"
 #include "vpn/trusttunnel/auto_network_monitor.h"
 #include "vpn/trusttunnel/client.h"
 #include "vpn/trusttunnel/config.h"
 #include "vpn/trusttunnel/connection_info.h"
 #include "vpn/trusttunnel/version.h"
+
+#ifdef __mips__
+#include <mimalloc.h>
+#endif
 
 #ifdef __APPLE__
 #include "AppleSleepNotifier.h"
@@ -82,6 +90,7 @@ static int run_network_guard_cleanup() {
 #endif
 
 int run_client(const cxxopts::ParseResult &cli_args);
+static int export_deeplink(const std::string &config_path, std::string_view name);
 
 static void stop_trusttunnel_client() {
     keep_running = false;
@@ -153,6 +162,21 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
+
+#ifdef __mips__
+    // Explicit mimalloc invocation
+    mi_version();
+#endif
+
+    if (argc > 1 && std::strcmp(argv[1], "--setup-wizard") == 0) {
+        std::string setup_args;
+        for (int i = 2; i < argc; ++i) {
+            setup_args.append(argv[i]);
+            setup_args.push_back('\0');
+        }
+        return trusttunnel_client_run_setup_wizard(setup_args.data(), setup_args.size());
+    }
+
     setup_sighandler();
 
     cxxopts::Options args("trusttunnel_client", "TrustTunnel console client");
@@ -166,6 +190,9 @@ int main(int argc, char **argv) {
             ("s", "Skip verify certificate", cxxopts::value<bool>()->default_value("false"))
             ("c,config", "Config file name.", cxxopts::value<std::string>()->default_value(std::string(DEFAULT_CONFIG_FILE)))
             ("l,loglevel", "Logging level. Possible values: error, warn, info, debug, trace.", cxxopts::value<std::string>()->default_value("info"))
+            ("n,name", "Human-readable server display name for the deep-link. Overrides the configuration value.", cxxopts::value<std::string>()->default_value(""))
+            ("export-deeplink", "Print the configured endpoint as a tt:// deep-link and exit", cxxopts::value<bool>()->default_value("false"))
+            ("setup-wizard", "Run the setup wizard (must be the first argument)", cxxopts::value<bool>()->default_value("false"))
             ("h,help", "Print usage");
 #ifdef _WIN32
     args.add_options()
@@ -211,6 +238,26 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (result["setup-wizard"].as<bool>()) {
+        errlog(g_logger, "--setup-wizard must be the first argument");
+        return 1;
+    }
+
+    if (result.count("name") > 0 && !result["export-deeplink"].as<bool>()) {
+        warnlog(g_logger, "--name is only used together with --export-deeplink and is ignored");
+    }
+
+    if (result["export-deeplink"].as<bool>()) {
+        // The export path reads no `loglevel` from the configuration, so apply the command line one.
+        auto loglevel = TrustTunnelCliUtils::parse_loglevel(result["loglevel"].as<std::string>());
+        if (!loglevel) {
+            errlog(g_logger, "Unexpected log level: {}", result["loglevel"].as<std::string>());
+            return 1;
+        }
+        ag::Logger::set_log_level(*loglevel);
+        return export_deeplink(result["config"].as<std::string>(), result["name"].as<std::string>());
+    }
+
 #ifdef _WIN32
     // Explicit one-shot helpers return before profile parsing and tunnel/service creation.
     // No helper can create filters, start a tunnel or change user profiles.
@@ -251,6 +298,35 @@ int main(int argc, char **argv) {
 #endif
 
     return run_client(result);
+}
+
+static int export_deeplink(const std::string &config_path, std::string_view name) {
+    toml::parse_result parse_result = toml::parse_file(config_path);
+    if (!parse_result) {
+        errlog(g_logger, "Failed parsing configuration: {}", parse_result.error().description());
+        return 1;
+    }
+
+    std::optional export_table = TrustTunnelConfig::build_deeplink_export_table(parse_result.table(), name);
+    if (!export_table) {
+        return 1;
+    }
+
+    std::ostringstream stream;
+    stream << *export_table;
+
+    DeepLinkError *error = nullptr;
+    char *uri = trusttunnel_deeplink_encode(stream.str().c_str(), &error);
+    if (uri == nullptr) {
+        const char *message = error != nullptr ? trusttunnel_deeplink_error_message(error) : "unknown error";
+        errlog(g_logger, "Failed to export deep-link: {}", message);
+        trusttunnel_deeplink_error_free(error);
+        return 1;
+    }
+
+    std::cout << uri << '\n';
+    trusttunnel_deeplink_string_free(uri);
+    return 0;
 }
 
 int run_client(const cxxopts::ParseResult &cli_args) {
@@ -298,7 +374,7 @@ int run_client(const cxxopts::ParseResult &cli_args) {
         errlog(g_logger, "{}", res->str());
         return 1;
     }
-    res = client->connect(TrustTunnelClient::AutoSetup{});
+    res = client->connect(TrustTunnelClient::AutoSetup{}, TrustTunnelClient::ConnectOptions{});
     if (res) {
         errlog(g_logger, "{}", res->str());
         return 1;

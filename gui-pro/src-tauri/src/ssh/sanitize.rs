@@ -23,9 +23,27 @@ pub fn validate_vpn_username(s: &str) -> Result<(), String> {
     if s.chars().any(|c| {
         // CF-06: reject whitespace too (was previously allowed on the backend but
         // rejected by the frontend) — a space breaks the unquoted `-c <name>` flag.
-        c.is_control() || c.is_whitespace()
-            || matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&'
-            | '(' | ')' | '{' | '}' | '<' | '>' | '\n' | '\r' | '\0')
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | '\\'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '\n'
+                    | '\r'
+                    | '\0'
+            )
     }) {
         return Err("Username contains invalid characters".into());
     }
@@ -60,7 +78,9 @@ pub fn validate_vpn_password(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 128 {
         return Err("Password must be 1-128 characters".into());
     }
-    if s.chars().any(|c| c.is_control() || matches!(c, '\\' | '\'' | '"')) {
+    if s.chars()
+        .any(|c| c.is_control() || matches!(c, '\\' | '\'' | '"'))
+    {
         return Err("Password contains invalid characters".into());
     }
     Ok(())
@@ -74,7 +94,10 @@ pub fn validate_domain(s: &str) -> Result<(), String> {
     if s.len() > 253 {
         return Err("Domain too long".into());
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
         return Err("Domain contains invalid characters".into());
     }
     Ok(())
@@ -121,11 +144,7 @@ pub fn validate_ssh_host(s: &str) -> Result<(), String> {
     }
     if open > 0 {
         // Exactly one enclosing pair, `[` first and `]` last, with a non-empty body.
-        if open != 1
-            || !s.starts_with('[')
-            || !s.ends_with(']')
-            || s.len() < 3
-        {
+        if open != 1 || !s.starts_with('[') || !s.ends_with(']') || s.len() < 3 {
             return Err("SSH host has malformed IPv6 brackets".into());
         }
     }
@@ -201,20 +220,41 @@ pub fn validate_email(s: &str) -> Result<(), String> {
         return Err("Invalid email format".into());
     }
     if s.chars().any(|c| {
-        matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&'
-            | '(' | ')' | '{' | '}' | '<' | '>' | '\n' | '\r' | ' ')
+        matches!(
+            c,
+            '\'' | '"'
+                | '`'
+                | '$'
+                | '\\'
+                | ';'
+                | '|'
+                | '&'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '\n'
+                | '\r'
+                | ' '
+        )
     }) {
         return Err("Email contains invalid characters".into());
     }
     Ok(())
 }
 
-/// Client name: alphanumeric + dash/underscore only.
+/// Client name for the exports. It is the name of a VPN user, so it takes what the window takes
+/// for one: letters, digits and `.`, `_`, `-`, `@`.
 pub fn validate_client_name(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 64 {
         return Err("Client name must be 1-64 characters".into());
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+    {
         return Err("Client name contains invalid characters".into());
     }
     Ok(())
@@ -256,15 +296,34 @@ pub fn validate_server_path(s: &str) -> Result<(), String> {
         return Err("Path must be 1-512 characters".into());
     }
     if s.chars().any(|c| {
-        matches!(c, '\'' | '"' | '`' | '$' | ';' | '|' | '&'
-            | '(' | ')' | '{' | '}' | '<' | '>' | '\n' | '\r' | '\0')
+        matches!(
+            c,
+            '\'' | '"'
+                | '`'
+                | '$'
+                | ';'
+                | '|'
+                | '&'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '\n'
+                | '\r'
+                | '\0'
+        )
     }) {
         return Err("Path contains shell metacharacters".into());
     }
     Ok(())
 }
 
-/// Listen address: IP:port format only, no shell metacharacters.
+/// Listen address, whitelist-first (WR-24, SAFETY-01): only an IPv4 `a.b.c.d:port` or a
+/// bracketed IPv6 `[addr]:port` that parses as a socket address, port 1-65535. A deny-list let
+/// `foo bar:443` or `999.999.1.1:443` through, and the server would not start with them.
+/// `tests/fixtures/listen_addresses.json` keeps validators.ts in step.
 pub fn validate_listen_address(s: &str) -> Result<(), String> {
     if s.is_empty() {
         return Err("Listen address required".into());
@@ -272,31 +331,54 @@ pub fn validate_listen_address(s: &str) -> Result<(), String> {
     if s.len() > 64 {
         return Err("Listen address too long".into());
     }
-    if s.chars().any(|c| {
-        matches!(c, '\'' | '"' | '`' | '$' | ';' | '|' | '&'
-            | '(' | ')' | '{' | '}' | '<' | '>' | '\n' | '\r')
-    }) {
-        return Err("Listen address contains invalid characters".into());
+    match s.parse::<std::net::SocketAddr>() {
+        Ok(addr) if addr.port() != 0 => Ok(()),
+        Ok(_) => Err("Listen address port must be 1-65535".into()),
+        Err(_) => Err("Listen address must be IPv4:port or [IPv6]:port".into()),
     }
-    Ok(())
+}
+
+/// Port of the server's `listen_address`, whitelist-first (E-18, SAFETY-01, APP-05).
+///
+/// The text comes from the managed server's `vpn.toml`, so it is server-controlled and ends up
+/// inside a `sudo` shell command (the client config export). Only the part after the last `:` is
+/// read; it must be 1 to 5 ASCII digits whose value is 1..=65535. Signs, spaces inside the number,
+/// non-ASCII digits and any shell text are refused; the caller interpolates the returned `u16`,
+/// never the raw text.
+pub fn validate_export_port(listen_addr: &str) -> Result<u16, &'static str> {
+    const INVALID: &str = "SSH_EXPORT_PORT_INVALID";
+    let port_text = listen_addr
+        .rsplit(':')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| c.is_ascii_whitespace());
+    if port_text.is_empty() || port_text.len() > 5 || !port_text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(INVALID);
+    }
+    match port_text.parse::<u16>() {
+        Ok(port) if port != 0 => Ok(port),
+        _ => Err(INVALID),
+    }
 }
 
 // 06-uat install-wizard slimming: `validate_metrics_address` and `validate_socks5_address`
 // were REMOVED with their Metrics (Prometheus) / SOCKS5 upstream wizard settings — they
-// had no remaining callers after the settings were dropped. `validate_reverse_proxy_address`
-// was likewise REMOVED with the camouflage / `[reverse_proxy]` feature (dropped against the
-// then-pinned v1.0.33 — the CAMOUFLAGE REMOVED record at the top of `deploy.rs` is the one place
-// that says what the v1.1.0 pin does and does not change about that) — it had no remaining callers
-// once the deploy.rs reverse-proxy gate was deleted. The shared `validate_url_path`
-// (ping/speedtest paths) and `validate_auth_status_code` (the auth-failure code chooser) are KEPT —
-// validate_url_path still has other callers and is not specific to reverse-proxy.
+// had no remaining callers after the settings were dropped. The loopback-only reverse-proxy
+// target check now lives next to its only writer, `set_reverse_proxy_section` in `deploy.rs`; the
+// SITE CAMOUFLAGE record at the top of that file describes the whole mechanism. The shared
+// `validate_url_path` (ping/speedtest paths, and the camouflage `path_mask`) and
+// `validate_auth_status_code` (the auth-failure code chooser) are KEPT.
 
 /// Version string: semver-like format only (digits, dots, optional 'v' prefix).
 pub fn validate_version(s: &str) -> Result<(), String> {
     if s.is_empty() || s.len() > 32 {
         return Err("Version must be 1-32 characters".into());
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')) {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
         return Err("Version contains invalid characters".into());
     }
     Ok(())
@@ -320,7 +402,10 @@ pub fn validate_cidr(s: &str) -> Result<(), String> {
     if s.len() > 18 {
         return Err("CIDR too long (max 18 chars)".into());
     }
-    if !s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '/')) {
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '/'))
+    {
         return Err("CIDR contains invalid characters (only 0-9, '.', '/' allowed)".into());
     }
     let parts: Vec<&str> = s.split('/').collect();
@@ -343,7 +428,9 @@ pub fn validate_cidr(s: &str) -> Result<(), String> {
         if oct.len() > 1 && oct.starts_with('0') {
             return Err(format!("Octet '{oct}' has a redundant leading zero"));
         }
-        let n: u32 = oct.parse().map_err(|_| "Invalid octet (must be number)".to_string())?;
+        let n: u32 = oct
+            .parse()
+            .map_err(|_| "Invalid octet (must be number)".to_string())?;
         if n > 255 {
             return Err(format!("Octet {n} exceeds 255"));
         }
@@ -358,7 +445,11 @@ pub fn validate_cidr(s: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// DNS upstream list. Each non-empty line must not contain control chars or shell metacharacters.
+/// DNS upstream list. SAFETY-01, whitelist-first (SAFETY-DNS-01, 2026-11-14): each non-empty line
+/// holds only ASCII letters, digits and `. _ : / -`, the same set the UI input keeps. That covers
+/// an IP, `IP:port`, a host name, `tls://`, `https://host/path`, `h3://`, `quic://` and a
+/// base64url `sdns://` stamp. The deny list it replaces let `< > ( ) * ? { } # ! ~ [ ]` through,
+/// and the value goes into a sudo command line (`server_config.rs`, `-d`).
 /// Empty lines are silently skipped (caller's responsibility to filter), not rejected.
 /// Length cap per entry: 253 chars (RFC 1035 FQDN limit).
 pub fn validate_dns_list(lines: &[String]) -> Result<(), String> {
@@ -370,9 +461,10 @@ pub fn validate_dns_list(lines: &[String]) -> Result<(), String> {
         if t.len() > 253 {
             return Err(format!("DNS entry too long (max 253 chars): {t}"));
         }
-        if t.chars().any(|c| {
-            c.is_control() || matches!(c, ' ' | ';' | '|' | '$' | '`' | '&' | '\'' | '"' | '\\' | '\0')
-        }) {
+        if !t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+        {
             return Err(format!("DNS entry contains invalid characters: {t}"));
         }
     }
@@ -390,58 +482,31 @@ pub fn validate_display_name(s: &str) -> Result<(), String> {
     if s.is_empty() {
         return Ok(()); // empty = field omitted
     }
-    if s.len() > 64 {
+    // Letters, not bytes: a Cyrillic letter takes two, and the field of the window counts letters.
+    if s.chars().count() > 64 {
         return Err("Display name too long (max 64 chars)".into());
     }
     if s.chars().any(|c| {
         c.is_control()
             || matches!(
                 c,
-                '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&'
-                    | '(' | ')' | '<' | '>' | '\n' | '\r' | '\0'
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | '\\'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '\n'
+                    | '\r'
+                    | '\0'
             )
     }) {
         return Err("Display name contains invalid characters".into());
-    }
-    Ok(())
-}
-
-/// Phase 16 — Ed25519 OpenSSH armored public key for authorized_keys append.
-///
-/// Format: `ssh-ed25519 BASE64 [optional comment]`
-///
-/// Defence stack (S-02 char-whitelist invariant):
-///  - Layer 1: length cap 1..=200 chars (Ed25519 OpenSSH = ~80 chars + comment).
-///  - Layer 2: shape check — must be `ssh-ed25519` prefix + base64 body + optional comment.
-///  - Layer 3: base64 body restricted to `[A-Za-z0-9+/=]`.
-///  - Layer 4: comment field rejects shell-metachars (control chars + `' " ` $ \ ; | & \n \r`).
-///
-/// Backend re-validates per V13 invariant (Tauri IPC = trust boundary). Caller
-/// embeds validated pubkey в UUID heredoc per S-04 (`upload_public_key`).
-pub fn validate_ed25519_armored_pubkey(s: &str) -> Result<(), String> {
-    if s.is_empty() || s.len() > 200 {
-        return Err("Pubkey length out of range (1..=200)".into());
-    }
-    let parts: Vec<&str> = s.splitn(3, ' ').collect();
-    if parts.len() < 2 {
-        return Err("Pubkey shape invalid (expected 'ssh-ed25519 BASE64 [comment]')".into());
-    }
-    if parts[0] != "ssh-ed25519" {
-        return Err("Pubkey type must be ssh-ed25519".into());
-    }
-    if !parts[1]
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-    {
-        return Err("Pubkey base64 invalid".into());
-    }
-    if let Some(comment) = parts.get(2) {
-        if comment.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '&' | '\n' | '\r')
-        }) {
-            return Err("Pubkey comment contains invalid characters".into());
-        }
     }
     Ok(())
 }
@@ -491,8 +556,13 @@ pub fn validate_fqdn_sni(s: &str) -> Result<(), String> {
     if s.len() > 253 {
         return Err("SNI too long (max 253 chars)".into());
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
-        return Err("SNI contains invalid characters (only a-z, A-Z, 0-9, '-', '.' allowed)".into());
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
+        return Err(
+            "SNI contains invalid characters (only a-z, A-Z, 0-9, '-', '.' allowed)".into(),
+        );
     }
     Ok(())
 }
@@ -517,8 +587,13 @@ pub fn validate_tls_domain(s: &str) -> Result<(), String> {
     if s.len() > 253 {
         return Err("tls_domain too long (max 253 chars)".into());
     }
-    if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')) {
-        return Err("tls_domain contains invalid characters (only a-z, A-Z, 0-9, '-', '.' allowed)".into());
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
+        return Err(
+            "tls_domain contains invalid characters (only a-z, A-Z, 0-9, '-', '.' allowed)".into(),
+        );
     }
     Ok(())
 }
@@ -581,7 +656,10 @@ pub fn validate_url_path(s: &str) -> Result<(), String> {
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
     {
-        return Err("Path contains invalid characters (only A-Z, a-z, 0-9, '/', '-', '_', '.' allowed)".into());
+        return Err(
+            "Path contains invalid characters (only A-Z, a-z, 0-9, '/', '-', '_', '.' allowed)"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -685,13 +763,55 @@ pub fn validate_rules_toml_content(content: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    // ─── Exported port (E-18, P1) ─────────────────────
+
+    #[test]
+    fn export_port_accepts_the_port_after_the_last_colon() {
+        assert_eq!(validate_export_port("0.0.0.0:443"), Ok(443));
+        assert_eq!(validate_export_port("[::]:8443"), Ok(8443));
+        assert_eq!(validate_export_port("  0.0.0.0:443\n"), Ok(443));
+        assert_eq!(validate_export_port("0.0.0.0:1"), Ok(1));
+        assert_eq!(validate_export_port("0.0.0.0:65535"), Ok(65535));
+        assert_eq!(validate_export_port("0.0.0.0:00443"), Ok(443));
+    }
+
+    #[test]
+    fn export_port_rejects_shell_text_and_malformed_values() {
+        for bad in [
+            "443; id",
+            "0.0.0.0:443 && reboot",
+            "0.0.0.0:443; id",
+            "0.0.0.0:$(id)",
+            "0.0.0.0:`id`",
+            "0.0.0.0:443|cat",
+            "0.0.0.0:0",
+            "0.0.0.0:65536",
+            "0.0.0.0:099999",
+            "0.0.0.0:123456",
+            "[::1]",
+            "0.0.0.0:",
+            "",
+            "0.0.0.0:+443",
+            "0.0.0.0:-1",
+            "0.0.0.0:4 43",
+            "0.0.0.0:443\n80x",
+            "0.0.0.0:\u{FF14}\u{FF14}\u{FF13}",
+        ] {
+            assert_eq!(
+                validate_export_port(bad),
+                Err("SSH_EXPORT_PORT_INVALID"),
+                "must refuse {bad:?}"
+            );
+        }
+    }
+
     // ─── Username ─────────────────────────────────────
 
     #[test]
     fn username_accepts_normal() {
         assert!(validate_vpn_username("alice").is_ok());
         assert!(validate_vpn_username("user-name_01").is_ok());
-        assert!(validate_vpn_username("user@domain.com").is_ok());
+        assert!(validate_vpn_username("user@example.com").is_ok());
     }
 
     #[test]
@@ -889,6 +1009,7 @@ mod tests {
     fn client_name_accepts_valid() {
         assert!(validate_client_name("client-01").is_ok());
         assert!(validate_client_name("my_device").is_ok());
+        assert!(validate_client_name("user@example.com").is_ok());
     }
 
     #[test]
@@ -920,6 +1041,22 @@ mod tests {
         assert!(validate_listen_address("[::]:443").is_ok());
     }
 
+    /// WR-24 (whole-phase review): whitelist-first; the same fixture drives validators.test.ts.
+    #[test]
+    fn listen_address_matches_the_shared_fixture() {
+        let text = std::fs::read_to_string("tests/fixtures/listen_addresses.json")
+            .expect("fixture readable from the crate root");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("fixture is JSON");
+        for s in v["valid"].as_array().unwrap() {
+            let s = s.as_str().unwrap();
+            assert!(validate_listen_address(s).is_ok(), "must accept {s}");
+        }
+        for s in v["invalid"].as_array().unwrap() {
+            let s = s.as_str().unwrap();
+            assert!(validate_listen_address(s).is_err(), "must refuse {s:?}");
+        }
+    }
+
     #[test]
     fn listen_address_rejects_injection() {
         assert!(validate_listen_address("0.0.0.0; rm -rf /").is_err());
@@ -928,11 +1065,11 @@ mod tests {
 
     // 06-uat install-wizard slimming: the validate_metrics_address / validate_socks5_address
     // tests were removed with those validators (their Metrics / SOCKS5 wizard settings were
-    // removed end-to-end). The validate_reverse_proxy_address tests were likewise removed
-    // with the camouflage / `[reverse_proxy]` feature (dropped against the then-pinned v1.0.33 —
-    // see the CAMOUFLAGE REMOVED record at the top of `deploy.rs`). The shared validate_url_path +
-    // validate_auth_status_code tests stay — they gate the kept auth-failure code setting
-    // (403|404|405|407 since SRV-01) and other validate_url_path callers.
+    // removed end-to-end). The reverse-proxy target is checked in `deploy.rs`
+    // (`set_reverse_proxy_section`, tested there; see the SITE CAMOUFLAGE record at the top of that
+    // file). The shared validate_url_path + validate_auth_status_code tests stay — they gate the
+    // kept auth-failure code setting (403|404|405|407 since SRV-01) and the validate_url_path
+    // callers, which now include the camouflage `path_mask`.
 
     // ─── path_mask gate: the EXISTING validate_url_path is the chosen validator ───
     // (reviews: dedup — no new validate_path_mask twin). These cases pin the
@@ -949,7 +1086,7 @@ mod tests {
     fn validate_url_path_as_path_mask_rejects_invalid() {
         assert!(validate_url_path("").is_err()); // empty
         assert!(validate_url_path("blog").is_err()); // missing leading '/'
-        // Quote-breakout payload: the `"` `;` and space all fail the whitelist.
+                                                     // Quote-breakout payload: the `"` `;` and space all fail the whitelist.
         assert!(validate_url_path("/\"; rm -rf /").is_err());
     }
 
@@ -1027,7 +1164,9 @@ mod tests {
 
     #[test]
     fn validate_dns_list_skips_empty() {
-        assert!(validate_dns_list(&["".to_string(), "   ".to_string(), "1.1.1.1".to_string()]).is_ok());
+        assert!(
+            validate_dns_list(&["".to_string(), "   ".to_string(), "1.1.1.1".to_string()]).is_ok()
+        );
     }
 
     #[test]
@@ -1035,6 +1174,57 @@ mod tests {
         assert!(validate_dns_list(&["1.1.1.1; rm -rf /".to_string()]).is_err());
         assert!(validate_dns_list(&["$(whoami)".to_string()]).is_err());
         assert!(validate_dns_list(&["1.1.1.1 # comment".to_string()]).is_err());
+    }
+
+    /// SAFETY-DNS-01: whitelist-first. Every shell character the old deny list let through is
+    /// refused now, and every form the UI accepts still passes.
+    #[test]
+    fn validate_dns_list_is_whitelist_first() {
+        for bad in [
+            "a>/etc/x",
+            "a<b",
+            "a(b)",
+            "a*",
+            "a?",
+            "{a,b}",
+            "a#b",
+            "a!b",
+            "~/x",
+            "[::1]",
+            "a=b",
+            "a%20",
+            "a@b",
+            "a+b",
+            "a'b",
+            "a\"b",
+            "a\\b",
+            "a b",
+            "a\tb",
+            "днс.рф",
+        ] {
+            assert!(
+                validate_dns_list(&[bad.to_string()]).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        for good in [
+            "8.8.8.8",
+            "8.8.8.8:53",
+            "dns.example.com",
+            "dns.example.com:853",
+            "2001:db8::1",
+            "tls://1.1.1.1:853",
+            "https://dns.cloudflare.com/dns-query",
+            "h3://dns.example.com",
+            "quic://dns.adguard.com:8853",
+            "sdns://AgcAAAAAAAAABzEuMC4wLjEAEmRucy5jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5",
+            "sdns://AQcAAAAAAAAA_-x9ZmJ3Z2h0",
+        ] {
+            assert!(
+                validate_dns_list(&[good.to_string()]).is_ok(),
+                "{good} must pass"
+            );
+        }
     }
 
     // ─── FQDN SNI ─────────────────────────────────────
@@ -1099,42 +1289,6 @@ mod tests {
         assert!(validate_tls_domain("example.com/path").is_err());
         assert!(validate_tls_domain("ex ample.com").is_err());
         assert!(validate_tls_domain("test\\back").is_err());
-    }
-
-    // ─── Phase 16: Ed25519 armored pubkey (S-02 + V13) ─
-
-    #[test]
-    fn validate_ed25519_armored_pubkey_accepts_canonical() {
-        let pk = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxJiNqOoQYjA6KmHnxuHXDxLRC2gP9z8z+TGsj1V5sw trusttunnel@example.com";
-        assert!(validate_ed25519_armored_pubkey(pk).is_ok());
-    }
-
-    #[test]
-    fn validate_ed25519_armored_pubkey_rejects_shell_metachars() {
-        let pk = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxJ comment;rm -rf /";
-        let err = validate_ed25519_armored_pubkey(pk).unwrap_err();
-        assert!(err.contains("invalid characters"), "Got: {err}");
-    }
-
-    #[test]
-    fn validate_ed25519_armored_pubkey_rejects_non_ed25519() {
-        let pk = "ssh-rsa AAAAB3NzaC1yc2EAAAA user@host";
-        let err = validate_ed25519_armored_pubkey(pk).unwrap_err();
-        assert!(err.contains("ssh-ed25519"), "Got: {err}");
-    }
-
-    #[test]
-    fn validate_ed25519_armored_pubkey_rejects_too_long() {
-        let pk = format!("ssh-ed25519 AAAA{}", "A".repeat(300));
-        let err = validate_ed25519_armored_pubkey(&pk).unwrap_err();
-        assert!(err.contains("out of range"), "Got: {err}");
-    }
-
-    #[test]
-    fn validate_ed25519_armored_pubkey_rejects_invalid_base64() {
-        let pk = "ssh-ed25519 not-base64-?@! comment";
-        let err = validate_ed25519_armored_pubkey(pk).unwrap_err();
-        assert!(err.contains("base64"), "Got: {err}");
     }
 
     // ─── Phase 16: Protocol enum (UFW) + Fail2Ban int range ──
@@ -1212,6 +1366,8 @@ mod tests {
         assert!(validate_display_name("with\nnewline").is_err());
         assert!(validate_display_name("with\0null").is_err());
         assert!(validate_display_name(&"a".repeat(65)).is_err());
+        assert!(validate_display_name(&"я".repeat(64)).is_ok());
+        assert!(validate_display_name(&"я".repeat(65)).is_err());
     }
 
     // ─── Config name (WR-02, Phase 11 manifest rename) ───
@@ -1225,7 +1381,10 @@ mod tests {
             validate_config_name("Германия — Frankfurt").unwrap(),
             "Германия — Frankfurt"
         );
-        assert_eq!(validate_config_name("My Server #1").unwrap(), "My Server #1");
+        assert_eq!(
+            validate_config_name("My Server #1").unwrap(),
+            "My Server #1"
+        );
         // Leading/trailing whitespace is trimmed and the canonical form returned.
         assert_eq!(validate_config_name("  padded  ").unwrap(), "padded");
     }

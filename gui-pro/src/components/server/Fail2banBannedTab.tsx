@@ -6,7 +6,7 @@ import { validateIp, type SecurityState, type SshParams } from "./useSecuritySta
 import { Button } from "../../shared/ui/Button";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
-import { formatError } from "../../shared/utils/formatError";
+import { usePresentError } from "../../shared/utils/presentError";
 import { formatBanTime } from "./fail2banUtils";
 
 /**
@@ -38,6 +38,7 @@ export function Fail2banBannedTab({
   const { t, i18n } = useTranslation();
   const pushSuccess = useSnackBar();
   const { log: activityLog } = useActivityLog();
+  const presentErr = usePresentError();
 
   // P UAT 2026-05-04: per-IP busy + optimistic remove. Без этого user
   // нажимает Разбанить → молчание ~2-5s пока backend processes → IP
@@ -69,7 +70,8 @@ export function Fail2banBannedTab({
         jail: jail?.name ?? "sshd",
         ip,
       });
-      activityLog("STATE", `fail2ban.unbanned ip=${ip}`);
+      // D-29: the address is user data, so the line records only the event (WR-11).
+      activityLog("STATE", "fail2ban.unbanned");
       pushSuccess(t("server.security.fail2ban.snack.ip_unbanned", { ip }));
       await state.load();
       // Backend confirmed — remove из optimistic set (реальный jail.banned_ips
@@ -80,7 +82,11 @@ export function Fail2banBannedTab({
         return n;
       });
     } catch (e) {
-      pushSuccess(formatError(e), "error");
+      // Every typed value is scrubbed by exact match before it can reach the log or the detail (D-29).
+      const presented = presentErr(e, "errors.action.unban_ip", {
+        secrets: [sshParams.password, sshParams.host, sshParams.user],
+      });
+      pushSuccess(presented.text, "error", { detail: presented.detail });
       // Rollback optimistic remove — backend не ответил OK.
       setOptimisticallyRemoved((prev) => {
         const n = new Set(prev);

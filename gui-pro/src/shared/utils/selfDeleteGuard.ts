@@ -27,7 +27,7 @@ import { normalizePath } from "./samePath";
  * The normalized paths the app is currently deleting itself, each mapped to its live TTL
  * backstop timer.
  *
- * #9 (Fable re-review): this used to be a `Set<string>` plus a bare `setTimeout` with no
+ * #9 (re-review): this used to be a `Set<string>` plus a bare `setTimeout` with no
  * handle to cancel. A re-mark of the SAME path (reachable via the ordinary "delete several
  * configs quickly, active one last" flow — every delete marks activeConfigPath) left the
  * PREVIOUS timer pending, so the stale timer fired mid-flow and deleted the FRESH mark's key

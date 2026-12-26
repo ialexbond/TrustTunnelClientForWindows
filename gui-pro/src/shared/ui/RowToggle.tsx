@@ -1,6 +1,9 @@
+import type { Ref } from "react";
 import { Toggle } from "./Toggle";
 
 export interface RowToggleProps {
+  /** The switch itself, for a caller that puts the focus back on it. */
+  ref?: Ref<HTMLButtonElement>;
   checked: boolean;
   onChange: (value: boolean) => void;
   /** The setting is unavailable. Dims, and says «сюда нельзя». Not the same thing as `busy`. */
@@ -17,6 +20,8 @@ export interface RowToggleProps {
   busy?: boolean;
   /** Always required here: the visible label lives in another cell of the row. */
   "aria-label": string;
+  /** Id of the text that says what the switch does now, or why it is unavailable. */
+  "aria-describedby"?: string;
 }
 
 /**
@@ -36,20 +41,24 @@ export interface RowToggleProps {
  * idle and the busy treatment as two separate demo components; here they are one prop.
  */
 export function RowToggle({
+  ref,
   checked,
   onChange,
   disabled,
   busy = false,
   "aria-label": ariaLabel,
+  "aria-describedby": ariaDescribedBy,
 }: RowToggleProps) {
   return (
     <div className="-my-[var(--space-2)]">
       <Toggle
+        ref={ref}
         checked={checked}
         onChange={onChange}
         disabled={disabled}
         loading={busy}
         aria-label={ariaLabel}
+        aria-describedby={ariaDescribedBy}
       />
     </div>
   );

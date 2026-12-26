@@ -280,8 +280,14 @@ mod tests {
             .spawn()
             .expect("start the stand-in process");
         let deadline = Instant::now() + Duration::from_secs(20);
-        while std::fs::read_to_string(marker).map(|s| s != "ready").unwrap_or(true) {
-            assert!(Instant::now() < deadline, "the stand-in never reported ready");
+        while std::fs::read_to_string(marker)
+            .map(|s| s != "ready")
+            .unwrap_or(true)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the stand-in never reported ready"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         child
@@ -321,7 +327,11 @@ mod tests {
     fn ctrl_c_stops_a_windowless_console_process_through_its_own_handler() {
         let (sent, code, note) = stop_one_stand_in("graceful");
         assert_eq!(sent, Ok(()), "the helper did not deliver the Ctrl+C");
-        assert_eq!(code, Some(0), "clean exit through the SIGINT handler, not a kill");
+        assert_eq!(
+            code,
+            Some(0),
+            "clean exit through the SIGINT handler, not a kill"
+        );
         assert_eq!(note, "stopped-by-ctrl-c");
     }
 
@@ -366,7 +376,11 @@ mod tests {
         let pe = u32::from_le_bytes(bytes[0x3C..0x40].try_into().unwrap()) as usize;
         assert_eq!(&bytes[pe..pe + 4], b"PE\0\0");
         let subsystem = pe + 4 + 20 + 68;
-        assert_eq!(u16::from_le_bytes([bytes[subsystem], bytes[subsystem + 1]]), 3, "console test binary");
+        assert_eq!(
+            u16::from_le_bytes([bytes[subsystem], bytes[subsystem + 1]]),
+            3,
+            "console test binary"
+        );
         bytes[subsystem..subsystem + 2].copy_from_slice(&2u16.to_le_bytes()); // IMAGE_SUBSYSTEM_WINDOWS_GUI
         std::fs::write(&gui, &bytes).unwrap();
         // Removed on every exit of this test, a failed assertion or expect included.
@@ -396,8 +410,15 @@ mod tests {
         }
         let note = std::fs::read_to_string(&marker).unwrap_or_default();
         let _ = std::fs::remove_file(&marker);
-        assert_eq!(status.and_then(|s| s.code()), Some(0), "the GUI app did not finish cleanly");
-        assert_eq!(note, "alive Ok(())/Some(0) Ok(())/Some(0)", "both stand-ins must stop cleanly");
+        assert_eq!(
+            status.and_then(|s| s.code()),
+            Some(0),
+            "the GUI app did not finish cleanly"
+        );
+        assert_eq!(
+            note, "alive Ok(())/Some(0) Ok(())/Some(0)",
+            "both stand-ins must stop cleanly"
+        );
     }
 
     #[test]
@@ -417,8 +438,14 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&marker);
-        assert!(!requested, "taskkill without /F unexpectedly accepted the request");
-        assert!(status.is_none(), "the process stopped without a Ctrl+C: {status:?}");
+        assert!(
+            !requested,
+            "taskkill without /F unexpectedly accepted the request"
+        );
+        assert!(
+            status.is_none(),
+            "the process stopped without a Ctrl+C: {status:?}"
+        );
     }
 
     #[test]
@@ -437,8 +464,17 @@ mod tests {
         };
         assert_eq!(launch(&["trusttunnel.exe"]), None);
         assert_eq!(launch(&["trusttunnel.exe", "--minimized"]), None);
-        assert_eq!(launch(&["trusttunnel.exe", "--autostart", HELPER_ARG]), None);
-        assert_eq!(launch(&["trusttunnel.exe", HELPER_ARG]), Some(HELPER_BAD_ARGS));
-        assert_eq!(launch(&["trusttunnel.exe", HELPER_ARG, "abc"]), Some(HELPER_BAD_ARGS));
+        assert_eq!(
+            launch(&["trusttunnel.exe", "--autostart", HELPER_ARG]),
+            None
+        );
+        assert_eq!(
+            launch(&["trusttunnel.exe", HELPER_ARG]),
+            Some(HELPER_BAD_ARGS)
+        );
+        assert_eq!(
+            launch(&["trusttunnel.exe", HELPER_ARG, "abc"]),
+            Some(HELPER_BAD_ARGS)
+        );
     }
 }

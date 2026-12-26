@@ -1,8 +1,10 @@
-import { describe, it, expect, vi } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { screen, waitFor, within } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import userEvent from "@testing-library/user-event";
 import i18n from "../../shared/i18n";
 import { renderWithProviders } from "../../test/test-utils";
+import { captureListeners } from "../../test/fixtures/events";
 import { ConfigCard } from "./ConfigCard";
 import { statusBadgeVariant } from "../../shared/lib/statusBadgeVariant";
 import type { ConfigSummary } from "../../shared/hooks/useConfigList";
@@ -444,27 +446,56 @@ describe("ConfigCard", () => {
   });
 });
 
-// F6 (14-UAT): the switch-failed-reverted notice renders EMBEDDED inside the lead card (a calm,
-// dismissible ErrorBanner variant="info"), NOT as a floating window-level banner.
+// F6 (14-UAT): the switch-failed-reverted notice renders EMBEDDED inside the lead card (calm and
+// dismissible), NOT as a floating window-level banner. Its words are tested in SwitchFailedNotice.
 describe("ConfigCard — F6 embedded revert notice", () => {
-  const REVERT = "Переключение не удалось. Соединение с «Германия — Frankfurt» восстановлено.";
+  const REVERT = {
+    failedName: "Нидерланды",
+    failedPath: "C:/app/nl.toml",
+    name: cfg.name,
+    reason: "core-server-silent-http2",
+  };
+  const notice = () => screen.queryByTestId("switch-failed-notice");
+  const enable = () => screen.getByRole("button", { name: i18n.t("connection.enable_http3") });
 
   it("lead card renders the revert notice as a calm info (role=status), never a red alert", () => {
     renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" revertNotice={REVERT} />);
-    // ErrorBanner variant=info announces politely (role="status"), named by its aria-label.
-    expect(screen.getByRole("status", { name: /восстановлено/i })).toBeInTheDocument();
+    expect(notice()).toBeVisible();
+    expect(notice()).toHaveAttribute("role", "status");
     // It is NOT the assertive red error alert.
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("renders nothing when no revert notice is set", () => {
     renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
-    expect(screen.queryByRole("status", { name: /восстановлено/i })).not.toBeInTheDocument();
+    expect(notice()).not.toBeInTheDocument();
   });
 
   it("a resting (non-lead) card never renders the revert notice", () => {
     renderWithProviders(<ConfigCard config={cfg} status="disconnected" revertNotice={REVERT} />);
-    expect(screen.queryByRole("status", { name: /восстановлено/i })).not.toBeInTheDocument();
+    expect(notice()).not.toBeInTheDocument();
+  });
+
+  it("offers HTTP/3 for the server that did not connect, not for the one of the card", async () => {
+    const onTryHttp3 = vi.fn();
+    renderWithProviders(
+      <ConfigCard config={cfg} leadCard status="connected" revertNotice={REVERT} onTryHttp3={onTryHttp3} />,
+    );
+    await userEvent.click(enable());
+    expect(onTryHttp3).toHaveBeenCalledTimes(1);
+    expect(onTryHttp3).toHaveBeenCalledWith("C:/app/nl.toml");
+  });
+
+  // App refuses a switch in these states, so an enabled button would do nothing.
+  it.each([
+    ["the session is reconnecting", { status: "reconnecting" }],
+    ["the list is locked", { status: "connected", locked: true }],
+    ["the card is busy", { status: "connected", busy: true }],
+  ] as const)("disables that button while %s", (_label, props) => {
+    renderWithProviders(
+      <ConfigCard config={cfg} leadCard revertNotice={REVERT} onTryHttp3={vi.fn()} {...props} />,
+    );
+    expect(enable()).toBeDisabled();
   });
 
   it("dismissing the embedded notice calls onRevertDismiss", async () => {
@@ -472,8 +503,7 @@ describe("ConfigCard — F6 embedded revert notice", () => {
     renderWithProviders(
       <ConfigCard config={cfg} leadCard status="connected" revertNotice={REVERT} onRevertDismiss={onRevertDismiss} />,
     );
-    const dismiss = within(screen.getByRole("status", { name: /восстановлено/i })).getByRole("button");
-    await userEvent.click(dismiss);
+    await userEvent.click(within(notice()!).getByRole("button", { name: i18n.t("buttons.close") }));
     expect(onRevertDismiss).toHaveBeenCalledTimes(1);
   });
 });
@@ -507,5 +537,153 @@ describe("ConfigCard — F20 reconnect attempt counter", () => {
       <ConfigCard config={cfg} status="reconnecting" reconnectProgress={{ attempt: 2, max: 3 }} />,
     );
     expect(screen.queryByText(anyAttempt)).not.toBeInTheDocument();
+  });
+});
+
+// Owner UAT 2026-10-28: the live lead card names the protocol after the server's name («Имя ·
+// HTTP/3»), and a switch to HTTP/2 is told by a calm notice instead of a coloured line and a retry
+// link under the status badge.
+describe("ConfigCard — the protocol after the name and the HTTP/2 notice", () => {
+  const invokeMock = vi.mocked(invoke);
+  const asked = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "get_session_overrides");
+  const SWITCHED_TITLE = () => i18n.t("connection.http2_notice.switched_title");
+
+  function answer(fields: Record<string, unknown>) {
+    invokeMock.mockImplementation((cmd: string) =>
+      Promise.resolve(
+        cmd === "get_session_overrides"
+          ? { killswitchForced: false, lanSession: null, http2Session: false, ...fields }
+          : null,
+      ),
+    );
+  }
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+    invokeMock.mockResolvedValue(null);
+  });
+
+  it("ships the exact Russian and English notice strings", async () => {
+    const ru = (await import("../../shared/i18n/locales/ru.json")).default;
+    const en = (await import("../../shared/i18n/locales/en.json")).default;
+    expect(ru.connection.http2_notice.switched_title).toBe("Переключено на HTTP/2");
+    expect(ru.connection.http2_notice.switched_body).toBe(
+      "Из-за плохого качества связи по HTTP/3 подключение перешло на HTTP/2. Ничего делать не нужно.",
+    );
+    expect(en.connection.http2_notice.switched_title).toBe("Switched to HTTP/2");
+    expect(en.connection.http2_notice.switched_body).toBe(
+      "The connection moved to HTTP/2 because HTTP/3 worked poorly. Nothing to do.",
+    );
+  });
+
+  it("names HTTP/3 after the server's name and shows no notice for a plain HTTP/3 session", async () => {
+    answer({ http2Reason: "none", protocolInUse: "http3" });
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
+    const protocol = await screen.findByTestId("lead-protocol");
+    expect(protocol).toBeVisible();
+    expect(protocol).toHaveTextContent("HTTP/3");
+    expect(screen.queryByTestId("http2-switch-notice")).not.toBeInTheDocument();
+    expect(asked()).toEqual([["get_session_overrides", { id: cfg.id }]]);
+  });
+
+  it("names HTTP/2 for a profile that runs HTTP/2, with no notice", async () => {
+    answer({ http2Reason: "none", protocolInUse: "http2" });
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
+    expect(await screen.findByTestId("lead-protocol")).toHaveTextContent("HTTP/2");
+    expect(screen.queryByTestId("http2-switch-notice")).not.toBeInTheDocument();
+  });
+
+  it.each(["fallback", "core-recovery"])(
+    "after a %s switch names HTTP/2 and says why in a calm notice",
+    async (reason) => {
+      answer({ http2Session: reason === "fallback", http2Reason: reason, protocolInUse: "http2" });
+      renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
+      expect(await screen.findByTestId("lead-protocol")).toHaveTextContent("HTTP/2");
+      const notice = screen.getByTestId("http2-switch-notice");
+      expect(notice).toBeVisible();
+      expect(notice).toHaveAttribute("role", "status");
+      expect(notice).toHaveTextContent(SWITCHED_TITLE());
+      expect(notice).toHaveTextContent(i18n.t("connection.http2_notice.switched_body"));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    },
+  );
+
+  it("offers no «Попробовать HTTP/3» and no coloured line under the badge", async () => {
+    answer({ http2Session: true, http2Reason: "fallback", protocolInUse: "http2" });
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
+    await screen.findByTestId("http2-switch-notice");
+    expect(screen.queryByTestId("retry-http3-button")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("http2-session-line")).not.toBeInTheDocument();
+    expect(screen.queryByText(/HTTP\/3/, { selector: "button" })).not.toBeInTheDocument();
+  });
+
+  it("closes the notice with its cross and keeps the protocol after the name", async () => {
+    answer({ http2Session: false, http2Reason: "core-recovery", protocolInUse: "http2" });
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
+    await screen.findByTestId("http2-switch-notice");
+    await userEvent.click(
+      screen.getByRole("button", { name: i18n.t("connection.http2_notice.dismiss_aria") }),
+    );
+    expect(screen.queryByTestId("http2-switch-notice")).not.toBeInTheDocument();
+    expect(screen.getByTestId("lead-protocol")).toHaveTextContent("HTTP/2");
+  });
+
+  it("shows the notice again for a second switch after the session went back to HTTP/3", async () => {
+    const events = captureListeners();
+    const views = [
+      { http2Reason: "core-recovery", protocolInUse: "http2" },
+      { http2Reason: "none", protocolInUse: "http3" },
+      { http2Reason: "core-recovery", protocolInUse: "http2" },
+    ];
+    let next = 0;
+    invokeMock.mockImplementation((cmd: string) =>
+      Promise.resolve(
+        cmd === "get_session_overrides"
+          ? { killswitchForced: false, lanSession: null, http2Session: false, ...views[Math.min(next++, 2)] }
+          : null,
+      ),
+    );
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
+    await screen.findByTestId("http2-switch-notice");
+    await userEvent.click(
+      screen.getByRole("button", { name: i18n.t("connection.http2_notice.dismiss_aria") }),
+    );
+    expect(screen.queryByTestId("http2-switch-notice")).not.toBeInTheDocument();
+    await waitFor(() => expect(events.count("session-overrides-changed")).toBe(1));
+    events.emitEvent("session-overrides-changed");
+    await waitFor(() => expect(screen.getByTestId("lead-protocol")).toHaveTextContent("HTTP/3"));
+    events.emitEvent("session-overrides-changed");
+    expect(await screen.findByTestId("http2-switch-notice")).toBeVisible();
+  });
+
+  it.each([["auto"], [null]])("names no protocol for %s", async (protocolInUse) => {
+    answer({ http2Reason: "none", protocolInUse });
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
+    await waitFor(() => expect(asked()).toHaveLength(1));
+    expect(screen.queryByTestId("lead-protocol")).not.toBeInTheDocument();
+  });
+
+  it("names no protocol and shows no notice while the card is not connected", async () => {
+    answer({ http2Session: true, http2Reason: "fallback", protocolInUse: "http2" });
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connecting" />);
+    await waitFor(() => expect(asked()).toHaveLength(1));
+    expect(screen.queryByTestId("lead-protocol")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("http2-switch-notice")).not.toBeInTheDocument();
+  });
+
+  it("a resting card names no protocol and does not ask", () => {
+    answer({ http2Reason: "none", protocolInUse: "http3" });
+    renderWithProviders(<ConfigCard config={cfg} status="connected" />);
+    expect(screen.queryByTestId("lead-protocol")).not.toBeInTheDocument();
+    expect(asked()).toHaveLength(0);
+  });
+
+  it("shows nothing and no error for a failed answer", async () => {
+    invokeMock.mockRejectedValue(new Error("boom"));
+    renderWithProviders(<ConfigCard config={cfg} leadCard status="connected" />);
+    await waitFor(() => expect(asked()).toHaveLength(1));
+    expect(screen.queryByTestId("lead-protocol")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("http2-switch-notice")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

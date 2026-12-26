@@ -34,6 +34,7 @@ function makeParams(overrides: { configPath?: string; status?: VpnStatus; isSwit
   const setActiveTab = vi.fn();
   const pushSuccess = vi.fn();
   const onDisconnect = vi.fn();
+  const onActiveGone = vi.fn();
   // The hook only calls i18n.t(); a thin stub returning the fallback is enough.
   const i18n = { t: (_key: string, fallback?: string) => fallback ?? _key } as unknown as I18nType;
 
@@ -52,10 +53,20 @@ function makeParams(overrides: { configPath?: string; status?: VpnStatus; isSwit
       // IN-32 tests pass status: "connected" to exercise the external-delete disconnect.
       status: overrides.status ?? ("disconnected" as VpnStatus),
       onDisconnect,
+      onActiveGone,
       // FAB-05: default false; the switch-in-flight test sets it true to assert the delete is deferred.
       isSwitching: overrides.isSwitching ?? false,
     },
-    setters: { setConfig, setVpnMode, setWizardKey, setConnectionKey, setActiveTab, pushSuccess, onDisconnect },
+    setters: {
+      setConfig,
+      setVpnMode,
+      setWizardKey,
+      setConnectionKey,
+      setActiveTab,
+      pushSuccess,
+      onDisconnect,
+      onActiveGone,
+    },
   };
 }
 
@@ -66,6 +77,30 @@ describe("useConfigLifecycle (H-2 characterization)", () => {
     // Default invoke: resolve everything to a benign empty value so unrelated
     // lifecycle calls (watch/unwatch) do not reject.
     vi.mocked(invoke).mockResolvedValue(null as never);
+  });
+
+  it("says when it is known whether there is a config to start with", async () => {
+    const { params } = makeParams();
+    const looking = renderHook(() => useConfigLifecycle(params));
+    expect(looking.result.current.checked).toBe(false);
+    await act(async () => {});
+    expect(looking.result.current.checked).toBe(true);
+    looking.unmount();
+
+    vi.mocked(invoke).mockRejectedValue(new Error("no command"));
+    const failing = renderHook(() => useConfigLifecycle(params));
+    await act(async () => {});
+    expect(failing.result.current.checked).toBe(true);
+    failing.unmount();
+
+    // Nothing to look for: a config is saved, or the user has cleared it.
+    for (const key of ["tt_config_path", "tt_config_cleared"]) {
+      localStorage.clear();
+      localStorage.setItem(key, "/cfg/client.toml");
+      const known = renderHook(() => useConfigLifecycle(params));
+      expect(known.result.current.checked).toBe(true);
+      known.unmount();
+    }
   });
 
   // ── Startup validation: a saved path that still reads OK ───────────────────
@@ -113,6 +148,69 @@ describe("useConfigLifecycle (H-2 characterization)", () => {
     expect(localStorage.getItem("trusttunnel_wizard")).toBeNull();
     expect(setters.setConfig).toHaveBeenCalledWith({ configPath: "", logLevel: "info" });
     expect(setters.setWizardKey).toHaveBeenCalled();
+  });
+
+  // ── WR-02: the startup move renamed the active profile before the window loaded ──
+  it("startup validation MOVED: a renamed active profile is repointed, not cleared", async () => {
+    localStorage.setItem("tt_config_path", "C:/data/client.conf");
+    localStorage.setItem("tt_active_tab", "connection");
+    localStorage.setItem("trusttunnel_wizard", "{}");
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      const path = (args as { configPath?: string } | undefined)?.configPath;
+      if (cmd === "read_client_config") {
+        if (path === "C:/data/client.toml") return { vpn_mode: "split" } as never;
+        throw "config file not found";
+      }
+      if (cmd === "moved_profile_path") return "C:/data/client.toml" as never;
+      return null as never;
+    });
+    const { params, setters } = makeParams();
+    captureListeners();
+
+    renderHook(() => useConfigLifecycle(params));
+    await vi.waitFor(() => expect(setters.setVpnMode).toHaveBeenCalledWith("split"));
+
+    expect(invoke).toHaveBeenCalledWith("moved_profile_path", { configPath: "C:/data/client.conf" });
+    expect(localStorage.getItem("tt_config_path")).toBe("C:/data/client.toml");
+    // The user's place in the app is kept.
+    expect(localStorage.getItem("tt_active_tab")).toBe("connection");
+    expect(localStorage.getItem("trusttunnel_wizard")).toBe("{}");
+    const updater = setters.setConfig.mock.calls[0][0] as (prev: VpnConfig) => VpnConfig;
+    expect(updater({ configPath: "C:/data/client.conf", logLevel: "debug" })).toEqual({
+      configPath: "C:/data/client.toml",
+      logLevel: "debug",
+    });
+    expect(setters.setWizardKey).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no move is recorded", () => null],
+    ["the answer is empty", () => ""],
+    [
+      "the lookup rejects",
+      () => {
+        throw "lookup failed";
+      },
+    ],
+  ])("startup validation: when %s the unreadable path is cleared as before", async (_name, answer) => {
+    localStorage.setItem("tt_config_path", "C:/gone/client.conf");
+    localStorage.setItem("tt_active_tab", "connection");
+    localStorage.setItem("trusttunnel_wizard", "{}");
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "read_client_config") throw "config file not found";
+      if (cmd === "moved_profile_path") return answer() as never;
+      return null as never;
+    });
+    const { params, setters } = makeParams();
+    captureListeners();
+
+    renderHook(() => useConfigLifecycle(params));
+    await vi.waitFor(() => expect(setters.setWizardKey).toHaveBeenCalled());
+
+    expect(localStorage.getItem("tt_config_path")).toBeNull();
+    expect(localStorage.getItem("tt_active_tab")).toBeNull();
+    expect(localStorage.getItem("trusttunnel_wizard")).toBeNull();
+    expect(setters.setConfig).toHaveBeenCalledWith({ configPath: "", logLevel: "info" });
   });
 
   // ── Startup with no saved path: auto-detect runs and navigates ────────────
@@ -195,7 +293,7 @@ describe("useConfigLifecycle (H-2 characterization)", () => {
     expect(setters.pushSuccess).toHaveBeenCalledWith(expect.any(String), "error");
   });
 
-  // ── B2 (16-UAT round 2) + #8 (Fable re-review): an APP-initiated delete of the active config
+  // ── B2 (16-UAT round 2) + #8 (re-review): an APP-initiated delete of the active config
   //    must NOT fire the RED external-delete warning (the panel already showed the green success)
   //    NOR issue a redundant disconnect (the panel disconnected via D-03) — but it MUST STILL run
   //    the active-pointer cleanup. Pre-#8 the guard blanket-returned, leaving config.configPath +
@@ -224,6 +322,8 @@ describe("useConfigLifecycle (H-2 characterization)", () => {
       expect(localStorage.getItem("tt_config_path")).toBeNull();
       expect(setters.setConfig).toHaveBeenCalledWith({ configPath: "", logLevel: "info" });
       expect(setters.setWizardKey).toHaveBeenCalled();
+      // An error about it, with its button for HTTP/3, does not outlive it.
+      expect(setters.onActiveGone).toHaveBeenCalledTimes(1);
     } finally {
       clearSelfDelete("C:/cfg/client.toml");
     }
@@ -281,6 +381,7 @@ describe("useConfigLifecycle (H-2 characterization)", () => {
 
     // Deferred: no disconnect, no config wipe, no warning snackbar — the switch owns the lifecycle.
     expect(setters.onDisconnect).not.toHaveBeenCalled();
+    expect(setters.onActiveGone).not.toHaveBeenCalled();
     expect(setters.setConfig).not.toHaveBeenCalled();
     expect(localStorage.getItem("tt_config_path")).toBe("C:/cfg/client.toml");
   });

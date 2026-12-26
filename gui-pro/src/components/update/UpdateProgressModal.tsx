@@ -1,8 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { RefreshCw } from "lucide-react";
 import { Modal } from "../../shared/ui/Modal";
 import { Button } from "../../shared/ui/Button";
+import { useActivityLog } from "../../shared/hooks/useActivityLog";
+import { presentError, usePresentError } from "../../shared/utils/presentError";
 import {
   useUpdateProgress,
   UI_STEPS,
@@ -10,43 +13,18 @@ import {
 } from "./useUpdateProgress";
 
 /**
- * UpdateProgressModal — Phase 18 Plan 06.
+ * The window of a server update (Phase 18, 43): four steps while it runs, then either the caller
+ * takes over with the new version or one paragraph says what happened.
  *
- * Modal compound для ProtocolUpdateSection-triggered sidecar update flow (Phase 19).
- * Pattern reference: MtProtoModal (Phase 17). T-03 invariant strict.
+ *   - While the update runs the window cannot be closed: the server is being changed, and a cancel
+ *     would change nothing about that.
+ *   - Afterwards it closes itself: `onSuccess`, then `onClose` once the caller has shown the new
+ *     version.
+ *   - A failure is told by its code (`app.update.modal.errors.*`): most of them changed nothing,
+ *     and only the server knows whether the old version is back.
  *
- * Backend контракт (Plan 18-05):
- *   - invoke('update_sidecar', { ... params, targetVersion }) — pipeline
- *   - listen('update-protocol-step') — progress events
- *   - invoke('cancel_update_sidecar') — cancel capability (НЕ used в UI per
- *     UI-SPEC D-DECISION-UI-4.1; backend cancel сохранён для Phase 19 polish)
- *
- * UI-SPEC compliance:
- *   - 4 UI steps (UI-SPEC D-DECISION-UI-4.2): download / backup / apply / verify
- *   - Linear progress bar (D-DECISION-UI-4.3, НЕ StepProgress dots)
- *   - Active state: НЕ closable (closeOnBackdrop=false, closeOnEscape=false,
- *     no X button) — D-DECISION-UI-4.1
- *   - Success state: setTimeout(300) → onSuccess + onClose, SnackBar handled
- *     by parent (D-DECISION-UI-4.4)
- *   - Error state: 3-line copy + Закрыть button + closeOnBackdrop=true
- *     (D-DECISION-UI-4.5)
- *
- * D-29 invariant (security):
- *   - sshParams.password НИКОГДА в displayed text либо log
- *   - backend payload.message — opaque i18n key либо metadata, NEVER displayed
- *     verbatim (Modal показывает только canonical t('app.update.modal.step_*'))
- *   - React JSX auto-escapes user-controlled content
- *
- * Accessibility:
- *   - role="dialog" + aria-modal="true" + aria-labelledby="update-modal-title"
- *     EXPLICITLY added в wrapper div (Modal primitive не имеет built-in per
- *     UI-SPEC §Accessibility).
- *   - role="progressbar" + aria-valuenow/min/max на linear bar.
- *
- * T-03 (Modal lifecycle):
- *   - НИКОГДА не делать `if (!isOpen) return null` перед <Modal>
- *   - Cleanup local state через setTimeout(200) — после exit animation
- *   - Reuse MtProtoModal canonical pattern
+ * D-29: neither the password nor the text of the backend is ever shown or logged, only texts of
+ * the locale files and the code. T-03: never `if (!isOpen) return null` before `<Modal>`.
  */
 
 export interface UpdateProgressModalProps {
@@ -55,8 +33,40 @@ export interface UpdateProgressModalProps {
   sshParams: SshParams;
   fromVersion: string;
   toVersion: string;
-  onSuccess: () => void;
-  onError?: (errorCode: string) => void;
+  /**
+   * Called once when the server is done. It may return a promise: the window stays until that
+   * settles (never longer than SUCCESS_WAIT_MS), so it closes over a card that already shows the
+   * new version.
+   */
+  onSuccess: () => void | Promise<void>;
+}
+
+/** The longest the window waits for `onSuccess` before it closes anyway. */
+const SUCCESS_WAIT_MS = 15_000;
+
+const FAILED_KEY = "app.update.modal.title_error";
+
+/** The codes of `server_update.rs`, and the watchdog's own one, that have a text of their own. */
+const UPDATE_ERRORS = new Set([
+  "UPDATE_CHECK_FAILED",
+  "UPDATE_DOWNLOAD_FAILED",
+  "UPDATE_HASH_MISMATCH",
+  "UPDATE_NO_BUILD",
+  "UPDATE_NO_ROOM",
+  "UPDATE_CANNOT_RUN",
+  "UPDATE_NO_ROOT",
+  "UPDATE_BUSY",
+  "UPDATE_INTERRUPTED",
+  "UPDATE_ROLLED_BACK",
+  "UPDATE_SERVER_DOWN",
+  "UPDATE_CONNECTION_LOST",
+  "UPDATE_TIMEOUT",
+]);
+
+/** The login failed: the sentence every other window shows for it. */
+function sshErrorText(code: string, t: TFunction): string | null {
+  const text = presentError(code, t, FAILED_KEY).text;
+  return text === t(FAILED_KEY) ? null : text;
 }
 
 export function UpdateProgressModal({
@@ -66,9 +76,10 @@ export function UpdateProgressModal({
   fromVersion,
   toVersion,
   onSuccess,
-  onError,
 }: UpdateProgressModalProps) {
   const { t } = useTranslation();
+  const report = usePresentError();
+  const { log: activityLog } = useActivityLog();
   const { state, startUpdate, reset } = useUpdateProgress();
 
   // ─── T-03: cleanup local state delayed by 200ms after close ──
@@ -83,30 +94,52 @@ export function UpdateProgressModal({
   // ─── Start update on open (idempotent — only fires when idle) ──
   useEffect(() => {
     if (isOpen && state.phase === "idle") {
+      activityLog("USER", `server.update.start from=${fromVersion || "-"} to=${toVersion}`, "UpdateProgressModal");
       void startUpdate(sshParams, toVersion).catch((e) => {
         // D-29: НЕ логируем sshParams — useUpdateProgress handles error sanitization
         console.warn("[UpdateProgressModal] startUpdate threw:", String(e));
       });
     }
-  }, [isOpen, state.phase, startUpdate, sshParams, toVersion]);
+  }, [isOpen, state.phase, startUpdate, sshParams, fromVersion, toVersion, activityLog]);
 
-  // ─── On success: auto-close + notify parent (300ms delay D-DECISION-UI-4.4) ──
+  // ─── On success: notify parent, then auto-close (300ms delay D-DECISION-UI-4.4) ──
+  //
+  // Owner, 2026-11-20 (build z3nkip): the window closed as soon as the server was done, and for
+  // about two seconds the card behind it still showed the old version and offered the update
+  // again. So the window waits for `onSuccess`. The callbacks go through refs: the re-read hands
+  // the caller new ones, and an effect that restarted on them would read the server once more.
+  const onSuccessRef = useRef(onSuccess);
+  const onCloseRef = useRef(onClose);
   useEffect(() => {
-    if (state.phase === "success") {
-      const timer = setTimeout(() => {
-        onSuccess();
-        onClose();
-      }, 300);
-      return () => clearTimeout(timer);
-    }
-  }, [state.phase, onSuccess, onClose]);
+    onSuccessRef.current = onSuccess;
+    onCloseRef.current = onClose;
+  }, [onSuccess, onClose]);
+  useEffect(() => {
+    if (state.phase !== "success") return;
+    let done = false;
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      const close = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(limit);
+        onCloseRef.current();
+      };
+      limit = setTimeout(close, SUCCESS_WAIT_MS);
+      void Promise.resolve(onSuccessRef.current()).then(close, close);
+    }, 300);
+    return () => {
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(limit);
+    };
+  }, [state.phase]);
 
-  // ─── On error: notify parent (modal остаётся открытой) ──
+  // ─── The end leaves one line in the activity log, a failure with its code ──
   useEffect(() => {
-    if (state.phase === "error" && state.errorCode && onError) {
-      onError(state.errorCode);
-    }
-  }, [state.phase, state.errorCode, onError]);
+    if (state.phase === "success") activityLog("STATE", "server.update.done", "UpdateProgressModal");
+    if (state.phase === "error" && state.errorCode) report(state.errorCode, FAILED_KEY);
+  }, [state.phase, state.errorCode, report, activityLog]);
 
   // ─── Lookup current UI step key (fallback to first step) ──
   const uiStepKey = UI_STEPS[state.currentStep] ?? "download";
@@ -129,17 +162,10 @@ export function UpdateProgressModal({
       />
     );
 
-  // ─── Error copy: cancelled (UPDATE_CANCELLED) vs generic (verify-timeout/etc) ──
-  const isCancelled = state.errorCode === "UPDATE_CANCELLED";
-  const errorLine1 = isCancelled
-    ? t("app.update.modal.cancelled_line_1")
-    : t("app.update.modal.error_line_1");
-  const errorLine2 = isCancelled
-    ? t("app.update.modal.cancelled_line_2")
-    : t("app.update.modal.error_line_2");
-  const errorLine3 = isCancelled
-    ? t("app.update.modal.cancelled_line_3", { from: fromVersion })
-    : t("app.update.modal.error_line_3", { from: fromVersion });
+  const code = state.errorCode ?? "";
+  const errorText = UPDATE_ERRORS.has(code)
+    ? t(`app.update.modal.errors.${code}`, { from: fromVersion })
+    : sshErrorText(code, t) ?? t("app.update.modal.errors.other");
 
   // ─── Active state: no backdrop/escape close (D-DECISION-UI-4.1) ──
   //     Error state: allow close.
@@ -229,10 +255,9 @@ export function UpdateProgressModal({
                 className="text-mono-sm"
                 style={{ color: "var(--color-text-primary)" }}
               >
-                {t("app.update.modal.version_transition", {
-                  from: fromVersion,
-                  to: toVersion,
-                })}
+                {fromVersion
+                  ? t("app.update.modal.version_transition", { from: fromVersion, to: toVersion })
+                  : `v${toVersion}`}
               </span>
             </div>
           </>
@@ -246,7 +271,7 @@ export function UpdateProgressModal({
             style={{ color: "var(--color-text-secondary)" }}
             data-testid="update-modal-error-block"
           >
-            {`${errorLine1} ${errorLine2} ${errorLine3}`}
+            {errorText}
           </p>
         )}
 

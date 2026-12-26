@@ -61,7 +61,7 @@ async function deliverLiveEvent(
   configName: string,
   theme?: "dark" | "light",
   language?: "ru" | "en",
-  extra?: { address?: string; login?: string; pingMs?: number },
+  extra?: { address?: string; login?: string; pingMs?: number; notes?: string[] },
 ) {
   await act(async () => {
     listenCallback?.({ payload: { kind, configName, theme, language, ...extra } } as never);
@@ -586,5 +586,388 @@ describe("NotificationPlate — error plate × acknowledges (Phase 19, 19-01 Bug
 
     expect(invokeMock).not.toHaveBeenCalledWith("clear_vpn_error");
     expect(invokeMock).toHaveBeenCalledWith("restore_main_window");
+  });
+});
+
+describe("NotificationPlate — plate notes (Phase 36, D-11)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    invokeMock.mockReset();
+    listenMock.mockClear();
+    unlistenSpy.mockClear();
+    hideMock.mockClear();
+    listenCallback = null;
+    document.documentElement.removeAttribute("data-theme");
+    document.documentElement.removeAttribute("lang");
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("a landing plate with killswitchKept shows the Kill Switch line under the body", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("autoSwitched", "Германия", "dark", "ru", { notes: ["killswitchKept"] });
+
+    expect(screen.getByText("Связь ухудшилась, теперь «Германия»")).toBeInTheDocument();
+    expect(screen.getByText("Kill Switch оставлен включённым")).toBeVisible();
+  });
+
+  it("an unknown note key renders no extra line and never shows the raw key", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("autoSwitched", "Германия", "dark", "ru");
+    const without = screen.getByRole("status").textContent;
+
+    await deliverLiveEvent("autoSwitched", "Германия", "dark", "ru", { notes: ["somethingNew"] });
+    expect(screen.queryByText("somethingNew")).not.toBeInTheDocument();
+    expect(screen.getByRole("status").textContent).toBe(without);
+  });
+
+  it("a payload without notes renders no note line", async () => {
+    invokeMock.mockResolvedValue({ kind: "autoSwitched", configName: "Германия" });
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    expect(screen.queryByText("Kill Switch оставлен включённым")).not.toBeInTheDocument();
+  });
+
+  it("a redelivered (pulled) plate shows the same note as a live one", async () => {
+    invokeMock.mockResolvedValue({
+      kind: "autoSwitched",
+      configName: "Германия",
+      notes: ["killswitchKept"],
+    });
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    expect(screen.getByText("Kill Switch оставлен включённым")).toBeVisible();
+  });
+
+  it("the English plate shows the English note", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("autoSwitched", "Germany", "dark", "en", { notes: ["killswitchKept"] });
+
+    expect(screen.getByText("Kill Switch kept on")).toBeVisible();
+    expect(screen.queryByText("Kill Switch оставлен включённым")).not.toBeInTheDocument();
+  });
+});
+
+describe("NotificationPlate — all-failed and DNS notes (Phase 36, D-15 / D-17 / E-15)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    invokeMock.mockReset();
+    listenMock.mockClear();
+    unlistenSpy.mockClear();
+    hideMock.mockClear();
+    listenCallback = null;
+    document.documentElement.removeAttribute("data-theme");
+    document.documentElement.removeAttribute("lang");
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("the all-failed error plate says no server answered instead of naming the last candidate", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("connectionError", "Сервер 2", "dark", "ru", {
+      notes: ["failoverExhausted"],
+    });
+
+    expect(screen.getByText("Ошибка подключения")).toBeInTheDocument();
+    // Once, as the body: the note is not repeated as a second line.
+    expect(screen.getAllByText("Ни один сервер не ответил")).toHaveLength(1);
+    expect(screen.queryByText("Не удалось подключиться к «Сервер 2»")).not.toBeInTheDocument();
+  });
+
+  it("a pulled all-failed plate reads the same, and stays sticky", async () => {
+    invokeMock.mockResolvedValue({
+      kind: "connectionError",
+      configName: "Сервер 2",
+      notes: ["failoverExhausted"],
+    });
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    expect(screen.getAllByText("Ни один сервер не ответил")).toHaveLength(1);
+    expect(screen.queryByText("Не удалось подключиться к «Сервер 2»")).not.toBeInTheDocument();
+    await act(async () => {
+      vi.advanceTimersByTime(AUTO_DISMISS_MS + 10);
+    });
+    expect(hideMock).not.toHaveBeenCalled();
+  });
+
+  it("an error plate without the note still names the server", async () => {
+    invokeMock.mockResolvedValue({ kind: "connectionError", configName: "Сервер 2" });
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    expect(screen.getByText("Не удалось подключиться к «Сервер 2»")).toBeInTheDocument();
+  });
+
+  it("the English all-failed plate reads in English", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("connectionError", "Server 2", "dark", "en", {
+      notes: ["failoverExhausted"],
+    });
+
+    expect(screen.getByText("No server answered")).toBeInTheDocument();
+    expect(screen.queryByText(`Couldn't connect to "Server 2"`)).not.toBeInTheDocument();
+  });
+
+  it("a windowless auto-connect shows the router-filter DNS line", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("autoConnected", "Sweden", "dark", "ru", {
+      notes: ["dnsRouterFilterBypassed"],
+    });
+
+    expect(
+      screen.getByText("DNS сайтов не из списка «Напрямую» идёт через VPN — фильтр роутера для них не действует"),
+    ).toBeVisible();
+    expect(screen.queryByText("В профиле нет DNS — сайты могут не открываться")).not.toBeInTheDocument();
+  });
+
+  it("a windowless auto-connect shows the missing-DNS line", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("autoConnected", "Sweden", "dark", "ru", { notes: ["dnsMissing"] });
+
+    expect(screen.getByText("В профиле нет DNS — сайты могут не открываться")).toBeVisible();
+  });
+
+  it("the English DNS lines read in English", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("autoConnected", "Sweden", "dark", "en", {
+      notes: ["dnsRouterFilterBypassed", "dnsMissing"],
+    });
+
+    expect(
+      screen.getByText(
+        "DNS for sites outside the «Direct» list goes through the VPN — the router's filter does not apply to them",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("No DNS in the profile — sites may not open")).toBeVisible();
+  });
+});
+
+describe("NotificationPlate — hold plates (Phase 40, D-12 / S3 / E3 / E4)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    invokeMock.mockReset();
+    listenMock.mockClear();
+    unlistenSpy.mockClear();
+    hideMock.mockClear();
+    listenCallback = null;
+    document.documentElement.removeAttribute("data-theme");
+    document.documentElement.removeAttribute("lang");
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it("the hold plate shows the approved Russian copy and a «Отключить» button", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("connectionHeld", "", "dark", "ru");
+
+    expect(screen.getByText("Нет связи с сервером")).toBeVisible();
+    expect(screen.getByText("Kill Switch закрыл интернет")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Отключить" })).toBeVisible();
+  });
+
+  it("the English hold plate names the button Disconnect", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("connectionHeld", "", "dark", "en");
+
+    expect(screen.getByText("No connection to the server")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeVisible();
+  });
+
+  it("pressing «Отключить» disconnects once and does not restore the main window", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+    await deliverLiveEvent("connectionHeld", "", "dark", "ru");
+    invokeMock.mockClear();
+    invokeMock.mockReturnValue(new Promise(() => {})); // vpn_disconnect stays pending
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Отключить" }));
+      await Promise.resolve();
+    });
+
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith("vpn_disconnect");
+    expect(invokeMock).not.toHaveBeenCalledWith("restore_main_window");
+    // E3 loading: the button is busy until the next plate replaces the hold plate.
+    expect(screen.getByRole("button", { name: "Отключить" })).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("a rejected disconnect makes the button usable again and keeps the plate", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+    await deliverLiveEvent("connectionHeld", "", "dark", "ru");
+    invokeMock.mockClear();
+    invokeMock.mockRejectedValue(new Error("boom"));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Отключить" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const button = screen.getByRole("button", { name: "Отключить" });
+    expect(button).not.toHaveAttribute("aria-busy", "true");
+    expect(button).toBeEnabled();
+    expect(screen.getByText("Нет связи с сервером")).toBeVisible();
+  });
+
+  it("a body click on the hold plate still restores the window", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+    await deliverLiveEvent("connectionHeld", "", "dark", "ru");
+    invokeMock.mockClear();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText("Kill Switch закрыл интернет"));
+      await Promise.resolve();
+    });
+
+    expect(invokeMock).toHaveBeenCalledWith("restore_main_window");
+    expect(invokeMock).not.toHaveBeenCalledWith("vpn_disconnect");
+  });
+
+  it("the restored plate shows its copy with no action, and a body click restores the window", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+
+    await deliverLiveEvent("connectionRestored", "", "dark", "ru");
+
+    expect(screen.getByText("Связь восстановлена")).toBeVisible();
+    expect(screen.getByText("Интернет снова идёт через VPN")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Отключить" })).not.toBeInTheDocument();
+
+    invokeMock.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByText("Связь восстановлена"));
+      await Promise.resolve();
+    });
+    expect(invokeMock).toHaveBeenCalledWith("restore_main_window");
+  });
+
+  it("a later plate replaces the hold plate and its action", async () => {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+    await deliverLiveEvent("connectionHeld", "", "dark", "ru");
+
+    await deliverLiveEvent("disconnected", "My VPN", "dark", "ru");
+
+    expect(screen.queryByRole("button", { name: "Отключить" })).not.toBeInTheDocument();
+    expect(screen.getByText("Отключено")).toBeVisible();
+  });
+});
+
+describe("NotificationPlate — a hotspot that does not share the VPN (Phase 41, D-36)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    invokeMock.mockReset();
+    listenMock.mockClear();
+    unlistenSpy.mockClear();
+    hideMock.mockClear();
+    listenCallback = null;
+    document.documentElement.removeAttribute("data-theme");
+    document.documentElement.removeAttribute("lang");
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  const HOTSPOT_KINDS = [
+    ["hotspotDirect", "Хот-спот без VPN"],
+    ["hotspotBlocked", "Хот-спот без интернета"],
+    ["hotspotHindered", "Хот-спот не раздаёт VPN"],
+    ["hotspotUnable", "Хот-спот без VPN"],
+    ["hotspotOff", "Хот-спот выключен"],
+  ] as const;
+
+  /** A mounted plate showing `kind`, with the calls of the mount forgotten. */
+  async function showPlate(kind: string) {
+    invokeMock.mockResolvedValue(null);
+    render(<NotificationPlate />);
+    await flushMicrotasks();
+    await deliverLiveEvent(kind, "Secret Profile", "dark", "ru");
+    invokeMock.mockClear();
+    // The mount pull found nothing staged and hid the idle window: not part of the test.
+    hideMock.mockClear();
+  }
+
+  it.each(HOTSPOT_KINDS)("«%s» has no button but the ×, and stays", async (kind, title) => {
+    await showPlate(kind);
+
+    expect(screen.getByText(title)).toBeVisible();
+    const names = screen.getAllByRole("button").map((b) => b.getAttribute("aria-label") ?? b.textContent);
+    expect(names).toEqual(["Закрыть уведомление"]);
+    expect(document.body.textContent).not.toContain("Secret Profile");
+
+    await act(async () => {
+      vi.advanceTimersByTime(AUTO_DISMISS_MS * 3);
+    });
+    expect(hideMock).not.toHaveBeenCalled();
+  });
+
+  it.each(HOTSPOT_KINDS)("a click on «%s» opens the window, the × only hides the plate", async (kind, title) => {
+    await showPlate(kind);
+
+    await act(async () => {
+      fireEvent.click(screen.getByText(title));
+    });
+    expect(invokeMock.mock.calls).toEqual([["restore_main_window"]]);
+
+    invokeMock.mockClear();
+    hideMock.mockClear();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Закрыть уведомление" }));
+    });
+    await flushMicrotasks();
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(hideMock).toHaveBeenCalledTimes(1);
   });
 });

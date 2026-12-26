@@ -51,6 +51,7 @@ typedef struct {
     char error_msg[256];      // Decompressor error
     void *data_source;        // HTTP/2 data source
     uint32_t processed_bytes; // Number of input bytes processed
+    uint32_t sent_data_frames_num; // Of HTTP/2
 } HttpStream;
 
 /**

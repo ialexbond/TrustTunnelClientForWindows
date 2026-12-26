@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use toml_edit::{value, Array, DocumentMut};
-use uuid::Uuid;
+use toml_edit::{value, Array};
 
 // ─── Data model ─────────────────────────────────────
 
@@ -186,8 +185,10 @@ pub fn load_routing_rules_from(path: &std::path::Path) -> Result<RoutingRules, S
                 .map_err(|e| format!("Failed to parse routing_rules.json: {e}"))?;
             eprintln!(
                 "[routing] Loaded: {} direct, {} proxy, {} processes (mode={})",
-                rules.direct.len(), rules.proxy.len(),
-                rules.processes.len(), rules.process_mode
+                rules.direct.len(),
+                rules.proxy.len(),
+                rules.processes.len(),
+                rules.process_mode
             );
             Ok(rules)
         }
@@ -200,22 +201,36 @@ pub fn load_routing_rules_from(path: &std::path::Path) -> Result<RoutingRules, S
 }
 
 #[tauri::command]
-pub fn save_routing_rules(rules: RoutingRules) -> Result<(), String> {
-    save_routing_rules_to(&routing_rules_path(), &rules)
+pub fn save_routing_rules(app: tauri::AppHandle, rules: RoutingRules) -> Result<(), String> {
+    save_routing_rules_tracked(&rules, Some(&app))
+}
+
+/// Save the rule list, then drop the list-size issues of iplist groups no rule or tile uses any
+/// more (WR-08). Every writer of the user's rule list goes through here: the editor's save, the
+/// import and the save inside `resolve_and_apply` can each remove a group.
+pub(crate) fn save_routing_rules_tracked(
+    rules: &RoutingRules,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(), String> {
+    use crate::geodata_scheduler::groups_to_refresh;
+    let active = crate::geodata::load_active_groups().unwrap_or_default();
+    let before = load_routing_rules()
+        .map(|previous| groups_to_refresh(&active, &previous))
+        .unwrap_or_default();
+    save_routing_rules_to(&routing_rules_path(), rules)?;
+    crate::geodata::forget_dropped_list_issues(&before, &groups_to_refresh(&active, rules), app);
+    Ok(())
 }
 
 fn save_routing_rules_to(path: &std::path::Path, rules: &RoutingRules) -> Result<(), String> {
     validate_process_mode(&rules.process_mode)?;
-    let mut document =
-        serde_json::to_value(rules).map_err(|e| format!("Failed to serialize: {e}"))?;
-    // The removed feature's data rides through. Best-effort by construction: no previous file (a
-    // fresh install) and an unreadable one (the D-02 corrupt case, whose only exit is a reset that
-    // must NOT resurrect fragments) both contribute nothing, and neither is an error.
-    if let Ok(previous) = std::fs::read_to_string(path) {
-        carry_forward_legacy_keys(&previous, &mut document);
-    }
-    let json = serde_json::to_string_pretty(&document)
-        .map_err(|e| format!("Failed to serialize: {e}"))?;
+    // SEC-04: the previous file is read for `carry_forward_legacy_keys` and the new one is swapped
+    // in under one per-file lock, so two saves cannot interleave read and write and drop each
+    // other's carried keys. Poison-tolerant like the profile store.
+    let _held = crate::profile_store::lock_for(path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let json = rules_text(path, rules)?;
     // F4 (30.1 milestone review, blocker 4): atomic write — `routing_rules.json` is the ONLY
     // durable home of the user's hand-built rule list, and `resolve_and_apply` rewrites it on the
     // vpn_connect hot path. A truncate-then-write cut short by a crash / power loss / ENOSPC leaves
@@ -226,27 +241,41 @@ fn save_routing_rules_to(path: &std::path::Path, rules: &RoutingRules) -> Result
         .map_err(|e| format!("Failed to write routing_rules.json: {e}"))?;
     eprintln!(
         "[routing] Saved: {} direct, {} proxy, {} processes",
-        rules.direct.len(), rules.proxy.len(), rules.processes.len()
+        rules.direct.len(),
+        rules.proxy.len(),
+        rules.processes.len()
     );
     Ok(())
 }
 
+/// The text of a rules file: the rules, and what the file at `previous` still carries of removed
+/// features.
+fn rules_text(previous: &std::path::Path, rules: &RoutingRules) -> Result<String, String> {
+    let mut document =
+        serde_json::to_value(rules).map_err(|e| format!("Failed to serialize: {e}"))?;
+    // The removed feature's data rides through. Best-effort by construction: no previous file (a
+    // fresh install) and an unreadable one (the D-02 corrupt case, whose only exit is a reset that
+    // must NOT resurrect fragments) both contribute nothing, and neither is an error.
+    if let Ok(previous) = std::fs::read_to_string(previous) {
+        carry_forward_legacy_keys(&previous, &mut document);
+    }
+    serde_json::to_string_pretty(&document).map_err(|e| format!("Failed to serialize: {e}"))
+}
+
+/// Write the rules the window holds to a file the user picks. Nothing of the app's own changes:
+/// the window used to save its edits first, and «Отменить» then had nothing to go back to.
 #[tauri::command]
 pub async fn export_routing_rules(
     app: tauri::AppHandle,
+    rules: RoutingRules,
 ) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
 
-    let path = routing_rules_path();
-    if !path.exists() {
-        return Err("No routing rules to export".into());
-    }
-
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read routing_rules.json: {e}"))?;
+    let content = rules_text(&routing_rules_path(), &rules)?;
 
     // Use Tauri dialog to pick save location
-    let file_path = app.dialog()
+    let file_path = app
+        .dialog()
         .file()
         .set_file_name("routing_rules.json")
         .add_filter("JSON", &["json"])
@@ -263,8 +292,7 @@ pub async fn export_routing_rules(
         // silently create directories there). There is also nothing to protect: this file is a
         // copy for the user, never read back by the app and never read by the C++ core, so a
         // half-written export costs the user a re-export, not their data. Leave it alone.
-        std::fs::write(target, &content)
-            .map_err(|e| format!("Failed to export: {e}"))?;
+        std::fs::write(target, &content).map_err(|e| format!("Failed to export: {e}"))?;
         eprintln!("[routing] Exported to {}", target.display());
         Ok(Some(target.display().to_string()))
     } else {
@@ -288,12 +316,11 @@ pub fn parse_routing_rules_capped(content: &str) -> Result<RoutingRules, String>
 }
 
 #[tauri::command]
-pub async fn import_routing_rules(
-    app: tauri::AppHandle,
-) -> Result<Option<RoutingRules>, String> {
+pub async fn import_routing_rules(app: tauri::AppHandle) -> Result<Option<RoutingRules>, String> {
     use tauri_plugin_dialog::DialogExt;
 
-    let file_path = app.dialog()
+    let file_path = app
+        .dialog()
         .file()
         .add_filter("JSON", &["json"])
         .blocking_pick_file();
@@ -305,89 +332,15 @@ pub async fn import_routing_rules(
         if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_ROUTING_JSON_BYTES as u64 {
             return Err("routing.import_too_large".into());
         }
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read file: {e}"))?;
+        let content =
+            std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
         let rules = parse_routing_rules_capped(&content)?; // shared cap + i18n error codes
-        save_routing_rules(rules.clone())?;
+        save_routing_rules_tracked(&rules, Some(&app))?;
         eprintln!("[routing] Imported from {}", path.display());
         Ok(Some(rules))
     } else {
         Ok(None) // User cancelled
     }
-}
-
-#[tauri::command]
-pub fn migrate_legacy_exclusions(config_path: String) -> Result<RoutingRules, String> {
-    // Check if routing_rules.json already exists
-    if routing_rules_path().exists() {
-        return load_routing_rules();
-    }
-
-    let mut rules = RoutingRules::default();
-
-    // Try loading from exclusions.json backup
-    let exclusions_json = user_data_dir().join("exclusions.json");
-    let mut domains: Vec<String> = if let Ok(content) = std::fs::read_to_string(&exclusions_json) {
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    // If no JSON backup, try loading from TOML config
-    if domains.is_empty() && !config_path.is_empty() {
-        if let Ok(content) = std::fs::read_to_string(&config_path) {
-            if let Ok(doc) = content.parse::<DocumentMut>() {
-                if let Some(arr) = doc.get("exclusions").and_then(|v| v.as_array()) {
-                    domains = arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect();
-                }
-            }
-        }
-    }
-
-    if !domains.is_empty() {
-        eprintln!("[routing] Migrating {} legacy exclusions to routing_rules.json", domains.len());
-
-        // Determine VPN mode from config to decide which block to put entries in
-        let vpn_mode = if !config_path.is_empty() {
-            std::fs::read_to_string(&config_path)
-                .ok()
-                .and_then(|c| c.parse::<DocumentMut>().ok())
-                .and_then(|doc| doc.get("vpn_mode").and_then(|v| v.as_str()).map(String::from))
-                .unwrap_or_else(|| "general".to_string())
-        } else {
-            "general".to_string()
-        };
-
-        let entries: Vec<RuleEntry> = domains.iter().map(|d| {
-            let entry_type = if d.contains('/') {
-                "cidr"
-            } else if d.parse::<std::net::IpAddr>().is_ok() {
-                "ip"
-            } else {
-                "domain"
-            };
-            RuleEntry {
-                id: Uuid::new_v4().to_string(),
-                entry_type: entry_type.to_string(),
-                value: d.clone(),
-                label: None,
-            }
-        }).collect();
-
-        // In general mode, exclusions = direct bypass
-        // In selective mode, exclusions = proxy through VPN
-        if vpn_mode == "selective" {
-            rules.proxy = entries;
-        } else {
-            rules.direct = entries;
-        }
-
-        save_routing_rules(rules.clone())?;
-    }
-
-    Ok(rules)
 }
 
 /// Separate unavailable data from invalid rules or a failed policy write.
@@ -400,11 +353,19 @@ pub struct RoutingPreparationError {
 fn required_geodata_missing(rules: &RoutingRules, state: &GeoDataState) -> Result<bool, String> {
     let entries = || rules.direct.iter().chain(rules.proxy.iter());
     let geoip_missing = entries().any(|entry| entry.entry_type == "geoip")
-        && state.geoip_data.lock().map_err(|e| e.to_string())?
-            .as_ref().is_none_or(Vec::is_empty);
+        && state
+            .geoip_data
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .is_none_or(Vec::is_empty);
     let geosite_missing = entries().any(|entry| entry.entry_type == "geosite")
-        && state.geosite_data.lock().map_err(|e| e.to_string())?
-            .as_ref().is_none_or(Vec::is_empty);
+        && state
+            .geosite_data
+            .lock()
+            .map_err(|e| e.to_string())?
+            .as_ref()
+            .is_none_or(Vec::is_empty);
     Ok(geoip_missing || geosite_missing)
 }
 
@@ -419,7 +380,8 @@ async fn prepare_required_routing_data(
         let _update_guard = state.update_in_flight.lock().await;
         let cached_state = Arc::clone(state);
         tokio::task::spawn_blocking(move || geodata_v2ray::load_cached_geodata(&cached_state))
-            .await.map_err(|e| format!("Cached geodata load task failed: {e}"))??;
+            .await
+            .map_err(|e| format!("Cached geodata load task failed: {e}"))??;
         if required_geodata_missing(rules, state)? {
             let app = app.ok_or("Required geodata is not available")?;
             let _busy = geodata_v2ray::BusyFlag::acquire();
@@ -432,13 +394,23 @@ async fn prepare_required_routing_data(
 
     let mut seen = HashSet::new();
     for entry in rules.direct.iter().chain(rules.proxy.iter()) {
-        if entry.entry_type != "iplist_group" { continue; }
-        let group = entry.value.strip_prefix("iplist_group:").unwrap_or(&entry.value);
-        if !seen.insert(group) || group_cache_path_pub(group).exists() { continue; }
-        if app.is_none() { return Err("A required group is not available".into()); }
+        if entry.entry_type != "iplist_group" {
+            continue;
+        }
+        let group = entry
+            .value
+            .strip_prefix("iplist_group:")
+            .unwrap_or(&entry.value);
+        if !seen.insert(group) || group_cache_path_pub(group).exists() {
+            continue;
+        }
+        if app.is_none() {
+            return Err("A required group is not available".into());
+        }
         // Reuse the existing validation, source selection, parse guard and atomic cache writer.
         if matches!(
-            crate::geodata::refresh_group_cache_if_stale(group, std::time::Duration::ZERO).await?,
+            crate::geodata::refresh_group_cache_if_stale(group, std::time::Duration::ZERO, app)
+                .await?,
             crate::geodata::GroupRefreshOutcome::Rejected
         ) {
             return Err("A required group download was rejected".into());
@@ -458,7 +430,9 @@ pub async fn prepare_and_apply_for_connect(
     expected_generation: u64,
 ) -> Result<bool, RoutingPreparationError> {
     use std::sync::atomic::Ordering;
-    if generation.load(Ordering::SeqCst) != expected_generation { return Ok(false); }
+    if generation.load(Ordering::SeqCst) != expected_generation {
+        return Ok(false);
+    }
     // A cancelled connection must not drop an updater's lock while its blocking atomic
     // commit is still running. Keep data preparation alive independently; only this caller
     // may apply policy or proceed to the VPN spawn after preparation has completed.
@@ -486,12 +460,17 @@ pub async fn prepare_and_apply_for_connect(
             })?;
         }
     }
-    if generation.load(Ordering::SeqCst) != expected_generation { return Ok(false); }
+    if generation.load(Ordering::SeqCst) != expected_generation {
+        return Ok(false);
+    }
     let applied = resolve_and_apply_reporting(config_path, rules, state, app);
-    if generation.load(Ordering::SeqCst) != expected_generation { return Ok(false); }
-    applied.map_err(|detail| RoutingPreparationError {
-            reason: crate::lifecycle::ROUTING_RULES_APPLY_FAILED_REASON, detail,
-        })?;
+    if generation.load(Ordering::SeqCst) != expected_generation {
+        return Ok(false);
+    }
+    crate::probe_routes::adopt(applied.map_err(|detail| RoutingPreparationError {
+        reason: crate::lifecycle::ROUTING_RULES_APPLY_FAILED_REASON,
+        detail,
+    })?);
     Ok(generation.load(Ordering::SeqCst) == expected_generation)
 }
 
@@ -501,7 +480,7 @@ pub fn resolve_and_apply_inner(
     rules: &RoutingRules,
     state: &GeoDataState,
 ) -> Result<(), String> {
-    resolve_and_apply_reporting(config_path, rules, state, None)
+    resolve_and_apply_reporting(config_path, rules, state, None).map(drop)
 }
 
 /// `resolve_and_apply_inner` plus a front-end handle to REPORT skipped entries on (item 13).
@@ -510,12 +489,14 @@ pub fn resolve_and_apply_inner(
 /// to — a background timer has no user watching it and no connect to annotate. Passing `None`
 /// there is a decision, not an oversight: those paths still collect the skips, they simply have no
 /// channel, and the next connect re-resolves and reports.
-pub fn resolve_and_apply_reporting(
+///
+/// The answer says which of the app's own probes the written policy sends past the VPN.
+pub(crate) fn resolve_and_apply_reporting(
     config_path: &str,
     rules: &RoutingRules,
     state: &GeoDataState,
     app: Option<&tauri::AppHandle>,
-) -> Result<(), String> {
+) -> Result<crate::probe_routes::DirectRules, String> {
     // Reject an unsupported mode before resolving or replacing any policy files.
     let (process_direct, process_proxy, process_block) = resolve_process_rules(rules)?;
     eprintln!("[routing] Resolving rules and generating config files...");
@@ -542,18 +523,36 @@ pub fn resolve_and_apply_reporting(
     }
 
     if !crate::routing_policy::resolution_is_complete(&unresolved) {
-        return Err("One or more routing lists could not be resolved; refusing a partial policy".to_string());
+        return Err(
+            "One or more routing lists could not be resolved; refusing a partial policy"
+                .to_string(),
+        );
     }
 
-    // Read the vpn_mode chosen by the user in Settings (don't override it!)
-    let vpn_mode = if !config_path.is_empty() {
-        std::fs::read_to_string(config_path)
-            .ok()
-            .and_then(|c| c.parse::<DocumentMut>().ok())
-            .and_then(|doc| doc.get("vpn_mode").and_then(|v| v.as_str()).map(String::from))
-            .unwrap_or_else(|| "general".to_string())
+    // Read the vpn_mode chosen by the user in Settings (don't override it!).
+    //
+    // SEC-04 / E-02: the profile lock is taken HERE and held until the profile is written at the
+    // bottom of this function, so the mode the exclusions are computed from is the mode written
+    // back. Without it, a mode switch (`update_vpn_mode`) that landed between this read and the
+    // final write was silently reverted by the stale value. The lock is synchronous (no `.await`
+    // in this function) and nothing below takes `MANIFEST_LOCK`; the async callers already hold
+    // `lifecycle_flow`, the permitted outer lock. A profile that cannot be read or parsed now
+    // aborts the apply instead of being treated as "general" (E-01).
+    let profile = if config_path.is_empty() {
+        None
     } else {
-        "general".to_string()
+        Some(crate::profile_store::lock(std::path::Path::new(
+            config_path,
+        ))?)
+    };
+    let vpn_mode = match &profile {
+        Some(guard) => guard
+            .read_toml()?
+            .get("vpn_mode")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| "general".to_string()),
+        None => "general".to_string(),
     };
 
     // Build the resolved exclusions (bypass) list based on vpn_mode:
@@ -565,15 +564,26 @@ pub fn resolve_and_apply_reporting(
     //   → exclusions = proxy entries. Private nets already bypass in this mode,
     //     so no default-private baseline is added here.
     let explicit_entries = |entries: &[RuleEntry]| -> Vec<String> {
-        entries.iter().flat_map(|entry| match entry.entry_type.as_str() {
-            "domain" => crate::domain_scope::expand_domain_rule(&entry.value),
-            "ip" | "cidr" => vec![entry.value.clone()],
-            _ => Vec::new(),
-        }).collect()
+        entries
+            .iter()
+            .flat_map(|entry| match entry.entry_type.as_str() {
+                "domain" => crate::domain_scope::expand_domain_rule(&entry.value),
+                "ip" | "cidr" => vec![entry.value.clone()],
+                _ => Vec::new(),
+            })
+            .collect()
     };
-    let resolved_exclusions = crate::routing_policy::build_policy(
-        &vpn_mode, &direct_entries, &proxy_entries,
-        &explicit_entries(&rules.direct), &explicit_entries(&rules.proxy),
+    let mut resolved_exclusions = crate::routing_policy::build_policy(
+        &vpn_mode,
+        &direct_entries,
+        &proxy_entries,
+        &explicit_entries(&rules.direct),
+        &explicit_entries(&rules.proxy),
+    );
+    crate::routing_policy::keep_inside(
+        &vpn_mode,
+        &mut resolved_exclusions,
+        crate::geodata::IPLIST_HOST,
     );
 
     let exclusions_content = resolved_exclusions.join("\n");
@@ -630,7 +640,8 @@ pub fn resolve_and_apply_reporting(
     if !rules.processes.is_empty() {
         eprintln!(
             "[routing] Process rules: {} processes, mode={}",
-            rules.processes.len(), rules.process_mode
+            rules.processes.len(),
+            rules.process_mode
         );
     }
 
@@ -640,15 +651,19 @@ pub fn resolve_and_apply_reporting(
     let exclusions_for_toml: Vec<String> = resolved_exclusions.clone();
 
     // Update TOML config — preserve vpn_mode from Settings, write file paths
-    if !config_path.is_empty() {
-        update_toml_config(config_path, &vpn_mode, &exclusions_for_toml)?;
+    if let Some(guard) = &profile {
+        update_toml_config(guard, &vpn_mode, &exclusions_for_toml)?;
     }
 
     // There is no blocking half here any more, and no OS-level one either — see the module note on
     // `RoutingRules` for why the feature went, and the hosts-file guard in the test module for why
     // the Windows hosts writer that once sat in this file is not coming back.
 
-    Ok(())
+    Ok(crate::probe_routes::DirectRules::of_policy(
+        &vpn_mode,
+        &resolved_exclusions,
+        &process_direct,
+    ))
 }
 
 /// Resolve all rules and generate config files for sidecar (Tauri command wrapper)
@@ -667,6 +682,7 @@ pub fn resolve_and_apply_reporting(
 /// `update_in_flight`, and this path takes no other lock, so no cycle can form.
 #[tauri::command]
 pub async fn resolve_and_apply(
+    app: tauri::AppHandle,
     config_path: String,
     rules: RoutingRules,
     state: tauri::State<'_, Arc<GeoDataState>>,
@@ -676,7 +692,7 @@ pub async fn resolve_and_apply(
     let _flow_guard = lifecycle_flow.lock().await;
 
     // Save rules first
-    save_routing_rules(rules.clone())?;
+    save_routing_rules_tracked(&rules, Some(&app))?;
 
     resolve_and_apply_inner(&config_path, &rules, state.as_ref())
 }
@@ -784,9 +800,7 @@ fn resolve_entries_collecting(
             }
             "geoip" => {
                 // value = "geoip:ru" → category = "ru"
-                let category = entry.value
-                    .strip_prefix("geoip:")
-                    .unwrap_or(&entry.value);
+                let category = entry.value.strip_prefix("geoip:").unwrap_or(&entry.value);
                 match geodata_v2ray::resolve_geoip(state, category) {
                     Ok(cidrs) => cidrs,
                     Err(_) => {
@@ -799,9 +813,7 @@ fn resolve_entries_collecting(
             }
             "geosite" => {
                 // value = "geosite:discord" → category = "discord"
-                let category = entry.value
-                    .strip_prefix("geosite:")
-                    .unwrap_or(&entry.value);
+                let category = entry.value.strip_prefix("geosite:").unwrap_or(&entry.value);
                 match geodata_v2ray::resolve_geosite(state, category) {
                     Ok(domains) => domains,
                     Err(_) => {
@@ -816,7 +828,8 @@ fn resolve_entries_collecting(
                 // `iplist_group:` prefix (re-added by the FE serializeEntry, see T-26/D-04),
                 // but the group cache is keyed by the BARE id. `unwrap_or(&entry.value)`
                 // keeps this arm tolerant of legacy bare values too.
-                let group = entry.value
+                let group = entry
+                    .value
                     .strip_prefix("iplist_group:")
                     .unwrap_or(&entry.value);
                 // Load from cached group data
@@ -855,7 +868,12 @@ fn resolve_entries_collecting(
                     "WARN",
                     &format!(
                         "[routing] unknown entry type '{}' — treating it as a domain",
-                        entry.entry_type.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect::<String>(),
+                        entry
+                            .entry_type
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .take(32)
+                            .collect::<String>(),
                     ),
                 );
                 // «As a domain» has to mean the same thing here as it does in the `domain` arm
@@ -905,16 +923,15 @@ fn resolve_process_rules(rules: &RoutingRules) -> Result<ResolvedProcessRules, S
 
 /// Update TOML config with resolved routing rules.
 /// Uses file paths for the exclusions and process lists (C++ core reads from files).
+///
+/// The caller holds the profile lock (`guard`) from its `vpn_mode` read, so this re-reads and
+/// writes the file under that same lock.
 fn update_toml_config(
-    config_path: &str,
+    guard: &crate::profile_store::ProfileGuard,
     vpn_mode: &str,
     exclusions: &[String],
 ) -> Result<(), String> {
-    let content = std::fs::read_to_string(config_path)
-        .map_err(|e| format!("Failed to read config: {e}"))?;
-    let mut doc: DocumentMut = content
-        .parse()
-        .map_err(|e: toml_edit::TomlError| format!("Failed to parse config: {e}"))?;
+    let mut doc = guard.read_toml()?;
 
     // Set vpn_mode
     doc["vpn_mode"] = value(vpn_mode);
@@ -964,11 +981,7 @@ fn update_toml_config(
     // This runs on the vpn_connect hot path (resolve_and_apply_inner), so a plain truncate-then-
     // write here is the exact PP-1 data-loss surface, on the same file. temp → fsync → rename →
     // parent-dir fsync swaps the file in whole or not at all. D-29: the writer never logs bytes.
-    crate::commands::manifest::write_bytes_atomic(
-        std::path::Path::new(config_path),
-        doc.to_string().as_bytes(),
-    )
-    .map_err(|e| format!("Failed to write config: {e}"))?;
+    guard.write_text(&doc.to_string())?;
 
     eprintln!(
         "[routing] TOML updated: vpn_mode={}, exclusions_file={}",
@@ -981,26 +994,23 @@ fn update_toml_config(
 /// Update vpn_mode in TOML config without touching other fields
 #[tauri::command]
 pub fn update_vpn_mode(config_path: String, mode: String) -> Result<(), String> {
+    // SAFETY-01: whitelist first. The core and the official client read exactly these two
+    // lowercase values; anything else would leave a profile the core cannot start with.
+    if !matches!(mode.as_str(), "general" | "selective") {
+        return Err("INVALID_VPN_MODE".into());
+    }
     if config_path.is_empty() {
         return Err("No config path".into());
     }
-    let content = std::fs::read_to_string(&config_path)
-        .map_err(|e| format!("Failed to read config: {e}"))?;
-    let mut doc: DocumentMut = content
-        .parse()
-        .map_err(|e: toml_edit::TomlError| format!("Failed to parse config: {e}"))?;
-
-    doc["vpn_mode"] = value(mode.as_str());
-
-    // F4 (17-review): atomic write — this Routing-tab entry point rewrites the ACTIVE
-    // password-bearing config; a truncate-then-write interrupted by ENOSPC / power loss would
-    // lose the endpoint host/login/password. Route through the same temp → fsync → rename → dir-
-    // fsync writer every other .toml save uses (PP-1). D-29: the writer never logs the bytes.
-    crate::commands::manifest::write_bytes_atomic(
-        std::path::Path::new(&config_path),
-        doc.to_string().as_bytes(),
-    )
-    .map_err(|e| format!("Failed to write config: {e}"))?;
+    // SEC-04: the path comes from the webview, so it is confined to the data root first. The
+    // locked store write is the F4/PP-1 atomic writer (temp -> fsync -> rename -> dir fsync) on
+    // the ACTIVE password-bearing config, and it waits for a running routing apply instead of
+    // racing it. Only the `vpn_mode` key changes. D-29: the store never logs bytes or paths.
+    crate::commands::paths::validate_app_path(&config_path)?;
+    crate::profile_store::update_toml(std::path::Path::new(&config_path), |doc| {
+        doc["vpn_mode"] = value(mode.as_str());
+        Ok(())
+    })?;
 
     eprintln!("[routing] vpn_mode updated to: {}", mode);
     Ok(())
@@ -1010,8 +1020,10 @@ pub fn update_vpn_mode(config_path: String, mode: String) -> Result<(), String> 
 
 #[cfg(test)]
 mod tests {
-    use crate::routing_policy::{build_general_exclusions, DEFAULT_PRIVATE_EXCLUSIONS};
     use super::*;
+    use crate::routing_policy::{build_general_exclusions, DEFAULT_PRIVATE_EXCLUSIONS};
+    use toml_edit::DocumentMut;
+    use uuid::Uuid;
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -1019,8 +1031,8 @@ mod tests {
 
     // ── F4 (17-review): the password-bearing config writers go through the atomic writer ──
     //
-    // `update_vpn_mode` (and its siblings `update_toml_config` / `save_exclusion_list`) rewrite
-    // the ACTIVE password-bearing config `.toml`. They MUST route through
+    // `update_vpn_mode` (and its sibling `update_toml_config`) rewrite the ACTIVE
+    // password-bearing config `.toml`. They MUST route through `profile_store`, whose writer is
     // `manifest::write_bytes_atomic` (temp → fsync → rename → parent-dir fsync) so a crash /
     // power-loss / ENOSPC mid-write can never truncate the file and lose the endpoint
     // credentials (the PP-1 data-loss surface). A plain `std::fs::write` truncates-then-writes.
@@ -1033,14 +1045,15 @@ mod tests {
     // (the endpoint credentials the data-loss regression was about).
 
     fn f4_tempdir() -> std::path::PathBuf {
-        let base = std::env::temp_dir();
+        // Inside the sandbox data root (in a sub-folder that data-dir sweeps do not visit): the
+        // config writers confine their path to the app data dir (SEC-04).
+        let base = crate::ssh::user_data_dir().join("rr-tests");
+        // Counted: two tests that start on one tick of the clock would share a folder.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unique = format!(
             "tt_routing_f4_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let dir = base.join(unique);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1063,8 +1076,14 @@ mod tests {
         let policy = dir.join("routing_rules.json");
         std::fs::create_dir(&policy).unwrap();
         let error = load_routing_rules_from(&policy).unwrap_err();
-        assert!(error.starts_with("Failed to read routing_rules.json:"), "{error}");
-        assert!(policy.is_dir(), "a failed read must leave the existing path intact");
+        assert!(
+            error.starts_with("Failed to read routing_rules.json:"),
+            "{error}"
+        );
+        assert!(
+            policy.is_dir(),
+            "a failed read must leave the existing path intact"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1075,7 +1094,10 @@ mod tests {
         let original = [0xff, 0xfe, 0x80];
         std::fs::write(&policy, original).unwrap();
         let error = load_routing_rules_from(&policy).unwrap_err();
-        assert!(error.starts_with("Failed to read routing_rules.json:"), "{error}");
+        assert!(
+            error.starts_with("Failed to read routing_rules.json:"),
+            "{error}"
+        );
         assert_eq!(std::fs::read(&policy).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1086,7 +1108,10 @@ mod tests {
         let policy = dir.join("routing_rules.json");
         std::fs::write(&policy, "{not valid json").unwrap();
         let error = load_routing_rules_from(&policy).unwrap_err();
-        assert!(error.starts_with("Failed to parse routing_rules.json:"), "{error}");
+        assert!(
+            error.starts_with("Failed to parse routing_rules.json:"),
+            "{error}"
+        );
         assert_eq!(std::fs::read_to_string(&policy).unwrap(), "{not valid json");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1112,7 +1137,10 @@ mod tests {
             assert_eq!(rules.proxy[0].value, "203.0.113.0/24");
             assert_eq!(rules.processes, v(&["chrome.exe"]));
             assert_eq!(std::fs::read_to_string(&policy).unwrap(), original);
-            assert_eq!(parse_routing_rules_capped(&original).unwrap().process_mode, mode);
+            assert_eq!(
+                parse_routing_rules_capped(&original).unwrap().process_mode,
+                mode
+            );
 
             save_routing_rules_to(&policy, &rules).unwrap();
             let saved: serde_json::Value =
@@ -1136,7 +1164,10 @@ mod tests {
         let rules = load_routing_rules_from(&policy).unwrap();
         assert_eq!(rules.process_mode, "exclude");
         assert_eq!(rules.processes, v(&["chrome.exe"]));
-        assert_eq!(parse_routing_rules_capped(original).unwrap().process_mode, "exclude");
+        assert_eq!(
+            parse_routing_rules_capped(original).unwrap().process_mode,
+            "exclude"
+        );
         let (direct, proxy, block) = resolve_process_rules(&rules).unwrap();
         assert_eq!(direct, v(&["chrome.exe"]));
         assert!(proxy.is_empty() && block.is_empty());
@@ -1149,12 +1180,18 @@ mod tests {
         let dir = f4_tempdir();
         let policy = dir.join("routing_rules.json");
         for mode in ["", "direct", "include", "ONLY", " only", "exclude "] {
-            let json = serde_json::json!({"process_mode": mode, "processes": ["chrome.exe"]})
-                .to_string();
+            let json =
+                serde_json::json!({"process_mode": mode, "processes": ["chrome.exe"]}).to_string();
             std::fs::write(&policy, &json).unwrap();
             let error = load_routing_rules_from(&policy).unwrap_err();
-            assert!(error.contains("Unsupported routing process mode"), "{mode:?}: {error}");
-            assert_eq!(parse_routing_rules_capped(&json).unwrap_err(), "routing.import_invalid");
+            assert!(
+                error.contains("Unsupported routing process mode"),
+                "{mode:?}: {error}"
+            );
+            assert_eq!(
+                parse_routing_rules_capped(&json).unwrap_err(),
+                "routing.import_invalid"
+            );
             assert!(serde_json::from_str::<RoutingRules>(&json).is_err());
             assert_eq!(std::fs::read_to_string(&policy).unwrap(), json);
         }
@@ -1193,10 +1230,19 @@ mod tests {
     #[test]
     fn security_supported_process_modes_keep_their_direction() {
         let processes = v(&["chrome.exe", "helper.exe"]);
-        let mut rules = RoutingRules { processes: processes.clone(), ..RoutingRules::default() };
-        assert_eq!(resolve_process_rules(&rules).unwrap(), (processes.clone(), Vec::new(), Vec::new()));
+        let mut rules = RoutingRules {
+            processes: processes.clone(),
+            ..RoutingRules::default()
+        };
+        assert_eq!(
+            resolve_process_rules(&rules).unwrap(),
+            (processes.clone(), Vec::new(), Vec::new())
+        );
         rules.process_mode = "only".to_string();
-        assert_eq!(resolve_process_rules(&rules).unwrap(), (Vec::new(), processes, Vec::new()));
+        assert_eq!(
+            resolve_process_rules(&rules).unwrap(),
+            (Vec::new(), processes, Vec::new())
+        );
     }
 
     /// A minimal password-bearing client config `.toml`.
@@ -1246,38 +1292,219 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ── SEC-04 / T-35-08: a VPN-mode switch is never reverted by a concurrent apply ──────────
+
+    /// Clears the race hook even when the test panics, so it cannot leak into other tests.
+    /// (The seam lives in `profile_store`: a `#[cfg(test)]` item in the production half of this
+    /// file would truncate the source-text guards below that trim at the first one.)
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            crate::profile_store::clear_read_hook();
+        }
+    }
+
     #[test]
-    fn save_exclusion_list_is_atomic_and_preserves_credentials() {
+    fn a_mode_switch_during_a_routing_apply_is_not_reverted() {
+        let _serial = DATA_DIR_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = f4_tempdir();
+        let cfg = dir.join("TrustTunnel_swift-fox.toml");
+        std::fs::write(&cfg, f4_sample_config()).unwrap();
+        let cfg_str = cfg.to_string_lossy().to_string();
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let paused_tx = std::sync::Mutex::new(paused_tx);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let _reset = HookReset;
+        crate::profile_store::arm_read_hook(
+            &cfg,
+            Arc::new(move || {
+                paused_tx.lock().unwrap().send(()).unwrap();
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(20));
+            }),
+        );
+
+        // A: the apply reads vpn_mode ("general"), then parks at the hook.
+        let apply = {
+            let cfg_str = cfg_str.clone();
+            std::thread::spawn(move || {
+                let state = geodata_v2ray::GeoDataState::new();
+                resolve_and_apply_inner(&cfg_str, &RoutingRules::default(), &state)
+            })
+        };
+        paused_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the apply never reached the vpn_mode read");
+
+        // B: the user switches the mode while A is parked. With the profile lock it must wait.
+        let switch = {
+            let cfg_str = cfg_str.clone();
+            std::thread::spawn(move || update_vpn_mode(cfg_str, "selective".to_string()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release_tx.send(()).unwrap();
+
+        apply.join().unwrap().expect("apply must succeed");
+        switch.join().unwrap().expect("mode switch must succeed");
+
+        let written = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            written.contains("vpn_mode = \"selective\""),
+            "the user's mode choice was reverted by the apply:
+{written}"
+        );
+        assert!(
+            written.contains("exclusions_file"),
+            "the apply's keys must survive the mode switch:
+{written}"
+        );
+        assert!(written.contains("password = \"SUPER-SECRET-XYZ\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_rule_saves_leave_one_whole_rule_set() {
+        let dir = f4_tempdir();
+        let path = dir.join("routing_rules.json");
+        let set_a = RoutingRules {
+            direct: vec![f4_entry("domain", "a.example.com")],
+            ..RoutingRules::default()
+        };
+        let set_b = RoutingRules {
+            proxy: vec![
+                f4_entry("domain", "b.example.com"),
+                f4_entry("cidr", "10.1.0.0/16"),
+            ],
+            ..RoutingRules::default()
+        };
+        for round in 0..30 {
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = [set_a.clone(), set_b.clone()]
+                .into_iter()
+                .map(|rules| {
+                    let (path, barrier) = (path.clone(), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        save_routing_rules_to(&path, &rules)
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().expect("save must succeed");
+            }
+            let saved: RoutingRules =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+                    .unwrap_or_else(|e| panic!("round {round}: file does not parse: {e}"));
+            let is_a = saved.direct.len() == 1 && saved.proxy.is_empty();
+            let is_b = saved.direct.is_empty() && saved.proxy.len() == 2;
+            assert!(
+                is_a || is_b,
+                "round {round}: a mix of both rule sets was saved"
+            );
+        }
+        assert!(f4_leftover_temps(&dir, "routing_rules.json").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_vpn_mode_refuses_a_path_outside_the_data_root() {
+        let outside = std::env::temp_dir().join(format!("tt_rr_outside_{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let cfg = outside.join("TrustTunnel_swift-fox.toml");
+        std::fs::write(&cfg, f4_sample_config()).unwrap();
+
+        let err = update_vpn_mode(cfg.to_string_lossy().to_string(), "selective".to_string())
+            .expect_err("a path outside the data root must be refused");
+        assert!(err.contains("Access denied"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            f4_sample_config(),
+            "a refused call must not touch the file"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn update_vpn_mode_changes_only_the_vpn_mode_key() {
+        let dir = f4_tempdir();
+        let cfg = dir.join("TrustTunnel_swift-fox.toml");
+        let original = format!(
+            "# hand-added comment stays
+{}
+[custom_section]
+hand_key = \"kept\"
+",
+            f4_sample_config()
+        );
+        std::fs::write(&cfg, &original).unwrap();
+
+        update_vpn_mode(cfg.to_string_lossy().to_string(), "selective".to_string()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            original.replace("vpn_mode = \"general\"", "vpn_mode = \"selective\""),
+            "every other byte must be identical"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_vpn_mode_refuses_unknown_values_and_leaves_the_profile_byte_identical() {
         let dir = f4_tempdir();
         let cfg = dir.join("TrustTunnel_swift-fox.toml");
         std::fs::write(&cfg, f4_sample_config()).unwrap();
 
-        // save_exclusion_list also best-effort backs up to exclusions.json under
-        // user_data_dir(); that side write is non-secret + swallowed, so it does not affect
-        // this assertion on the config file itself.
-        crate::geodata::save_exclusion_list(
-            cfg.to_string_lossy().to_string(),
-            v(&["example.com", "10.0.0.0/8"]),
-        )
-        .expect("save_exclusion_list must succeed on a valid config");
-
-        let written = std::fs::read_to_string(&cfg).unwrap();
-        assert!(written.contains("example.com"));
-        // Credentials preserved through the exclusions rewrite (data-loss surface).
-        assert!(written.contains("password = \"SUPER-SECRET-XYZ\""));
-        // No leftover temp → the write went through the atomic writer, not a plain truncate.
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|f| f.ends_with(".tmp"))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "atomic writer must leave no leftover temp after a successful rename, found: {leftovers:?}"
-        );
-
+        for bad in ["x", "General", "SELECTIVE", "", " general", "general\n"] {
+            let err = update_vpn_mode(cfg.to_string_lossy().to_string(), bad.to_string())
+                .expect_err("an unknown VPN mode must be refused");
+            assert_eq!(err, "INVALID_VPN_MODE", "mode {bad:?}");
+            assert_eq!(
+                std::fs::read_to_string(&cfg).unwrap(),
+                f4_sample_config(),
+                "a refused mode must not touch the profile ({bad:?})"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_vpn_mode_accepts_general_and_selective() {
+        let dir = f4_tempdir();
+        let cfg = dir.join("TrustTunnel_swift-fox.toml");
+        std::fs::write(&cfg, f4_sample_config()).unwrap();
+
+        update_vpn_mode(cfg.to_string_lossy().to_string(), "selective".to_string()).unwrap();
+        assert!(std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("vpn_mode = \"selective\""));
+        update_vpn_mode(cfg.to_string_lossy().to_string(), "general".to_string()).unwrap();
+        assert!(std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("vpn_mode = \"general\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_vpn_mode_checks_the_value_before_the_path() {
+        // Outside the data root AND an unknown mode: the value check runs first, so the
+        // answer is the fixed code, not the path error.
+        let outside = std::env::temp_dir().join(format!("tt_rr_badmode_{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let cfg = outside.join("TrustTunnel_swift-fox.toml");
+        std::fs::write(&cfg, f4_sample_config()).unwrap();
+
+        let err = update_vpn_mode(cfg.to_string_lossy().to_string(), "x".to_string())
+            .expect_err("an unknown VPN mode must be refused");
+        assert_eq!(err, "INVALID_VPN_MODE");
+        let err = update_vpn_mode(String::new(), "x".to_string()).expect_err("refused");
+        assert_eq!(err, "INVALID_VPN_MODE");
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     // ── F4 (30.1 milestone review, blocker 4): the data-dir writers are atomic ──
@@ -1314,20 +1541,32 @@ mod tests {
         let state = Arc::new(GeoDataState::new());
         *state.geoip_data.lock().unwrap() = Some(vec![geodata_v2ray::GeoIP {
             country_code: "ru".into(),
-            cidrs: vec![geodata_v2ray::CidrEntry { ip: vec![203, 0, 113, 0], prefix: 24 }],
+            cidrs: vec![geodata_v2ray::CidrEntry {
+                ip: vec![203, 0, 113, 0],
+                prefix: 24,
+            }],
         }]);
         state
     }
 
     fn readiness_fixture() -> std::path::PathBuf {
         let root = crate::ssh::user_data_dir();
-        assert!(root.starts_with(std::env::temp_dir()), "tests must use the private data root");
-        assert!(root.file_name().unwrap().to_string_lossy().starts_with("tt-test-data-"));
+        assert!(
+            root.starts_with(std::env::temp_dir()),
+            "tests must use the private data root"
+        );
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("tt-test-data-"));
         let dir = root.join("geodata");
         std::fs::create_dir_all(&dir).unwrap();
         for name in ["geoip.dat", "geosite.dat"] {
             let path = dir.join(name);
-            if path.exists() { std::fs::remove_file(path).unwrap(); }
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
         }
         std::fs::write(exclusions_file_path(), "previous-policy").unwrap();
         dir
@@ -1338,14 +1577,31 @@ mod tests {
         let _guard = DATA_DIR_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = readiness_fixture();
         // One real protobuf GeoIP category with the documentation-only 203.0.113.0/24 subnet.
-        std::fs::write(dir.join("geoip.dat"), b"\x0a\x0e\x0a\x02ru\x12\x08\x0a\x04\xcb\x00\x71\x00\x10\x18").unwrap();
+        std::fs::write(
+            dir.join("geoip.dat"),
+            b"\x0a\x0e\x0a\x02ru\x12\x08\x0a\x04\xcb\x00\x71\x00\x10\x18",
+        )
+        .unwrap();
         let state = Arc::new(GeoDataState::new());
         let generation = std::sync::atomic::AtomicU64::new(1);
-        let result = tokio::runtime::Runtime::new().unwrap().block_on(
-            prepare_and_apply_for_connect("", &readiness_rules(), &state, None, &generation, 1)
+        let result =
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(prepare_and_apply_for_connect(
+                    "",
+                    &readiness_rules(),
+                    &state,
+                    None,
+                    &generation,
+                    1,
+                ));
+        assert!(
+            result.unwrap(),
+            "saved lists must work without a download or a mounted UI"
         );
-        assert!(result.unwrap(), "saved lists must work without a download or a mounted UI");
-        assert!(std::fs::read_to_string(exclusions_file_path()).unwrap().contains("203.0.113.0/24"));
+        assert!(std::fs::read_to_string(exclusions_file_path())
+            .unwrap()
+            .contains("203.0.113.0/24"));
         std::fs::remove_file(dir.join("geoip.dat")).unwrap();
     }
 
@@ -1358,13 +1614,35 @@ mod tests {
             let update = state.update_in_flight.lock().await;
             let rules = readiness_rules();
             let generation = std::sync::atomic::AtomicU64::new(1);
-            let mut preparing = Box::pin(prepare_and_apply_for_connect("", &rules, &state, None, &generation, 1));
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(25), &mut preparing).await.is_err());
-            assert_eq!(std::fs::read_to_string(exclusions_file_path()).unwrap(), "previous-policy");
-            *state.geoip_data.lock().unwrap() = readiness_state().geoip_data.lock().unwrap().clone();
+            let mut preparing = Box::pin(prepare_and_apply_for_connect(
+                "",
+                &rules,
+                &state,
+                None,
+                &generation,
+                1,
+            ));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(25), &mut preparing)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read_to_string(exclusions_file_path()).unwrap(),
+                "previous-policy"
+            );
+            *state.geoip_data.lock().unwrap() =
+                readiness_state().geoip_data.lock().unwrap().clone();
             drop(update);
-            assert!(tokio::time::timeout(std::time::Duration::from_secs(2), preparing).await.unwrap().unwrap());
-            assert!(std::fs::read_to_string(exclusions_file_path()).unwrap().contains("203.0.113.0/24"));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), preparing)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+            assert!(std::fs::read_to_string(exclusions_file_path())
+                .unwrap()
+                .contains("203.0.113.0/24"));
         });
     }
 
@@ -1377,14 +1655,39 @@ mod tests {
             let update = state.update_in_flight.lock().await;
             let rules = readiness_rules();
             let generation = std::sync::atomic::AtomicU64::new(1);
-            let mut preparing = Box::pin(prepare_and_apply_for_connect("", &rules, &state, None, &generation, 1));
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(25), &mut preparing).await.is_err());
+            let mut preparing = Box::pin(prepare_and_apply_for_connect(
+                "",
+                &rules,
+                &state,
+                None,
+                &generation,
+                1,
+            ));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(25), &mut preparing)
+                    .await
+                    .is_err()
+            );
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            assert!(!tokio::time::timeout(std::time::Duration::from_secs(1), preparing).await.unwrap().unwrap());
-            *state.geoip_data.lock().unwrap() = readiness_state().geoip_data.lock().unwrap().clone();
+            assert!(
+                !tokio::time::timeout(std::time::Duration::from_secs(1), preparing)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+            *state.geoip_data.lock().unwrap() =
+                readiness_state().geoip_data.lock().unwrap().clone();
             drop(update);
-            let _completed = tokio::time::timeout(std::time::Duration::from_secs(1), state.update_in_flight.lock()).await.unwrap();
-            assert_eq!(std::fs::read_to_string(exclusions_file_path()).unwrap(), "previous-policy");
+            let _completed = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                state.update_in_flight.lock(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(exclusions_file_path()).unwrap(),
+                "previous-policy"
+            );
         });
     }
 
@@ -1396,9 +1699,13 @@ mod tests {
             let state = readiness_state();
             let _update = state.update_in_flight.lock().await;
             let generation = std::sync::atomic::AtomicU64::new(1);
-            assert!(tokio::time::timeout(std::time::Duration::from_secs(1),
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_secs(1),
                 prepare_and_apply_for_connect("", &readiness_rules(), &state, None, &generation, 1)
-            ).await.unwrap().unwrap());
+            )
+            .await
+            .unwrap()
+            .unwrap());
         });
     }
 
@@ -1411,13 +1718,32 @@ mod tests {
             let update = state.update_in_flight.lock().await;
             let rules = readiness_rules();
             let generation = std::sync::atomic::AtomicU64::new(1);
-            let mut preparing = Box::pin(prepare_and_apply_for_connect("", &rules, &state, None, &generation, 1));
-            assert!(tokio::time::timeout(std::time::Duration::from_millis(25), &mut preparing).await.is_err());
+            let mut preparing = Box::pin(prepare_and_apply_for_connect(
+                "",
+                &rules,
+                &state,
+                None,
+                &generation,
+                1,
+            ));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(25), &mut preparing)
+                    .await
+                    .is_err()
+            );
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             drop(update);
             // The unavailable-data result can arrive before the cancellation poll wakes up.
-            assert!(!tokio::time::timeout(std::time::Duration::from_secs(1), preparing).await.unwrap().unwrap());
-            assert_eq!(std::fs::read_to_string(exclusions_file_path()).unwrap(), "previous-policy");
+            assert!(
+                !tokio::time::timeout(std::time::Duration::from_secs(1), preparing)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+            assert_eq!(
+                std::fs::read_to_string(exclusions_file_path()).unwrap(),
+                "previous-policy"
+            );
         });
     }
 
@@ -1427,11 +1753,25 @@ mod tests {
         readiness_fixture();
         let state = Arc::new(GeoDataState::new());
         let generation = std::sync::atomic::AtomicU64::new(1);
-        let error = tokio::runtime::Runtime::new().unwrap().block_on(
-            prepare_and_apply_for_connect("", &readiness_rules(), &state, None, &generation, 1)
-        ).unwrap_err();
-        assert_eq!(error.reason, crate::lifecycle::ROUTING_DATA_UNAVAILABLE_REASON);
-        assert_eq!(std::fs::read_to_string(exclusions_file_path()).unwrap(), "previous-policy");
+        let error = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(prepare_and_apply_for_connect(
+                "",
+                &readiness_rules(),
+                &state,
+                None,
+                &generation,
+                1,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error.reason,
+            crate::lifecycle::ROUTING_DATA_UNAVAILABLE_REASON
+        );
+        assert_eq!(
+            std::fs::read_to_string(exclusions_file_path()).unwrap(),
+            "previous-policy"
+        );
     }
 
     #[test]
@@ -1444,11 +1784,25 @@ mod tests {
             direct: vec![f4_entry("geoip", "geoip:not-a-real-category")],
             ..RoutingRules::default()
         };
-        let error = tokio::runtime::Runtime::new().unwrap().block_on(
-            prepare_and_apply_for_connect("", &rules, &state, None, &generation, 1)
-        ).unwrap_err();
-        assert_eq!(error.reason, crate::lifecycle::ROUTING_RULES_APPLY_FAILED_REASON);
-        assert_eq!(std::fs::read_to_string(exclusions_file_path()).unwrap(), "previous-policy");
+        let error = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(prepare_and_apply_for_connect(
+                "",
+                &rules,
+                &state,
+                None,
+                &generation,
+                1,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error.reason,
+            crate::lifecycle::ROUTING_RULES_APPLY_FAILED_REASON
+        );
+        assert_eq!(
+            std::fs::read_to_string(exclusions_file_path()).unwrap(),
+            "previous-policy"
+        );
     }
 
     #[test]
@@ -1464,11 +1818,35 @@ mod tests {
         let state = Arc::new(GeoDataState::new());
         let generation = std::sync::atomic::AtomicU64::new(1);
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let error = runtime.block_on(prepare_and_apply_for_connect("", &rules, &state, None, &generation, 1)).unwrap_err();
-        assert_eq!(error.reason, crate::lifecycle::ROUTING_DATA_UNAVAILABLE_REASON);
-        assert_eq!(std::fs::read_to_string(exclusions_file_path()).unwrap(), "previous-policy");
+        let error = runtime
+            .block_on(prepare_and_apply_for_connect(
+                "",
+                &rules,
+                &state,
+                None,
+                &generation,
+                1,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error.reason,
+            crate::lifecycle::ROUTING_DATA_UNAVAILABLE_REASON
+        );
+        assert_eq!(
+            std::fs::read_to_string(exclusions_file_path()).unwrap(),
+            "previous-policy"
+        );
         std::fs::write(&path, r#"["example.test"]"#).unwrap();
-        assert!(runtime.block_on(prepare_and_apply_for_connect("", &rules, &state, None, &generation, 1)).unwrap());
+        assert!(runtime
+            .block_on(prepare_and_apply_for_connect(
+                "",
+                &rules,
+                &state,
+                None,
+                &generation,
+                1
+            ))
+            .unwrap());
         let applied = std::fs::read_to_string(exclusions_file_path()).unwrap();
         assert!(applied.contains("example.test") && applied.contains("*.example.test"));
         std::fs::remove_file(path).unwrap();
@@ -1512,7 +1890,10 @@ mod tests {
     /// Read the `blocked_file` pointer out of a config TOML. `None` = the key is absent, which is
     /// what every resolve must now produce.
     fn f4_toml_blocked_file(config_path: &std::path::Path) -> Option<String> {
-        let doc: DocumentMut = std::fs::read_to_string(config_path).unwrap().parse().unwrap();
+        let doc: DocumentMut = std::fs::read_to_string(config_path)
+            .unwrap()
+            .parse()
+            .unwrap();
         doc.get("blocked_file")
             .and_then(|v| v.as_str())
             .map(String::from)
@@ -1536,7 +1917,7 @@ mod tests {
         };
 
         // The rules JSON is the sixth writer and lives on its own command, so drive it explicitly.
-        save_routing_rules(rules.clone()).expect("save_routing_rules must succeed");
+        save_routing_rules_tracked(&rules, None).expect("save_routing_rules must succeed");
 
         let state = geodata_v2ray::GeoDataState::new();
         resolve_and_apply_inner(&cfg.to_string_lossy(), &rules, &state)
@@ -1570,11 +1951,7 @@ mod tests {
         let saved: RoutingRules =
             serde_json::from_str(&std::fs::read_to_string(routing_rules_path()).unwrap())
                 .expect("routing_rules.json must be valid JSON after the write");
-        assert_eq!(
-            saved.direct.len(),
-            1,
-            "the rules JSON must round-trip"
-        );
+        assert_eq!(saved.direct.len(), 1, "the rules JSON must round-trip");
 
         // (b) no staging temp survived any of the five renames.
         let resolved = resolved_dir();
@@ -1872,7 +2249,7 @@ mod tests {
             direct: vec![f4_entry("domain", "example.org")],
             ..RoutingRules::default()
         };
-        save_routing_rules(rules).expect("save_routing_rules must succeed");
+        save_routing_rules_tracked(&rules, None).expect("save_routing_rules must succeed");
 
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(routing_rules_path()).unwrap()).unwrap();
@@ -1911,7 +2288,8 @@ mod tests {
         // The D-02 corrupt case. Its only sanctioned exit is the reset, which writes an empty
         // document — and a reset must not resurrect fragments of the file the user threw away.
         std::fs::write(routing_rules_path(), "{ this is not json").unwrap();
-        save_routing_rules(RoutingRules::default()).expect("the reset write must still succeed");
+        save_routing_rules_tracked(&RoutingRules::default(), None)
+            .expect("the reset write must still succeed");
 
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(routing_rules_path()).unwrap())
@@ -2050,7 +2428,10 @@ mod tests {
         let result = build_general_exclusions(&direct, &[]);
 
         let count = result.iter().filter(|e| *e == "10.0.0.0/8").count();
-        assert_eq!(count, 1, "10.0.0.0/8 must appear exactly once, got {result:?}");
+        assert_eq!(
+            count, 1,
+            "10.0.0.0/8 must appear exactly once, got {result:?}"
+        );
         // Other defaults still appended.
         assert!(result.contains(&"172.16.0.0/12".to_string()));
     }
@@ -2191,8 +2572,14 @@ mod tests {
         // path, a geodata path, or the resolver's error text, all of which the old `eprintln!`
         // carried. The identifier can no longer SPELL any of them, and nothing derived is passed
         // in at all — the arms push `format!("geoip:{category}")` and nothing else.
-        assert!(!notice.contains("Failed to"), "no resolver error text: {notice}");
-        assert!(!notice.contains("geodata"), "nothing derived from our own paths: {notice}");
+        assert!(
+            !notice.contains("Failed to"),
+            "no resolver error text: {notice}"
+        );
+        assert!(
+            !notice.contains("geodata"),
+            "nothing derived from our own paths: {notice}"
+        );
         // It still has to be USEFUL: the entry the user recognises must survive sanitization.
         assert!(notice.contains("geoip:ru"));
     }
@@ -2212,7 +2599,10 @@ mod tests {
         );
         // …and it must say that it truncated, rather than quietly showing a partial list as if it
         // were the whole answer — which is the same class of lie this phase is about.
-        assert!(notice.contains("200"), "the notice must state the TOTAL: {notice}");
+        assert!(
+            notice.contains("200"),
+            "the notice must state the TOTAL: {notice}"
+        );
     }
 
     #[test]
@@ -2239,7 +2629,13 @@ mod tests {
         // `//` are dropped, so no code can hide behind a mid-line comment.
         let arms: String = arms
             .lines()
-            .map(|l| if l.trim_start().starts_with("//") { "" } else { l })
+            .map(|l| {
+                if l.trim_start().starts_with("//") {
+                    ""
+                } else {
+                    l
+                }
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
@@ -2302,21 +2698,18 @@ mod tests {
     #[test]
     fn a_domain_rule_covers_the_site_and_every_subdomain_of_it() {
         let state = geodata_v2ray::GeoDataState::new();
-        let resolved = resolve_entries(
-            &[f4_entry("domain", "maxmind.com")],
-            &state,
-        )
-        .expect("a plain domain rule must resolve");
+        let resolved = resolve_entries(&[f4_entry("domain", "maxmind.com")], &state)
+            .expect("a plain domain rule must resolve");
 
         // The exact bytes `exclusions.txt` receives (`resolve_and_apply_reporting` joins on "\n").
         let exclusions = resolved.join("\n");
 
         for host in [
-            "maxmind.com",          // the site itself
-            "www.maxmind.com",      // its www. twin — the one case that already worked
-            "mail.maxmind.com",     // documentation examples
+            "maxmind.com",      // the site itself
+            "www.maxmind.com",  // its www. twin — the one case that already worked
+            "mail.maxmind.com", // documentation examples
             "geoip.maxmind.com",
-            "dev.eu.maxmind.com",   // and arbitrarily deep, which `sub.sub.` pins in the core suite
+            "dev.eu.maxmind.com", // and arbitrarily deep, which `sub.sub.` pins in the core suite
         ] {
             assert!(
                 core_match_domain(&exclusions, host),
@@ -2421,7 +2814,11 @@ mod tests {
         // said «exact» out loud — see `domain_scope`.)
         let bare_id = format!("route10_group_scope_{}", std::process::id());
         let cache_path = group_cache_path_pub(&bare_id);
-        let cached = vec!["4pda.to".to_string(), "*.vk.com".to_string(), "1.2.3.4".to_string()];
+        let cached = vec![
+            "4pda.to".to_string(),
+            "*.vk.com".to_string(),
+            "1.2.3.4".to_string(),
+        ];
         std::fs::write(&cache_path, serde_json::to_string(&cached).unwrap()).unwrap();
 
         let state = geodata_v2ray::GeoDataState::new();
@@ -2491,4 +2888,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

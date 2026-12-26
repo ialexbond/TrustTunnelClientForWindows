@@ -1,0 +1,14 @@
+video.example
+*.video.example
+*.social.example
+!bank.example
+!*.bank.example
+!192.0.2.7
+!192.0.2.128/25
++video.example
++*.video.example
++*.social.example
+^bank.example
+^*.bank.example
+^192.0.2.7
+^192.0.2.128/25

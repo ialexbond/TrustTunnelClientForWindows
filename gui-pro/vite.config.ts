@@ -47,6 +47,9 @@ export default defineConfig(async () => ({
   test: {
     globals: true,
     environment: "jsdom",
+    // Node 25+ ships its own `localStorage` global, which is undefined without a storage file and
+    // hides jsdom's; turning it off in the workers keeps the jsdom storage the tests rely on.
+    execArgv: ["--no-experimental-webstorage"],
     setupFiles: ["./src/test/setup.ts"],
     include: ["src/**/*.test.{ts,tsx}"],
     css: true,

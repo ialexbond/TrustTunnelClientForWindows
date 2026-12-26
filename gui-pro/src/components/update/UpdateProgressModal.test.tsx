@@ -1,5 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  act,
   render,
   screen,
   waitFor,
@@ -27,8 +28,11 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 const invokeMock = vi.fn();
+/** The lines of the activity log, apart from the commands: a start writes one before its command. */
+const logMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, payload?: unknown) => invokeMock(cmd, payload),
+  invoke: (cmd: string, payload?: unknown) =>
+    cmd === "write_activity_log" ? Promise.resolve(logMock(payload)) : invokeMock(cmd, payload),
 }));
 
 const sshParams = {
@@ -53,6 +57,8 @@ describe("UpdateProgressModal", () => {
     cleanup();
     listeners.clear();
     invokeMock.mockReset();
+    logMock.mockReset();
+    invokeMock.mockResolvedValue(undefined);
     await i18n.changeLanguage("ru");
   });
 
@@ -146,55 +152,162 @@ describe("UpdateProgressModal", () => {
       timeout: 1000,
     });
     expect(onClose).toHaveBeenCalled();
+    // The log says when the server got another program, and which one.
+    expect(logMock.mock.calls.map(([line]) => line.message)).toEqual([
+      "server.update.start from=3.0.0 to=1.0.33",
+      "server.update.done",
+    ]);
   });
 
-  it("error state: 3-line message + Закрыть button + closeOnBackdrop=true", async () => {
-    invokeMock.mockRejectedValueOnce("UPDATE_VERIFY_TIMEOUT");
+  // Owner, 2026-11-20 (build z3nkip): the window closed two seconds before the card knew the new
+  // version, so the card offered the update that had just been installed.
+  describe("the window waits for the caller to show the new version", () => {
+    const versions = { fromVersion: "1.1.0", toVersion: "1.3.1" };
+    async function finishedRun(onSuccess: () => void | Promise<void>, onClose: () => void) {
+      invokeMock.mockResolvedValueOnce(undefined);
+      const props = { isOpen: true, sshParams, ...versions };
+      const view = render(
+        <UpdateProgressModal {...props} onClose={onClose} onSuccess={onSuccess} />,
+      );
+      // The server answers, then the 300 ms the finished bar stays on screen.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      return {
+        /** New callbacks, as the caller hands them over after its re-read. */
+        renew: (again: () => void | Promise<void>) =>
+          view.rerender(<UpdateProgressModal {...props} onClose={onClose} onSuccess={again} />),
+      };
+    }
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("closes when the promise of onSuccess settles, not before", async () => {
+      let shown!: () => void;
+      const onSuccess = vi.fn(() => new Promise<void>((resolve) => { shown = resolve; }));
+      const onClose = vi.fn();
+      await finishedRun(onSuccess, onClose);
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4000);
+      });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.getByTestId("update-progress-modal")).toBeVisible();
+
+      await act(async () => {
+        shown();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("closes when the read failed", async () => {
+      const onClose = vi.fn();
+      await finishedRun(() => Promise.reject(new Error("no answer")), onClose);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("closes by itself after 15 s when the read never ends", async () => {
+      const onClose = vi.fn();
+      await finishedRun(() => new Promise<void>(() => {}), onClose);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(14_000);
+      });
+      expect(onClose).not.toHaveBeenCalled();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_500);
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not read again when the caller renews its callbacks during the wait", async () => {
+      const onSuccess = vi.fn(() => new Promise<void>(() => {}));
+      const again = vi.fn(() => new Promise<void>(() => {}));
+      const run = await finishedRun(onSuccess, vi.fn());
+      run.renew(again);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+      expect(again).not.toHaveBeenCalled();
+    });
+  });
+
+  // Phase 43: most failures change nothing on the server, so the window may not speak of a way back
+  // that never happened.
+  it.each([
+    ["UPDATE_DOWNLOAD_FAILED", /не смог скачать.*ничего не изменилось/],
+    ["UPDATE_HASH_MISMATCH", /повреждён или подменён.*ничего не изменилось/],
+    ["UPDATE_CANNOT_RUN", /не запускается на сервере/],
+    ["UPDATE_BUSY", /ещё не закончилась/],
+    ["UPDATE_ROLLED_BACK", /Вернули прежнюю, 1\.1\.0\./],
+    ["UPDATE_SERVER_DOWN", /сервер не запустился/],
+    ["UPDATE_CONNECTION_LOST", /во время замены.*проверьте версию/],
+    ["SSH_AUTH_FAILED", /логин|парол/i],
+    ["SOMETHING_ELSE", /^Подключитесь к серверу снова и проверьте версию\.$/],
+  ])("error state: %s is told in its own words", async (code, words) => {
+    invokeMock.mockRejectedValueOnce(code);
     render(
       <UpdateProgressModal
         isOpen
         onClose={vi.fn()}
         sshParams={sshParams}
-        fromVersion="3.0.0"
-        toVersion="1.0.33"
+        fromVersion="1.1.0"
+        toVersion="1.3.1"
         onSuccess={vi.fn()}
       />
     );
 
-    await waitFor(() =>
-      expect(
-        screen.getByText(/Не удалось обновить протокол/)
-      ).toBeInTheDocument()
-    );
-    expect(screen.getByText(/Произошла ошибка/)).toBeInTheDocument();
-    expect(
-      screen.getByText(/Выполнен автоматический откат/)
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(/Сервер продолжает работать на v3\.0\.0/)
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/Не удалось обновить протокол/)).toBeVisible();
+    expect(screen.getByText(words)).toBeVisible();
+    expect(document.body).not.toHaveTextContent(code);
     // Two «Закрыть» affordances now: the footer button AND the Modal corner X
     // (owner UAT dup affordance). Assert the footer button by its testid.
     expect(screen.getByTestId("update-modal-close")).toBeInTheDocument();
   });
 
-  it("error state UPDATE_CANCELLED → cancelled copy", async () => {
-    invokeMock.mockRejectedValueOnce("UPDATE_CANCELLED");
+  it("a failure ends the update in the activity log with its code, without the detail", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "update_sidecar") throw "SSH_CONNECT_FAILED|203.0.113.10: broken pipe";
+      return null;
+    });
     render(
       <UpdateProgressModal
         isOpen
         onClose={vi.fn()}
         sshParams={sshParams}
-        fromVersion="3.0.0"
-        toVersion="1.0.33"
+        fromVersion="1.1.0"
+        toVersion="1.3.1"
         onSuccess={vi.fn()}
       />
     );
-    await waitFor(() =>
-      expect(
-        screen.getByText(/Обновление отменено пользователем/)
-      ).toBeInTheDocument()
+    await waitFor(() => expect(logMock).toHaveBeenCalledTimes(2));
+    expect(logMock.mock.calls.map(([line]) => [line.tag, line.message])).toEqual([
+      ["USER", "server.update.start from=1.1.0 to=1.3.1"],
+      ["ERROR", "ui.error action=app.update.modal.title_error code=SSH_CONNECT_FAILED"],
+    ]);
+  });
+
+  it("the first installation names only the new version", async () => {
+    invokeMock.mockImplementation(() => new Promise(() => {}));
+    render(
+      <UpdateProgressModal
+        isOpen
+        onClose={vi.fn()}
+        sshParams={sshParams}
+        fromVersion=""
+        toVersion="1.3.1"
+        onSuccess={vi.fn()}
+      />
     );
+    expect(await screen.findByText("v1.3.1")).toBeVisible();
   });
 
   it("error state: clicking Закрыть calls onClose", async () => {
@@ -237,26 +350,6 @@ describe("UpdateProgressModal", () => {
       screen.queryByRole("button", { name: /Закрыть|Отменить/ })
     ).toBeNull();
     expect(screen.queryByTestId("update-modal-footer")).toBeNull();
-  });
-
-  it("onError callback invoked с errorCode при error phase", async () => {
-    invokeMock.mockRejectedValueOnce("UPDATE_VERIFY_TIMEOUT");
-    const onError = vi.fn();
-    render(
-      <UpdateProgressModal
-        isOpen
-        onClose={vi.fn()}
-        sshParams={sshParams}
-        fromVersion="3.0.0"
-        toVersion="1.0.33"
-        onSuccess={vi.fn()}
-        onError={onError}
-      />
-    );
-
-    await waitFor(() =>
-      expect(onError).toHaveBeenCalledWith("UPDATE_VERIFY_TIMEOUT")
-    );
   });
 
   // ── D-29 spy assertion 1: sshPassword не появляется в DOM ни в одном phase ──

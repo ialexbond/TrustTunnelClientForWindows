@@ -16,7 +16,9 @@
  * Parsing rules (preserved verbatim from the prior bodies so behavior is
  * byte-identical):
  *   - strip a single leading `v` (e.g. `"v1.2.3"` → `"1.2.3"`),
- *   - drop any pre-release suffix after the first `-` (`"2.1.1-test"` → `"2.1.1"`),
+ *   - `-mod.N` (our own server build) is a number of its own after the others, so
+ *     `"1.3.1" < "1.3.1-mod.1" < "1.3.1-mod.2" < "1.3.2"`,
+ *   - drop any other suffix after the first `-` (`"2.1.1-test"` → `"2.1.1"`),
  *   - split the remaining string on `.`,
  *   - `parseInt(segment, 10) || 0` per segment (non-numeric / missing → 0),
  *   - pad the shorter list with zeros up to the longer length.
@@ -28,12 +30,15 @@
  * @returns positive when `a > b`, negative when `a < b`, `0` when equal
  */
 export function compareSemver(a: string, b: string): number {
-  const parts = (s: string): number[] =>
-    s
+  const parts = (s: string): number[] => {
+    const numbers = s
       .replace(/^v/, "")
       .split("-")[0]
       .split(".")
       .map((p) => parseInt(p, 10) || 0);
+    const own = /-mod\.(\d+)$/.exec(s);
+    return own ? [...numbers, parseInt(own[1], 10)] : numbers;
+  };
   const pa = parts(a);
   const pb = parts(b);
   const len = Math.max(pa.length, pb.length);

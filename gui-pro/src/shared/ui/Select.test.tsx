@@ -178,4 +178,9 @@ describe("Select", () => {
     render(<Select options={options} value="a" onChange={onChange} />);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("names the trigger by aria-label when the visible label lives in another cell", () => {
+    render(<Select options={options} value="b" aria-label="Pick one" onChange={onChange} />);
+    expect(screen.getByRole("combobox", { name: "Pick one" })).toHaveTextContent("Beta");
+  });
 });

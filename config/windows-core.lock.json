@@ -1,19 +1,19 @@
 {
   "schema": 1,
-  "core_version": "1.1.11",
+  "core_version": "1.3.0",
   "upstream_repository": "https://github.com/TrustTunnel/TrustTunnelClient",
-  "upstream_commit": "c0990e174fc75b2e52acd15882c62e69a3022581",
-  "fork_source_commit": "ed0caecb0aa78bc878a16e364324016f90c1c2d6",
+  "upstream_commit": "232f151ea9864849a422666f1ce73ddc1bb4de3a",
+  "fork_source_commit": "c5a9db4efafc0e871036c3483caa2db1c10e736b",
   "source_manifest": "windows-core-sources.json",
   "archive": {
-    "url": "https://github.com/ialexbond/TrustTunnelClientForWindows/releases/download/v3.2.0-pro/TrustTunnel.Client.Pro_3.2.0_build-inputs_windows-x64.zip",
-    "sha256": "d88cd95b6dc59f143244d1392aa057f2964ab2c1546f4245eaba47934e573284"
+    "url": "https://github.com/ialexbond/TrustTunnelClientForWindows/releases/download/v3.3.0-pro/TrustTunnel.Client.Pro_3.3.0_build-inputs_windows-x64.zip",
+    "sha256": "95d7f476877ab24eb5c86649d85ccde8a207cbf56fdce8f01147746146429dbf"
   },
   "files": [
     {
       "name": "trusttunnel_client-x86_64-pc-windows-msvc.exe",
       "path": "gui-pro/src-tauri/trusttunnel_client-x86_64-pc-windows-msvc.exe",
-      "sha256": "ed44123abae84992f431755a4e0dff302892d96dcdd306e329b036b45c543699"
+      "sha256": "234baee2ccceb5b6383686a0bb6efdd70cca08bd63a4b9613bdcc5a55ab3b4a6"
     },
     {
       "name": "wintun.dll",

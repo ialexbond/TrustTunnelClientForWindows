@@ -1,7 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
+import { render, screen, fireEvent, act } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import i18n from "../../shared/i18n";
 import { ErrorStep } from "./ErrorStep";
+import { formatLetsEncryptRetryTime, parseLetsEncryptRetryAfter } from "./letsEncryptRateLimit";
 import { makeWizardState } from "./testHelpers";
 
 describe("ErrorStep", () => {
@@ -16,10 +18,41 @@ describe("ErrorStep", () => {
     expect(screen.getByText(i18n.t("wizard.error.title"))).toBeInTheDocument();
   });
 
-  it("shows error message", () => {
-    const w = makeWizardState({ step: "error", errorMessage: "Connection refused" });
+  it("shows the install sentence for an unknown error, never the raw text (FIX-03)", () => {
+    const w = makeWizardState({ step: "error", errorMessage: "Error: Permission denied (publickey)" });
     render(<ErrorStep {...w} />);
-    expect(screen.getByText("Connection refused")).toBeInTheDocument();
+    expect(screen.getByText("Не удалось установить TrustTunnel на сервер")).toBeVisible();
+    expect(screen.queryByText(/publickey/)).not.toBeInTheDocument();
+  });
+
+  // WR-25 (whole-phase review): a failed uninstall is not reported as a failed install.
+  it("shows the sentence of the operation that failed", () => {
+    const w = makeWizardState({
+      step: "error",
+      errorMessage: "Error: connection dropped",
+      errorAction: "errors.action.uninstall_server",
+    });
+    render(<ErrorStep {...w} />);
+    expect(screen.getByText("Не удалось удалить TrustTunnel с сервера")).toBeVisible();
+    expect(screen.queryByText("Не удалось установить TrustTunnel на сервер")).toBeNull();
+  });
+
+  // R2-CAM-WR-07: the removal that waited out a running site step says so in plain words.
+  it("shows the site-step-busy sentence for UNINSTALL_SITE_BUSY, never the raw code", () => {
+    const w = makeWizardState({
+      step: "error",
+      errorMessage: "UNINSTALL_SITE_BUSY",
+      errorAction: "errors.action.uninstall_server",
+    });
+    render(<ErrorStep {...w} />);
+    expect(screen.getByText(i18n.t("errors.uninstall_site_busy"))).toBeVisible();
+    expect(screen.queryByText(/UNINSTALL_SITE_BUSY/)).toBeNull();
+  });
+
+  it("shows the SSH translation for a known code (FIX-03)", () => {
+    const w = makeWizardState({ step: "error", errorMessage: "SSH_TIMEOUT|203.0.113.4:22" });
+    render(<ErrorStep {...w} />);
+    expect(screen.getByText(i18n.t("sshErrors.timeout", { target: "203.0.113.4:22" }))).toBeVisible();
   });
 
   it("shows unknown error text when errorMessage is empty", () => {
@@ -71,6 +104,19 @@ describe("ErrorStep", () => {
     expect(handleApplyConfig).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByText(i18n.t("buttons.retry")));
     expect(handleRetryToEndpoint).toHaveBeenCalledOnce();
+  });
+
+  // G-39-38: the lead already says what «Переустановить» does; a second «Возможная причина» banner
+  // repeated it and blamed files «from an earlier version» that a failed attempt had just written.
+  it("SSH_CONFIG_DIVERGES shows the lead once, with no «Возможная причина» banner", () => {
+    const w = makeWizardState({
+      step: "error",
+      errorMessage: "SSH_CONFIG_DIVERGES|vpn.toml|existing server config differs",
+    });
+    render(<ErrorStep {...w} />);
+    expect(screen.getByText(/На сервере уже есть конфигурация/)).toBeVisible();
+    expect(screen.queryByText(i18n.t("wizard.error.possible_cause"))).toBeNull();
+    expect(screen.queryByText(/прошлой версии/)).toBeNull();
   });
 
   // UAT (06-uat fix 12): there is now ONE primary action — the old duplicate «Назад к
@@ -143,6 +189,22 @@ describe("ErrorStep", () => {
     expect(region.textContent).toContain("Log entry text");
   });
 
+  // IN-28 (whole-phase review): the on-screen log follows the same rule as the copied one, so a
+  // typed value the server echoed is not shown either (D-09).
+  it("shows log entries without the typed values", () => {
+    const w = makeWizardState({
+      step: "error",
+      deployLogs: [{ message: "login failed for deploy_admin with Sup3r-Secret-Pw", level: "error" }],
+      showLogs: true,
+      wizardSecrets: ["Sup3r-Secret-Pw", "deploy_admin"],
+    });
+    render(<ErrorStep {...w} />);
+    const region = screen.getByRole("region", { name: i18n.t("wizard.error.logs_region_label") });
+    expect(region.textContent).toContain("login failed for");
+    expect(region.textContent).not.toContain("Sup3r-Secret-Pw");
+    expect(region.textContent).not.toContain("deploy_admin");
+  });
+
   it("shows DNS hint for NXDOMAIN errors", () => {
     const w = makeWizardState({
       step: "error",
@@ -183,6 +245,72 @@ describe("ErrorStep", () => {
     });
     render(<ErrorStep {...w} />);
     expect(screen.getByText(i18n.t("wizard.error.hint_letsencrypt"))).toBeInTheDocument();
+  });
+
+  // ── Let's Encrypt weekly limit (G-39-37) ──
+
+  // Verbatim certbot answer from the owner's failed install.
+  const LE_LIMIT_LINE =
+    "too many certificates (5) already issued for this exact set of identifiers in the last 168h0m0s, retry after 2026-11-13 15:16:30 UTC";
+
+  it("parseLetsEncryptRetryAfter reads the retry instant from the certbot line", () => {
+    const at = parseLetsEncryptRetryAfter(LE_LIMIT_LINE);
+    expect(at?.toISOString()).toBe("2026-11-13T15:16:30.000Z");
+  });
+
+  it("parseLetsEncryptRetryAfter returns null when there is no readable time", () => {
+    expect(parseLetsEncryptRetryAfter("certbot failed: too many certificates")).toBeNull();
+    expect(parseLetsEncryptRetryAfter("retry after 2026-13-45 99:99:99 UTC")).toBeNull();
+    expect(parseLetsEncryptRetryAfter("")).toBeNull();
+  });
+
+  it("names the weekly limit with the local retry time and hides the generic hints", () => {
+    const w = makeWizardState({
+      step: "error",
+      errorMessage: "SSH_CONFIG_CREATE_FAILED",
+      deployLogs: [
+        { message: "Requesting a certificate for vpn.example.com", level: "info" },
+        { message: `An unexpected error occurred: ${LE_LIMIT_LINE}`, level: "error" },
+        { message: "certbot failed, port 80 was checked, domain dns looks fine", level: "error" },
+      ],
+    });
+    render(<ErrorStep {...w} />);
+    const time = formatLetsEncryptRetryTime(new Date(Date.UTC(2026, 10, 13, 15, 16, 30)), "ru");
+    expect(
+      screen.getByText(i18n.t("wizard.error.hint_letsencrypt_rate_limit", { time })),
+    ).toBeVisible();
+    expect(screen.queryByText(i18n.t("wizard.error.hint_letsencrypt"))).toBeNull();
+    expect(screen.queryByText(i18n.t("wizard.error.hint_dns"))).toBeNull();
+    expect(screen.queryByText(i18n.t("wizard.error.hint_port_80"))).toBeNull();
+  });
+
+  it("shows the no-time variant when the retry time cannot be read", () => {
+    const w = makeWizardState({
+      step: "error",
+      errorMessage: "SSH_CONFIG_CREATE_FAILED",
+      deployLogs: [
+        {
+          message: "too many certificates (5) already issued for this exact set of identifiers",
+          level: "error",
+        },
+      ],
+    });
+    render(<ErrorStep {...w} />);
+    expect(
+      screen.getByText(i18n.t("wizard.error.hint_letsencrypt_rate_limit_no_time")),
+    ).toBeVisible();
+    expect(screen.queryByText(i18n.t("wizard.error.hint_letsencrypt"))).toBeNull();
+  });
+
+  it("keeps the generic hint for an ordinary certbot failure", () => {
+    const w = makeWizardState({
+      step: "error",
+      errorMessage: "SSH_CONFIG_CREATE_FAILED",
+      deployLogs: [{ message: "certbot failed: challenge failed for vpn.example.com", level: "error" }],
+    });
+    render(<ErrorStep {...w} />);
+    expect(screen.getByText(i18n.t("wizard.error.hint_letsencrypt"))).toBeVisible();
+    expect(screen.queryByText(i18n.t("wizard.error.hint_letsencrypt_rate_limit_no_time"))).toBeNull();
   });
 
   // ── Port 80 hint ──
@@ -416,5 +544,150 @@ describe("ErrorStep", () => {
     expect(
       screen.queryByText(i18n.t("wizard.error.switch_to_selfsigned")),
     ).not.toBeInTheDocument();
+  });
+});
+
+// G-39-18: the install stopped on an unfinished site change. The wizard re-checks the server
+// every 15 s (read-only) and offers to continue once the change is over.
+describe("ErrorStep — site change busy (G-39-18)", () => {
+  const mockInvoke = vi.mocked(invoke) as unknown as Mock;
+  const LEAD = "Предыдущее изменение сайта на этом сервере ещё не закончено, поэтому установка не начата. Сервер не изменён.";
+
+  function busyState(overrides = {}) {
+    return makeWizardState({
+      step: "error",
+      errorMessage: "CAMOUFLAGE_BUSY",
+      host: "203.0.113.4",
+      port: "2222",
+      sshUser: "admin",
+      buildAuthArgs: () => ({
+        password: "pw",
+        keyPath: undefined,
+        keyData: undefined,
+        authMethod: "password" as const,
+      }),
+      ...overrides,
+    });
+  }
+
+  async function tick(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockInvoke.mockReset();
+    i18n.changeLanguage("ru");
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("says the install did not start, shows the live wait and reads the status every 15 s", async () => {
+    mockInvoke.mockResolvedValue({ status: "pending", domain: null, managedByUs: false });
+    render(<ErrorStep {...busyState()} />);
+    expect(screen.getByText(LEAD)).toBeVisible();
+    expect(screen.queryByText(/Подождите 4 минуты/)).toBeNull();
+    expect(screen.getByText(/прошло 0:00/)).toBeVisible();
+    expect(mockInvoke).not.toHaveBeenCalled();
+    await tick(15_000);
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(mockInvoke).toHaveBeenCalledWith("camouflage_get_status", {
+      host: "203.0.113.4",
+      port: 2222,
+      user: "admin",
+      password: "pw",
+      keyPath: undefined,
+      keyData: undefined,
+      authMethod: "password",
+    });
+    expect(screen.getByText(/прошло 0:15/)).toBeVisible();
+    expect(screen.getByRole("button", { name: i18n.t("wizard.error.site_busy.check_now") })).toBeVisible();
+    expect(screen.queryByRole("button", { name: i18n.t("wizard.error.site_busy.continue") })).toBeNull();
+  });
+
+  it("offers «Продолжить установку» when the change is over and starts the install once", async () => {
+    mockInvoke.mockResolvedValue({ status: "off", domain: null, managedByUs: false });
+    const handleDeploy = vi.fn();
+    render(<ErrorStep {...busyState({ handleDeploy })} />);
+    await tick(15_000);
+    expect(screen.getByText("Изменение сайта закончилось. Можно продолжить установку.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Продолжить установку" }));
+    expect(handleDeploy).toHaveBeenCalledOnce();
+    expect(handleDeploy).toHaveBeenCalledWith();
+    await tick(60_000);
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps «Попробовать снова» as the way back to the settings", async () => {
+    mockInvoke.mockResolvedValue({ status: "pending" });
+    const handleRetryToEndpoint = vi.fn();
+    render(<ErrorStep {...busyState({ handleRetryToEndpoint })} />);
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("buttons.retry") }));
+    expect(handleRetryToEndpoint).toHaveBeenCalledOnce();
+  });
+
+  it("shows its own sentence for the late refusal, with the same re-check block", async () => {
+    mockInvoke.mockResolvedValue({ status: "pending" });
+    render(<ErrorStep {...busyState({ errorMessage: "CAMOUFLAGE_BUSY_DURING_INSTALL" })} />);
+    expect(screen.getByText(i18n.t("server.service.camouflage.errors.CAMOUFLAGE_BUSY_DURING_INSTALL"))).toBeVisible();
+    expect(screen.queryByText(/Сервер не изменён/)).toBeNull();
+    expect(screen.getByText(/прошло 0:00/)).toBeVisible();
+    await tick(15_000);
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: i18n.t("wizard.error.site_busy.check_now") })).toBeVisible();
+  });
+
+  it("explains where to fix a change the server left unfinished and offers only a re-check", async () => {
+    mockInvoke.mockResolvedValue({ status: "needs_restore" });
+    render(<ErrorStep {...busyState()} />);
+    await tick(15_000);
+    expect(screen.getByText(/вкладка «Сервис», карточка «Маскировка под сайт», кнопка «Вернуть прежние настройки»/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Проверить сейчас" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Продолжить установку" })).toBeNull();
+  });
+
+  it("reserves the room of the longest status line so the buttons stay put when the answer arrives", async () => {
+    // The hero column is centred: a status line that grows from 2 to 4 lines (the «Вернуть
+    // прежние настройки» text) would move the pressed «Проверить сейчас» by half the growth.
+    mockInvoke.mockResolvedValue({ status: "needs_restore" });
+    render(<ErrorStep {...busyState()} />);
+    expect(screen.getByRole("status").className).toContain("min-h-[4lh]");
+    await tick(15_000);
+    expect(screen.getByRole("status")).toHaveTextContent(/вкладка «Сервис»/);
+    expect(screen.getByRole("status").className).toContain("min-h-[4lh]");
+  });
+
+  it("stops after 5 minutes with the longer-than-usual line and keeps «Проверить сейчас»", async () => {
+    mockInvoke.mockResolvedValue({ status: "pending" });
+    render(<ErrorStep {...busyState()} />);
+    await tick(300_000);
+    expect(mockInvoke).toHaveBeenCalledTimes(20);
+    expect(screen.getByText(/Изменение идёт дольше обычного/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Проверить сейчас" })).toBeVisible();
+    await tick(60_000);
+    expect(mockInvoke).toHaveBeenCalledTimes(20);
+    mockInvoke.mockResolvedValue({ status: "off" });
+    fireEvent.click(screen.getByRole("button", { name: "Проверить сейчас" }));
+    await tick(0);
+    expect(screen.getByRole("button", { name: "Продолжить установку" })).toBeVisible();
+  });
+
+  it("renders a generic error exactly as before, without a re-check", async () => {
+    render(<ErrorStep {...makeWizardState({ step: "error", errorMessage: "Error: boom" })} />);
+    await tick(60_000);
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("button", { name: i18n.t("buttons.retry") })).toBeVisible();
+  });
+
+  it("leaves the port-80-busy screen untouched, without a re-check", async () => {
+    render(<ErrorStep {...makeWizardState({ step: "error", errorMessage: "SSH_CERTBOT_PORT80_BUSY" })} />);
+    await tick(60_000);
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(screen.getByText(i18n.t("wizard.error.switch_to_selfsigned"))).toBeVisible();
+    expect(screen.queryByRole("button", { name: i18n.t("wizard.error.site_busy.check_now") })).toBeNull();
   });
 });

@@ -45,7 +45,7 @@ describe("selfDeleteGuard", () => {
     expect(isSelfDeleting(p)).toBe(false);
   });
 
-  // ── #9 (Fable re-review): a re-mark must (re)arm the TTL, not inherit a stale timer ──
+  // ── #9 (re-review): a re-mark must (re)arm the TTL, not inherit a stale timer ──
   // The bug: `selfDeleting` was a Set + a bare setTimeout with no cancel, so re-marking the
   // same path left the PREVIOUS timer pending → it deleted the fresh mark's key early. This
   // is reachable via the ordinary "delete several configs quickly, active one last" flow,

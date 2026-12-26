@@ -74,19 +74,6 @@ export interface UseSidecarVersionsResult {
  * dropdown (Plan 19-03 Task 2). Wraps the backend Tauri command
  * `list_sidecar_versions` from Plan 19-01 (`maxCount: 3`).
  *
- * ## Why a separate hook (Pitfall 6 mitigation)
- *
- * `useUpdateChecker` (Phase 18) already returns a singular `sidecarLatestVersion`
- * + `sidecarCurrentVersion` per server connect. Extending it to also return an
- * array would couple the two responsibilities and risk regression on the 22
- * existing AboutPanel / TabNavigation tests that depend on its frozen
- * single-version contract.
- *
- * Instead: this hook lives next to its sole consumer (`ProtocolUpdateSection`),
- * exposes a minimal `{ versions, loading, error, refresh }` surface, and runs
- * independently of `useUpdateChecker` polling. See `19-RESEARCH.md` §Pitfall 6
- * for the full rationale.
- *
  * ## D-29 invariant (REQ-19-D29-EXTENDED)
  *
  * Asset URLs, tag values, and SSH passwords NEVER reach:

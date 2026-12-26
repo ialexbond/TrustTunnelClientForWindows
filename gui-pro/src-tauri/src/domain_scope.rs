@@ -238,7 +238,13 @@ mod tests {
 
     #[test]
     fn an_address_shaped_value_never_grows_a_wildcard() {
-        for value in ["1.2.3.4", "255.255.255.255", "::1", "2001:db8::1", "::ffff:1.2.3.4"] {
+        for value in [
+            "1.2.3.4",
+            "255.255.255.255",
+            "::1",
+            "2001:db8::1",
+            "::ffff:1.2.3.4",
+        ] {
             assert_eq!(
                 expand_domain_rule(value),
                 vec![value.to_string()],

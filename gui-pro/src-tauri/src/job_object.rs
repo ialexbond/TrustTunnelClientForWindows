@@ -22,7 +22,7 @@
 //!
 //! ## RAII ownership (`OwnedJobHandle`)
 //! The job handle is lifecycle-critical: closing it is the deliberate kill, and
-//! a double-close / leak / early-drop would be a correctness bug (Codex MEDIUM).
+//! a double-close / leak / early-drop would be a correctness bug.
 //! Rather than pass a raw `isize` around with a manual `CloseHandle` at some
 //! call site, we wrap the handle in `OwnedJobHandle`, whose `Drop` calls
 //! `CloseHandle` exactly once. The value is constructed ONLY on full success, so
@@ -53,7 +53,9 @@ impl OwnedJobHandle {
 
 impl Default for OwnedJobHandle {
     fn default() -> Self {
-        OwnedJobHandle { raw: OwnedJobHandle::NULL }
+        OwnedJobHandle {
+            raw: OwnedJobHandle::NULL,
+        }
     }
 }
 
@@ -96,7 +98,7 @@ impl Drop for OwnedJobHandle {
 /// fixed phrase and CONTINUES connecting with `job: None`. Assign can legitimately
 /// fail when the parent is already inside a job (debugger / CI / some launchers),
 /// and that must never block the user from connecting — the PID-file fallback
-/// still covers cleanup (Codex MEDIUM, D-06).
+/// still covers cleanup (D-06).
 #[cfg(target_os = "windows")]
 pub fn assign_to_kill_on_close_job(pid: u32) -> Result<OwnedJobHandle, String> {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -221,7 +223,10 @@ mod tests {
             Ok(h) => (Some(h), None),
             Err(call) => (None, Some(call)),
         };
-        assert!(job.is_none(), "a failed assign must degrade to `job: None`, not abort");
+        assert!(
+            job.is_none(),
+            "a failed assign must degrade to `job: None`, not abort"
+        );
         let logged = logged.expect("the degraded path must hand the call name to the log");
         assert!(
             !logged.chars().any(|c| c.is_ascii_digit()),

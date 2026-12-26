@@ -1,9 +1,15 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import i18n from "../../shared/i18n";
 import { UserModal } from "./UserModal";
 import { renderWithProviders as render } from "../../test/test-utils";
+import userEvent from "@testing-library/user-event";
+import {
+  hasDirtyOpenEditors,
+  resetOpenEditorsForTest,
+  saveDirtyOpenEditors,
+} from "../../shared/hooks/useOpenEditorDraft";
 import {
   activityLogSpy,
   expectNoSecretLogged,
@@ -115,7 +121,7 @@ describe("UserModal — Add mode", () => {
   it("shows both sections: credentials and deeplink", () => {
     render(<UserModal {...defaultAddProps} />);
     expect(screen.getByText("Учётные данные")).toBeInTheDocument();
-    expect(screen.getByText("Параметры deeplink")).toBeInTheDocument();
+    expect(screen.getByText("Параметры ссылки")).toBeInTheDocument();
   });
 
   it("renders username and password inputs", () => {
@@ -150,11 +156,11 @@ describe("UserModal — Add mode", () => {
     expect(cancel).not.toHaveClass("h-9");
   });
 
-  it("anti-DPI toggle is ON by default (D-5)", () => {
+  it("a new user gets no personal mark unless it is asked for", () => {
     render(<UserModal {...defaultAddProps} />);
     // Resolve via the visible label instead of positional [0] (see switchByLabel).
-    const antiDpiSwitch = switchByLabel(ANTI_DPI_LABEL);
-    expect(antiDpiSwitch).toHaveAttribute("aria-checked", "true");
+    const markSwitch = switchByLabel(ANTI_DPI_LABEL);
+    expect(markSwitch).toHaveAttribute("aria-checked", "false");
   });
 
   it("submit button starts disabled when inputs pre-filled are valid, becomes enabled", () => {
@@ -200,7 +206,7 @@ describe("UserModal — Add mode", () => {
         req: expect.objectContaining({
           vpnUsername: "testuser",
           vpnPassword: "TestPass123",
-          antiDpi: true,
+          antiDpi: false,
         }),
       }));
     });
@@ -231,6 +237,19 @@ describe("UserModal — Add mode", () => {
     });
   });
 
+  it("closes without a link when the user is added and the server did not restart", async () => {
+    const onUserAdded = vi.fn();
+    const onClose = vi.fn();
+    vi.mocked(invoke).mockRejectedValueOnce("ADD_USER_NOT_RESTARTED");
+    render(<UserModal {...defaultAddProps} onUserAdded={onUserAdded} onClose={onClose} />);
+    fireEvent.change(screen.getByPlaceholderText(/имя пользователя/i), {
+      target: { value: "newuser" },
+    });
+    fireEvent.click(screen.getByTestId("user-modal-submit"));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(onUserAdded).toHaveBeenCalledWith("newuser", null);
+  });
+
   it("shows error banner when submit fails", async () => {
     vi.mocked(invoke).mockRejectedValueOnce(new Error("SSH connection failed"));
     render(<UserModal {...defaultAddProps} />);
@@ -242,7 +261,110 @@ describe("UserModal — Add mode", () => {
     });
     fireEvent.click(screen.getByTestId("user-modal-submit"));
     await waitFor(() => {
-      expect(screen.getByText(/SSH connection failed/i)).toBeInTheDocument();
+      expect(screen.getByText(i18n.t("errors.action.add_user"))).toBeVisible();
+    });
+    // D-09: the raw backend text is never shown.
+    expect(screen.queryByText(/SSH connection failed/i)).toBeNull();
+  });
+
+  // FIX-03 / D-09: an unmapped failure shows the action sentence, the raw text only
+  // travels to the clipboard through «Скопировать подробности».
+  describe("FIX-03 error presentation", () => {
+    let writeText: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+      });
+    });
+
+    function fillAndSubmitAdd(password = "Pass123!") {
+      render(<UserModal {...defaultAddProps} />);
+      fireEvent.change(screen.getByPlaceholderText(/имя пользователя/i), {
+        target: { value: "newuser" },
+      });
+      fireEvent.change(screen.getByPlaceholderText(/пароль/i), {
+        target: { value: password },
+      });
+      fireEvent.click(screen.getByTestId("user-modal-submit"));
+    }
+
+    it("Add: a raw English rejection shows the action sentence and a copy button, never the raw text", async () => {
+      vi.mocked(invoke).mockRejectedValueOnce(
+        new Error("Error: sudo: a terminal is required"),
+      );
+      fillAndSubmitAdd();
+      await waitFor(() => {
+        expect(screen.getByText(i18n.t("errors.action.add_user"))).toBeVisible();
+      });
+      expect(screen.queryByText(/terminal is required/i)).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
+      );
+      expect(writeText).toHaveBeenCalledWith(
+        expect.stringContaining("terminal is required"),
+      );
+    });
+
+    it("Add: a rolled-back failure shows the rolled-back sentence without the raw tail, with a copy button", async () => {
+      vi.mocked(invoke).mockRejectedValueOnce(
+        new Error("ADD_USER_ROLLED_BACK|SSH_EXEC_FAILED|exit 1"),
+      );
+      fillAndSubmitAdd();
+      await waitFor(() => {
+        expect(screen.getByText(/Пользователь не добавлен/)).toBeVisible();
+      });
+      expect(screen.queryByText(/SSH_EXEC_FAILED/)).toBeNull();
+      expect(screen.queryByText(/exit 1/)).toBeNull();
+      expect(
+        screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
+      ).toBeVisible();
+    });
+
+    it("Add: a mapped already-exists failure drops the appended raw suffix", async () => {
+      vi.mocked(invoke).mockRejectedValueOnce(
+        new Error("user already exists on the server"),
+      );
+      fillAndSubmitAdd();
+      await waitFor(() => {
+        expect(screen.getByText(/уже существует|already exists/i)).toBeVisible();
+      });
+      expect(screen.queryByText(/on the server/i)).toBeNull();
+    });
+
+    it("Add: the typed VPN password never reaches the activity log on a failure", async () => {
+      const SECRET = "S3cr3tP@ss-fix03-add";
+      vi.mocked(invoke).mockRejectedValueOnce(
+        new Error(`sudo failed for password ${SECRET}`),
+      );
+      fillAndSubmitAdd(SECRET);
+      await waitFor(() => {
+        expect(screen.getByText(i18n.t("errors.action.add_user"))).toBeVisible();
+      });
+      expectNoSecretLogged(SECRET);
+      // The copied detail is scrubbed of the typed password as well.
+      fireEvent.click(
+        screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
+      );
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(String(writeText.mock.calls[0][0])).not.toContain(SECRET);
+    });
+
+    it("Save: a raw English rejection shows the update sentence and a copy button, never the raw text", async () => {
+      vi.mocked(invoke).mockRejectedValue(new Error("Error: sudo: a terminal is required"));
+      render(<UserModal {...defaultEditProps} />);
+      fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+      fireEvent.click(screen.getByTestId("user-modal-submit"));
+      await waitFor(() => {
+        expect(screen.getByText(i18n.t("errors.action.update_user"))).toBeVisible();
+      });
+      expect(screen.queryByText(/terminal is required/i)).toBeNull();
+      expect(
+        screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
+      ).toBeVisible();
     });
   });
 
@@ -396,7 +518,7 @@ describe("UserModal — Add mode", () => {
     render(<UserModal {...defaultAddProps} />);
     const sniInput = screen.getByLabelText(/custom sni/i);
     // A space is not a valid FQDN char → validator reports an error.
-    fireEvent.change(sniInput, { target: { value: "has space.com" } });
+    fireEvent.change(sniInput, { target: { value: "has space.example" } });
     // The pinCert toggle gates on a VALID sni; with an invalid one it stays
     // disabled and shows the needs-sni description — a visible consequence of
     // the SNI being rejected as a valid FQDN.
@@ -421,8 +543,7 @@ describe("UserModal — Add mode", () => {
     });
     fireEvent.click(screen.getByTestId("user-modal-submit"));
     await waitFor(() => {
-      // The banner appends a raw-detail suffix, so match a stable substring of
-      // the localized already-exists message rather than the full string.
+      // Match a stable substring of the localized already-exists message.
       expect(
         screen.getByText(
           new RegExp(`Пользователь «dupuser» уже существует`, "i"),
@@ -446,7 +567,7 @@ describe("UserModal — Add mode", () => {
     await waitFor(() => {
       // The mapped message starts with the localized rolled_back prefix.
       expect(
-        screen.getByText(/Добавление отменено/i),
+        screen.getByText(/Пользователь не добавлен/),
       ).toBeInTheDocument();
     });
   });
@@ -457,7 +578,7 @@ describe("UserModal — Add mode", () => {
   // ══════════════════════════════════════════════════════
 
   it("T-40-REST: Add — an unmapped SSH error code is shown in Russian via translateSshError, log keeps the English code", async () => {
-    vi.mocked(invoke).mockRejectedValueOnce(new Error("SSH_INVALID_HOST"));
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("SSH_INVALID_HOST|vpn.example.com"));
     render(<UserModal {...defaultAddProps} />);
     fireEvent.change(screen.getByPlaceholderText(/имя пользователя/i), {
       target: { value: "testuser" },
@@ -472,7 +593,7 @@ describe("UserModal — Add mode", () => {
     // The raw English code stays in the activity log unchanged.
     expect(activityLogSpy).toHaveBeenCalledWith(
       "ERROR",
-      expect.stringContaining("user.add_advanced.failed err=SSH_INVALID_HOST"),
+      expect.stringContaining("user.add_advanced.failed code=SSH_INVALID_HOST"),
     );
     // The Russian sentence never reaches the log.
     expect(activityLogSpy).not.toHaveBeenCalledWith(
@@ -482,16 +603,17 @@ describe("UserModal — Add mode", () => {
   });
 
   // ══════════════════════════════════════════════════════
-  // GAP: CIDR disabled when anti-DPI is OFF (+ hint)
+  // GAP: CIDR disabled without the personal mark (+ hint)
   // ══════════════════════════════════════════════════════
 
-  it("GAP: turning anti-DPI OFF shows the CIDR-requires-anti-DPI hint", () => {
+  it("GAP: the limit by IP address can be typed only with the personal mark on", () => {
     render(<UserModal {...defaultAddProps} />);
-    // anti-DPI defaults ON. Toggle OFF.
+    const firstOctet = screen.getByLabelText(i18n.t("server.users.cidr_octet_1"));
+    expect(screen.getByText(i18n.t("server.users.cidr_requires_anti_dpi"))).toBeVisible();
+    expect(firstOctet).toBeDisabled();
     fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
-    expect(
-      screen.getByText(i18n.t("server.users.cidr_requires_anti_dpi")),
-    ).toBeInTheDocument();
+    expect(screen.queryByText(i18n.t("server.users.cidr_requires_anti_dpi"))).not.toBeInTheDocument();
+    expect(firstOctet).toBeEnabled();
   });
 
   // ══════════════════════════════════════════════════════
@@ -541,7 +663,7 @@ describe("UserModal — Edit mode", () => {
   });
 
   it("activates inline password field when 'Сменить пароль' is clicked (FIX-OO-11c)", () => {
-    // Before: click opened a separate PasswordRotationPrompt sub-modal.
+    // Before: click opened a separate window.
     // After: the readonly "••••••" field is swapped for an editable one;
     // the rotation is then committed by the main Save Changes button.
     render(<UserModal {...defaultEditProps} />);
@@ -642,7 +764,6 @@ describe("UserModal — Edit mode", () => {
         "server_export_config_deeplink_advanced",
         expect.objectContaining({
           clientName: "alice",
-          antiDpi: false, // we toggled it OFF
         }),
       );
     });
@@ -657,15 +778,23 @@ describe("UserModal — Edit mode", () => {
     expect(args).not.toHaveProperty("ipv6Available");
     expect(args).not.toHaveProperty("has_ipv6");
     expect(args).not.toHaveProperty("hasIpv6");
+    // The mark is a matter between the user and the server: it goes into the rules, and the link
+    // does not ask the official apps for their Anti-DPI.
+    expect(args).not.toHaveProperty("antiDpi");
+    expect(invoke).toHaveBeenCalledWith(
+      "server_update_user_config",
+      expect.objectContaining({ username: "alice", antiDpi: true }),
+    );
   });
 
-  it("shows dirty warning banner when deeplink fields are modified (D-9)", () => {
+  it("says that the user needs a new link when deeplink fields are modified (D-9)", () => {
     render(<UserModal {...defaultEditProps} />);
-    // Toggle anti-DPI to change from default (resolved by visible label).
-    const antiDpiSwitch = switchByLabel(ANTI_DPI_LABEL);
-    fireEvent.click(antiDpiSwitch); // toggles from ON to OFF
-    // The dirty banner should appear
-    expect(screen.getByTestId("deeplink-dirty-banner")).toBeInTheDocument();
+    // Toggle the mark to change from default (resolved by visible label).
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+    // Not a warning: the server lets the old links in as before
+    const note = screen.getByTestId("deeplink-dirty-banner");
+    expect(note).toHaveAttribute("role", "status");
+    expect(note).toHaveTextContent(i18n.t("server.users.new_link_note"));
   });
 
   it("does NOT show dirty banner when nothing is changed", () => {
@@ -774,7 +903,7 @@ describe("UserModal — Edit mode", () => {
   // ══════════════════════════════════════════════════════
 
   it("T-40-REST: Save — an unmapped SSH error code is shown in Russian via translateSshError, log keeps the English code", async () => {
-    vi.mocked(invoke).mockRejectedValue(new Error("SSH_INVALID_HOST"));
+    vi.mocked(invoke).mockRejectedValue(new Error("SSH_INVALID_HOST|vpn.example.com"));
     render(<UserModal {...defaultEditProps} />);
     fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
     fireEvent.click(screen.getByTestId("user-modal-submit"));
@@ -784,7 +913,7 @@ describe("UserModal — Edit mode", () => {
     // The raw English code stays in the activity log unchanged.
     expect(activityLogSpy).toHaveBeenCalledWith(
       "ERROR",
-      expect.stringContaining("user.update.failed err=SSH_INVALID_HOST"),
+      expect.stringContaining("user.update.failed code=SSH_INVALID_HOST"),
     );
     // The Russian sentence never reaches the log.
     expect(activityLogSpy).not.toHaveBeenCalledWith(
@@ -830,8 +959,46 @@ describe("UserModal — Edit mode", () => {
     });
     render(<UserModal {...defaultEditProps} _storybook={false} />);
     await waitFor(() => {
-      expect(screen.getByText(/config load boom/i)).toBeInTheDocument();
+      expect(screen.getByText(i18n.t("errors.action.load_user_config"))).toBeVisible();
     });
+    // FIX-03 / D-09: the raw text is never rendered.
+    expect(screen.queryByText(/config load boom/i)).toBeNull();
+  });
+
+  it("a failed read shows no fields with defaults and no Save, and can be repeated", async () => {
+    let broken = true;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "server_get_user_advanced" && broken) throw new Error("SSH_READ_CONFIG_FAILED");
+      if (cmd === "server_get_user_config") return { client_random_prefix: "ab", cidr: "10.0.0.0/8" };
+      return null;
+    });
+    render(<UserModal {...defaultEditProps} _storybook={false} />);
+    expect(await screen.findByText(i18n.t("sshErrors.readConfigFailed"))).toBeVisible();
+    expect(screen.queryByTestId("password-readonly")).toBeNull();
+    expect(screen.queryByTestId("user-modal-submit")).toBeNull();
+    expect(
+      within(screen.getByTestId("modal-footer")).getByRole("button", { name: i18n.t("buttons.cancel") }),
+    ).toBeEnabled();
+
+    broken = false;
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("buttons.retry") }));
+    expect(await screen.findByTestId("user-modal-submit")).toBeVisible();
+    expect(screen.queryByText(i18n.t("sshErrors.readConfigFailed"))).toBeNull();
+    expect(switchByLabel(ANTI_DPI_LABEL)).toBeChecked();
+    // One opening, however often the settings were read.
+    const opened = activityLogSpy.mock.calls.filter((c: unknown[]) => String(c[1]).includes("user.modal.opened"));
+    expect(opened).toHaveLength(1);
+  });
+
+  it("an edit window closed before its settings came does not lock the form for a new user", async () => {
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === "server_get_user_config" ? new Promise(() => {}) : Promise.resolve(null),
+    );
+    const { rerender } = render(<UserModal {...defaultEditProps} _storybook={false} />);
+    expect(screen.getByTestId("user-modal-loading")).toBeVisible();
+    rerender(<UserModal {...defaultEditProps} _storybook={false} isOpen={false} />);
+    rerender(<UserModal {...defaultAddProps} _storybook={false} />);
+    expect(switchByLabel(ANTI_DPI_LABEL)).toBeEnabled();
   });
 
   // ══════════════════════════════════════════════════════
@@ -1407,5 +1574,493 @@ describe("UserModal — a11y dialog semantics (Users H-06)", () => {
     const dialog = screen.getByRole("dialog");
     // Edit title interpolates the username — the accessible name must carry it.
     expect(dialog).toHaveAccessibleName(/alice/);
+  });
+});
+
+describe("UserModal — D-29 log lines and copied detail (plan 35-23)", () => {
+  const strongSsh = {
+    host: "vpn.example.com",
+    port: 22,
+    user: "operator",
+    password: "Hunter2pw!",
+  };
+  let writeText: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    i18n.changeLanguage("ru");
+    vi.clearAllMocks();
+    vi.mocked(invoke).mockReset();
+    installActivityLogSpy();
+    sessionStorage.clear();
+    writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+  });
+
+  function loggedLines(): string[] {
+    return activityLogSpy.mock.calls.flatMap((c: unknown[]) =>
+      c.filter((a): a is string => typeof a === "string"),
+    );
+  }
+
+  function submitAdd(name: string, password: string) {
+    render(<UserModal {...defaultAddProps} sshParams={strongSsh} />);
+    fireEvent.change(screen.getByPlaceholderText(/имя пользователя/i), {
+      target: { value: name },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/пароль/i), {
+      target: { value: password },
+    });
+    fireEvent.click(screen.getByTestId("user-modal-submit"));
+  }
+
+  it("Add failure: no log line holds the user name, either password, the host or the error tail; the copied detail holds none of them", async () => {
+    const VPN_PW = "Vpnp4ss!x";
+    vi.mocked(invoke).mockRejectedValueOnce(
+      new Error(`SSH_EXEC_FAILED|newuser ${VPN_PW} Hunter2pw! vpn.example.com leaktail`),
+    );
+    submitAdd("newuser", VPN_PW);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+    });
+    const lines = loggedLines();
+    for (const line of lines) {
+      for (const secret of ["newuser", VPN_PW, "Hunter2pw!", "vpn.example.com", "leaktail"]) {
+        expect(line).not.toContain(secret);
+      }
+      expect(line).not.toMatch(/\buser=/);
+    }
+    expect(lines.some((l) => l.includes("user.add_advanced.failed code=SSH_EXEC_FAILED"))).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+    const copied = String(writeText.mock.calls[0][0]);
+    for (const secret of ["newuser", VPN_PW, "Hunter2pw!", "vpn.example.com"]) {
+      expect(copied).not.toContain(secret);
+    }
+  });
+
+  it("Add failure: a typed password shaped like an IPv4 address leaves no fragment in the copied detail", async () => {
+    const SHAPED = "Sx7pw-10.0.0.5";
+    vi.mocked(invoke).mockRejectedValueOnce(new Error(`value rejected: ${SHAPED} end`));
+    submitAdd("shapeduser", SHAPED);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+    });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+    expect(String(writeText.mock.calls[0][0])).not.toContain("Sx7pw");
+  });
+
+  it("Add failure mapped to a known sentence still scrubs the copied detail", async () => {
+    vi.mocked(invoke).mockRejectedValueOnce(
+      new Error("user mappeduser already exists, password Vpnp4ss!x"),
+    );
+    submitAdd("mappeduser", "Vpnp4ss!x");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+    });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+    const copied = String(writeText.mock.calls[0][0]);
+    expect(copied).not.toContain("Vpnp4ss!x");
+    expect(copied).not.toContain("mappeduser");
+  });
+
+  it("Save failure: no log line holds the user name or the error tail, and the copied detail holds no typed value", async () => {
+    const NEW_PW = "Rotp4ss!zz";
+    vi.mocked(invoke).mockRejectedValue(
+      new Error(`SSH_EXEC_FAILED|alice ${NEW_PW} Hunter2pw! vpn.example.com leaktail`),
+    );
+    render(<UserModal {...defaultEditProps} sshParams={strongSsh} />);
+    fireEvent.click(screen.getByTestId("rotate-password-btn"));
+    fireEvent.change(screen.getByPlaceholderText(/новый пароль/i), {
+      target: { value: NEW_PW },
+    });
+    fireEvent.click(screen.getByTestId("user-modal-submit"));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeVisible();
+    });
+    const lines = loggedLines();
+    for (const line of lines) {
+      for (const secret of [NEW_PW, "Hunter2pw!", "vpn.example.com", "leaktail", "alice"]) {
+        expect(line).not.toContain(secret);
+      }
+      expect(line).not.toMatch(/\buser=/);
+    }
+    expect(lines.some((l) => l.includes("user.update.failed code=SSH_EXEC_FAILED"))).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+    const copied = String(writeText.mock.calls[0][0]);
+    for (const secret of [NEW_PW, "Hunter2pw!", "vpn.example.com", "alice"]) {
+      expect(copied).not.toContain(secret);
+    }
+  });
+
+  it("Save success with a persist failure: no log line carries the user name; the failure line holds a code only", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "server_get_user_config") return { client_random_prefix: null, cidr: null };
+      if (cmd === "server_set_user_advanced") {
+        throw new Error("SSH_EXEC_FAILED|leaktail alice");
+      }
+      return "tt://regenerated";
+    });
+    render(<UserModal {...defaultEditProps} sshParams={strongSsh} />);
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+    fireEvent.click(screen.getByTestId("user-modal-submit"));
+    await waitFor(() => {
+      expect(loggedLines().some((l) => l.includes("user.advanced.persist_failed"))).toBe(true);
+    });
+    await waitFor(() => {
+      expect(loggedLines().some((l) => l.includes("user.update.completed"))).toBe(true);
+    });
+    for (const line of loggedLines()) {
+      expect(line).not.toContain("leaktail");
+      expect(line).not.toContain("alice");
+      expect(line).not.toMatch(/\buser=/);
+    }
+    expect(
+      loggedLines().some((l) => l.includes("user.advanced.persist_failed code=SSH_EXEC_FAILED")),
+    ).toBe(true);
+  });
+});
+
+
+// ── Phase 37 (37-08): pinned footer, note and deeplink warning in the footer ──
+describe("UserModal — pinned footer (37-08, D-18, D-21, UI-16)", () => {
+  beforeEach(() => {
+    i18n.changeLanguage("ru");
+    vi.clearAllMocks();
+    vi.mocked(invoke).mockReset();
+    installActivityLogSpy();
+    sessionStorage.clear();
+  });
+
+  it("add mode: footer holds «Отмена» then «Добавить» and no note", () => {
+    render(<UserModal {...defaultAddProps} />);
+    const footer = screen.getByTestId("modal-footer");
+    const cancel = within(footer).getByRole("button", { name: i18n.t("buttons.cancel") });
+    const submit = within(footer).getByTestId("user-modal-submit");
+    expect(submit).toHaveTextContent(i18n.t("server.users.add_user_advanced"));
+    expect(cancel.compareDocumentPosition(submit) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(footer).queryByText(i18n.t("unsaved.note"))).toBeNull();
+    expect(within(footer).queryByTestId("deeplink-dirty-banner")).toBeNull();
+  });
+
+  it("edit mode, nothing changed: «Отмена» and «Сохранить изменения», no note, no row about the link", () => {
+    render(<UserModal {...defaultEditProps} />);
+    const footer = screen.getByTestId("modal-footer");
+    expect(within(footer).getByRole("button", { name: i18n.t("buttons.cancel") })).toBeInTheDocument();
+    expect(within(footer).getByTestId("user-modal-submit")).toHaveTextContent(
+      i18n.t("server.users.save_changes"),
+    );
+    expect(within(footer).queryByText(i18n.t("unsaved.note"))).toBeNull();
+    expect(within(footer).queryByTestId("deeplink-dirty-banner")).toBeNull();
+  });
+
+  it("edit mode, deeplink field changed: both notes sit in the footer before the buttons", () => {
+    render(<UserModal {...defaultEditProps} />);
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+    const footer = screen.getByTestId("modal-footer");
+    expect(within(footer).getByText(i18n.t("unsaved.note"))).toBeInTheDocument();
+    const banner = within(footer).getByTestId("deeplink-dirty-banner");
+    const submit = within(footer).getByTestId("user-modal-submit");
+    expect(banner.compareDocumentPosition(submit) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(screen.getByTestId("modal-body")).queryByTestId("deeplink-dirty-banner")).toBeNull();
+  });
+
+  it("edit mode while loading: the footer shows only «Отмена»", () => {
+    render(<UserModal {...defaultEditProps} _forceConfigLoading />);
+    const footer = screen.getByTestId("modal-footer");
+    expect(within(footer).getByRole("button", { name: i18n.t("buttons.cancel") })).toBeInTheDocument();
+    expect(within(footer).queryByTestId("user-modal-submit")).toBeNull();
+  });
+
+  it("the panel does not scroll itself (the body does) and the close and submit test ids still resolve", () => {
+    render(<UserModal {...defaultEditProps} />);
+    expect(screen.getByRole("dialog")).not.toHaveClass("overflow-y-auto");
+    expect(screen.getByTestId("user-modal-close")).toBeInTheDocument();
+    expect(screen.getByTestId("user-modal-submit")).toBeInTheDocument();
+  });
+});
+
+// ── Phase 37 (37-08 Task 2): close guard, invalid-field focus, quit question ──
+describe("UserModal — close guard, invalid-field focus and quit question (37-08)", () => {
+  const closeTitle = () => i18n.t("unsaved.close.title");
+  // Owner rule 8: the decline is the dialog's own «Отмена», not a word of the close question.
+  const keepLabel = () => i18n.t("buttons.cancel");
+  // The window behind the question has its own «Отмена»-style buttons: scope to the question.
+  const keepButton = async () =>
+    within((await screen.findByText(closeTitle())).parentElement as HTMLElement).getByRole("button", {
+      name: keepLabel(),
+    });
+  const discardLabel = () => i18n.t("unsaved.close.confirm");
+  const updateCalls = () =>
+    vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "server_update_user_config");
+
+  beforeEach(() => {
+    i18n.changeLanguage("ru");
+    vi.clearAllMocks();
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    installActivityLogSpy();
+    sessionStorage.clear();
+    resetOpenEditorsForTest();
+    Element.prototype.scrollIntoView = vi.fn();
+  });
+  afterEach(() => {
+    resetOpenEditorsForTest();
+  });
+
+  type Path = "close button" | "escape" | "backdrop" | "cancel";
+  const paths: Path[] = ["close button", "escape", "backdrop", "cancel"];
+
+  async function trigger(path: Path, user: ReturnType<typeof userEvent.setup>) {
+    if (path === "close button") {
+      await user.click(screen.getByTestId("user-modal-close"));
+    } else if (path === "escape") {
+      await user.keyboard("{Escape}");
+    } else if (path === "backdrop") {
+      const backdrop = screen.getByRole("dialog").parentElement!;
+      fireEvent.mouseDown(backdrop);
+      fireEvent.mouseUp(backdrop);
+    } else {
+      await user.click(
+        within(screen.getByTestId("modal-footer")).getByRole("button", { name: i18n.t("buttons.cancel") }),
+      );
+    }
+  }
+
+  it.each(paths)("edit mode with unsaved edits: the %s asks before closing", async (path) => {
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    render(<UserModal {...defaultEditProps} onClose={onClose} />);
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+
+    await trigger(path, user);
+
+    expect(await screen.findByText(closeTitle())).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("«Отмена» keeps the window and edits; «Закрыть без сохранения» closes once and logs one close line", async () => {
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    render(<UserModal {...defaultEditProps} onClose={onClose} />);
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+
+    await trigger("close button", user);
+    await user.click(await keepButton());
+    await waitFor(() => expect(screen.queryByText(closeTitle())).not.toBeInTheDocument());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(activityLogSpy.mock.calls.filter(([, line]) => String(line).includes("user.modal.closed"))).toHaveLength(0);
+    expect(screen.getByTestId("deeplink-dirty-banner")).toBeInTheDocument();
+
+    await trigger("close button", user);
+    await user.click(await screen.findByRole("button", { name: discardLabel() }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    const closeLines = activityLogSpy.mock.calls.filter(([, line]) => String(line).includes("user.modal.closed"));
+    expect(closeLines).toEqual([["USER", "user.modal.closed source=close"]]);
+  });
+
+  it("Escape inside the question closes only the question", async () => {
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    render(<UserModal {...defaultEditProps} onClose={onClose} />);
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+    await trigger("cancel", user);
+    await screen.findByText(closeTitle());
+
+    await user.keyboard("{Escape}");
+
+    await waitFor(() => expect(screen.queryByText(closeTitle())).not.toBeInTheDocument());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: /alice/ })).toBeInTheDocument();
+  });
+
+  it.each(paths)("edit mode without edits: the %s closes at once", async (path) => {
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    render(<UserModal {...defaultEditProps} onClose={onClose} />);
+
+    await trigger(path, user);
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(closeTitle())).toBeNull();
+  });
+
+  it.each(paths)("add mode with typed values: the %s closes at once", async (path) => {
+    const onClose = vi.fn();
+    const user = userEvent.setup();
+    render(<UserModal {...defaultAddProps} onClose={onClose} />);
+    fireEvent.change(screen.getByLabelText(i18n.t("server.users.field_display_name")), {
+      target: { value: "typed" },
+    });
+
+    await trigger(path, user);
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText(closeTitle())).toBeNull();
+  });
+
+  it("invalid custom SNI keeps Save enabled; pressing it sends nothing, focuses the field and shows the note", () => {
+    render(<UserModal {...defaultEditProps} />);
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+    const sni = screen.getByLabelText(/custom sni/i);
+    fireEvent.change(sni, { target: { value: "has space.example" } });
+
+    const footer = screen.getByTestId("modal-footer");
+    const save = within(footer).getByTestId("user-modal-submit");
+    expect(save).toBeEnabled();
+    expect(within(footer).getByText(i18n.t("unsaved.invalid"))).toBeInTheDocument();
+
+    fireEvent.click(save);
+
+    expect(updateCalls()).toHaveLength(0);
+    expect(sni).toHaveAttribute("aria-invalid", "true");
+    expect(sni).toHaveFocus();
+  });
+
+  it("an invalid new password keeps Save pressable, marks the field aria-invalid and focuses it", () => {
+    render(<UserModal {...defaultEditProps} />);
+    fireEvent.click(screen.getByTestId("rotate-password-btn"));
+    const pw = screen.getByPlaceholderText(/новый пароль/i);
+    fireEvent.change(pw, { target: { value: 'bad"pass' } });
+
+    expect(pw).toHaveAttribute("aria-invalid", "true");
+    const save = screen.getByTestId("user-modal-submit");
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    expect(pw).toHaveFocus();
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "server_rotate_user_password")).toHaveLength(0);
+  });
+
+  it("an open but empty password editor still blocks Save (CRIT-1)", () => {
+    render(<UserModal {...defaultEditProps} />);
+    fireEvent.click(screen.getByTestId("rotate-password-btn"));
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+    expect(screen.getByTestId("user-modal-submit")).toBeDisabled();
+  });
+
+  it("add mode keeps its disabled gate for an invalid value", () => {
+    render(<UserModal {...defaultAddProps} />);
+    fireEvent.change(screen.getByLabelText(/custom sni/i), { target: { value: "has space.example" } });
+    expect(screen.getByTestId("user-modal-submit")).toBeDisabled();
+  });
+
+  it("a rejected save keeps the window open with its edits", async () => {
+    const onClose = vi.fn();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "server_update_user_config") throw new Error("SSH_EXEC_FAILED|boom");
+      return undefined;
+    });
+    render(<UserModal {...defaultEditProps} onClose={onClose} />);
+    fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+    fireEvent.click(screen.getByTestId("user-modal-submit"));
+
+    await waitFor(() => expect(updateCalls()).toHaveLength(1));
+    await waitFor(() => expect(screen.getByTestId("user-modal-submit")).toBeEnabled());
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId("deeplink-dirty-banner")).toBeInTheDocument();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  describe("quit question: the open window as a server editor (Scope of D-16 and D-17)", () => {
+    it("edit mode with a changed field is listed and tells Rust server edits are pending", async () => {
+      render(<UserModal {...defaultEditProps} />);
+      expect(hasDirtyOpenEditors()).toBe(false);
+
+      fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+
+      await waitFor(() => expect(hasDirtyOpenEditors()).toBe(true));
+      expect(invoke).toHaveBeenCalledWith("set_server_edits_pending", { pending: true });
+    });
+
+    it("add mode with typed values, a clean edit window and a closed window are not listed", async () => {
+      const { rerender } = render(<UserModal {...defaultAddProps} />);
+      fireEvent.change(screen.getByLabelText(i18n.t("server.users.field_display_name")), {
+        target: { value: "typed" },
+      });
+      expect(hasDirtyOpenEditors()).toBe(false);
+      rerender(<UserModal {...defaultEditProps} />);
+      expect(hasDirtyOpenEditors()).toBe(false);
+      fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+      await waitFor(() => expect(hasDirtyOpenEditors()).toBe(true));
+      rerender(<UserModal {...defaultEditProps} isOpen={false} />);
+      await waitFor(() => expect(hasDirtyOpenEditors()).toBe(false));
+    });
+
+    it("the quit save runs the window's own save once and resolves true", async () => {
+      render(<UserModal {...defaultEditProps} />);
+      fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+      await waitFor(() => expect(hasDirtyOpenEditors()).toBe(true));
+
+      let saved = false;
+      await act(async () => {
+        saved = await saveDirtyOpenEditors();
+      });
+
+      expect(saved).toBe(true);
+      expect(updateCalls()).toHaveLength(1);
+    });
+
+    it("a rejected quit save resolves false, keeps the window open and the edits", async () => {
+      const onClose = vi.fn();
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "server_update_user_config") throw new Error("SSH_EXEC_FAILED|boom");
+        return undefined;
+      });
+      render(<UserModal {...defaultEditProps} onClose={onClose} />);
+      fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+      await waitFor(() => expect(hasDirtyOpenEditors()).toBe(true));
+
+      let saved = true;
+      await act(async () => {
+        saved = await saveDirtyOpenEditors();
+      });
+
+      expect(saved).toBe(false);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.getByTestId("deeplink-dirty-banner")).toBeInTheDocument();
+    });
+
+    it("an invalid field makes the quit save resolve false and send nothing", async () => {
+      render(<UserModal {...defaultEditProps} />);
+      fireEvent.click(switchByLabel(ANTI_DPI_LABEL));
+      const sni = screen.getByLabelText(/custom sni/i);
+      fireEvent.change(sni, { target: { value: "has space.example" } });
+      await waitFor(() => expect(hasDirtyOpenEditors()).toBe(true));
+
+      let saved = true;
+      await act(async () => {
+        saved = await saveDirtyOpenEditors();
+      });
+
+      expect(saved).toBe(false);
+      expect(updateCalls()).toHaveLength(0);
+      expect(sni).toHaveFocus();
+    });
+
+    it("the window never stashes its fields: no stash_unsaved call, and the registry sends only its booleans", async () => {
+      vi.mocked(invoke).mockResolvedValue("tt://regenerated");
+      render(<UserModal {...defaultEditProps} sshParams={{ ...mockSshParams, password: "ssh-secret-pw" }} />);
+      fireEvent.click(screen.getByTestId("rotate-password-btn"));
+      fireEvent.change(screen.getByPlaceholderText(/новый пароль/i), { target: { value: "NewSecret123" } });
+      fireEvent.change(screen.getByLabelText(i18n.t("server.users.field_display_name")), {
+        target: { value: "Marker Name" },
+      });
+      await waitFor(() => expect(hasDirtyOpenEditors()).toBe(true));
+      await act(async () => {
+        await saveDirtyOpenEditors();
+      });
+
+      const calls = vi.mocked(invoke).mock.calls;
+      expect(calls.filter(([cmd]) => String(cmd).startsWith("stash_unsaved"))).toHaveLength(0);
+      for (const [cmd, args] of calls) {
+        if (cmd === "set_server_edits_pending" || cmd === "set_open_editor_edits_pending") {
+          expect(args).toEqual({ pending: expect.any(Boolean) });
+        }
+      }
+      expect(updateCalls()).toHaveLength(1);
+    });
   });
 });

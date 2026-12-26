@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include <gtest/gtest.h>
 
 #include "net/quic_utils.h"
@@ -849,4 +851,65 @@ TEST_F(TLSExchangeSplittedPackets, Test) {
     result = domain_extractor.proceed(DEPD_INCOMING, IPPROTO_TCP, SERVER_CERT.data(), SERVER_CERT.size());
     ASSERT_EQ(result.status, DES_FOUND);
     ASSERT_EQ(result.domain, "ya.ru");
+}
+
+// EC-31: the SNI can arrive in the second Initial packet. The tunnel decrypts every Initial before it feeds the
+// extractor, and the extractor reassembles the CRYPTO frames of all packets by offset. The two decrypted payloads are
+// built from the quic v1 sample (sni=quic.nginx.org) cut in the middle of the server name.
+class DomainExtractorQuicSplit : public testing::Test {
+public:
+    static constexpr std::string_view SNI = "quic.nginx.org";
+
+    std::vector<uint8_t> first_part;
+    std::vector<uint8_t> second_part;
+    DomainExtractor domain_extractor = {};
+
+    static std::vector<uint8_t> crypto_frame(const std::vector<uint8_t> &hello, size_t offset, size_t length) {
+        // Two-byte varints (RFC 9000 section 16) cover offsets and lengths below 16384.
+        std::vector<uint8_t> frame = {0x06, static_cast<uint8_t>(0x40 | (offset >> 8)), static_cast<uint8_t>(offset),
+                static_cast<uint8_t>(0x40 | (length >> 8)), static_cast<uint8_t>(length)};
+        frame.insert(frame.end(), hello.begin() + (std::ptrdiff_t) offset, hello.begin() + (std::ptrdiff_t) (offset + length));
+        return frame;
+    }
+
+    // NOLINTBEGIN(bugprone-unchecked-optional-access)
+    void SetUp() override {
+        ag::Logger::set_log_level(ag::LOG_LEVEL_TRACE);
+        const TestParam &sample = QUIC_TEST_SAMPLES[1];
+        ASSERT_EQ(sample.expected_domain, SNI);
+        U8View packet{sample.input.data(), sample.input.size()};
+        auto header = ag::quic_utils::parse_quic_header(packet);
+        ASSERT_TRUE(header);
+        auto payload = ag::quic_utils::prepare_for_domain_lookup(packet, header.value());
+        ASSERT_TRUE(payload);
+        auto hello = ag::quic_utils::reassemble_initial_crypto_frames({payload->data(), payload->size()});
+        ASSERT_TRUE(hello);
+        auto at = std::search(hello->begin(), hello->end(), SNI.begin(), SNI.end());
+        ASSERT_NE(at, hello->end());
+        size_t cut = static_cast<size_t>(at - hello->begin()) + SNI.size() / 2;
+        first_part = crypto_frame(*hello, 0, cut);
+        second_part = crypto_frame(*hello, cut, hello->size() - cut);
+    }
+    // NOLINTEND(bugprone-unchecked-optional-access)
+
+    DomainExtractorResult feed(const std::vector<uint8_t> &payload) {
+        return domain_extractor.proceed(DEPD_OUTGOING, IPPROTO_UDP, payload.data(), payload.size());
+    }
+};
+
+// GUARD MUTATION: returning DES_NOTFOUND on TLS_RMORE in QuicParser.
+TEST_F(DomainExtractorQuicSplit, SniInSecondInitial) {
+    EXPECT_EQ(feed(first_part).status, DES_WANT_MORE) << "the name is not complete yet";
+    DomainExtractorResult found = feed(second_part);
+    EXPECT_EQ(found.status, DES_FOUND);
+    EXPECT_EQ(found.domain, SNI);
+}
+
+// The CRYPTO offsets, not the arrival order, decide. GUARD MUTATION: appending frames in arrival order in
+// reassemble_initial_crypto_frames.
+TEST_F(DomainExtractorQuicSplit, SecondInitialFirst) {
+    EXPECT_EQ(feed(second_part).status, DES_WANT_MORE);
+    DomainExtractorResult found = feed(first_part);
+    EXPECT_EQ(found.status, DES_FOUND);
+    EXPECT_EQ(found.domain, SNI);
 }

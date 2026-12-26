@@ -189,6 +189,34 @@ describe("UpdateCard", () => {
     ).toBeInTheDocument();
   });
 
+  // 560 px audit: the 14 px icon gave way to the 16 px spinner, so the button grew 2 px and moved
+  // itself and the heading. jsdom does no layout: the size classes of the glyph boxes stand in.
+  it("значок и спиннер кнопки проверки занимают одну и ту же коробку 16 px", () => {
+    const glyphBox = (checking: boolean) => {
+      const { unmount } = render(
+        <UpdateCard
+          updateInfo={makeUpdateInfo({ checking })}
+          onCheck={onCheck}
+          onOpenDownload={onOpenDownload}
+          onOpenChangelog={onOpenChangelog}
+        />,
+      );
+      const button = screen.getByRole("button", { name: new RegExp(i18n.t("buttons.check_updates")) });
+      const box = button.firstElementChild as Element;
+      const classes = (box.getAttribute("class") ?? "").split(/\s+/);
+      unmount();
+      return classes;
+    };
+
+    const idle = glyphBox(false);
+    const busy = glyphBox(true);
+    for (const classes of [idle, busy]) {
+      expect(classes).toEqual(expect.arrayContaining(["w-4", "h-4"]));
+    }
+    expect(busy).toContain("animate-spin");
+    expect(idle).not.toContain("animate-spin");
+  });
+
   it("плитка checking спокойная, а кнопка проверки занята", () => {
     render(
       <UpdateCard
@@ -726,6 +754,135 @@ describe("UpdateCard", () => {
     expect(onScreen).not.toContain("SOME_FUTURE_BACKEND_TOKEN");
   });
 
+  // ─── The unsafe update folder (SEC-05, D-11) ───
+  //
+  // 38-01 makes `self_update` reject with `UPDATE_STAGING_UNSAFE|<class>` instead of falling back to
+  // the shared temp folder. «Попробуйте позже» would be the wrong advice for a folder problem, so
+  // this code gets its own sentence and turns the existing «Скачать» into «Скачать вручную».
+
+  it("небезопасная папка обновления названа своей причиной, детали можно скопировать", async () => {
+    const onScreen = await failingSelfUpdate(
+      "UPDATE_STAGING_UNSAFE|owner",
+      i18n.t("about.update_failed_staging"),
+    );
+
+    // The snackbar fades in, so visibility is awaited rather than read once.
+    await waitFor(() =>
+      expect(screen.getByText(i18n.t("about.update_failed_staging"))).toBeVisible(),
+    );
+    // The rejection string rides along as the copyable detail only, never as visible text. The
+    // copied text, the sentence and its detail, is asserted whole: a button that copied anything
+    // else would pass an existence check.
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("errors.copy_details") }));
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenCalledWith(
+        `${i18n.t("about.update_failed_staging")}\nUPDATE_STAGING_UNSAFE|owner`,
+      );
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+    }
+    expect(onScreen).not.toContain("UPDATE_STAGING_UNSAFE");
+    expect(onScreen).not.toContain(i18n.t("about.update_failed"));
+    // D-29: the log line carries the stable code and nothing else.
+    const logged = vi
+      .mocked(invoke)
+      .mock.calls.filter(([cmd]) => cmd === "write_activity_log")
+      .map(([, args]) => (args as { message: string }).message);
+    expect(logged).toContain("about.self_update_failed code=UPDATE_STAGING_UNSAFE");
+  });
+
+  it("после отказа из-за папки кнопка загрузки читается «Скачать вручную» и открывает загрузку установщика", async () => {
+    await failingSelfUpdate("UPDATE_STAGING_UNSAFE|acl", i18n.t("about.update_failed_staging"));
+
+    expect(screen.queryByRole("button", { name: i18n.t("buttons.download") })).toBeNull();
+    const manual = screen.getByRole("button", { name: i18n.t("about.download_manually") });
+    expect(manual).toBeVisible();
+    fireEvent.click(manual);
+    expect(onOpenDownload).toHaveBeenCalledTimes(1);
+  });
+
+  it("новая проверка возвращает кнопке обычную подпись «Скачать»", async () => {
+    const info = makeUpdateInfo({
+      available: true,
+      latestVersion: "3.1.0",
+      downloadUrl: "https://example.com/setup.exe",
+    });
+    vi.mocked(invoke).mockRejectedValue("UPDATE_STAGING_UNSAFE|root");
+    const { rerender } = render(
+      <UpdateCard
+        updateInfo={info}
+        onCheck={onCheck}
+        onOpenDownload={onOpenDownload}
+        onOpenChangelog={onOpenChangelog}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("buttons.update") }));
+    await screen.findByRole("button", { name: i18n.t("about.download_manually") });
+
+    rerender(
+      <UpdateCard
+        updateInfo={{ ...info, checking: true }}
+        onCheck={onCheck}
+        onOpenDownload={onOpenDownload}
+        onOpenChangelog={onOpenChangelog}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: i18n.t("about.download_manually") })).toBeNull(),
+    );
+  });
+
+  it("повтор, упавший по другой причине, возвращает кнопке подпись «Скачать»", async () => {
+    // The folder verdict belongs to the attempt that produced it. Keyed on the command, because the
+    // activity log goes through the same `invoke` and would otherwise consume a queued rejection.
+    const rejections: unknown[] = ["UPDATE_STAGING_UNSAFE|owner", "UPDATE_CHECKSUM_MISMATCH"];
+    vi.mocked(invoke).mockImplementation((cmd) =>
+      cmd === "self_update" ? Promise.reject(rejections.shift()) : Promise.resolve(undefined),
+    );
+    render(
+      <UpdateCard
+        updateInfo={makeUpdateInfo({
+          available: true,
+          latestVersion: "3.1.0",
+          downloadUrl: "https://example.com/setup.exe",
+        })}
+        onCheck={onCheck}
+        onOpenDownload={onOpenDownload}
+        onOpenChangelog={onOpenChangelog}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("buttons.update") }));
+    await screen.findByRole("button", { name: i18n.t("about.download_manually") });
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("buttons.update") }));
+    await screen.findByText(i18n.t("about.update_failed_integrity"));
+
+    expect(rejections).toHaveLength(0);
+    expect(screen.getByRole("button", { name: i18n.t("buttons.download") })).toBeVisible();
+    expect(screen.queryByRole("button", { name: i18n.t("about.download_manually") })).toBeNull();
+  });
+
+  it("отказ контрольной суммы с хвостом после черты остаётся целостностью, а кнопка — «Скачать»", async () => {
+    await failingSelfUpdate(
+      "UPDATE_CHECKSUM_MISMATCH|x",
+      i18n.t("about.update_failed_integrity"),
+    );
+
+    expect(screen.getByRole("button", { name: i18n.t("buttons.download") })).toBeVisible();
+    expect(screen.queryByRole("button", { name: i18n.t("about.download_manually") })).toBeNull();
+  });
+
+  it("неизвестный код с хвостом после черты сводится к общей причине", async () => {
+    await failingSelfUpdate("SOMETHING_ELSE|x", i18n.t("about.update_failed"));
+
+    expect(screen.getByRole("button", { name: i18n.t("buttons.download") })).toBeVisible();
+  });
+
   // ─── The wedged download (30.1 item 10, the half the review filed as a footnote) ───
   //
   // The Rust download client is untimed ON PURPOSE — a total budget would abort a slow but
@@ -946,11 +1103,13 @@ describe("UpdateCard", () => {
   };
 
   it("все состояния карточки рисуются одной и той же оболочкой", async () => {
-    // SEVEN — measured from UpdateCard.stories.tsx this phase: eight exports, minus
+    // SEVEN — measured from UpdateCard.stories.tsx: nine exports, minus
     // «В приложении (контекст)», which is the interactive card inside the in-app frame
-    // rather than a state of its own. Counted from the story exports, not quoted from a
-    // planning document. The stories file itself is NOT imported here: it is excluded
-    // from the release branch, and a test that stays on release may not depend on it.
+    // rather than a state of its own, and minus StagingUnsafe, which is a label variant of
+    // update-available («Скачать вручную»), not a state either. Counted from the story
+    // exports, not quoted from a planning document. The stories file itself is NOT imported
+    // here: it is excluded from the release branch, and a test that stays on release may not
+    // depend on it.
     expect(Object.keys(STATE_FIXTURES)).toHaveLength(7);
 
     vi.mocked(invoke).mockImplementation(() => new Promise(() => {})); // download never settles

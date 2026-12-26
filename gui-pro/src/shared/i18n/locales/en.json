@@ -15,13 +15,15 @@
     "security": "Security",
     "overview": "Overview",
     "configuration": "Configuration",
-    "service": "Service"
+    "service": "Service",
+    "service_mtproto_fix_dot": "MTProto update available"
   },
   "status": {
     "connected": "Connected",
     "connecting": "Connecting...",
     "connecting_short": "Connecting",
     "connecting_detail": "Preparing the connection and site lists…",
+    "adguard_wait": "Waiting for AdGuard",
     "disconnected": "Disconnected",
     "disconnecting": "Disconnecting...",
     "disconnecting_short": "Disconnecting",
@@ -31,13 +33,20 @@
     "reconnecting_short": "Reconnecting",
     "switching_short": "Switching",
     "recovering_detail": "Internet connection lost. Recovering, please wait…",
+    "held_short": "No connection",
+    "held_detail": "Internet closed",
     "reconnecting_server_lost": "Lost connection to the server",
     "reconnect_attempt": "Attempt {{attempt}} of {{max}}",
+    "reconnect_pause": "Waiting {{seconds}} s: the link keeps breaking",
     "failover_candidate": "Trying server {{attempt}} of {{max}}",
-    "failover_to": "Switching to \"{{server}}\"",
-    "failover_to_of": "Switching to \"{{server}}\" — {{attempt}} of {{max}}",
+    "failover_to": "Trying {{server}}",
+    "failover_to_of": "Trying {{server}} — {{attempt}} of {{max}}",
+    "failover_http2": "Trying {{server}} over HTTP/2",
+    "failover_http2_unnamed": "Trying to connect over HTTP/2",
+    "reconnect_attempt_http2": "Attempt {{attempt}} of {{max}} (HTTP/2)",
     "failover_next": "Switching to another server",
     "error": "Error",
+    "enter_password": "Enter password",
     "saving": "Saving...",
     "preparing": "Preparing...",
     "checking": "Checking...",
@@ -56,76 +65,55 @@
     "install": "Install",
     "delete": "Delete",
     "retry": "Try Again",
-    "select_file": "Select File",
     "copy_logs": "Copy Logs",
     "clear_logs": "Clear Logs",
     "update": "Update",
     "download": "Download",
     "check_updates": "Check for Updates",
     "save_as": "Save As...",
-    "add_dns": "Add DNS",
     "confirm_delete": "Yes, Delete",
     "whats_new": "What's new",
     "close": "Close",
-    "copy": "Copy"
+    "copy": "Copy",
+    "discard_changes": "Discard changes",
+    "incident_report": "Incident report"
   },
   "labels": {
-    "config_file": "Configuration File",
-    "host": "Domain Name",
     "username": "Username",
     "password": "Password",
     "server_address": "Server Address",
     "port": "Port",
     "vpn_mode": "VPN Mode",
-    "mtu": "MTU",
-    "protocol": "Protocol",
     "domain_name": "Domain Name"
   },
   "sections": {
-    "connection": "Connection",
     "logs": "Logs"
   },
-  "features": {
-    "kill_switch": "Kill Switch",
-    "anti_dpi": "Anti-DPI",
-    "post_quantum": "Post-Quantum",
-    "ipv6": "IPv6"
-  },
   "help_text": {
-    "kill_switch": "Block internet if VPN drops",
-    "anti_dpi": "Bypass DPI blocking",
-    "post_quantum": "Post-quantum cryptography",
-    "ipv6": "Allow IPv6 traffic through VPN",
     "vpn_mode_general": "All traffic through VPN, except exclusions",
     "vpn_mode_selective": "All traffic direct, except specified routes"
   },
   "tooltips": {
-    "kill_switch_detailed": "When the VPN connection drops, all internet traffic is blocked to prevent your data from leaking outside the VPN. Recommended to keep enabled for maximum security. Enabled Kill Switch may slightly slow down VPN connection.",
-    "anti_dpi_detailed": "Disguises VPN traffic as regular HTTPS to bypass Deep Packet Inspection (DPI) systems used by ISPs and government agencies to block VPNs.",
+    "kill_switch_detailed": "When the VPN connection drops, all internet traffic is blocked to prevent your data from leaking outside the VPN. Recommended to keep enabled for maximum security. Enabled Kill Switch may slightly slow down VPN connection. Kill Switch also blocks the local network (router page, printers) unless \"Local network access\" is on. Protection may drop when the server changes, the app reconnects or the program crashes.",
+    "lan_access_detailed": "Opens the router page, printers and shared folders on your home network even while Kill Switch is on. On public Wi-Fi it is better to keep this off, so other devices on that network cannot see your computer.",
+    "anti_dpi_detailed": "The connection always starts the way a browser does. If the server does not answer, the app tries again with its name cut in two: some filters do not recognise such a name. If the provider has blocked the server's address itself, this does not help.",
     "post_quantum_detailed": "Uses encryption algorithms resistant to quantum computer attacks. Protects your data from future decryption. Slightly increases connection time.",
     "ipv6_detailed": "Allows IPv6 traffic routing through the VPN tunnel. If your ISP or server doesn't support IPv6, keep this disabled to avoid connection issues.",
-    "dns_upstreams": "Custom DNS servers for queries through VPN. Multiple servers work as fallbacks: if the first doesn't respond, the next is used. Encrypted protocols DoT, DoH, DoQ are supported to protect DNS queries from ISP interception.",
     "mtu": "MTU size (576–9000). Lower values are more reliable on poor connections, higher values improve throughput."
   },
   "settings": {
-    "tunnel": {
-      "title": "Tunnel"
-    },
-    "security": {
-      "title": "Security"
-    },
-    "network": {
-      "title": "Network"
-    },
     "app": {
       "general_title": "General",
-      "general_description": "Application startup behavior",
+      "general_description": "Startup, DNS protection and logs",
       "autostart": "Launch at system startup",
       "autostart_desc": "Start TrustTunnel when Windows starts",
       "autostart_unknown": "The state could not be read. The app may still start at sign-in — check in Task Scheduler.",
       "autostart_scheduler_unavailable": "The Windows «Task Scheduler» service is not running. Start it.",
       "start_minimized": "Start minimized",
       "start_minimized_desc": "Hide window on launch, show only tray icon",
+      "dns_inside": "DNS leak protection",
+      "dns_inside_desc": "Your provider does not see which sites you open: Windows looks up their addresses only through the VPN",
+      "dns_inside_help": "Without it Windows may ask your provider's DNS for a site's address even with the VPN on. With it, names that only your router knows may not open; addresses such as 192.168.1.1 keep working. With Kill Switch on there are no leaks even without this setting.",
       "appearance_title": "Appearance",
       "appearance_description": "Interface theme and language",
       "theme": "Theme",
@@ -138,8 +126,30 @@
       "logging": "Collect logs",
       "logging_desc": "Save application events and VPN engine output to files",
       "logging_show_folder": "Show in folder",
+      "logging_clear": "Clear logs",
+      "logging_archive": "Save logs to an archive",
+      "logging_clear_title": "Clear logs?",
+      "logging_clear_message": "The app and engine logs will be emptied. The drop history stays.",
+      "logging_clear_confirm": "Clear",
+      "client_verbose": "Client verbose log",
+      "client_verbose_desc": "Records detailed VPN engine activity for troubleshooting. Turn it on while you look for a problem",
+      "client_verbose_on_note": "Verbose log is on",
+      "restart_title": "When should the setting apply?",
+      "restart_message": "The setting takes effect after a reconnect. You can reconnect now — the connection drops for a few seconds — or apply it at the next connect.",
+      "restart_now": "Reconnect now",
+      "restart_later": "At the next connect",
+      "restart_next_connect": "Saved. The setting applies the next time you connect",
+      "log_size": "Log size",
+      "log_size_desc": "How much space each log file may take",
+      "log_size_option": "{{mb}} MB",
+      "log_keep": "Keep logs",
+      "log_keep_desc": "After how many days old entries are deleted",
+      "log_keep_option_one": "{{count}} day",
+      "log_keep_option_few": "{{count}} days",
+      "log_keep_option_many": "{{count}} days",
+      "log_keep_option_other": "{{count}} days",
       "geodata_auto_update": "Update the routing database automatically",
-      "geodata_auto_update_desc": "GeoIP/GeoSite databases and group lists are refreshed in the background once a day"
+      "geodata_auto_update_desc": "GeoIP/GeoSite databases are refreshed in the background once a day, group lists too, but only while the VPN is on"
     },
     "autoMode": {
       "title": "Auto mode",
@@ -151,10 +161,10 @@
       "notifications_desc": "Show a notification on connect, disconnect, reconnect, link recovery and VPN auto-switch",
       "notifications_help": "The app's own notification (not the Windows system toast): it appears in the bottom-right corner of the screen even when the window is closed or minimized to tray, independent of the system notification settings.",
       "failover_label": "Switch to another server when the connection is lost",
-      "failover_desc": "If the connection drops, the app moves on to the next server in the list below straight away — it does not retry the current one",
+      "failover_desc": "If the connection drops, the app first tries the same server once more, if it answers, then the others in a circle, starting with the next one, each once",
       "failover_help": "A switch happens only on a real loss of connection — speed and ping are not measured. The app never returns to the previous server on its own: when it works again, switch back by hand.",
       "order_label": "Switching order",
-      "order_help": "Top to bottom — the app will try the servers in this order. Change it by dragging a row or with the ↑ ↓ arrows on the selected row.",
+      "order_help": "The app first tries the lost server, if it answers, then the others in a circle, starting after it, each once. Change the order by dragging a row or with the ↑ ↓ arrows on the selected row.",
       "failover_list_aria": "Server switching order",
       "reorder_row_roledescription": "movable row",
       "reorder_instructions": "The up and down arrows move the selected row by one position.",
@@ -179,18 +189,23 @@
   "messages": {
     "config_required": "Please select a configuration file or set up a server first",
     "settings_saved": "Settings saved",
+    "logs_cleared": "Logs cleared",
+    "logs_archive_saved": "Log archive saved",
+    "logs_archive_failed": "Could not save the log archive. Choose another folder and try again.",
+    "logs_clear_failed": "Could not clear the logs. Close them in other programs and try again.",
+    "saved_reconnect_failed": "Settings saved, but reconnecting failed.",
     "settings_save_failed": "Could not save the setting. Please try again.",
     "settings_autostart_needs_program_files": "To turn autostart on, install the program into «Program Files».",
     "settings_autostart_acl_unknown": "The program's folder could not be checked. Please try again.",
     "settings_autostart_scheduler_unavailable": "The Windows «Task Scheduler» service is not running — autostart cannot be changed without it. Start the service and try again.",
     "config_file_deleted": "Config deleted",
     "config_file_restored": "Config loaded",
-    "specify_config_path": "Specify config path...",
     "vpn_connected": "VPN connected",
     "vpn_disconnected": "VPN disconnected",
     "connect_cancelled": "Connection cancelled",
     "auto_switched": "Switched automatically — now \"{{name}}\"",
     "auto_switched_unnamed": "Switched automatically to another server",
+    "reconnect_superseded": "Reconnect cancelled: the connection changed in the meantime (for example, it started recovering on its own). Try again.",
     "auto_connect_no_target": "Auto-connect has no server to connect to yet. Connect once manually and it will remember"
   },
   "errors": {
@@ -203,6 +218,7 @@
     "connection_refused": "Server refused connection. Check if VPN service is running on the server.",
     "connect_timeout": "Couldn't connect. Check the server and your internet connection.",
     "reconnect_gave_up": "Couldn't reconnect",
+    "wait_for_reconnect": "The connection is being restored. Try again when it is back.",
     "failover_exhausted": "No server answered. Check your servers or try again.",
     "recovery_timeout": "Couldn't restore the connection. Check your internet connection.",
     "no_internet": "No internet connection. Check your network.",
@@ -213,6 +229,8 @@
     "routing_data_unavailable": "Could not download the site lists. Try connecting again to retry the download.",
     "config_outside_data_dir": "This server's configuration file is outside the folder where the application keeps its data, so the connection was cancelled — the server was never contacted. Add the server again so the app stores the config in its own data folder.",
     "core_server_unreachable": "The server is not responding. Check the server address and that the VPN service is running on it.",
+    "core_server_unreachable_http2": "Could not connect to the server over HTTP/2. Check its address and that the VPN service is running on it. If it is not a relay, try HTTP/3.",
+    "core_server_silent_http2": "The server accepts the connection but does not answer over HTTP/2. Usually the internet provider restricts access to it. If it is not a relay, try HTTP/3.",
     "core_certificate_failed": "The server's certificate failed verification.",
     "core_certificate_not_yet_valid": "The VPN server's certificate is not valid yet. Check the date and time on your computer. If they are correct, contact the server administrator.",
     "core_version_mismatch": "The application and VPN engine versions do not match. Reinstall the application using the complete installer.",
@@ -224,12 +242,103 @@
     "panelCrash": "An error occurred in the {{panel}} panel. Other panels still work.",
     "retry": "Try again",
     "download_logs": "Download logs",
-    "go_home": "Go home"
+    "go_home": "Go home",
+    "copy_details": "Copy details",
+    "details_copied": "Details copied",
+    "action": {
+      "generic": "The action failed",
+      "duplicate_config": "Could not duplicate the connection",
+      "delete_config": "Could not delete the connection",
+      "rename_config": "Could not rename the connection",
+      "add_user": "Could not add the user",
+      "update_user": "Could not save the user changes",
+      "delete_user": "Could not delete the user",
+      "load_user_link": "Could not get the connection link",
+      "download_user_config": "Could not save the connection file",
+      "load_user_config": "Could not load the user settings",
+      "renew_cert": "Could not renew the certificate",
+      "load_cert": "Could not load the certificate details",
+      "check_cert": "Could not check the server certificate",
+      "ssh_connect": "Could not connect to the server",
+      "forget_host_key": "Could not forget the server key.",
+      "server_action": "Could not complete the server action",
+      "uninstall_server": "Could not remove TrustTunnel from the server",
+      "save_settings": "Could not save the settings",
+      "load_settings": "Could not load the settings",
+      "load_routing_list": "Could not load the list for routing",
+      "export_rules": "Could not export the rules",
+      "import_rules": "Could not import the rules",
+      "import_config": "Could not import the connection",
+      "download_geodata": "Could not update the geodata",
+      "open_config_folder": "Could not open the connection folder",
+      "load_server_config": "Could not load the server settings",
+      "load_server_stats": "Could not get server statistics",
+      "load_server_logs": "Could not load the server log",
+      "save_server_logs": "Could not save the server log",
+      "set_server_verbose": "Could not switch the detailed server log",
+      "unban_ip": "Could not unban the address",
+      "check_server": "Could not check the server",
+      "install_server": "Could not install TrustTunnel on the server",
+      "save_config_as": "Could not save the connection file"
+    },
+    "save_failed_not_reconnected": "Could not save the settings. The VPN was not reconnected.",
+    "profile_read_failed": "Could not read the connection file: another program is holding it or it was removed. Changes were not saved.",
+    "profile_parse_failed": "The connection file is damaged. Changes were not saved.",
+    "config_not_found": "This connection can no longer be found",
+    "link_blocked": "The app opens only secure https:// links. This link was not opened.",
+    "link_open_failed": "Could not open the link in the browser.",
+    "config_folder_missing": "The connection folder was not found",
+    "config_folder_open_failed": "Could not open File Explorer",
+    "settings_unreadable": "The app settings file is damaged or in use by another program. The change was not saved.",
+    "uninstall_site_busy": "A site step is still running on this server. Wait for it to finish and try the removal again. The server was not changed.",
+    "copy_details_failed": "Could not copy the details",
+    "copy_failed": "Could not copy",
+    "copy_text": "Copy text",
+    "session_override_failed": "Not connected: the protection of this connection could not be turned on. Try again",
+    "profile_password_missing": "The password for this connection is not on this computer",
+    "profile_endpoint_changed": "The server in this connection was changed outside the app, so the password was not sent"
+  },
+  "failover": {
+    "exhausted_title_one": "Could not connect to any of the {{count}} server",
+    "exhausted_title_few": "Could not connect to any of the {{count}} servers",
+    "exhausted_title_many": "Could not connect to any of the {{count}} servers",
+    "exhausted_title_other": "Could not connect to any of the {{count}} servers",
+    "exhausted_title_single": "Could not connect to the server",
+    "exhausted_none": "Could not connect: there are no suitable servers",
+    "retry": "Retry",
+    "removed_server": "Removed server",
+    "retry_refused_live": "A connection is already active or being restored, so it cannot be retried now",
+    "retry_refused_unavailable": "Cannot retry: the last server attempt is no longer available",
+    "reason": {
+      "no_answer": "the server did not answer within 5 seconds",
+      "server_unreachable": "the server is unreachable",
+      "no_traffic": "the connection carried no traffic",
+      "auth_failed": "wrong login or password",
+      "certificate_failed": "certificate error",
+      "adapter_failed": "Windows did not create the network adapter",
+      "protection_failed": "could not keep Kill Switch protection",
+      "profile_missing": "the profile file was not found",
+      "profile_invalid": "the profile file is damaged",
+      "profile_password_missing": "password not on this computer",
+      "profile_endpoint_changed": "server changed outside the app",
+      "other": "unknown error"
+    }
+  },
+  "dnsWarning": {
+    "title": "The profile has no DNS servers",
+    "body_router": "Kill Switch is on for \"{{server}}\" and the profile has no DNS servers. DNS requests for sites outside the «Direct» list will go through the VPN, so the DNS filter on your router will not apply to them. To use your own DNS, add it in the server settings.",
+    "body_nodns": "Kill Switch is on for \"{{server}}\", the profile has no DNS servers and the system DNS is not changed. Sites may not open. Add a DNS server in the server settings.",
+    "add_dns": "Add DNS",
+    "connect_anyway": "Connect anyway",
+    "dont_ask": "Don't ask again for this server"
   },
   "connection": {
     "noConfig": "No connection",
+    "enable_http3": "Turn on HTTP/3 and connect",
     "revert": {
-      "body": "Switch failed. Connection to «{{name}}» restored.",
+      "title": "Could not switch to «{{name}}»",
+      "title_unnamed": "The switch failed",
+      "body": "The connection to «{{name}}» is back.",
       "fallback_name": "the previous server"
     },
     "secondVpn": {
@@ -237,7 +346,7 @@
     },
     "empty": {
       "heading": "No configs",
-      "body": "Import a ready config from a file or a link."
+      "body": "Add the link or the file from whoever gave you access. Your own server is set up on the \"Control Panel\" tab."
     },
     "import": {
       "cta": "Import config",
@@ -251,6 +360,7 @@
       "link_supported_hint": "trusttunnel:// links are also supported",
       "error_invalid_file": "Could not read the file. Check that the config is valid.",
       "error_invalid_link": "The link is broken or is not a tt:// or trusttunnel:// link.",
+      "error_subscription_link": "Subscription links are not supported yet. Use a regular tt:// server link.",
       "partial_ok_failed": "Added {{ok_plural}}, failed — {{failed}}.",
       "all_failed": "Could not add any config out of {{total}}.",
       "reason_invalid_file": "could not read the file",
@@ -264,6 +374,11 @@
     },
     "list": {
       "add": "Add config"
+    },
+    "http2_notice": {
+      "switched_title": "Switched to HTTP/2",
+      "switched_body": "The connection moved to HTTP/2 because HTTP/3 worked poorly. Nothing to do.",
+      "dismiss_aria": "Close the notice"
     },
     "refresh_pings": "Refresh ping",
     "card": {
@@ -316,10 +431,23 @@
       "credentials_address_aria": "Server address (read-only)",
       "credentials_login_aria": "Login (read-only)",
       "credentials_password_aria": "Configuration password (read-only)",
+      "password_aria": "Configuration password",
+      "password_not_saved": "No password saved",
+      "password_read_failed": "Could not read the password",
+      "password_missing_help": "The password is not on this computer. Type it and save.",
+      "endpoint_changed_help": "The server in this connection was changed outside the app. If you did it, type the password and save. If not, delete the connection and add it again.",
       "help_protocol": "How the connection is disguised. HTTP/2 is more stable and compatible; HTTP/3 (QUIC) is faster on unstable networks but is sometimes blocked. If unsure, keep HTTP/2.",
       "help_dns": "Which DNS to use inside the tunnel. Plain (8.8.8.8), DoT (tls://1.1.1.1:853) and DoH (https://dns.example/dns-query) are supported. One per line.",
       "kill_switch_desc": "Cuts the internet if the VPN drops suddenly — so traffic never leaks around the tunnel.",
-      "anti_dpi_desc": "Disguises traffic to bypass deep packet inspection (DPI) systems.",
+      "lan_access": "Local network access",
+      "lan_access_desc": "Router, printers and other home devices stay reachable with Kill Switch on",
+      "lan_needs_kill_switch": "Available only with Kill Switch on, the saved value is not changed",
+      "kill_switch_session_on": "On for this connection right now",
+      "lan_session_on": "Allowed for this connection right now",
+      "lan_session_off": "Blocked for this connection right now",
+      "http2_session_on": "HTTP/2 for this connection right now",
+      "http3_hint": "In Russia, providers often slow HTTP/3 to servers abroad. If the connection is slow, choose HTTP/2.",
+      "anti_dpi_desc": "If the server does not answer, a second try hides its name from some of the provider's filters.",
       "post_quantum_desc": "Extra encryption resistant to quantum-computer attacks.",
       "ipv6_desc": "IPv6 address support inside the tunnel.",
       "load_error": "Could not read the config. The file is corrupt — close and import the config again.",
@@ -338,8 +466,7 @@
       "body": "The config “{{name}}” will be deleted permanently.",
       "body_active": "The VPN will disconnect first, then the config “{{name}}” will be deleted.",
       "confirm": "Delete",
-      "confirm_active": "Disconnect and delete",
-      "cancel": "Cancel"
+      "confirm_active": "Disconnect and delete"
     },
     "snackbar": {
       "config_added": "Config added",
@@ -347,7 +474,8 @@
       "config_duplicated": "Config copy created",
       "config_deleted": "Config deleted",
       "link_copied": "Link copied to clipboard",
-      "config_already_gone": "This configuration is already gone — its file has been deleted from disk"
+      "config_already_gone": "This configuration is already gone — its file has been deleted from disk",
+      "sites_left_out": "The list of sites in the config was not taken over, the rules of the Routing tab apply. Add the sites there."
     },
     "qr": {
       "title": "Configuration QR code",
@@ -369,9 +497,10 @@
       "check": "Checking environment",
       "update": "System update",
       "install": "Installing TrustTunnel",
-      "configure": "Endpoint configuration",
+      "configure": "Server configuration",
       "service": "Starting service",
       "security": "Server protection",
+      "site": "Connecting the site",
       "export": "Exporting config",
       "save": "Saving",
       "done": "Done"
@@ -411,6 +540,7 @@
       "server_ready": "Server is ready for setup",
       "not_found_can_install": "TrustTunnel not found — can install from scratch",
       "continue_setup": "Continue setup",
+      "uninstall_relay": "This server has a relay. Remove it first in the control panel, on the Service tab: after the uninstall the app can no longer do it.",
       "uninstall_consequences": "Only what we installed will be removed:\n• TrustTunnel itself and all its settings;\n• the server's TLS certificate;\n• the certificate auto-renewal task;\n• the firewall rule we added.\n\nSystem packages (curl, certbot) and your other data are NOT touched.\n\nThe current VPN connection will be terminated."
     },
     "uninstalling": {
@@ -435,7 +565,7 @@
       "dns_record_help_no_host": "A record for domain → Server IP, port 80 open",
       "email_label": "Notification email",
       "email_invalid": "Enter a valid email",
-      "certificate_email_help": "Optional · for certificate renewal notifications",
+      "certificate_email_help": "Used to register with Let's Encrypt",
       "advanced_settings": "Advanced settings",
       "listen_address_label": "Listen address",
       "listen_address_help": "Leave default if unsure",
@@ -449,19 +579,33 @@
       "cert_chain_path_help": "Full path to cert.pem file on the server",
       "cert_key_path": "Private key path",
       "cert_key_path_help": "Full path to key.pem file on the server",
-      "auth_failure_label": "Response on failed authorization",
-      "auth_failure_407": "407 (default)",
+      "auth_failure_label": "Response to requests without a password",
+      "auth_failure_404": "404",
+      "auth_failure_403": "403",
       "auth_failure_405": "405",
-      "auth_failure_help": "Which HTTP code to return on failed authorization — disguises the presence of a VPN. Default 407.",
+      "auth_failure_407": "407",
+      "auth_failure_404_hint": "As if the page does not exist: the server looks like an ordinary website",
+      "auth_failure_403_hint": "Access denied, like a closed website",
+      "auth_failure_405_hint": "Method not allowed",
+      "auth_failure_407_hint": "Asks for proxy login: reveals that this is a proxy",
+      "auth_failure_help": "What the server answers to browsers and scanners without a password. VPN connections always get 407, so a wrong password in the app is recognised as before.",
+      "auth_failure_default_note": "Default: 404",
+      "auth_failure_site_note": "While camouflage is on, browsers see the site and this choice does not change their answer.",
+      "camouflage_title": "Site camouflage",
+      "camouflage_label": "Show strangers an ordinary website",
+      "camouflage_description": "Robots and casual visitors will see a believable website instead of an empty page, and traffic to the server gets an ordinary explanation. Off by default. You can also turn it on later, on the Service tab.",
+      "camouflage_unavailable": "This needs a domain with a real certificate. Choose Let's Encrypt and enter a domain.",
       "le_domain_invalid": "Let's Encrypt needs a public domain. Addresses like .local/.test are not supported.",
       "username_taken": "A user with this name already exists on the server",
       "first_user_advanced_label": "Advanced",
       "first_user_advanced_banner": "Optional — fill in only the fields marked *; everything else can be changed later in «Users»."
     },
     "deploying": {
-      "title": "Installing TrustTunnel...",
+      "title": "Installing TrustTunnel…",
       "description": "This may take a few minutes",
-      "cancelling": "Cancelling installation...",
+      "cancelling": "Cancelling installation…",
+      "cancelling_title": "Cancelling the install",
+      "cancelling_line": "Putting the server back as it was.",
       "overall_progress": "Overall progress",
       "finalizing": "Finishing up…"
     },
@@ -471,7 +615,8 @@
       "config_file_label": "Configuration file:",
       "go_to_panel": "Go to Control Panel",
       "add_config": "Add config",
-      "reachability_warning": "Could not reach port 443 from outside. The server may still be starting up — wait a minute and try connecting. If that doesn't help, check whether port 443/tcp is open in your VPS firewall / Security Group."
+      "reachability_warning": "Could not reach port 443 from outside. The server may still be starting up — wait a minute and try connecting. If that doesn't help, check whether port 443/tcp is open in your VPS firewall / Security Group.",
+      "camouflage_failed": "The VPN is installed. Camouflage could not be enabled; you can enable it later on the Service tab."
     },
     "error": {
       "title": "Something went wrong",
@@ -479,6 +624,8 @@
       "possible_cause": "Possible cause",
       "hint_dns": "The DNS record (A record) for the domain does not point to the server IP address. Add an A record in your domain control panel and wait 5–10 minutes.",
       "hint_letsencrypt": "Let's Encrypt could not issue a certificate. Make sure the domain points to the server and port 80 is open.",
+      "hint_letsencrypt_rate_limit": "The weekly Let's Encrypt limit for this domain is used up. Try again after {{time}} or use another subdomain.",
+      "hint_letsencrypt_rate_limit_no_time": "The weekly Let's Encrypt limit for this domain is used up. Try again later or use another subdomain.",
       "hint_port_in_use": "Port 443 is already in use by another process. Open a terminal on the server and check who's listening: sudo ss -tlnp | grep :443 — then stop that service or use a separate VPS.",
       "hint_port_held_by": "Port 443 is held by «{{process}}» — TrustTunnel cannot run alongside it. Options: stop «{{process}}» (sudo systemctl stop {{process}}), move it to another port, or use a separate VPS for TrustTunnel.",
       "hint_port_80": "Port 80 must be open and not occupied by another service (nginx, apache) to obtain a certificate.",
@@ -486,15 +633,23 @@
       "switch_to_selfsigned": "Switch to self-signed",
       "reinstall": "Reinstall",
       "hint_port_80_refused": "Your VPS replied «Connection refused» on port 80 — the packet got through, but nothing is listening. Likely nginx/apache holds 443 with no forward on 80. Before certbot: sudo systemctl stop nginx (or apache2), then retry. After certbot succeeds you can bring nginx back up.",
-      "hint_port_80_timeout": "Let's Encrypt's external probe to your VPS on port 80 timed out — a firewall is dropping inbound packets. Check: (1) sudo ufw allow 80/tcp on the server, (2) iptables -L INPUT, (3) Inbound rules in your VPS provider panel (AWS Security Group / DigitalOcean / Selectel — port 80/tcp must be open for 0.0.0.0/0). This is NOT a Let's Encrypt rate limit — it's the server being unreachable from the internet.",
+      "hint_port_80_timeout": "Let's Encrypt could not reach port 80 of your server: a firewall drops incoming connections. Open port 80 (TCP) to all addresses in your hosting panel, in the rules for incoming connections (Security Group), and on the server itself: sudo ufw allow 80/tcp. This is not a limit of Let's Encrypt: the server cannot be reached from the internet.",
       "hint_unreachable": "Server unreachable. Verify the IP address is correct, the server is running and not blocking connections from your network.",
       "hint_auth_failed": "SSH authentication error. Check your username and password.",
-      "hint_config_diverges": "This is not an install error: the server still has a config from a previous version. «Reinstall» will overwrite it with your settings, while users and their passwords are preserved.",
       "details_show": "Details",
       "details_hide": "Hide",
       "logs_region_label": "Install log",
       "copy_logs_tooltip": "Copy logs",
-      "back_to_settings": "Back to settings"
+      "back_to_settings": "Back to settings",
+      "site_busy": {
+        "lead": "A previous site change on this server has not finished yet, so the install did not start. The server was not changed.",
+        "waiting": "The server finishes the change or restores the previous settings on its own. Checking every 15 seconds, {{time}} so far.",
+        "done": "The site change has finished. You can continue the install.",
+        "stopped": "The change is taking longer than usual. Check the server again a little later.",
+        "needs_restore": "The site change did not finish on its own. Open this server in the app: «Service» tab, «Website camouflage» card, «Restore the previous settings».",
+        "check_now": "Check now",
+        "continue": "Continue the install"
+      }
     },
     "recovery": {
       "title": "Installation not finished",
@@ -512,17 +667,7 @@
       }
     },
     "import": {
-      "title": "Import Configuration",
-      "from_file": "From file",
-      "from_file_desc": "Select a .toml configuration file from disk",
-      "from_link": "From link",
-      "from_link_desc": "Paste a trusttunnel:// link",
-      "import_button": "Import",
-      "paste_clipboard": "Paste",
-      "invalid_link": "Invalid link. Use trusttunnel://... format",
-      "clipboard_invalid": "No TrustTunnel config or link found in clipboard",
-      "clipboard_error": "Failed to read clipboard",
-      "deeplink_received": "Configuration link received — review it and click «Import»"
+      "title": "Import Configuration"
     }
   },
   "routing": {
@@ -562,6 +707,7 @@
     "mode_general_description": "Mode: Everything via VPN. Domains below will go direct, all other traffic — through VPN.",
     "directTitle": "Direct",
     "directDescription": "Traffic to these addresses will bypass the VPN tunnel. A domain means the site itself and all of its subdomains.",
+    "directDnsHint": "If a site from the «Direct» list does not open or the browser reports a DNS error, turn off «Secure DNS» in the browser.",
     "proxyTitle": "Via VPN",
     "proxyDescription": "Traffic to these addresses will be routed through the VPN tunnel. A domain means the site itself and all of its subdomains.",
     "redundantHint": "This is already the default behavior in the current mode. Entries are saved and will apply when the mode is switched.",
@@ -623,7 +769,9 @@
       "done": "Done!",
       "parsing": "Parsing categories...",
       "downloaded": "{{file}} downloaded",
-      "retry": "Retrying..."
+      "retry": "Retrying...",
+      "list_too_large": "The list was not updated: the file is too large, the previous one is in use",
+      "list_too_large_no_previous": "The list is unavailable: the file is too large. Routing works without it"
     },
     "updateAvailable": "Update available!",
     "downloadGeoDataFirst": "Download geodata first",
@@ -660,7 +808,7 @@
     "reconnectConfirm": "Reconnect"
   },
   "about": {
-    "description": "VPN client for the TrustTunnel protocol. Deploy your own VPN server in one click, manage it remotely, and connect with traffic indistinguishable from regular HTTPS.",
+    "description": "VPN client for the TrustTunnel protocol. Deploy your own VPN server in one click, manage it remotely, and connect: the traffic looks like regular HTTPS.",
     "vibe_coding": "Built with vibe coding — an AI assistant writes code based on natural language task descriptions.",
     "app_info_title": "About the app",
     "up_to_date": "You are running the latest version",
@@ -680,6 +828,9 @@
     "download_progress": "Downloading update — {{percent}}%",
     "update_failed": "Could not update the application. Please try again later.",
     "update_failed_integrity": "The integrity of the downloaded file could not be confirmed. The update was cancelled.",
+    "update_failed_staging": "Could not prepare the update safely. Press «Download manually» to download the installer in your browser.",
+    "update_not_installed": "The update was not installed: a program file was in use. Please try again.",
+    "download_manually": "Download manually",
     "last_check": "Last successful check: {{when}}",
     "when_just_now": "just now",
     "when_minutes_one": "{{count}} minute ago",
@@ -716,35 +867,29 @@
     "preparing": "Preparing to install...",
     "launching": "Launching installer..."
   },
-  "units": {
-    "mbps": "Mbps"
-  },
-  "dashboard": {
-    "ping_history": "Ping",
-    "avg": "avg",
-    "no_data": "No data",
-    "speed_test": "Speed Test",
-    "run_test": "Test",
-    "run_speed_test": "Run speed test",
-    "speed_test_failed": "Speed test failed. Try again later.",
-    "session": "Session",
-    "uptime": "Uptime",
-    "errors": "Errors",
-    "network": "Network",
-    "ping_period": "last 10 min",
-    "no_config": "No configuration loaded",
-    "disconnected_title": "Dashboard",
-    "connect_to_see": "Connect to VPN to see monitoring data",
-    "server_title": "Server",
-    "server_stats": "Server",
-    "server_stats_hint": "Connect via Control Panel to see server stats",
-    "go_to_control": "Control Panel"
-  },
   "server": {
+    "forgetHostKey": {
+      "button": "Forget server key",
+      "forgotten": "Server key forgotten",
+      "done": "Server key forgotten. On the next connection, check the new fingerprint in the \"New SSH Server\" window."
+    },
     "unavailable": {
       "heading": "Server unavailable",
       "body": "Can't reach the server. Check that it is powered on and reachable over the network.",
-      "retry": "Retry"
+      "refused": "Could not sign in to the server",
+      "retry": "Retry",
+      "hostKeyChanged": {
+        "heading": "The server key has changed",
+        "body": "This happens after a server reinstall, but an intercepted connection looks the same. If you reinstalled the server, press \"Forget server key\", then \"Retry\" and check the new fingerprint in the \"New SSH Server\" window. If you did not, do not connect."
+      },
+      "hostKeyNotAccepted": {
+        "heading": "The server key was not confirmed",
+        "body": "The connection was stopped. Press \"Retry\" and check the fingerprint in the \"New SSH Server\" window."
+      },
+      "hostKeysUnreadable": {
+        "heading": "The server keys could not be read",
+        "body": "The connection was stopped: there is nothing to check the server key against. Press \"Forget server key\", then \"Retry\" and check the fingerprint in the \"New SSH Server\" window. The other servers will have to be confirmed again too."
+      }
     },
     "status": {
       "running": "Running",
@@ -819,12 +964,12 @@
       "custom_sni_allowed_ok": "Allowed by server",
       "custom_sni_not_in_allowlist": "SNI is not in the server's allowed_sni list — add it to hosts.toml or pick one of the options below",
       "custom_sni_suggestions_label": "Available SNIs from the server:",
-      "field_upstream_protocol": "Upstream protocol",
+      "field_upstream_protocol": "Protocol",
       "field_upstream_protocol_help": "Transport between client and server. HTTP/2 works everywhere; HTTP/3 is faster but blocked on some networks.",
-      "toggle_anti_dpi": "Anti-DPI protection",
-      "toggle_anti_dpi_help": "Unique prefix to bypass DPI (recommended)",
+      "toggle_anti_dpi": "Personal mark",
+      "toggle_anti_dpi_help": "Needed only for the limit by IP address: it tells the server who the user is. Give them a new link after turning it on. A provider may notice the mark, so leave it off unless you need it.",
       "toggle_skip_verify": "Skip certificate verification",
-      "toggle_skip_verify_warning": "For self-signed certificates. Use Let's Encrypt or Pin Certificate in production.",
+      "toggle_skip_verify_warning": "Only for self-signed certificates. Pinning the certificate or issuing one from Let's Encrypt is safer.",
       "toggle_skip_verify_help": "The client won't verify the server's TLS certificate. Only for self-signed certificates.",
       "toggle_pin_cert": "Pin endpoint certificate",
       "toggle_pin_cert_needs_sni": "Enter the endpoint domain into Custom SNI first",
@@ -846,7 +991,7 @@
       "cert_fetch_error_timeout": "Timeout (10s) — endpoint did not respond",
       "cert_fetch_error_tls_handshake": "TLS handshake failed — endpoint is not serving HTTPS on this port",
       "cert_fetch_error_invalid_response": "Server returned an invalid response",
-      "cert_fetch_error_generic": "Certificate fetch error: {{error}}",
+      "cert_fetch_error_generic": "Could not load the certificate",
       "cert_system_verifiable_hint": "Certificate is publicly trusted (Let's Encrypt or a commercial CA). Pinning is not required — the system trust store verifies the chain. Pinning forces a new deeplink every time the certificate rotates.",
       "cert_fp_copy_aria": "Copy fingerprint",
       "cert_fp_copied": "Copied",
@@ -857,9 +1002,10 @@
       "dns_err_shell_chars": "Disallowed characters (;, &, |, $, etc.)",
       "dns_err_ipv4_octet_range": "Invalid IPv4 (each octet must be 0–255)",
       "dns_err_invalid_format": "Not recognized as IP or hostname",
+      "dns_err_invalid_stamp": "Invalid sdns:// DNS stamp",
       "cidr_label": "CIDR access restriction",
       "cidr_empty_any": "Leave empty for no IP restriction",
-      "cidr_requires_anti_dpi": "Enable «Anti-DPI protection» — without a unique prefix the server cannot distinguish this user from others to apply the restriction.",
+      "cidr_requires_anti_dpi": "Turn on the personal mark first",
       "cidr_invalid": "Invalid CIDR (octets 0-255, prefix 0-32)",
       "cidr_zero_all": "Explicit allow-all (0.0.0.0/0)",
       "cidr_octet_1": "First IP octet",
@@ -871,9 +1017,8 @@
       "rotate_password_title": "Change password",
       "rotate_password_warning": "Old deeplinks for this user will stop working after the password change.",
       "rotate_password_required": "Enter a new password",
-      "rotate_password_confirm": "Change password",
       "rotate_new_password_placeholder": "New password",
-      "regenerate_deeplink_warning": "Old deeplinks for this user will stop working after saving.",
+      "new_link_note": "The changes go into a new link: give it to the user. Old links keep their previous settings.",
       "user_added_advanced": "User \"{{user}}\" added with deeplink",
       "user_updated": "User \"{{user}}\" settings saved",
       "add_user_advanced": "Add user",
@@ -883,12 +1028,31 @@
       "add_error_ssh_export_failed": "The user may be PARTIALLY created: credentials.toml was updated but the endpoint CLI crashed generating the deeplink. Close this dialog, refresh the list. If the user appeared — delete and retry, or open Edit to regenerate the deeplink.",
       "add_error_hostname_invalid": "Invalid endpoint hostname. Check the server configuration.",
       "add_error_sni_not_allowed": "Custom SNI \"{{sni}}\" is not on the server's allowed list. Either pick a domain from `allowed_sni` in hosts.toml, or leave the field empty — no partial changes remain, you can retry.",
-      "add_error_rolled_back": "Add was rolled back — no partial changes remain. Fix the form and try again. Details: {{detail}}",
+      "add_error_rolled_back": "Add was rolled back — no partial changes remain. Fix the form and try again.",
       "user_removed_externally": "User «{{user}}» was removed on the server while the edit window was open. Close this dialog and refresh the users list."
     },
     "logs": {
-      "copy": "Copy",
-      "copied": "Logs copied to clipboard",
+      "verbose": "Detailed server log",
+      "verbose_desc": "Records the details of every connection so a drop can be explained. Switching it on or off restarts the server.",
+      "level_by_hand": "Log level set by hand on the server: {{level}}",
+      "level_unknown": "unknown",
+      "status_failed": "Could not read the server log settings",
+      "status_retry": "Retry",
+      "restart_title": "Restart the server?",
+      "restart_message": "The server will restart and connections to it will drop for a few seconds",
+      "restart_chain": "This is the entry of a server chain: the link through the chain will drop too",
+      "restart_confirm": "Restart",
+      "restart_slow": "The server is taking longer than usual to restart — check its state",
+      "vpn_busy": "The server log was not switched: the connection is busy. Try again in a moment",
+      "window_mode": "Log for the time of the drop",
+      "window_recent": "Latest lines",
+      "window_period": "Period",
+      "window_skew": "The server clock differs from the PC clock by {{seconds}} s",
+      "window_failed": "Could not read the server log for this time",
+      "window_empty": "No server log entries for this time. At the normal level the server writes almost nothing; turn on the detailed server log to investigate drops like this",
+      "window_truncated": "Only the end of the journal is shown: there are more entries for this time than fit",
+      "window_mode_aria": "Log mode",
+      "near_drop_prefix": "Near-drop",
       "card": {
         "title": "Server Logs",
         "last_update": "Last updated: {{time}}",
@@ -913,15 +1077,8 @@
       }
     },
     "config": {
-      "error": "Failed to load: {{error}}",
-      "restart_disrupt_high": "Will interrupt active connections",
-      "restart_disrupt_low": "Will restart the service",
-      "dirty_banner": "You have {{count}} unsaved changes",
-      "dirty_banner_label": "You have {{count}} unsaved changes",
-      "apply_settings": "Apply settings",
-      "discard_changes": "Discard changes",
-      "quick_settings_title": "Quick settings",
-      "confirm_save_title": "Apply settings?",
+      "empty_file": "The file is empty",
+      "error": "Load error",
       "error_load": "Failed to load configuration. Try again or re-enter SSH credentials.",
       "error_listen_address_empty": "Address required",
       "error_listen_address_too_long": "Address too long (max 64 characters)",
@@ -933,40 +1090,14 @@
       "error_path_too_long": "Path too long (max 255 characters)",
       "error_path_format": "Path must start with /",
       "error_path_invalid": "Path contains invalid characters",
-      "error_auth_status_code": "Allowed values: 405 or 407",
+      "error_auth_status_code": "Allowed values: 403, 404, 405 or 407",
       "error_sni_format": "Invalid domain format",
       "error_sni_spaces": "Domain cannot contain spaces",
       "error_sni_ascii_only": "Domain must contain only ASCII characters",
       "error_sni_too_long": "Domain too long (max 253 characters)",
-      "save_and_leave": "Save and leave",
-      "discard_and_leave": "Discard and leave",
-      "stay": "Stay",
-      "credentials_readonly_notice": "This file is edited in Users tab",
       "edit_in_users": "Edit in Users",
-      "confirm_save_desc": "The service will restart. Active connections drop for approximately 5 seconds.",
-      "confirm_save_disrupt_desc": "These changes will disconnect active VPN users. Service will restart with new settings.",
-      "confirm_apply": "Apply changes",
-      "disrupt_warning": "These changes will disconnect active VPN users",
-      "partial_save_error": "Saved {{n}}/{{total}}, error in {{file}}. Service not restarted.",
-      "retry_save": "Retry save",
       "docs_link": "TrustTunnel documentation",
-      "unsaved_title": "Unsaved changes",
-      "unsaved_desc": "Leave tab? Unsaved changes will be lost.",
-      "delete_host": "Delete host {{hostname}}",
-      "delete_rule": "Delete rule {{index}}",
-      "min_one_host": "Server requires at least 1 main host",
-      "info_for": "Description for field {{key}}",
-      "diff_col_file": "File",
-      "diff_col_field": "Field",
-      "diff_col_before": "Before",
-      "diff_col_after": "After",
-      "empty_array": "No entries",
-      "empty_array_body": "Add the first entry.",
-      "empty_credentials": "No users",
-      "empty_credentials_body": "Users are added in the Users tab.",
       "error_listen_address": "Invalid format. Use 0.0.0.0:443 or [::]:443",
-      "unknown_field_badge": "new upstream field",
-      "unknown_field_desc": "No description — update the GUI",
       "field_desc": {
         "vpn": {
           "listen_address": "Address and port the server listens on",
@@ -983,7 +1114,8 @@
           "ping_enable": "Enable health check (ping) endpoint",
           "ping_path": "Ping endpoint URL path (e.g. /ping)",
           "speedtest_path": "Speedtest endpoint URL path (e.g. /speedtest)",
-          "auth_failure_status_code": "HTTP status code on auth failure (407 or 405)",
+          "auth_failure_status_code": "HTTP status code on auth failure (407, 405, 404 or 403)",
+          "non_connect_auth_failure_status_code": "HTTP code for requests without a password, except VPN connections (407, 405, 404 or 403); if unset, auth_failure_status_code is used",
           "log_level": "Log level: trace, debug, info, warn, error",
           "listen_protocols": {
             "http1": {
@@ -1038,7 +1170,7 @@
             "hostname": "Server domain name for TLS SNI",
             "cert_chain_path": "Path to TLS certificate chain file",
             "private_key_path": "Path to TLS private key file",
-            "allowed_sni": "List of SNI domains for anti-DPI decoration (Phase 14.1)"
+            "allowed_sni": "Names under which the server accepts connections (Custom SNI)"
           },
           "ping_hosts": {
             "hostname": "Domain name for ping endpoint",
@@ -1059,7 +1191,7 @@
         "rules": {
           "rule": {
             "cidr": "IP range in CIDR notation (e.g. 192.168.1.0/24)",
-            "client_random_prefix": "Anti-DPI prefix for a specific user (managed in Users tab)",
+            "client_random_prefix": "The user's personal mark (set in the Users tab)",
             "action": "Action: allow = permit, deny = block"
           }
         },
@@ -1081,12 +1213,10 @@
       "renew": "Renew Certificate",
       "renewed": "Certificate renewed successfully",
       "renew_confirm_message": "The TLS certificate renewal will be attempted. This may take some time.",
-      "error": "Failed to load: {{error}}",
+      "error": "Certificate error",
       "error_certbot_failed": "Certificate renewal failed. Check server logs for details.",
       "error_rate_limit": "Certificate was recently renewed. Let's Encrypt limits renewals — try again later.",
       "error_with_code": "Certificate renewal failed (code {{code}}). Details below.",
-      "error_generic": "Renewal error: {{detail}}",
-      "renew_error_details_label": "Error details",
       "self_signed": "Self-signed",
       "lets_encrypt": "Let's Encrypt",
       "unknown": "Unknown",
@@ -1110,28 +1240,11 @@
     },
     "security": {
       "fail2ban": {
-        "title": "Fail2ban",
-        "desc": "Blocks IPs after repeated failed authentication attempts.",
-        "not_installed": "Not installed",
-        "installed_inactive": "Installed (inactive)",
-        "active": "Active",
         "install": "Install & enable Fail2ban",
         "uninstall": "Uninstall Fail2ban",
         "stop": "Stop Fail2ban",
         "start": "Start Fail2ban",
-        "currently_banned": "Banned (now)",
-        "total_banned": "Total banned",
-        "banned_ips": "Banned IPs",
-        "no_banned": "No IPs currently banned",
-        "unban": "Unban",
-        "ban_ip_placeholder": "IP address",
         "ban": "Ban IP",
-        "maxretry": "Max retries",
-        "bantime": "Ban time",
-        "findtime": "Find time",
-        "save": "Save settings",
-        "show_logs": "Show log",
-        "hide_logs": "Hide log",
         "modal_title": "Fail2ban configuration",
         "tabs_aria": "Fail2ban settings and activity",
         "tabs": {
@@ -1164,10 +1277,6 @@
           "preset_applied_custom": "Custom configuration applied",
           "ip_unbanned": "IP {{ip}} unbanned"
         },
-        "custom_dirty_aria": "Unsaved changes",
-        "close_dirty_title": "Close without applying?",
-        "close_dirty_message": "You have unsaved changes in custom mode. Closing now will discard them.",
-        "close_dirty_confirm": "Close without applying",
         "strict_confirm_title": "Apply «Strict» protection?",
         "strict_confirm_message": "The Strict preset bans IPs for 1 hour after 3 failed attempts. Scripts or CI making frequent SSH connections may be locked out. Continue?",
         "strict_confirm_action": "Apply «Strict»",
@@ -1191,21 +1300,12 @@
         "stop_confirm_action": "Disable"
       },
       "firewall": {
-        "title": "Firewall (UFW)",
-        "desc": "Controls which ports accept incoming connections.",
         "not_installed": "Not installed",
-        "inactive": "Installed (inactive)",
-        "active": "Active",
-        "default_in": "Incoming",
-        "default_out": "Outgoing",
-        "current_ssh": "Current SSH port",
-        "vpn_port": "VPN port (from vpn.toml)",
         "rules": "Rules",
         "no_rules": "No rules",
         "delete": "Delete",
-        "delete_ssh_protected": "Can't delete — this is the active SSH connection port",
+        "delete_ssh_protected": "Can't delete: the SSH login depends on this rule",
         "add_rule": "Add rule",
-        "add_rule_title": "New firewall rule",
         "port_label": "Port",
         "proto_label": "Protocol",
         "from_label": "Source",
@@ -1213,15 +1313,6 @@
         "action_label": "Action",
         "any": "Any",
         "install": "Install & enable firewall",
-        "uninstall": "Uninstall firewall",
-        "stop": "Disable firewall",
-        "start": "Enable firewall",
-        "http_mode_title": "Port 80 (HTTP) for cert renewal",
-        "http_mode_always": "Always open",
-        "http_mode_renewal": "Open only during renewal (recommended)",
-        "warn_lockout": "SSH port {{port}} will be allowed before enabling — your current connection is safe.",
-        "show_logs": "Show log",
-        "hide_logs": "Hide log",
         "modal_title": "Firewall configuration",
         "modal_summary_title": "Current rules",
         "toggle_disable_confirm_title": "Disable Firewall?",
@@ -1244,6 +1335,9 @@
       },
       "summary": {
         "configure_button": "Configure",
+        "checking": "Checking state…",
+        "unread": "Could not check the state",
+        "retry": "Try again",
         "status_active": "Active",
         "status_inactive": "Inactive",
         "status_not_installed": "Not installed",
@@ -1270,9 +1364,9 @@
       },
       "snack": {
         "fail2ban_installed": "Fail2ban installed and active",
+        "fail2ban_installed_settings_kept": "Fail2ban is active. The server already had protection settings of its own, they were kept",
         "fail2ban_uninstalled": "Fail2ban removed",
         "firewall_enabled": "Firewall enabled",
-        "firewall_disabled": "Firewall disabled",
         "rule_added": "Firewall rule added",
         "rule_deleted": "Firewall rule #{{n}} deleted",
         "ip_banned": "IP {{ip}} banned",
@@ -1293,19 +1387,10 @@
         "comment_bad_chars": "Comment cannot contain \" ` $ \\ or newlines",
         "ip_invalid": "Invalid IP address",
         "generic_rule_rejected": "Rule rejected — check port, source and comment",
-        "refuse_delete_ssh": "Can't delete the active SSH connection port rule — it would lock you out of the server",
-        "backend_generic": "Operation failed: {{msg}}",
-        "unsupported_os": "OS not supported: neither ssh.socket nor ssh.service found",
-        "key_gen_failed": "Failed to generate SSH key",
-        "key_store_failed": "Failed to save key in Windows Credential Store",
-        "key_not_found": "Key not found. Generate or import a backup first.",
-        "key_backup_write_failed": "Failed to write backup: {{detail}}",
-        "key_import_read_failed": "Failed to read key file: {{detail}}",
-        "pubkey_invalid": "Public key format is invalid",
-        "authorized_keys_failed": "Failed to update authorized_keys on server",
-        "pwauth_backup_failed": "Failed to create sshd_config backup",
-        "pwauth_sshd_validation_failed": "sshd rejected the configuration: {{detail}}",
-        "pwauth_restart_failed": "Failed to restart sshd: {{detail}}",
+        "refuse_delete_ssh": "Can't delete: the SSH login depends on this rule, you would be locked out of the server",
+        "fail2ban_not_started": "Fail2ban did not start: nothing stops password guessing right now",
+        "ssh_refused": "The firewall was not switched on: one of its rules refuses SSH, so you would be locked out of the server",
+        "backend_generic": "Operation failed",
         "certbot_timer_failed": "Failed to enable certificate auto-renewal"
       }
     },
@@ -1316,13 +1401,17 @@
         "current_label_prefix": "Current version:",
         "current_label_suffix_active": "(installed)",
         "current_label_suffix_new": "(new)",
+        "label_own": "(unofficial mod)",
+        "label_own_installed": "(unofficial mod, installed)",
+        "label_own_new": "(unofficial mod, new)",
+        "own_note": "mod in the list is an unofficial build: the official server with fixes for crashes and HTTP/3. You can go back to the official version right here.",
         "dropdown_label": "Select protocol version",
         "install_button": "Install version",
         "install_disabled_current": "Current version selected — no update needed",
         "update_available_badge": "Update available",
         "check_update_aria": "Check for updates",
         "no_versions": "Versions unavailable",
-        "not_installed_label": "Protocol not installed"
+        "unknown_label": "Version unknown"
       },
       "mtproto": {
         "install": "Install MTProto",
@@ -1330,7 +1419,7 @@
         "cancelling": "Cancelling…",
         "start": "Start MTProto",
         "stop": "Stop MTProto",
-        "stopped_hint": "The service is installed but not running yet. Click «Start» to bring the proxy up.",
+        "stopped_line": "The proxy is installed but not running.",
         "port_placeholder": "8443",
         "copy": "Copy",
         "fetching_link": "Fetching link from the proxy…",
@@ -1357,42 +1446,489 @@
           "cancelled": "Installation cancelled",
           "started": "MTProto Proxy started",
           "stopped": "MTProto Proxy stopped",
-          "start_failed": "Service did not reach 'active' state. Check sudo journalctl -u telemt -n 50",
-          "install_error": "Failed to install MTProto Proxy: {{error}}",
-          "uninstall_error": "Failed to remove MTProto Proxy: {{error}}",
-          "start_error": "Failed to start MTProto Proxy: {{error}}",
-          "stop_error": "Failed to stop MTProto Proxy: {{error}}"
+          "start_failed": "The proxy did not start. Please try again.",
+          "install_error": "Failed to install MTProto Proxy",
+          "uninstall_error": "Failed to remove MTProto Proxy",
+          "start_error": "Failed to start MTProto Proxy",
+          "stop_error": "Failed to stop MTProto Proxy",
+          "fix_on": "Fix turned on",
+          "fix_off": "Fix turned off",
+          "fix_error": "Could not change the connection fix",
+          "upgrade_error": "Could not update the MTProto Proxy"
         },
         "errors": {
-          "TELEMT_DOWNLOAD_FAILED": "Could not download the protocol to the server. Check that the server has internet access (github.com) and try again.",
-          "TELEMT_START_FAILED": "The service failed to start. Please try again.",
+          "TELEMT_DOWNLOAD_FAILED": "Could not download the proxy to the server. Check that the server has internet access (github.com) and try again.",
+          "TELEMT_HASH_MISMATCH": "The proxy file did not pass the authenticity check. The server was not changed. Try again later.",
+          "TELEMT_UNSUPPORTED_ARCH": "This server type is not supported for MTProto yet. The server was not changed.",
+          "TELEMT_START_FAILED": "The proxy failed to start. Please try again.",
           "TELEMT_SECRET_INVALID": "Could not generate the key. Please try again.",
           "MTPROTO_PORT_BUSY": "That port is used by another service. Pick a different port.",
-          "MTPROTO_INVALID_PORT": "Invalid port (must be 1024–65535)."
+          "MTPROTO_PORT_RESERVED": "This port is reserved for SSH, the VPN or the website. Choose another port from 1024. The server was not changed.",
+          "MTPROTO_INVALID_PORT": "Invalid port (must be 1024–65535).",
+          "MTPROTO_NOT_OURS": "This proxy was not installed by the app, so it cannot be changed here. The server was not changed.",
+          "MTPROTO_NOT_FOREIGN": "There is no foreign proxy to replace: either none is installed or it belongs to the app. The server was not changed.",
+          "MTPROTO_FOREIGN_PRESENT": "A proxy that was not installed by the app already runs on this server. Open MTProto and press «Replace proxy».",
+          "MTPROTO_FIX_FAILED": "Could not change the connection fix. The proxy works as before. Try again.",
+          "MTPROTO_UPGRADE_REQUIRED": "Upgrade the proxy to the app version first; after that the connection fix can be changed. The server was not changed.",
+          "MTPROTO_UPGRADE_FAILED": "The update failed. The port, key and links did not change.",
+          "MTPROTO_UPGRADE_FIX_FAILED": "The fix was not applied. The proxy works as before.",
+          "MTPROTO_UPGRADE_RESTORE_FAILED": "Could not restore the previous proxy automatically. Its copy stays on the server: press \"Update proxy\" and the app will bring it back first.",
+          "MTPROTO_SWAP_FAILED": "Could not save a copy of the current proxy, so the replacement did not start. The proxy works as before.",
+          "MTPROTO_SWAP_RESTORED": "The new proxy did not start, and the app brought the previous one back. The port, key and links are unchanged.",
+          "MTPROTO_SWAP_RESTORE_FAILED": "Could not restore the previous proxy automatically. Its copy stays on the server: the next attempt either brings it back or, if the copy is unusable or out of date, sets it aside. Copy the details if you need help.",
+          "MTPROTO_LEGACY_RESTORE_FAILED": "The new proxy did not start, and the previous MTProxy could not be started again. Try replacing the proxy once more."
         },
         "modal_title_install": "Install MTProto Proxy",
         "modal_title_configure": "Configure MTProto Proxy",
         "configure": "Configure",
         "port_label": "Port",
         "proxy_link_label": "Link to copy",
+        "fix": {
+          "row": "Connection fix",
+          "summary": "Limits the rate of new connections and drops stuck ones.",
+          "reason_row": {
+            "nft_missing": "nftables is missing on the server and could not be installed. The proxy works without the fix.",
+            "apply_failed": "The fix could not be applied; the proxy works without it. Switch it off and on again."
+          }
+        },
+        "upgrade": {
+          "title": "Connection fix available",
+          "action": "Update proxy",
+          "success": "Proxy updated. The port, key and links did not change.",
+          "force_success": "Proxy reinstalled from scratch. The old tg:// links no longer work: use the new link.",
+          "steps": {
+            "check_file": "Checking the update file",
+            "backup": "Saving a copy of the current proxy",
+            "update": "Updating the proxy",
+            "apply_fix": "Applying the fix",
+            "verify": "Checking the connection",
+            "reinstall": "Reinstalling the proxy from scratch"
+          },
+          "parts": {
+            "download": "Could not get or check the update file. The server and the proxy are unchanged. Try again later.",
+            "config": "Could not read the proxy settings on the server, so the update did not start. The proxy works as before.",
+            "backup": "Could not save a copy of the current proxy, so the update did not start. The proxy works as before.",
+            "restart": "The proxy did not start after the update, and the app restored the previous version. The port, key and links did not change.",
+            "verify": "The proxy failed the check after the update, and the app restored the previous version. The port, key and links did not change.",
+            "fix": "The fix could not be applied on the server."
+          },
+          "restore_failed": "Could not restore the previous proxy automatically. Its copy stays on the server: press \"Update proxy\" and the app will bring it back first.",
+          "force": {
+            "button": "Force-update proxy",
+            "dialog_title": "Force update?",
+            "dialog_message": "The proxy will be reinstalled from scratch with the connection fix. The current settings and every shared tg:// link will stop working. This cannot be undone."
+          },
+          "title_new_version": "A new proxy version is available",
+          "body_keeps": "The port, key and tg:// links stay the same.",
+          "failure": {
+            "connection_title": "The connection to the server dropped",
+            "connection_body": "The proxy is back as it was: the port, key and links did not change. You can run the update again.",
+            "connection_unrestored": "The connection dropped and the app could not bring the previous proxy back. Its copy stays on the server: once the connection is back, press «Update proxy» and the app restores it first.",
+            "restored_title": "The update failed",
+            "unchanged_title": "The update did not start",
+            "fix_only_title": "The fix was not applied",
+            "fix_only_body": "The proxy is back as it was and the links did not change. You can try again or reinstall the proxy from scratch: the fix will apply, but every shared tg:// link stops working.",
+            "restore_failed_title": "The previous proxy did not come back"
+          }
+        },
+        "credit_line_before": "Uses a modified ",
+        "credit_line_after": " method.",
+        "credit_link_aria": "Open the MEKO repository in the browser",
+        "advanced_title": "Advanced",
         "port_validation_error": "Port must be in range 1024–65535",
         "card": {
           "title": "MTProto Proxy",
           "checking": "Checking status…",
           "active_on_port": "Active on port {{port}}",
           "installed_inactive": "Installed, not running",
-          "not_installed": "Not installed"
+          "not_installed": "Not installed",
+          "unread": "Could not check the state"
+        },
+        "domain": {
+          "checking": "Checking the domain for iPhone…",
+          "supported": "{{domain}} works for iPhone",
+          "unsupported_install": "{{domain}} does not support the required encryption: iPhone may fail to connect. Choose a domain that works.",
+          "choice_group": "Camouflage domain choice",
+          "choice_suggested": "Use {{suggested}} (recommended)",
+          "choice_keep": "Keep {{domain}}",
+          "unknown_install": "Could not check the domain: its server did not answer. You can install anyway. If iPhone does not connect, reinstall with another domain.",
+          "retry": "Check the domain again",
+          "existing": {
+            "row": "Camouflage domain",
+            "unsupported": "iPhone may fail to connect: {{domain}} does not support the required encryption. The only fix is a reinstall with another domain, and every shared tg:// link stops working.",
+            "unknown": "Could not check the domain. If iPhone does not connect, the domain may be the reason."
+          },
+          "change": {
+            "button": "Reinstall with another domain",
+            "dialog_title": "Reinstall with another domain?",
+            "dialog_message": "The domain is written into every tg:// link. After the reinstall every old link stops working and you need to send out the new ones. The old links cannot be brought back.",
+            "confirm": "Reinstall proxy",
+            "success": "The proxy was reinstalled with the new domain. The old tg:// links no longer work: take the new link.",
+            "error": "Could not reinstall MTProto Proxy"
+          }
+        },
+        "foreign": {
+          "subtitle": "Installed outside the app",
+          "notice": "This proxy was not installed by the app.",
+          "button": "Replace proxy",
+          "legacy": {
+            "subtitle": "MTProxy not from the app, port {{port}}",
+            "subtitle_no_port": "MTProxy not from the app",
+            "notice": "An MTProxy not installed by the app is running on the server. The app can replace it with its own proxy.",
+            "dialog_title": "Replace MTProxy?",
+            "message": "The app will remove the MTProxy and set up its own proxy on port {{port}}. Previous tg:// links will stop working: you will need to send out a new link.",
+            "confirm": "Replace proxy"
+          },
+          "readable": {
+            "dialog_title": "Replace the proxy?",
+            "message": "The app will replace it with its own and keep port {{port}}, the key and the domain, so the tg:// links keep working.",
+            "confirm": "Replace proxy"
+          },
+          "unreadable": {
+            "dialog_title": "Replace the proxy?",
+            "message": "The settings of the old proxy cannot be carried over, so new links will be issued. Every old tg:// link stops working and you need to send out the new ones.",
+            "confirm": "Replace and issue new links"
+          },
+          "meko_rules": "The MEKO script rules found on this port will be removed.",
+          "meko_sysctl": "MEKO's system network settings stay as they are.",
+          "limits_not_carried": "The old connection-limit settings are not carried over to the new proxy.",
+          "probe_error": "Could not check the proxy on the server",
+          "replace_error": "Could not replace the proxy",
+          "replaced_kept": "The proxy was replaced. The port, key and tg:// links did not change.",
+          "replaced_new": "The proxy was replaced. The old tg:// links no longer work: take the new link.",
+          "port_reserved": "This proxy runs on a port that SSH, the VPN or the site needs, so the app cannot replace it. The server was not changed.",
+          "progress_label": "Proxy replacement progress"
+        },
+        "port_hint_line": "If Telegram does not connect, reinstall the proxy on another port, for example 9443."
+      },
+      "camouflage": {
+        "card": {
+          "title": "Website camouflage",
+          "checking": "Checking the state…",
+          "unknown": "Could not check the state",
+          "off": "Off. The server answers strangers with a bare error code.",
+          "unavailable": "A domain with a real certificate is required",
+          "on_builtin": "On. The app's page is shown.",
+          "on_custom": "On. Your own site is shown.",
+          "replace_manual": "Replace with the app's site",
+          "configure": "Configure",
+          "open_site": "Open site",
+          "failed_restored": "Did not turn on. The server is back to its previous settings.",
+          "needs_check": "The server needs a check",
+          "pending": "A change is still running on the server",
+          "needs_restore": "The previous settings were not restored automatically",
+          "retry_restore": "Restore previous settings",
+          "manual_line": "Site configured manually; the app does not change it",
+          "applying": {
+            "enable": "Switching camouflage on",
+            "disable": "Switching camouflage off",
+            "replace": "Replacing the manually configured site",
+            "publish": "Publishing your site",
+            "restore_builtin": "Restoring the built-in page",
+            "retry_restore": "Restoring the previous settings"
+          },
+          "slow_web_server": "The server is downloading the web server from its package repository. On a slow link this takes a few minutes.",
+          "cancel_enable": "Cancel switching on",
+          "cancel_replace": "Cancel the replacement",
+          "cancelling": "Cancelling…",
+          "cancelling_caption": "Waiting for the current step to finish, then restoring the previous settings.",
+          "steps_label": "Progress of the change",
+          "step_state": {
+            "done": "done",
+            "running": "in progress",
+            "pending": "waiting",
+            "failed": "failed"
+          },
+          "pending_stopped": "The change is taking longer than usual. Check the server again a little later.",
+          "check_now": "Check now"
+        },
+        "steps": {
+          "preflight": "Checking the server",
+          "install_web_server": "Installing the web server",
+          "prepare_page": "Preparing the page",
+          "connect_site": "Connecting the site",
+          "restart": "Restarting the server",
+          "verify_site": "Checking that the site opens",
+          "verify_vpn": "Checking that the VPN accepts connections (your connection is not affected)",
+          "save_manual": "Saving your previous setup",
+          "restore_settings": "Restoring the previous settings",
+          "remove_page": "Removing the page"
+        },
+        "dialogs": {
+          "disable": {
+            "title": "Turn camouflage off?",
+            "message": "The server will answer strangers with a bare error code again. It restarts for a few seconds. The page and, if the app installed the web server, the web server itself are removed. If the site was configured manually before, that setup comes back.",
+            "confirm": "Turn camouflage off"
+          },
+          "replace": {
+            "title": "Replace the manually configured site?",
+            "message": "The app saves your setup as a backup on the server and puts its own page in place. If you turn camouflage off later, your previous setup comes back. The server restarts for a few seconds.",
+            "confirm": "Replace site"
+          },
+          "retry_restore": {
+            "title": "Restore the previous settings?",
+            "message": "The app will put back the server settings saved before the last site change and restart the server for a few seconds.",
+            "confirm": "Restore settings"
+          },
+          "restore_builtin": {
+            "title": "Restore the built-in page?",
+            "message": "Your site will be replaced by the app's page. Your site's files on the server will be deleted, so keep your own copy.",
+            "confirm": "Restore the page"
+          }
+        },
+        "snack": {
+          "enabled": "Camouflage is on. The site opens and the VPN works.",
+          "disabled": "Camouflage is off.",
+          "enable_error": "Could not turn camouflage on",
+          "disable_error": "Could not turn camouflage off",
+          "replace_error": "Could not replace the site",
+          "published": "The site is published.",
+          "restored_builtin": "The built-in page is back.",
+          "publish_error": "Could not publish the site",
+          "restore_builtin_error": "Could not restore the built-in page",
+          "retry_restored": "Previous settings restored.",
+          "retry_restore_error": "Could not restore the previous settings",
+          "enable_cancelled": "Switching on was cancelled. The previous settings are in place.",
+          "replace_cancelled": "The replacement was cancelled. The manually configured site is in place."
+        },
+        "errors": {
+          "CAMOUFLAGE_CERT_NOT_REAL": "The server certificate did not pass the check, so the site was not turned on. A domain with a real certificate is required.",
+          "CAMOUFLAGE_UNAVAILABLE": "A domain with a real certificate is required, so the site was not turned on. The server is unchanged.",
+          "CAMOUFLAGE_WEB_SERVER_FAILED": "Could not install the web server. The server is back to its previous settings.",
+          "CAMOUFLAGE_PORT_IN_USE": "The port the site needs is taken by another program. The server is back to its previous settings.",
+          "CAMOUFLAGE_SITE_CHECK_FAILED": "The site did not open over HTTPS, so the settings were put back as they were.",
+          "CAMOUFLAGE_VPN_CHECK_FAILED": "After the site was turned on the VPN stopped accepting connections, so the settings were put back as they were.",
+          "CAMOUFLAGE_BUSY": "A previous site change on this server has not finished yet. The server finishes it or restores the previous settings on its own, usually within a few minutes.",
+          "CAMOUFLAGE_ROLLBACK_FAILED": "Could not put the previous settings back automatically. Copy the details and check the server.",
+          "CAMOUFLAGE_CONNECTION_LOST": "The connection to the server was lost. Wait a minute and refresh the tab: the app will check the state of the server.",
+          "CAMOUFLAGE_DISK_LOW": "The server has little free space for the site. Free some space and try again. The server is unchanged.",
+          "CAMOUFLAGE_GUARD_FAILED": "Could not set up the crash protection, so no change was started. The server is unchanged.",
+          "CAMOUFLAGE_MANUAL_SITE": "The server already has a manually configured site. The app does not change it.",
+          "CAMOUFLAGE_NOT_OURS": "This site was not set up by the app, so the app does not turn it off.",
+          "CAMOUFLAGE_NO_MANUAL_SITE": "No manually configured site was found on the server. Refresh the tab.",
+          "CAMOUFLAGE_UPLOAD_FAILED": "Could not send the page to the server. The server is back to its previous settings.",
+          "CAMOUFLAGE_PUBLISH_FAILED": "The site was not published; the previous page stayed in place.",
+          "SITE_TOO_BIG": "The file is larger than 10 MB.",
+          "SITE_NO_INDEX": "The archive has no index.html at its root.",
+          "SITE_FORBIDDEN_TYPE": "The archive contains files of a type that is not allowed. HTML, CSS, JS, images and fonts are allowed.",
+          "SITE_UNSAFE_NAME": "The archive contains file names or links that are not allowed.",
+          "SITE_TOO_MANY_FILES": "The archive has too many files (up to 300 are allowed).",
+          "SITE_UNREADABLE": "Could not read the archive. Check that it is an ordinary ZIP.",
+          "CAMOUFLAGE_BUSY_DURING_INSTALL": "A site change started on the server during the install, so the install stopped. Wait for it to finish and run the install again."
+        },
+        "errors_disable": {
+          "CAMOUFLAGE_VPN_CHECK_FAILED": "After camouflage was turned off the VPN stopped accepting connections, so the settings were put back as they were.",
+          "CAMOUFLAGE_WEB_SERVER_FAILED": "Could not remove the site from the server. The server is back to its previous settings.",
+          "CAMOUFLAGE_SITE_CHECK_FAILED": "Could not turn off camouflage, so the settings were put back as they were."
+        },
+        "errors_restore_builtin": {
+          "CAMOUFLAGE_PUBLISH_FAILED": "Could not restore the built-in page; your site stayed in place."
+        },
+        "modal": {
+          "title": "Website camouflage",
+          "custom_title": "Upload your site",
+          "file_filter": "Site (HTML or ZIP)",
+          "checked_one": "Checked: {{count}} file, {{size}}",
+          "checked_few": "Checked: {{count}} files, {{size}}",
+          "checked_many": "Checked: {{count}} files, {{size}}",
+          "checked_other": "Checked: {{count}} files, {{size}}",
+          "size_kb": "{{value}} KB",
+          "size_mb": "{{value}} MB",
+          "publish": "Publish site",
+          "discard": "Discard file selection",
+          "restore": "Restore the built-in page",
+          "page_label": "Page strangers see",
+          "page_builtin": "The app's page, unique to each server",
+          "page_custom": "Your site",
+          "builtin_title": "Built-in page",
+          "restore_action": "Restore",
+          "off_hint": "Strangers see an ordinary website instead of an error code.",
+          "restart_note": "The server restarts for a few seconds.",
+          "unavailable_line": "Issue a certificate for a domain on the Security tab.",
+          "enable": "Turn camouflage on",
+          "disable": "Turn camouflage off",
+          "site_hint": "A static site: index.html or a ZIP up to 10 MB",
+          "builtin_line": "Your site will be deleted from the server",
+          "pending_line": "The server is finishing the change. Checking every 15 seconds."
+        }
+      },
+      "relay": {
+        "title": "Relay",
+        "configure": "Set up",
+        "another_program": "another program",
+        "restored": "Both servers are back as they were.",
+        "connection_name": "{{user}} via relay",
+        "card": {
+          "checking": "Checking…",
+          "unread": "Could not check the state",
+          "off": "Off. Connections go straight to the server.",
+          "on": "Works: {{domain}}",
+          "unfinished": "Setup is not finished",
+          "unavailable": "The server has no VPN settings",
+          "relay_silent": "The relay does not answer",
+          "main_silent": "The relay cannot reach the main server",
+          "bad_certificate": "The relay's certificate failed the check",
+          "foreign_certificate": "The relay answers with someone else's certificate",
+          "no_tunnel": "The VPN does not connect through the relay",
+          "unknown": "Set up, but it could not be checked",
+          "setting_up": "Setting up the relay",
+          "repairing": "Repairing the relay",
+          "removing": "Removing the relay"
+        },
+        "fields": {
+          "host": "Relay server address",
+          "domain": "Relay domain",
+          "domain_hint": "A domain or subdomain that points to the relay's address. Change port 443 only if it is taken.",
+          "port": "VPN port"
+        },
+        "modal": {
+          "about": "A second server that connections to the main one go through. It helps when the direct way works badly, but not while mobile internet is switched off. You need a separate free server and a domain that points to it.",
+          "setup": "Set up the relay",
+          "cancel": "Cancel setup",
+          "cancelling": "Cancelling…",
+          "steps_label": "Progress of the change",
+          "slow_note": "This can take a few minutes",
+          "unavailable": "Install the VPN on this server first.",
+          "unfinished": "The relay setup was interrupted. Finish it or remove the relay.",
+          "relay_silent": "The relay server does not answer. Check that it is on, or press “Repair”.",
+          "main_silent": "The relay works, but the main server does not answer through it. Check that the VPN on the main server is running.",
+          "bad_certificate": "The relay's certificate failed the check. Press “Repair” to get a new one.",
+          "foreign_certificate": "The relay answers with someone else's certificate: logins and traffic through it can be read. Remove the relay and change the passwords of everyone who connected through it.",
+          "no_tunnel": "The relay answers, but the VPN does not connect through it. Press “Repair”.",
+          "unknown": "The way through the relay could not be checked. Try again.",
+          "address": "Address {{address}}, port {{port}}",
+          "connection": "Connection on this computer",
+          "connection_hint": "The direct one stays in the list but is never picked automatically",
+          "user": "User",
+          "add": "Add",
+          "links_hint": "Links for others: the Users tab, the connection button of the user.",
+          "access": "Enter the access to the relay server: none is saved.",
+          "check": "Check",
+          "repair": "Repair",
+          "finish": "Finish setup",
+          "remove": "Remove the relay",
+          "remove_main_only": "Remove from the main server only",
+          "back": "Back"
+        },
+        "steps": {
+          "check": "Checking both servers",
+          "install": "Installing the relay",
+          "certificate": "Getting a certificate",
+          "connect": "Connecting it to the main server",
+          "verify": "Checking the VPN through the relay",
+          "clean_relay": "Removing the relay",
+          "clean_main": "Restoring the main server's settings"
+        },
+        "dialogs": {
+          "remove": {
+            "title": "Remove the relay?",
+            "message": "Connections through it stop working, direct ones stay. The app removes from the relay server what it installed there. Then delete the A record of the relay's domain: its address may go to someone else.",
+            "main_only": "Connections through it stop working, direct ones stay. Nothing changes on the relay server itself. Then delete the A record of the relay's domain: its address may go to someone else.",
+            "connections": "These stop working on this computer: {{names}}.",
+            "confirm": "Remove the relay"
+          }
+        },
+        "snack": {
+          "ready": "The relay works.",
+          "repaired": "The relay works again.",
+          "removed": "The relay is removed.",
+          "cancelled": "Setup cancelled. Both servers are as they were.",
+          "added": "The connection through the relay is added.",
+          "already_added": "The connection through the relay is already in the list.",
+          "direct_excluded": "The direct one is not picked automatically any more.",
+          "setup_error": "Could not set up the relay",
+          "repair_error": "Could not repair the relay",
+          "remove_error": "Could not remove the relay",
+          "add_error": "Could not add the connection"
+        },
+        "ssh": {
+          "failed": "Relay server: {{reason}}",
+          "hostKeyChanged": "The key of the relay server has changed. This happens after a reinstall, but an intercepted connection looks the same. If you reinstalled it, press “Forget server key” and try again. If not, do not connect.",
+          "hostKeysUnreadable": "The saved server keys could not be read. Press “Forget server key”, try again and compare the fingerprint in the “New SSH Server” window."
+        },
+        "errors": {
+          "RELAY_DOMAIN_INVALID": "The domain is not valid. Example: relay.example.com.",
+          "RELAY_DOMAIN_TAKEN": "This domain is already in the main server's settings. Use another one.",
+          "RELAY_DOMAIN_IS_MAIN": "This is the main server's domain. The relay needs its own domain or subdomain.",
+          "RELAY_DOMAIN_NO_ADDRESS": "The domain has no address yet. Point it to the relay server (A record). A new record does not work at once.",
+          "RELAY_DOMAIN_ELSEWHERE": "The domain points to another server. Point it to the relay server (A record) and try again.",
+          "RELAY_DOMAIN_IPV6_ELSEWHERE": "The AAAA record of this domain leads to another server. Delete or correct it and try again.",
+          "RELAY_EXISTS": "The main server already has a relay with another domain. Remove it first.",
+          "RELAY_IS_MAIN": "This is the main server itself. The relay needs a separate one.",
+          "RELAY_SERVES_ANOTHER": "This server already is a relay with another domain. Remove the relay where it is set up, or reinstall the system on this server.",
+          "RELAY_WRONG_SERVER": "The relay on this server has another domain. Check the address of the relay.",
+          "RELAY_MAIN_UNREADABLE": "The main server's settings could not be read.",
+          "RELAY_MAIN_UNREACHABLE": "The main server cannot be reached from the relay server. Try another server.",
+          "RELAY_MAIN_STOPPED": "The VPN on the main server is stopped. Start it and try again.",
+          "RELAY_MAIN_DOWN": "The VPN on the main server did not start after the change. Start the protocol: Service tab, Danger Zone.",
+          "RELAY_CHECK_FAILED": "The servers could not be checked. Try again.",
+          "RELAY_NO_ROOT": "The relay server needs root rights: sign in as root or set up sudo without a password.",
+          "RELAY_SYSTEM_UNSUPPORTED": "The relay server's system does not fit. Ubuntu 22.04 and Debian 12 do, for example.",
+          "RELAY_HAS_VPN": "A VPN server already runs on this server. The relay needs a free one.",
+          "RELAY_PORT_INVALID": "The port is not valid.",
+          "RELAY_PORT_BUSY": "Port {{port}} on the relay server is taken ({{program}}). Free it and try again.",
+          "RELAY_PORT_CLOSED": "Port {{port}} of the relay server is closed from outside. Open it in the hosting panel and try again.",
+          "RELAY_NO_SPACE": "The relay server is low on space. It needs at least 300 MB.",
+          "RELAY_INSTALL_FAILED": "The program could not be installed on the relay server. Check its internet and try again.",
+          "RELAY_START_FAILED": "The program on the relay server did not start.",
+          "RELAY_CONNECTION_LOST": "The connection to the server was lost. Wait a minute and try again.",
+          "RELAY_CERT_FAILED": "Could not get a certificate for the domain. Try again later.",
+          "RELAY_CERT_FAILED_certbot": "The program that gets the certificate could not be installed on the main server.",
+          "RELAY_CERT_FAILED_firewall": "A firewall rule closes port 80 of the main server, so no certificate can be issued. Delete that rule and try again.",
+          "RELAY_CERT_FAILED_limit": "Let's Encrypt does not issue a certificate now: the limit for this domain is used up. Try later or use another subdomain.",
+          "RELAY_CERT_FAILED_dns": "Let's Encrypt does not see the domain's address. Check the A record and try again later.",
+          "RELAY_CERT_FAILED_unreachable": "Let's Encrypt could not open port 80 of the relay server. Open it in the hosting panel and try again.",
+          "RELAY_CERT_FAILED_port80": "Port 80 of the main server is taken, so no certificate can be issued. Free it and try again.",
+          "RELAY_CONNECT_FAILED": "The main server did not accept the relay's domain.",
+          "RELAY_VERIFY_FAILED": "The VPN through the relay failed the check.",
+          "RELAY_VERIFY_FAILED_relay": "The relay does not answer. Check in the hosting panel that its port is open.",
+          "RELAY_VERIFY_FAILED_main": "The relay works, but the main server does not answer through it.",
+          "RELAY_VERIFY_FAILED_certificate": "The relay's certificate failed the check.",
+          "RELAY_VERIFY_FAILED_foreign": "The relay answers with someone else's certificate: logins can be read through it. Take another server.",
+          "RELAY_VERIFY_FAILED_tunnel": "The relay answers, but the VPN does not connect through it.",
+          "RELAY_REMOVE_FAILED": "The relay could not be removed completely. Try again.",
+          "RELAY_ROLLBACK_FAILED": "The setup failed, and not everything could be put back. Press “Remove the relay”.",
+          "RELAY_BUSY": "Another change is running on the server. Wait and try again.",
+          "RELAY_ACCESS_MISSING": "Enter the access to the relay server: none is saved.",
+          "RELAY_LINK_FAILED": "The link through the relay could not be made.",
+          "RELAY_FILE_FAILED": "The connection file through the relay could not be made.",
+          "RELAY_IN_USE": "This computer is connected through the relay now. Switch to the direct connection and try again."
+        },
+        "link": {
+          "label": "How to connect",
+          "relay": "Through the relay",
+          "direct": "Directly",
+          "limited": "This user may sign in only from certain IP addresses. The relay does not work for them, give them the direct link."
         }
       },
       "bbr": {
         "label": "BBR",
-        "description": "TCP optimization for faster connections",
+        "description": "Speeds up HTTP/2 connections. Has little effect on HTTP/3",
         "detecting": "Detecting status...",
+        "unread": "Could not check the state",
+        "retry": "Try again",
         "snack": {
           "enabled": "BBR enabled",
           "disabled": "BBR disabled",
-          "enable_error": "Failed to enable BBR: {{error}}",
-          "disable_error": "Failed to disable BBR: {{error}}"
+          "enable_error": "Failed to enable BBR",
+          "disable_error": "Failed to disable BBR"
+        }
+      },
+      "ipv6": {
+        "title": "IPv6 access",
+        "status_ipv4_only": "IPv4 only for now",
+        "status_applying": "Turning on IPv6…",
+        "status_on": "IPv4 and IPv6",
+        "enable": "Turn on",
+        "confirm_title": "Turn on IPv6?",
+        "confirm_message": "The server will restart for a few seconds. The VPN will reconnect by itself.",
+        "snack": {
+          "enabled": "IPv6 is on. Profiles for this server are updated.",
+          "profile_not_updated": "IPv6 is on, but the profile was not updated. The connection uses IPv4.",
+          "no_profiles": "IPv6 is on. No saved profiles for this server.",
+          "by_domain": "IPv6 is on. This server's profiles connect by domain: IPv6 works if the domain has an IPv6 address.",
+          "already": "IPv6 is on. This server's profiles are already set up.",
+          "enable_error": "Couldn't turn on IPv6. The server is unchanged."
         }
       },
       "benchmark": {
@@ -1410,7 +1946,6 @@
         "cancel_confirm_title": "Cancel check?",
         "cancel_confirm_message": "The current check will be interrupted. Results will not be saved.",
         "cancel_confirm_yes": "Cancel check",
-        "cancel_confirm_no": "Continue check",
         "cancel_button": "Cancel",
         "cancelling_button": "Cancelling...",
         "error_timeout": "The check took too long and was stopped.",
@@ -1422,7 +1957,7 @@
         "report_link_v6": "IPv6 report",
         "snack": {
           "completed": "Check completed",
-          "failed": "Check error: {{error}}"
+          "failed": "The server check failed"
         },
         "empty_hint": "Click «Check Quality» to run a server quality check.",
         "error_prefix": "Error:",
@@ -1440,16 +1975,24 @@
     },
     "uninstall": {
       "title": "Uninstall protocol",
-      "description": "By default everything TrustTunnel installed is removed — the server returns to its pre-install state. Uncheck items you want to keep.",
+      "description": "By default everything TrustTunnel installed is removed, except system packages (curl, certbot). Uncheck items you want to keep.",
+      "relay_first": "This server has a relay. Remove it first, on this same tab: after the uninstall the app can no longer do it.",
+      "check_incomplete": "The server could not be checked completely, so the list may miss something. Close this window and open it again.",
       "detecting": "Checking the server…",
       "confirm": "Remove",
       "components": {
         "protocol": "TrustTunnel protocol",
+        "site": "Camouflage site",
         "ufw": "Firewall (ufw)",
         "fail2ban": "Fail2ban",
         "bbr": "BBR acceleration",
-        "mtproto": "MTProto Proxy"
+        "mtproto": "MTProto Proxy and its firewall rules"
       }
+    },
+    "stats": {
+      "endpoint_not_running": "TrustTunnel server is not running",
+      "clients": "Clients: {{count}}",
+      "tcp_connections": "TCP connections: {{count}}"
     },
     "overview": {
       "cards": {
@@ -1462,13 +2005,28 @@
         "uptime": "Uptime",
         "protocolVersion": "Protocol version",
         "security": "Security",
+        "relayStatus": "Relay status",
+        "mainServer": "Main server",
         "load": "Load"
       },
+      "mtproto_fix_strip": "MTProto: proxy update available",
+      "mtproto_fix_open_service": "Open Service",
       "rebootingCountdown": "Rebooting",
       "rebootTimeout": "The server didn't respond after the reboot. Try refreshing manually.",
       "speedNotMeasured": "Speed hasn't been measured yet. Click «Refresh» to run a test.",
       "speedRequiresProtocol": "Speed test is available only while the protocol is running. Start it on the «Service» tab.",
       "dataUnavailable": "Couldn't fetch the data. Check the connection and click «Refresh».",
+      "pingOverSsh": "Port {{port}} did not answer: a connection over HTTP/2 may not work.",
+      "pingSilent": "Couldn't measure it. Click «Refresh» to try again.",
+      "relay": {
+        "answers": "Answers",
+        "silent": "No answer",
+        "not_running": "The relay is not running",
+        "hint": "The relay passes connections on to this server. Users and settings are in its panel.",
+        "hint_stopped": "The relay is stopped. To start it, open this server's panel: Service → Relay → Repair.",
+        "show": "Show addresses",
+        "hide": "Hide addresses"
+      },
       "ip": {
         "show": "Show IP address",
         "hide": "Hide IP address"
@@ -1505,39 +2063,52 @@
     "connect": "Connect",
     "disconnect": "Disconnect from server",
     "connecting": "Connecting...",
+    "host_key_changed": "The server key has changed. This happens after a server reinstall, but an intercepted connection looks the same. If you reinstalled the server, press \"Forget server key\", then \"Connect\" and check the new fingerprint in the \"New SSH Server\" window. If you did not, do not connect.",
+    "host_keys_unreadable": "The saved server keys could not be read, so the connection was stopped. Press \"Forget server key\", then \"Connect\" and check the fingerprint in the \"New SSH Server\" window. The other servers will have to be confirmed again too.",
     "remember": "Credentials stored locally",
     "auth_method": "Authentication method",
     "auth_password": "Password",
     "auth_key": "SSH Key",
-    "key_file": "Private key file",
-    "select_key": "Select key file...",
+    "password_placeholder": "Enter the password",
+    "key_label": "Private key",
+    "key_placeholder": "Paste the key (Ctrl+V)",
+    "key_pasted": "Key pasted",
     "select_key_title": "Select SSH Key",
     "browse": "Browse",
-    "key_paste": "Paste",
     "exit": "Exit"
   },
   "sshErrors": {
     "certInvalid": "The server returned an invalid certificate. The new profile was not saved. Check the server certificate settings and try again. Existing connections have not been changed.",
-    "timeout": "Could not connect to {{target}} — connection timed out (15s)",
+    "timeout": "The server {{target}} does not answer. Check that it is running, or connect the VPN through another server and try again.",
     "invalidHost": "The server address is not valid. Enter a domain name or IP address: Latin letters, digits, dots and dashes are allowed — plus colons and square brackets for IPv6.",
     "invalidUser": "The SSH username is not valid. Allowed: Latin letters, digits, dash, underscore, dot and dollar sign; length 1 to 64 characters.",
     "invalidAuthMethod": "The app could not tell which sign-in method was chosen. Pick either password or SSH key and try again.",
-    "connectFailed": "Could not connect to the server over SSH. Check the address, port, and that the server is reachable.\n\nDetails: {{detail}}",
-    "hostKeyChanged": "Server host key has changed! This could indicate a man-in-the-middle attack, or the server was reinstalled. Clear the host key in Server settings and try again.",
+    "connectFailed": "Could not connect to the server over SSH. Check the address, port, and that the server is reachable.",
+    "hostKeyChanged": "The server key has changed. This happens after a server reinstall, but an intercepted connection looks the same. If you reinstalled the server, press “Forget server key” on the server connection screen and connect again, comparing the new fingerprint in the “New SSH Server” window. If you did not, do not connect.",
+    "hostKeyNotAccepted": "The connection was stopped: the server key was not confirmed. Connect again and check the fingerprint in the “New SSH Server” window.",
+    "knownHostsUnreadable": "The file of trusted server keys is damaged or unavailable. The connection was stopped so the app does not trust a server blindly.",
+    "exportPortInvalid": "The server returned an invalid connection port. No configuration was created.",
     "hostKeyReset": "Host key was reset. Press Connect again.",
-    "channelFailed": "Could not open a working channel to the server. Try connecting again.\n\nDetails: {{detail}}",
-    "execFailed": "A command on the server finished with an error. Try again.\n\nDetails: {{detail}}",
+    "channelFailed": "Could not open a working channel to the server. Try connecting again.",
+    "execFailed": "A command on the server finished with an error. Try again.",
+    "connectionClosed": "The connection to the server was closed before the answer came.",
     "authFailed": "Invalid SSH username or password",
-    "authError": "Could not sign in to the server over SSH. Check the username and password.\n\nDetails: {{detail}}",
-    "keyLoadFailed": "Could not load the SSH key «{{path}}». Check the file path and access rights.\n\nDetails: {{detail}}",
-    "keyAuthError": "The server did not accept the SSH key. Make sure the right key is added on the server.\n\nDetails: {{detail}}",
+    "loginBrokeOff": "The connection to the server broke during the login. Try again.",
+    "keyLoadFailed": "Could not load the SSH key. Check the file path and access rights.",
     "keyRejected": "Server rejected the SSH key",
     "keyReenterRequired": "The SSH key could not be used. Provide the key again, or sign in with a password.",
-    "keyReenterRequiredFile": "Could not read the SSH key file. It was most likely moved or deleted — or the key is protected by a passphrase, which the app cannot open. Select the key file again, or sign in with a password.",
-    "keyReenterRequiredPasted": "Could not parse the pasted SSH key. The text was most likely not copied in full — or the key is protected by a passphrase, which the app cannot open. Paste the key again, or sign in with a password.",
+    "keyReenterRequiredFile": "Could not read the SSH key: the file is not there, or it is not a private key. Choose the file again, or sign in with a password.",
+    "keyReenterRequiredPasted": "Could not parse the pasted SSH key: it was not copied in full. Copy the key again, together with the BEGIN and END lines.",
+    "keyReenterRequiredEncrypted": "The SSH key has a passphrase, and the app does not ask for it. Use a key without a passphrase, or sign in with a password.",
+    "keyReenterRequiredPublic": "This is a public key (.pub). Signing in takes the private one: its text begins with the line BEGIN … PRIVATE KEY.",
+    "keyReenterRequiredStored": "The saved SSH key is no longer available. Leave the panel and provide the key again.",
     "keyReenterRequiredMissing": "Sign-in by SSH key was chosen, but no key was provided. Select a key file or paste the key text.",
     "passwordRejected": "The server rejected the password. Check the password, or sign in with an SSH key.",
+    "passwordLoginOff": "This server does not accept password sign-in. Choose “SSH Key” and provide the key.",
+    "anotherLoginRequired": "The server asks for a key and a password together. The app does not support this sign-in yet.",
     "serviceRestartFailed": "Failed to restart the service",
+    "overItsOwnVpn": "You are connected to the VPN through this same server, so the connection to it would break halfway. Disconnect the VPN and try again.",
+    "addUserNotRestarted": "The user is added, but the VPN server did not restart and will not let them in yet. Stop the protocol and start it again: Service tab, Danger Zone.",
     "serviceStopFailed": "Failed to stop the service",
     "serviceStartFailed": "Failed to start the service",
     "rootRequired": "Root privileges are required. Connect as root or configure passwordless sudo.",
@@ -1546,14 +2117,22 @@
     "rotateUserNotFound": "Could not change the password: that user no longer exists on the server. Refresh the user list and try again.",
     "userAlreadyExists": "User «{{user}}» already exists on the server. Choose a different name.",
     "credentialsNotFound": "credentials.toml was not found on the server — install the server first.",
+    "certbotMissing": "The program that gets a Let's Encrypt certificate could not be installed on the server. Try again later or choose a self-signed certificate.",
     "certbotPort80Busy": "Port 80 is occupied by another web server — stop it for the duration of the install, or choose a self-signed certificate.",
     "certNotCreated": "Failed to create the certificate. Check the logs (openssl/certbot).",
     "dpkgLocked": "The server is currently busy with system updates — try again in a couple of minutes.",
     "configCreateFailed": "Failed to create configuration files. Check logs.",
     "configDiverges": "The server already has a configuration different from yours. Click «Reinstall» to apply your settings — users and passwords will be preserved.",
-    "readConfigFailed": "Failed to read vpn.toml on the server",
-    "writeConfigFailed": "Could not save the settings file on the server. Check free space and access rights.\n\nDetails: {{detail}}",
-    "endpointConfigError": "There is an error in the connection endpoint settings. Check the server address and port.\n\nDetails: {{detail}}",
+    "readConfigFailed": "Could not read the settings on the server",
+    "journalReadFailed": "The server did not let the app read its journal: this SSH user needs passwordless sudo, or journalctl failed",
+    "vpnTomlRestartFailed": "The server did not restart: the new log level is saved, but it takes effect only after the TrustTunnel service on the server restarts",
+    "journalTimeout": "The server did not answer in time. Try again.",
+    "loglevelReadFailed": "Could not read the TrustTunnel service settings: the service is not on the server, or this SSH user needs passwordless sudo.",
+    "loglevelUnitUnsupported": "The detailed log was not switched on: the TrustTunnel service's start command on the server could not be read, or it holds characters the app does not touch. Nothing on the server was changed",
+    "loglevelApplyFailed": "The server log level was not changed: the TrustTunnel service setting could not be written or applied. The server was not restarted",
+    "loglevelNotEffective": "The detailed log was not switched on: another TrustTunnel service setting on the server sets its own start command. The server was not restarted",
+    "writeConfigFailed": "Could not save the settings file on the server. Check free space and access rights.",
+    "endpointConfigError": "There is an error in the connection endpoint settings. Check the server address and port.",
     "rulesWriteFailed": "Could not save the access rules on the server (code {{code}}). Check free space and access rights, then retry.",
     "updateConfigFailed": "Could not save the user settings on the server (code {{code}}). Check free space and access rights, then retry.",
     "usersAdvancedWriteFailed": "Could not save the advanced user settings on the server (code {{code}}). Check free space and access rights, then retry.",
@@ -1566,23 +2145,27 @@
     "clientNameInvalid": "The user name «{{user}}» is not acceptable. Allowed: Latin letters, digits, dash, underscore and dot; length 1 to 64 characters.",
     "deeplinkExportFailed": "Failed to export deeplink (code {{code}}). Check username '{{user}}'.",
     "uninstallFailed": "Could not fully uninstall TrustTunnel (code {{code}}). Check logs.",
+    "installWrongProgram": "The downloaded server program is not the official one: it is damaged or was replaced. The app deleted it without starting it. Run the installation again.",
     "packageDownloadFailed": "The server couldn't download the TrustTunnel package from github.com. Check that the server has internet access and working DNS (e.g. /etc/resolv.conf or systemd-resolved), then retry.",
     "installFailed": "Couldn't install TrustTunnel (code {{code}}). Click «Show» and copy the logs for diagnosis.",
     "certRenewFailed": "Failed to renew certificate (code {{code}}). Check logs.",
-    "mkdirFailed": "Could not create a folder on the server. Check access rights.\n\nDetails: {{detail}}",
-    "killProcessFailed": "Could not stop a process on the server. Try again.\n\nDetails: {{detail}}",
+    "mkdirFailed": "Could not create a folder on the server. Check access rights.",
+    "stagingUnsafe": "Could not prepare the protected folder for the downloaded config. Restart the app and try again.",
+    "killProcessFailed": "Could not stop a process on the server. Try again.",
     "dnsFailed": "Could not resolve address for {{host}}. Check DNS or use direct IP.",
     "networkUnreachable": "Network unreachable for {{host}}. Check your internet connection.",
     "connectionRefused": "Server {{host}}:{{port}} refused the connection. Service not running or port closed.",
     "tlsHandshakeFailed": "Could not establish secure connection with {{host}}. Check server SSH keys.",
     "deployInProgress": "An installation is already running. Wait for it to finish or cancel it before starting a new one.",
-    "deployCancelled": "Installation cancelled."
+    "deployCancelled": "Installation cancelled.",
+    "rotatePartialRolledBack": "Could not change the user's password. The previous password was restored.",
+    "rotatePartialUncertain": "Could not change the user's password, and it is unknown which password is active on the server now. Refresh the user list and set the password again if needed."
   },
   "pathErrors": {
     "sourceOutsideRoots": "The app would not open this file: for safety it only reads files from its own working folders. Try downloading the config again.",
     "sourceReparsePoint": "The app would not open this file: instead of a regular file, that location turned out to be a link to somewhere else on the disk. This is a safety precaution. Try downloading the config again.",
     "sourceUnresolvable": "The prepared config file was not found — it looks like it was deleted or moved. Try downloading the config again.",
-    "copyFailed": "The file could not be saved to the chosen location. Check that the folder is writable and the disk has free space, then try again. ({{detail}})",
+    "copyFailed": "The file could not be saved to the chosen location. Check that the folder is writable and the disk has free space, then try again.",
     "saveDialogFailed": "The \"save file\" window could not be opened. Try again, and if that does not help, restart the app."
   },
   "commonErrors": {
@@ -1592,7 +2175,7 @@
     "timeout": "Country lookup timed out",
     "noNetwork": "No internet connection for country lookup",
     "rateLimited": "Country lookup service is temporarily unavailable",
-    "invalidResponse": "Failed to determine country: {{detail}}"
+    "invalidResponse": "Failed to determine country"
   },
   "logs_panel": {
     "filter_all": "All",
@@ -1604,7 +2187,73 @@
   "logs": {
     "title": "Logs",
     "toggle_aria": "Show logs",
-    "close_aria": "Close logs"
+    "close_aria": "Close logs",
+    "client_verbose_on": "Detailed client log is on",
+    "copied": "Logs copied",
+    "privacy_hint": "The logs show the addresses of the sites you visit. To share logs with someone, use «Incident report»."
+  },
+  "incident": {
+    "title": "Incident report",
+    "intro": "The report is saved as one text file. Passwords, addresses and paths are hidden in it.",
+    "save": "Save report",
+    "building": "Building the report…",
+    "saved": "Report saved",
+    "failed": "Could not build the report",
+    "save_failed": "Could not save the report",
+    "period_label": "Time range",
+    "period_drop": "Drop {{time}} · {{server}} · {{cause}}",
+    "period_planned": "Planned restart {{time}} · {{server}}",
+    "period_near_drop": "Near-drop {{time}} · {{server}} · probes failed for {{secs}} s",
+    "period_last_hour": "Last hour",
+    "period_6h": "Last 6 hours",
+    "period_24h": "Last 24 hours",
+    "loading": "Loading the list…",
+    "no_drops": "No drops yet",
+    "server_unknown": "server not named",
+    "server_journal": "Add the server journal",
+    "server_journal_none": "No saved SSH access to the server",
+    "logs_off": "Full logs are off — the report will hold only the drop journal",
+    "logs_turn_on": "Turn on log collection",
+    "logs_turn_on_failed": "Could not turn on log collection",
+    "cause": {
+      "tunnel-lost": "tunnel lost",
+      "internet-lost": "internet lost",
+      "core-recovery": "core recovery",
+      "server-restarted": "server restarted from the app",
+      "core-exited": "core stopped",
+      "names-lost": "sites did not open by name",
+      "client-verbose": "restart for the detailed client log",
+      "server-verbose": "restart for the detailed server log",
+      "unknown": "cause not determined"
+    },
+    "action": {
+      "recovered": "connection restored",
+      "http2-switch": "switched to HTTP/2",
+      "failover": "moved to another server",
+      "gave-up": "could not restore the connection",
+      "user-disconnected": "you disconnected",
+      "user-connected": "you connected by hand",
+      "planned-reconnect": "planned reconnect",
+      "unknown": "outcome not determined"
+    }
+  },
+  "dns_notice": {
+    "message": "DNS is not answering: websites may not open",
+    "message_adguard": "DNS is not answering. Check that DNS protection is off in AdGuard",
+    "message_no_answer": "No website has answered through this server yet. If that does not change, choose another server"
+  },
+  "adguard_dns_hint": {
+    "message": "AdGuard's DNS protection answers instead of the VPN, so the \"Direct\" list may work less precisely. Turn it off in AdGuard"
+  },
+  "held": {
+    "hint": "The server is not answering. To open the internet without the VPN, press \"Disconnect\""
+  },
+  "drop_notice": {
+    "title": "The connection was interrupted",
+    "body": "{{time}} · {{server}} · {{action}} · offline for {{seconds}} s",
+    "body_no_seconds": "{{time}} · {{server}} · {{action}}",
+    "save": "Save report",
+    "dismiss_aria": "Dismiss the notice"
   },
   "drop": {
     "overlay_text": "Drop file here",
@@ -1631,18 +2280,17 @@
     "reject": "Reject"
   },
   "common": {
+    "text_file": "Text file",
+    "zip_archive": "ZIP archive",
+    "toml_file": "Configuration file (.toml)",
+    "executable_file": "Program (.exe)",
+    "all_files": "All files",
     "generate_username": "Generate random username",
     "generate_password": "Generate random password",
     "clear_field": "Clear field",
     "show_password": "Show password",
     "hide_password": "Hide password",
-    "details": "Details",
-    "add": "Add",
     "loading": "Loading"
-  },
-  "sidebar": {
-    "servers": "Servers",
-    "add_server": "Add server"
   },
   "select": {
     "placeholder": "Select..."
@@ -1651,40 +2299,54 @@
     "heading": "Nothing here",
     "body": "Items will appear after adding."
   },
-  "configPanel": {
-    "title": "Settings",
-    "configFile": "Config file",
-    "selectFile": "Select file",
-    "logLevel": "Log level"
-  },
   "confirmDialog": {
-    "confirm": "Confirm",
-    "cancel": "Cancel"
+    "confirm": "Confirm"
   },
   "app": {
     "welcome": {
-      "screen1": {
-        "heading": "Welcome to TrustTunnel",
-        "heading_prefix": "Welcome to",
-        "description": "Your own VPN server in minutes. Traffic indistinguishable from regular HTTPS — invisible to ISPs and DPI."
+      "step1": {
+        "heading": "How sites open without a VPN",
+        "lead": "Everything goes through your provider, and it sees which sites you visit."
       },
-      "screen2": {
-        "heading": "How it works",
-        "description": "Install TrustTunnel on your VPS — the client connects via secure channel and routes traffic through your server.",
-        "block_pc": "Your PC",
-        "block_vps": "Your VPS",
-        "block_internet": "Internet",
-        "arrow_encrypted": "via encrypted channel",
-        "arrow_secure": "secure exit"
+      "step2": {
+        "heading": "And with TrustTunnel",
+        "lead": "The \"Connect\" button turns the VPN on: a tunnel from your computer to a server.\nTo the provider it looks like a visit to an ordinary site."
       },
-      "screen3": {
-        "heading": "Let's go!",
-        "description": "Install TrustTunnel on your VPS and connect — it takes 2 minutes."
+      "step3": {
+        "heading": "You decide what goes through the VPN",
+        "lead": "For example, YouTube through the VPN, the bank and the tax office directly.\nYou set this on the \"Routing\" tab, which has ready-made sets."
       },
+      "step4": {
+        "heading": "Now you need a server",
+        "lead": "The program comes without servers.\nWhat do you have already?"
+      },
+      "scene": {
+        "computer": "Your computer",
+        "provider": "Provider sees",
+        "ordinary_site": "ordinary site",
+        "server": "Server",
+        "sites": "Sites",
+        "directly": "directly",
+        "bank": "Bank",
+        "state_services": "Tax office",
+        "picture_plain": "A computer, the provider and five sites. The provider sees the name of every site.",
+        "picture_vpn": "A tunnel runs from the computer to the server. The provider sees an ordinary site, and the server opens all five sites.",
+        "picture_rules": "YouTube, Discord and social networks go through the tunnel and the server. The bank and the tax office go directly, and the provider sees them."
+      },
+      "choice": {
+        "link_title": "I was sent a link or a file",
+        "link_text": "That is a config. The link starts with tt://, the file ends with .toml.",
+        "own_title": "I have my own server",
+        "own_text": "A rented server (VPS) with Ubuntu or Debian. You need its address and password, the program does the rest.",
+        "own_button": "Open Control Panel",
+        "none_title": "Nothing yet",
+        "none_text": "Ask whoever recommended the program for a link, or rent a server (VPS).",
+        "none_button": "Look around"
+      },
+      "position": "Step {{current}} of {{total}}",
       "back": "Back",
       "next": "Next",
-      "start": "Get started",
-      "close_aria": "Close onboarding"
+      "skip": "Skip"
     },
     "update": {
       "dot_aria": "Update available",
@@ -1697,14 +2359,51 @@
         "step_verify": "Verifying",
         "step_counter": "Step {{current}} of 4 · {{label}}",
         "version_transition": "v{{from}} → v{{to}}",
-        "error_line_1": "An error occurred while applying the new version.",
-        "error_line_2": "Automatic rollback to the previous version completed.",
-        "error_line_3": "Server continues running on v{{from}}.",
-        "cancelled_line_1": "Update cancelled by user.",
-        "cancelled_line_2": "Rollback to previous version completed.",
-        "cancelled_line_3": "Server continues running on v{{from}}.",
+        "errors": {
+          "UPDATE_CHECK_FAILED": "GitHub did not answer, so the new version cannot be verified. Nothing changed on the server. Try again later.",
+          "UPDATE_DOWNLOAD_FAILED": "The server could not download this version from GitHub. Nothing changed on it.",
+          "UPDATE_HASH_MISMATCH": "The downloaded file is damaged or not the released one, and was deleted. Nothing changed on the server.",
+          "UPDATE_NO_BUILD": "There is no such version for the processor of this server. Nothing changed on the server.",
+          "UPDATE_NO_ROOM": "The server ran out of disk space. Nothing changed.",
+          "UPDATE_CANNOT_RUN": "This version does not start on the server: its system is most likely too old. Nothing changed.",
+          "UPDATE_NO_ROOT": "Root rights are needed: sign in as root or set up sudo without a password. Nothing changed on the server.",
+          "UPDATE_BUSY": "The previous change has not finished yet. Wait a few minutes and try again.",
+          "UPDATE_INTERRUPTED": "The connection to the server broke. Nothing changed on it, try again.",
+          "UPDATE_ROLLED_BACK": "The new version did not work on this server. The previous one, {{from}}, is back.",
+          "UPDATE_SERVER_DOWN": "The server did not start after the change. The Logs card below on this tab shows the reason.",
+          "UPDATE_CONNECTION_LOST": "The connection to the server broke during the change. Wait a minute, connect to the server again and check the version.",
+          "UPDATE_TIMEOUT": "The server has not answered for a long time. Wait a minute, connect to it again and check the version.",
+          "other": "Connect to the server again and check the version."
+        },
         "close": "Close"
       }
+    }
+  },
+  "unsaved": {
+    "note": "Unsaved changes",
+    "bar_aria": "Unsaved changes",
+    "invalid": "Fix the error to save",
+    "first_connect_hint": "Wait for the connection to finish to save",
+    "saved_applies_next": "Settings saved. They will apply on the next connection",
+    "auto_saved_on_failover": "Changes were saved automatically: the connection switched to another server",
+    "auto_saved": "Routing changes saved.",
+    "dot_aria": "Unsaved changes",
+    "close": {
+      "title": "Close without saving?",
+      "message": "Your unsaved changes will be lost.",
+      "confirm": "Close without saving"
+    },
+    "switch": {
+      "title": "Save changes?",
+      "message": "You are switching the active connection, and the current one has unsaved changes.",
+      "discard": "Don't save"
+    },
+    "quit": {
+      "title": "Save changes before quitting?",
+      "message": "The app has unsaved changes.",
+      "save": "Save and quit",
+      "discard": "Quit without saving",
+      "editor_refused": "Could not save: check the fields in the open window."
     }
   },
   "migration": {
@@ -1719,6 +2418,28 @@
       "heading": "The data could not be moved",
       "body": "Your data is still in the previous folder — nothing was lost. Close the app and open it again to try once more.",
       "continue": "Continue"
+    }
+  },
+  "secrets": {
+    "migration_failed": "Could not protect saved passwords. Connections keep working; I will try again at the next start."
+  },
+  "hotspot": {
+    "sharing": {
+      "label": "Share the VPN over the hotspot",
+      "desc": "While the VPN is connected, devices on the Windows hotspot reach the internet through it",
+      "help": "Turn on the hotspot in Windows as usual: the app moves it to the VPN by itself. With this setting off, the hotspot shares the ordinary internet. Sites do not open — turn off VPN and AdGuard on the device."
+    },
+    "support": {
+      "unsupported": "Unavailable: Windows cannot share the VPN on this computer",
+      "no_adapter": "Unavailable: this computer can't host Wi-Fi",
+      "policy": "Unavailable: the hotspot is blocked by your administrator"
+    },
+    "trouble": {
+      "foreign": "Not working now: Windows already shares another connection",
+      "overlap": "Not working now: your network uses the hotspot's addresses",
+      "failed": "Couldn't move the hotspot to the VPN. Turn it off and on in Windows",
+      "stuck": "The hotspot was not restored. Turn it off and on in Windows",
+      "off": "The hotspot is off. Turn it on in Windows"
     }
   }
 }
