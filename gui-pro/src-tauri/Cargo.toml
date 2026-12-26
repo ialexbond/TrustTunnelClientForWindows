@@ -79,7 +79,7 @@ rustls-pki-types = "1"
 # falls through to the platform verifier at connect time and trusts them
 # anyway.
 rustls-platform-verifier = "0.6"
-rand = "0.8"
+rand = "0.10"
 # DwmSetWindowAttribute вызывается через raw FFI в tray.rs (см.
 # `apply_win11_rounded_corners`) — не тянем windows crate, чтобы
 # избежать HWND type-mismatch с версией, встроенной в Tauri.
