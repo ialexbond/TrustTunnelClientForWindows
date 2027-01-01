@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { StrictMode } from "react";
 import { renderHook, act } from "@testing-library/react";
 import { __resetAdguardWaitForTests, useAdguardWait } from "./useAdguardWait";
+import { __resetNetworkWaitForTests, useConnectWait } from "./useConnectWait";
 import { useAutoConnect } from "./useAutoConnect";
 import ru from "../i18n/locales/ru.json";
 import en from "../i18n/locales/en.json";
@@ -84,6 +85,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   __resetAdguardWaitForTests();
+  __resetNetworkWaitForTests();
   vi.useFakeTimers();
 });
 
@@ -422,6 +424,220 @@ describe("useAutoConnect — T-22 B3 boot guard", () => {
       configPath: "/config.json",
       logLevel: "info",
     });
+  });
+});
+
+// AUTOCONNECT-NO-NET-01: the PC started without any network and got one minutes later. The bounded
+// wait ran out, the core ended at once without a way out, and nothing connected after that.
+describe("useAutoConnect — a PC without a way out", () => {
+  const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+  const HOUR = 3_600_000;
+
+  /** A PC whose network, AdGuard and backend answer as `pc` says at that moment. */
+  function boot(status: VpnStatus = "connecting", list: unknown = LAST_USED_LIST, config = baseConfig) {
+    const pc = {
+      ready: false,
+      wayOut: false as unknown,
+      settled: true,
+      backend: "disconnected" as VpnStatus,
+      renamedTo: null as string | null,
+    };
+    const calls: string[] = [];
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === "network_ready") return pc.ready;
+      if (cmd === "network_way_out") return pc.wayOut;
+      if (cmd === "adguard_settled") return pc.settled;
+      if (cmd === "check_vpn_status_full") return { status: pc.backend };
+      if (cmd === "list_configs") return list;
+      if (cmd === "moved_profile_path") return pc.renamedTo;
+      return null;
+    });
+    localStorage.setItem("tt_auto_connect", "true");
+    const view = renderAutoConnect({ status: "disconnected", config });
+    const screen = renderHook(() => useConnectWait("connecting"));
+    const show = (next: VpnStatus, shown = config) => view.rerender({ status: next, config: shown });
+    const start = async () => {
+      await pass(1500);
+      show(status);
+    };
+    return { pc, calls, show, start, waitsFor: () => screen.result.current };
+  }
+  const logged = (message: string) =>
+    mockInvoke.mock.calls
+      .filter((c) => c[0] === "write_activity_log" && (c[1] as { message: string }).message === message)
+      .map((c) => (c[1] as { details: string | null }).details);
+  const lastMark = () =>
+    setStatus.mock.calls[setStatus.mock.calls.length - 1]?.[0] as (s: VpnStatus) => VpnStatus;
+
+  it("waits for the network however late it comes, says so, and connects once", async () => {
+    const { pc, calls, start, waitsFor } = boot();
+    await start();
+    await pass(1000);
+    expect(waitsFor()).toBe("status.network_wait");
+    await pass(2 * HOUR);
+    expect(calls).not.toContain("vpn_connect");
+    expect(waitsFor()).toBe("status.network_wait");
+
+    pc.wayOut = true;
+    pc.ready = true;
+    await pass(3000);
+    expect(calls.filter((cmd) => cmd === "vpn_connect")).toHaveLength(1);
+    expect(waitsFor()).toBeNull();
+    await pass(HOUR);
+    expect(calls.filter((cmd) => cmd === "vpn_connect")).toHaveLength(1);
+  });
+
+  it("gives the network that came late its seconds, and asks AdGuard after that", async () => {
+    const { pc, calls, start, waitsFor } = boot();
+    await start();
+    await pass(HOUR);
+    calls.length = 0;
+    pc.wayOut = true; // the adapter is there, the network behind it does not answer yet
+    pc.settled = false;
+    await pass(10_000);
+    expect(calls).not.toContain("vpn_connect");
+    expect(calls).not.toContain("adguard_settled");
+    expect(waitsFor()).toBe("status.network_wait");
+
+    pc.ready = true;
+    await pass(3000);
+    expect(waitsFor()).toBe("status.adguard_wait");
+    expect(calls).not.toContain("vpn_connect");
+    pc.settled = true;
+    await pass(2000);
+    expect(calls).toContain("vpn_connect");
+  });
+
+  it("goes on waiting when the network is gone again before it answered", async () => {
+    const { pc, calls, start } = boot();
+    await start();
+    await pass(HOUR);
+    pc.wayOut = true;
+    await pass(5000);
+    pc.wayOut = false;
+    await pass(HOUR);
+    expect(calls).not.toContain("vpn_connect");
+    expect(logged("autoconnect.network_wait")).toHaveLength(3); // started, ended, started
+
+    pc.wayOut = true;
+    pc.ready = true;
+    await pass(3000);
+    expect(calls).toContain("vpn_connect");
+  });
+
+  it("asks for the way to the server it is going to connect to", async () => {
+    // The start of the app renamed the profile, and the window still names the old file.
+    const renamed = { ...baseConfig, configPath: "/config.conf" };
+    const { pc, start, waitsFor } = boot("connecting", LAST_USED_LIST, renamed);
+    pc.renamedTo = "/config.json";
+    await start();
+    await pass(35_000);
+    expect(mockInvoke).toHaveBeenCalledWith("network_way_out", { configPath: "/config.json" });
+    expect(mockInvoke).not.toHaveBeenCalledWith("network_way_out", { configPath: "/config.conf" });
+    expect(waitsFor()).toBe("status.network_wait");
+  });
+
+  it("waits for nothing when there is no server to connect to", async () => {
+    const { calls, start, waitsFor } = boot("connecting", []);
+    await start();
+    await pass(35_000);
+    expect(calls).not.toContain("network_way_out");
+    expect(logged("autoconnect.network_wait")).toEqual([]);
+    expect(waitsFor()).toBeNull();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(lastMark()("connecting")).toBe("disconnected");
+  });
+
+  it("does not wait without a bound for a server that the window does not show", async () => {
+    // No card, no «Отмена»: only the end of the attempt gives the user the window back.
+    const { calls, start } = boot("connecting", LAST_USED_LIST, { ...baseConfig, configPath: "" });
+    await start();
+    await pass(35_000);
+    expect(calls).toContain("vpn_connect");
+    expect(logged("autoconnect.network_wait")).toEqual([]);
+  });
+
+  it("connects after the bound into a network that is there and does not answer", async () => {
+    const { pc, calls, start } = boot();
+    pc.wayOut = true;
+    await start();
+    await pass(25_000);
+    expect(calls).not.toContain("vpn_connect");
+    await pass(10_000);
+    expect(calls).toContain("vpn_connect");
+    expect(logged("autoconnect.network_wait")).toEqual([]);
+  });
+
+  it.each([
+    ["a backend without the question", null],
+    ["a backend that cannot answer it", undefined],
+  ])("does not wait longer because of %s", async (_name, answer) => {
+    const { pc, calls, start } = boot();
+    pc.wayOut = answer;
+    await start();
+    await pass(35_000);
+    expect(calls).toContain("vpn_connect");
+  });
+
+  it.each([
+    ["«Отмена»", "cancelled", (t: ReturnType<typeof boot>) => t.show("disconnecting")],
+    [
+      "another profile",
+      "cancelled",
+      (t: ReturnType<typeof boot>) => t.show("connecting", { ...baseConfig, configPath: "/b.json" }),
+    ],
+    [
+      "the switch turned off",
+      "toggle_off",
+      () => localStorage.setItem("tt_auto_connect", "false"),
+    ],
+    ["an error on the screen", "status_not_idle", (t: ReturnType<typeof boot>) => t.show("error")],
+    [
+      "a connect of the tray",
+      "backend_busy",
+      (t: ReturnType<typeof boot>) => void (t.pc.backend = "connecting"),
+    ],
+  ])("is over for good after %s", async (_name, reason, act_) => {
+    const t = boot();
+    await t.start();
+    await pass(HOUR);
+    act_(t);
+    await pass(2000);
+    expect(t.waitsFor()).toBeNull();
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "write_activity_log",
+      expect.objectContaining({
+        message: `autoconnect.stood_down reason=${reason} stage=no_network`,
+      }),
+    );
+    // Only the window's own mark is taken back, and never one of a connect that runs.
+    if (reason !== "backend_busy") {
+      expect(lastMark()("connecting")).toBe("disconnected");
+      expect(lastMark()("error")).toBe("error");
+    } else {
+      expect(setStatus).toHaveBeenCalledTimes(1);
+    }
+
+    t.pc.wayOut = true;
+    t.pc.ready = true;
+    t.pc.backend = "disconnected";
+    await pass(HOUR);
+    expect(t.calls).not.toContain("vpn_connect");
+  });
+
+  it("writes two lines about the wait, not one a second", async () => {
+    const { pc, start } = boot();
+    await start();
+    await pass(HOUR);
+    expect(logged("autoconnect.network_wait")).toEqual(["state=started"]);
+    pc.wayOut = true;
+    pc.ready = true;
+    await pass(3000);
+    expect(logged("autoconnect.network_wait")).toEqual([
+      "state=started",
+      expect.stringMatching(/^state=ended by=network waited_ms=\d+$/),
+    ]);
   });
 });
 

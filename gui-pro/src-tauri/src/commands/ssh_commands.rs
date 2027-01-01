@@ -587,6 +587,7 @@ pub async fn mtproto_install(
         // sequence; the D-06 single-method choice only flows from the wizard.
         auth_method: None,
     };
+    let _alone = ssh::acquire_proxy_lock(&params.host, params.port)?;
     // Reset cancel flag at start (in case it was left set by a previous cancel
     // before this install kicked off). The reset gives a clean slate per-attempt.
     cancel_state
@@ -634,6 +635,7 @@ pub async fn mtproto_reinstall_clean(
         key_data,
         auth_method: None,
     };
+    let _alone = ssh::acquire_proxy_lock(&params.host, params.port)?;
     cancel_state
         .mtproto_install_cancel
         .store(false, Ordering::SeqCst);
@@ -697,6 +699,7 @@ pub async fn mtproto_replace_foreign(
         key_data,
         auth_method: None,
     };
+    let _alone = ssh::acquire_proxy_lock(&params.host, params.port)?;
     cancel_state
         .mtproto_install_cancel
         .store(false, Ordering::SeqCst);
@@ -725,12 +728,46 @@ pub async fn mtproto_cancel_install(
     Ok(())
 }
 
-ssh_command!(mtproto_uninstall, ssh::mtproto_uninstall);
+// Phase 47 (TG-01, TG-02) -- MTProto, WEB or both: a new install that has WEB, and every change of
+// an installed proxy. The run takes its locks and shares the install's cancel flag. Its steps reach
+// the window as `telegram-proxy-step` events; the window reads the status after it, because a step
+// that was finished stays even when a later one failed.
+#[tauri::command]
+pub async fn telegram_proxy_set(
+    app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, crate::AppState>,
+    host: String,
+    port: u16,
+    user: String,
+    password: String,
+    key_path: Option<String>,
+    key_data: Option<String>,
+    mtproto: bool,
+    web: bool,
+    // For a new install only: an installed proxy keeps its port and its domain.
+    mtproto_port: Option<u16>,
+    tls_domain: Option<String>,
+) -> Result<(), String> {
+    let params = ssh::SshParams {
+        host,
+        port,
+        ssh_user: user,
+        ssh_password: password,
+        key_path,
+        key_data,
+        auth_method: None,
+    };
+    let kinds = ssh::Kinds { mtproto, web };
+    let cancel = cancel_state.mtproto_install_cancel.clone();
+    ssh::telegram_proxy_set(&app, params, kinds, mtproto_port, tls_domain, cancel).await
+}
+
+ssh_command!(mtproto_uninstall, ssh::mtproto_uninstall_alone);
 
 // Phase 39 (MTP-03, D-07) -- user-triggered upgrade of an app-installed proxy. Direct connect
 // like `mtproto_install`; no cancel flag: the window is short and the UI locks close while
 // it runs. Nothing else calls it.
-ssh_command!(mtproto_upgrade, ssh::mtproto_upgrade);
+ssh_command!(mtproto_upgrade, ssh::mtproto_upgrade_alone);
 
 // ─── Phase 39 — site camouflage (CAM-02) ──────────────────────────
 //
@@ -1907,6 +1944,20 @@ pub fn migrate_legacy_ssh_secrets() -> usize {
     }
 }
 
+/// A second look into the old Windows password store in the same run, for a start at which Windows
+/// did not let the app read it (SECRETS-NOTICE-01: seen only a few seconds after the sign-in).
+/// Moves what it finds, as the start does, and answers what
+/// [`secret_store::take_secret_migration_warning`] would answer now.
+#[tauri::command]
+pub async fn retry_ssh_secret_migration() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        migrate_legacy_ssh_secrets();
+        secret_store::take_secret_migration_warning()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Returns the `keyPath` the window uses from now on: for a pasted key (`key_data`) that is the
 /// marker it lies under in the protected store, so the key itself never goes back to the window.
 #[tauri::command]
@@ -2998,6 +3049,26 @@ mod cred_store_tests {
         assert!(body.contains("run_telemt_install("), "{body}");
         assert!(body.contains("InstallOptions {"), "{body}");
         assert!(body.contains("SecretPolicy::ReuseIfValid"), "{body}");
+    }
+
+    #[test]
+    fn a_change_of_the_telegram_proxy_is_refused_before_it_touches_the_cancel_flag() {
+        // The flag belongs to the run that goes on: a second one must not reset it.
+        let source = include_str!("ssh_commands.rs").replace("\r\n", "\n");
+        for name in ["install", "reinstall_clean", "replace_foreign"] {
+            let body = source
+                .split(&format!("pub async fn mtproto_{name}("))
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .expect(name);
+            let lock = body.find("acquire_proxy_lock(").expect(name);
+            let flag = body.find(".mtproto_install_cancel").expect(name);
+            assert!(lock < flag, "{body}");
+        }
+        for name in ["uninstall", "upgrade"] {
+            let command = format!("ssh_command!(mtproto_{name}, ssh::mtproto_{name}_alone);");
+            assert!(source.contains(&command), "{command}");
+        }
     }
 
     #[test]

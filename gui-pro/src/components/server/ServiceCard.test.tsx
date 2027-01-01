@@ -89,7 +89,7 @@ describe("ServiceCard root and dot", () => {
 });
 
 describe("ServiceCard action indicator", () => {
-  const LABEL = "Доступно обновление MTProto";
+  const LABEL = "Доступно обновление прокси для Telegram";
 
   it("renders a dot inside the action slot and describes the button by its label", () => {
     renderCard({ actionIndicator: { label: LABEL } });

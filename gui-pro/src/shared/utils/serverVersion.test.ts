@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isOwnBuild, isUpdateOf, newestUpdateOf } from "./serverVersion";
+import { isOfficialBuild, isOwnBuild, isUpdateOf, newestUpdateOf } from "./serverVersion";
 
 describe("serverVersion", () => {
   it("knows our own build by its suffix", () => {
@@ -7,6 +7,11 @@ describe("serverVersion", () => {
     for (const official of ["1.3.1", "v1.3.1", "1.3.2-rc.1", "1.3.1-mod", "unknown", ""]) {
       expect(isOwnBuild(official)).toBe(false);
     }
+  });
+
+  it("calls a program official only when it says a version", () => {
+    for (const official of ["1.3.1", "v1.3.1", "1.3.2-rc.1"]) expect(isOfficialBuild(official)).toBe(true);
+    for (const other of ["1.3.1-mod.2", "unknown", ""]) expect(isOfficialBuild(other)).toBe(false);
   });
 
   it("calls something an update only inside its own line", () => {

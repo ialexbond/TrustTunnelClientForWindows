@@ -48,6 +48,7 @@ mod name_check;
 mod net_egress;
 mod net_identity;
 pub mod notify;
+mod own_pages;
 mod own_process;
 mod probe_pause;
 mod probe_routes;
@@ -66,11 +67,13 @@ pub mod ssh;
 // The logon Scheduled Task behind «Запуск вместе с Windows». Windows-only by its own inner
 // `#![cfg(windows)]`, so no cfg is needed here.
 mod task_scheduler;
+mod tls_provider;
 mod tray;
 mod tunnel_dns;
 mod unsaved_exit;
 #[cfg(windows)]
 mod web_autofill;
+mod window_drag;
 mod window_fit;
 mod window_order;
 
@@ -245,6 +248,7 @@ pub fn run() {
     // is routed through log_app + the default handler. See logging.rs
     // §install_panic_hook for rationale and audit reference (M-627-01).
     logging::install_panic_hook();
+    tls_provider::provider();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -258,6 +262,7 @@ pub fn run() {
                 app.emit("deep-link-url", serde_json::json!({ "url": url })).ok();
             }
         }))
+        .plugin(own_pages::guard())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_window_state::Builder::new()
@@ -411,9 +416,9 @@ pub fn run() {
             // for precisely this reason, so «it logged nothing» proved nothing).
             //
             // ORDERING NOTE, and it is why the module carries its own lock: `single_instance` ends an
-            // ordinary second launch before this closure runs, but not every one. It looks for the
-            // window of the first instance, so a process launched at the same moment finds none and
-            // goes on, and so does one in another Windows session. That is OPEN-5. The marker gate
+            // ordinary second launch before this closure runs, but not every one. Its lock belongs to
+            // one Windows session, so a process launched in another one goes on, and so does one
+            // launched while the previous copy finishes its exit. That is OPEN-5. The marker gate
             // alone cannot serialise it (both processes can read the marker absent in the same
             // instant), so `data_adoption` takes an exclusive create-new lock file around the whole
             // operation. Do not "simplify" that away on the grounds that single-instance exists.
@@ -736,7 +741,9 @@ pub fn run() {
             //                            theme (#13859, the bug that killed the custom tray-menu)
             //   - always_on_top(true)  — floats over other windows like an OS toast
             //   - skip_taskbar(true)   — never in the taskbar / Alt+Tab
-            //   - focused(false)       — do NOT steal focus on show (non-activating)
+            //   - focused(false), focusable(false) — do NOT steal focus on show. The first holds for the
+            //     creation only; every later show() looks at the second (tao from 0.38.1 on). A click on
+            //     the plate works all the same.
             //   - resizable(false), shadow(false), visible(false) — fixed, built hidden
             //   - inner_size(360, 68)  — sized to the Storybook design's content height (360×67 for a
             //     2-line title+body; +1 so the 1px border is not clipped) so the plate FILLS the window
@@ -754,6 +761,7 @@ pub fn run() {
             .always_on_top(true)
             .skip_taskbar(true)
             .focused(false)
+            .focusable(false)
             .resizable(false)
             .shadow(false)
             .visible(false)
@@ -969,11 +977,9 @@ pub fn run() {
                 return;
             }
 
-            // Блок dblclick-to-maximize / fullscreen на титлбаре.
-            // maximizable:false в config блокирует системную кнопку
-            // maximize, но не double-click на data-tauri-drag-region —
-            // тот попадает в WebView-обработчик до того как OS сверится
-            // с флагом. Ловим событие Resized → если окно стало
+            // Окно не разворачивается на весь экран. maximizable:false в
+            // config блокирует только системную кнопку; всё остальное
+            // ловим здесь: событие Resized → если окно стало
             // maximized/fullscreen — немедленно откатываем.
             if let tauri::WindowEvent::Resized(_) = event {
                 if let Ok(true) = window.is_maximized() {
@@ -1022,10 +1028,12 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            window_drag::drag_window,
             // Phase 41 (D-36): what the settings show beside the switch of the sharing.
             hotspot::hotspot_share_state,
             // Phase 38 (D-05): the one warning per app start when a secret could not be moved.
             secret_store::take_secret_migration_warning,
+            commands::ssh_commands::retry_ssh_secret_migration,
             // Phase 37.1 (D-24, E-01): the drop journal as the window reads it, and the mark of a
             // restart the app causes on purpose.
             drop_journal::get_recent_drops,
@@ -1216,6 +1224,8 @@ pub fn run() {
             commands::ssh_commands::mtproto_probe_foreign,
             commands::ssh_commands::mtproto_replace_foreign,
             commands::ssh_commands::mtproto_check_domain,
+            // Phase 47 — MTProto, WEB or both (TG-01, TG-02)
+            commands::ssh_commands::telegram_proxy_set,
             // Phase 39 — site camouflage (CAM-02)
             commands::ssh_commands::camouflage_enable,
             commands::ssh_commands::camouflage_disable,
@@ -1309,6 +1319,8 @@ pub fn run() {
             commands::network::health_check,
             // T-22 B3 (boot guard): network-readiness probe for auto-connect-on-launch
             commands::network::network_ready,
+            // AUTOCONNECT-NO-NET-01: a PC without any way out is waited for without a bound
+            commands::network::network_way_out,
             // CONN-DNS-03: the automatic connect waits for a starting AdGuard
             adguard::adguard_settled,
             commands::history::record_session_start,
@@ -1353,6 +1365,11 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let RunEvent::Exit = event {
+                // The rest of the exit can take seconds (drafts, the SSH connection, the hotspot), and
+                // the user may start the app again meanwhile. The plugin keeps its lock to the very end
+                // (2.5.5; 2.4 let it go here), and the new copy would hand itself over to this one, wait
+                // and end: no window at all.
+                tauri_plugin_single_instance::destroy(app);
                 // R4 (quit hang): signal shutdown FIRST so a live reconnect supervisor /
                 // monitor can't respawn a sidecar during teardown (idempotent if the
                 // quit menu handler already did it; other exit paths reach here directly).

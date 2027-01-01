@@ -251,7 +251,9 @@ static int on_frame_recv_callback(nghttp2_session *ngsession, const nghttp2_fram
         log_frsid(session, frame, trace, "received window update: increment={}",
                 frame->window_update.window_size_increment);
 
-        if (stream_id != 0 && frame->window_update.window_size_increment > 0) {
+        // Stream 0 is the window of the session. An upload that waits for it may have nothing queued, so no sent frame
+        // would wake it.
+        if (frame->window_update.window_size_increment > 0) {
             HttpSessionHandler *callbacks = &session->params.handler;
             HttpDataSentEvent event = {stream_id, 0};
             callbacks->handler(callbacks->arg, HTTP_EVENT_DATA_SENT, &event);
@@ -932,15 +934,21 @@ static void stream_destroy(HttpStream *stream) {
 }
 
 size_t http_session_available_to_write(HttpSession *session, int32_t stream_id) {
-    int32_t r;
+    nghttp2_session *ngsession = session->h2->ngsession;
+    int64_t r = nghttp2_session_get_remote_window_size(ngsession);
 
     if (stream_id != 0) {
-        r = nghttp2_session_get_stream_remote_window_size(session->h2->ngsession, stream_id);
-    } else {
-        r = nghttp2_session_get_remote_window_size(session->h2->ngsession);
+        // The streams share the window of the session. When it is used up, a stream whose own window is open cannot
+        // send either, and what it is given only waits in its data source.
+        r = std::min<int64_t>(r, nghttp2_session_get_stream_remote_window_size(ngsession, stream_id));
+        khiter_t iter = kh_get(h2_streams_ht, session->h2->streams, (khint32_t) stream_id);
+        if (iter != kh_end(session->h2->streams)) {
+            const auto *source = (const DataSource *) kh_value(session->h2->streams, iter)->data_source;
+            r -= (source != nullptr) ? (int64_t) evbuffer_get_length(source->buf) : 0;
+        }
     }
 
-    return (r > 0) ? r : 0;
+    return (r > 0) ? (size_t) r : 0;
 }
 
 size_t http_session_available_to_read(HttpSession *session, int32_t stream_id) {

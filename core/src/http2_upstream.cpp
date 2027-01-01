@@ -294,13 +294,23 @@ void Http2Upstream::http_handler(void *arg, HttpEventId what, void *data) {
     case HTTP_EVENT_DATA_SENT: {
         const HttpDataSentEvent *http_event = (HttpDataSentEvent *) data;
 
-        // for udp it will be reported in socket write buffer flushed event
-        if ((uint32_t) http_event->stream_id != upstream->m_udp_mux.get_stream_id()) {
-            auto found = upstream->get_conn_by_stream_id(http_event->stream_id);
-            if (found.second != nullptr) {
-                ServerDataSentEvent serv_event = {found.first, http_event->length};
-                upstream->handler.func(upstream->handler.arg, SERVER_EVENT_DATA_SENT, &serv_event);
+        if (http_event->stream_id == 0) {
+            upstream->report_can_send();
+            break;
+        }
+
+        if ((uint32_t) http_event->stream_id == upstream->m_udp_mux.get_stream_id()) {
+            // what has been sent is reported in socket write buffer flushed event
+            if (http_event->length == 0) {
+                upstream->report_udp_can_send();
             }
+            break;
+        }
+
+        auto found = upstream->get_conn_by_stream_id(http_event->stream_id);
+        if (found.second != nullptr) {
+            ServerDataSentEvent serv_event = {found.first, http_event->length};
+            upstream->handler.func(upstream->handler.arg, SERVER_EVENT_DATA_SENT, &serv_event);
         }
 
         break;
@@ -468,18 +478,7 @@ void Http2Upstream::net_handler(void *arg, TcpSocketEvent what, void *data) {
     }
     case TCP_SOCKET_EVENT_WRITE_FLUSH: {
         log_upstream(upstream, trace, "Write buffer flushed");
-
-        for (auto &[id, _] : upstream->m_tcp_connections) {
-            ServerDataSentEvent serv_event = {id, 0};
-            upstream->handler.func(upstream->handler.arg, SERVER_EVENT_DATA_SENT, &serv_event);
-        }
-
-        if (std::optional stream_id = upstream->m_udp_mux.get_stream_id(); stream_id.has_value()
-                && 0 < http_session_available_to_write(
-                           upstream->m_session.get(), static_cast<int32_t>(stream_id.value()))) {
-            upstream->m_udp_mux.report_sent_bytes();
-        }
-
+        upstream->report_can_send();
         break;
     }
     case TCP_SOCKET_EVENT_PROTECT: {
@@ -1030,6 +1029,24 @@ void Http2Upstream::handle_wake() {
 
 int Http2Upstream::kex_group_nid() const {
     return tcp_socket_get_kex_group_nid(m_socket.get());
+}
+
+void Http2Upstream::report_can_send() {
+    for (auto &[id, _] : m_tcp_connections) {
+        ServerDataSentEvent serv_event = {id, 0};
+        this->handler.func(this->handler.arg, SERVER_EVENT_DATA_SENT, &serv_event);
+    }
+    report_udp_can_send();
+}
+
+void Http2Upstream::report_udp_can_send() {
+    std::optional stream_id = m_udp_mux.get_stream_id();
+    // Both must have room: the report clears the counters of the connections, and one that is refused after it is not
+    // woken again
+    if (stream_id.has_value() && 0 < tcp_socket_available_to_write(m_socket.get())
+            && 0 < http_session_available_to_write(m_session.get(), static_cast<int32_t>(stream_id.value()))) {
+        m_udp_mux.report_sent_bytes();
+    }
 }
 
 void Http2Upstream::report_health_check_error(bool need_result, ag::VpnError error) {

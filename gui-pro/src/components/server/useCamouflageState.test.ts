@@ -246,6 +246,59 @@ describe("useCamouflageState: confirmations", () => {
   });
 });
 
+describe("useCamouflageState: WEB of the Telegram proxy (phase 47)", () => {
+  function withProxy(proxyWeb: "on" | "off" | "unknown") {
+    const onChanged = vi.fn();
+    const hook = renderHook(() => useCamouflageState(SSH, pushSuccess, true, { proxyWeb, onChanged }));
+    return { ...hook, onChanged };
+  }
+
+  it.each([
+    ["on", " WEB в прокси для Telegram перестанет работать."],
+    ["unknown", " Если в прокси для Telegram включён WEB, он перестанет работать."],
+    ["off", ""],
+  ] as const)("switching the website off names what WEB loses unless it is off (%s)", async (known, said) => {
+    serverWith("on_builtin");
+    mockConfirm.mockResolvedValue(false);
+    const { result } = withProxy(known);
+    await vi.waitFor(() => expect(result.current.status?.status).toBe("on_builtin"));
+    await act(async () => {
+      await result.current.disable();
+    });
+    const { message } = mockConfirm.mock.calls[0][0] as { message: string };
+    expect(message).toBe(`${i18n.t("server.service.camouflage.dialogs.disable.message")}${said}`);
+  });
+
+  it.each(["resolve", "reject"] as const)("the proxy is read again after every change (%s)", async (end) => {
+    const server = serverWith("off");
+    const { result, onChanged } = withProxy("off");
+    await vi.waitFor(() => expect(result.current.status?.status).toBe("off"));
+    await start(result, result.current.enable);
+    expect(onChanged).not.toHaveBeenCalled();
+    await act(async () => {
+      if (end === "resolve") server.resolve(statusOf("on_builtin"));
+      else server.reject("CAMOUFLAGE_CHECK_FAILED|restored");
+    });
+    await vi.waitFor(() => expect(result.current.busy).toBe(false));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("a change from another card is read without a word", async () => {
+    let kind: CamouflageStatusKind = "off";
+    serverWith(() => kind);
+    const { result } = withProxy("off");
+    await vi.waitFor(() => expect(result.current.status?.status).toBe("off"));
+    kind = "on_builtin";
+    await act(async () => {
+      const reading = result.current.reload();
+      expect(result.current.loading).toBe(false);
+      await reading;
+    });
+    expect(result.current.status?.status).toBe("on_builtin");
+    expect(pushSuccess).not.toHaveBeenCalled();
+  });
+});
+
 describe("useCamouflageState: cancellable", () => {
   it("is true for an enable until the restart step is reported, then false", async () => {
     serverWith("off");

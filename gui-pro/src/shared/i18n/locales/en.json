@@ -16,7 +16,7 @@
     "overview": "Overview",
     "configuration": "Configuration",
     "service": "Service",
-    "service_mtproto_fix_dot": "MTProto update available"
+    "service_mtproto_fix_dot": "Telegram proxy update available"
   },
   "status": {
     "connected": "Connected",
@@ -24,6 +24,7 @@
     "connecting_short": "Connecting",
     "connecting_detail": "Preparing the connection and site lists…",
     "adguard_wait": "Waiting for AdGuard",
+    "network_wait": "Waiting for network",
     "disconnected": "Disconnected",
     "disconnecting": "Disconnecting...",
     "disconnecting_short": "Disconnecting",
@@ -1414,18 +1415,17 @@
         "unknown_label": "Version unknown"
       },
       "mtproto": {
-        "install": "Install MTProto",
+        "install": "Install",
         "cancel_install": "Cancel",
         "cancelling": "Cancelling…",
-        "start": "Start MTProto",
-        "stop": "Stop MTProto",
+        "start": "Start",
+        "stop": "Stop",
         "stopped_line": "The proxy is installed but not running.",
         "port_placeholder": "8443",
         "copy": "Copy",
         "fetching_link": "Fetching link from the proxy…",
-        "uninstall": "Uninstall MTProto",
+        "uninstall": "Remove",
         "retry": "Retry",
-        "empty_hint": "Install MTProto Proxy to access Telegram through your server.",
         "step": {
           "cleanup_legacy": "Cleaning up legacy MTProxy",
           "download_binary": "Downloading the proxy",
@@ -1437,29 +1437,33 @@
           "download": "Downloading",
           "configure": "Configuring"
         },
-        "confirm_uninstall_title": "Remove MTProto Proxy?",
-        "confirm_uninstall_message": "The proxy will be completely removed: service stopped, binary deleted, firewall port closed. The proxy link will stop working.",
+        "confirm_uninstall_title": "Remove the Telegram proxy?",
+        "confirm_uninstall_message": "The proxy will be completely removed from the server and its port closed. The links will stop working.",
         "confirm_uninstall_action": "Remove",
         "snack": {
-          "installed": "MTProto Proxy installed",
-          "uninstalled": "MTProto Proxy removed",
+          "installed": "Proxy installed",
+          "uninstalled": "Proxy removed",
           "cancelled": "Installation cancelled",
-          "started": "MTProto Proxy started",
-          "stopped": "MTProto Proxy stopped",
+          "started": "Proxy started",
+          "stopped": "Proxy stopped",
           "start_failed": "The proxy did not start. Please try again.",
-          "install_error": "Failed to install MTProto Proxy",
-          "uninstall_error": "Failed to remove MTProto Proxy",
-          "start_error": "Failed to start MTProto Proxy",
-          "stop_error": "Failed to stop MTProto Proxy",
+          "install_error": "Could not install the proxy",
+          "uninstall_error": "Could not remove the proxy",
+          "start_error": "Could not start the proxy",
+          "stop_error": "Could not stop the proxy",
           "fix_on": "Fix turned on",
           "fix_off": "Fix turned off",
           "fix_error": "Could not change the connection fix",
-          "upgrade_error": "Could not update the MTProto Proxy"
+          "upgrade_error": "Could not update the proxy",
+          "mtproto_on": "MTProto turned on",
+          "mtproto_off": "MTProto turned off",
+          "web_on": "WEB turned on",
+          "web_off": "WEB turned off"
         },
         "errors": {
           "TELEMT_DOWNLOAD_FAILED": "Could not download the proxy to the server. Check that the server has internet access (github.com) and try again.",
           "TELEMT_HASH_MISMATCH": "The proxy file did not pass the authenticity check. The server was not changed. Try again later.",
-          "TELEMT_UNSUPPORTED_ARCH": "This server type is not supported for MTProto yet. The server was not changed.",
+          "TELEMT_UNSUPPORTED_ARCH": "This server type is not supported yet. The server was not changed.",
           "TELEMT_START_FAILED": "The proxy failed to start. Please try again.",
           "TELEMT_SECRET_INVALID": "Could not generate the key. Please try again.",
           "MTPROTO_PORT_BUSY": "That port is used by another service. Pick a different port.",
@@ -1467,7 +1471,7 @@
           "MTPROTO_INVALID_PORT": "Invalid port (must be 1024–65535).",
           "MTPROTO_NOT_OURS": "This proxy was not installed by the app, so it cannot be changed here. The server was not changed.",
           "MTPROTO_NOT_FOREIGN": "There is no foreign proxy to replace: either none is installed or it belongs to the app. The server was not changed.",
-          "MTPROTO_FOREIGN_PRESENT": "A proxy that was not installed by the app already runs on this server. Open MTProto and press «Replace proxy».",
+          "MTPROTO_FOREIGN_PRESENT": "A proxy that was not installed by the app already runs on this server. Press «Replace proxy».",
           "MTPROTO_FIX_FAILED": "Could not change the connection fix. The proxy works as before. Try again.",
           "MTPROTO_UPGRADE_REQUIRED": "Upgrade the proxy to the app version first; after that the connection fix can be changed. The server was not changed.",
           "MTPROTO_UPGRADE_FAILED": "The update failed. The port, key and links did not change.",
@@ -1476,10 +1480,19 @@
           "MTPROTO_SWAP_FAILED": "Could not save a copy of the current proxy, so the replacement did not start. The proxy works as before.",
           "MTPROTO_SWAP_RESTORED": "The new proxy did not start, and the app brought the previous one back. The port, key and links are unchanged.",
           "MTPROTO_SWAP_RESTORE_FAILED": "Could not restore the previous proxy automatically. Its copy stays on the server: the next attempt either brings it back or, if the copy is unusable or out of date, sets it aside. Copy the details if you need help.",
-          "MTPROTO_LEGACY_RESTORE_FAILED": "The new proxy did not start, and the previous MTProxy could not be started again. Try replacing the proxy once more."
+          "MTPROTO_LEGACY_RESTORE_FAILED": "The new proxy did not start, and the previous MTProxy could not be started again. Try replacing the proxy once more.",
+          "MTPROTO_BUSY": "Another change of the proxy is still running on the server. Wait a few minutes and try again.",
+          "WEB_BUSY": "Another change is still running on the server. Wait a few minutes and try again.",
+          "WEB_CHECK_FAILED": "WEB did not pass the check.",
+          "WEB_START_FAILED": "The proxy did not start with the new settings.",
+          "WEB_ROLLBACK_FAILED": "Could not bring the previous proxy settings back. Check whether the proxy works: if not, remove it and install it again.",
+          "WEB_CHANGED_MEANWHILE": "The proxy settings changed during the work. Try again.",
+          "WEB_NGINX_BROKEN": "The web server does not accept its own settings: they contain an error.",
+          "WEB_CONFIG_UNREADABLE": "The proxy settings on the server were changed by hand and the app cannot read them. The proxy was not changed.",
+          "WEB_CONNECTION_LOST": "The connection to the server dropped. Wait a minute and open the window again: the app will show the result.",
+          "WEB_NO_ROOT": "Root access is needed: sign in as root or set up sudo without a password.",
+          "WEB_NOTHING_LEFT": "At least one way has to stay on."
         },
-        "modal_title_install": "Install MTProto Proxy",
-        "modal_title_configure": "Configure MTProto Proxy",
         "configure": "Configure",
         "port_label": "Port",
         "proxy_link_label": "Link to copy",
@@ -1537,12 +1550,17 @@
         "advanced_title": "Advanced",
         "port_validation_error": "Port must be in range 1024–65535",
         "card": {
-          "title": "MTProto Proxy",
+          "title": "Telegram proxy",
           "checking": "Checking status…",
-          "active_on_port": "Active on port {{port}}",
           "installed_inactive": "Installed, not running",
           "not_installed": "Not installed",
-          "unread": "Could not check the state"
+          "unread": "Could not check the state",
+          "on_mtproto": "Working: MTProto on port {{port}}",
+          "on_web": "Working: WEB",
+          "on_both": "Working: MTProto on port {{port}} and WEB",
+          "web_lost": "MTProto works, WEB does not",
+          "web_lost_alone": "WEB does not work",
+          "none_on": "Installed, both ways are off"
         },
         "domain": {
           "checking": "Checking the domain for iPhone…",
@@ -1564,7 +1582,7 @@
             "dialog_message": "The domain is written into every tg:// link. After the reinstall every old link stops working and you need to send out the new ones. The old links cannot be brought back.",
             "confirm": "Reinstall proxy",
             "success": "The proxy was reinstalled with the new domain. The old tg:// links no longer work: take the new link.",
-            "error": "Could not reinstall MTProto Proxy"
+            "error": "Could not reinstall the proxy"
           }
         },
         "foreign": {
@@ -1599,7 +1617,92 @@
           "port_reserved": "This proxy runs on a port that SSH, the VPN or the site needs, so the app cannot replace it. The server was not changed.",
           "progress_label": "Proxy replacement progress"
         },
-        "port_hint_line": "If Telegram does not connect, reinstall the proxy on another port, for example 9443."
+        "port_hint_line": "If Telegram does not connect, reinstall the proxy on another port, for example 9443.",
+        "kinds": {
+          "mtproto": "Works in every Telegram app. Needs a port of its own.",
+          "web": "From outside it is an ordinary website on your domain. Needs Telegram for desktop 7.1 or newer.",
+          "one_stays": "At least one way has to stay on."
+        },
+        "links": {
+          "mtproto": "MTProto link",
+          "web": "WEB link",
+          "copy_mtproto": "Copy the MTProto link",
+          "copy_web": "Copy the WEB link",
+          "mtproto_off": "Turn MTProto on to see its link here",
+          "web_off": "Turn WEB on to see its link here",
+          "stopped": "Start the proxy to see the link here",
+          "web_lost": "The link appears when WEB works again"
+        },
+        "web": {
+          "share_note": "The WEB link shows the address of your server. Give it only to people you trust.",
+          "needs": {
+            "both": "For WEB the app will turn on the website camouflage and install the server mod. The VPN will drop for a few seconds.",
+            "program": "For WEB the app will install the server mod. The VPN will drop for a few seconds.",
+            "site": "For WEB the app will turn on the website camouflage. The VPN will drop for a few seconds."
+          },
+          "confirm_title": "Turn WEB on?",
+          "confirm_action": "Turn WEB on",
+          "block": {
+            "no_domain": "It needs a domain with a real certificate. This server has none.",
+            "vpn_stopped": "The VPN on the server is stopped, and WEB works through it. Start the VPN and try again.",
+            "port": "WEB works only when the VPN runs on port 443. This server uses another port.",
+            "processor": "The server mod does not fit the processor of this server, and WEB does not work without it.",
+            "own_site": "The website on the server was set up by hand. Replace it with the app's site in the «Website camouflage» card.",
+            "site_busy": "A change of the website on the server is not finished. See the «Website camouflage» card.",
+            "site_changed": "The website settings on the server were changed by hand. Turn the camouflage off and on, then try again.",
+            "unread": "Could not check WEB. Open this window again."
+          },
+          "lost": {
+            "domain": "WEB does not work: the domain of the server changed. Turn WEB on again and take the new link.",
+            "program": "WEB does not work: the server has no mod.",
+            "site": "WEB does not work: the website camouflage is off.",
+            "files": "WEB does not work: its settings on the server are gone.",
+            "blocked": "WEB does not work."
+          },
+          "back": {
+            "title": "Replace the server program?",
+            "message": "WEB of the Telegram proxy will stop working: it needs the server mod.",
+            "message_unknown": "If WEB of the Telegram proxy is on, it will stop working: it needs the server mod.",
+            "confirm": "Install"
+          },
+          "restore": "Turn on again"
+        },
+        "change": {
+          "steps": {
+            "check": "Checking the server",
+            "program": "Installing the server mod",
+            "site": "Turning on the website camouflage",
+            "proxy": "Installing the proxy",
+            "update": "Updating the proxy",
+            "settings": "Turning WEB on and checking the link"
+          },
+          "steps_label": "Progress of the change",
+          "cancel_note": "Waiting for the current step to finish.",
+          "cancelled": "Cancelled.",
+          "error": "Could not change the proxy",
+          "mtproto_only": "MTProto is installed, but WEB did not turn on.",
+          "as_before": "The proxy works as before.",
+          "unchanged": "The proxy was not changed.",
+          "not_installed": "The proxy is not installed.",
+          "program_failed": "Could not install the server mod.",
+          "program_errors": {
+            "UPDATE_ROLLED_BACK": "It did not work on this server, and the app put the previous program back."
+          },
+          "site_failed": "Could not turn on the website camouflage.",
+          "site_errors": {
+            "CAMOUFLAGE_DISK_LOW": "The server has little free space for the site. Free some space and try again.",
+            "CAMOUFLAGE_GUARD_FAILED": "Could not set up the crash protection, so the site was not turned on.",
+            "CAMOUFLAGE_UNAVAILABLE": "A domain with a real certificate is required, so the site was not turned on."
+          },
+          "proxy_errors": {
+            "TELEMT_HASH_MISMATCH": "The proxy file did not pass the authenticity check. Try again later."
+          },
+          "stayed": {
+            "both": "The server mod and the website camouflage stay.",
+            "program": "The server mod stays.",
+            "site": "The website camouflage stays."
+          }
+        }
       },
       "camouflage": {
         "card": {
@@ -1658,7 +1761,9 @@
           "disable": {
             "title": "Turn camouflage off?",
             "message": "The server will answer strangers with a bare error code again. It restarts for a few seconds. The page and, if the app installed the web server, the web server itself are removed. If the site was configured manually before, that setup comes back.",
-            "confirm": "Turn camouflage off"
+            "confirm": "Turn camouflage off",
+            "web_note": "WEB of the Telegram proxy will stop working.",
+            "web_note_unknown": "If WEB of the Telegram proxy is on, it will stop working."
           },
           "replace": {
             "title": "Replace the manually configured site?",
@@ -1986,7 +2091,9 @@
         "ufw": "Firewall (ufw)",
         "fail2ban": "Fail2ban",
         "bbr": "BBR acceleration",
-        "mtproto": "MTProto Proxy and its firewall rules"
+        "mtproto": "Telegram proxy and its firewall rules",
+        "mtproto_with_web": "Telegram proxy and its firewall rules (WEB stops working either way)",
+        "mtproto_web_unread": "Telegram proxy and its firewall rules (WEB, if on, stops working either way)"
       }
     },
     "stats": {
@@ -2009,7 +2116,7 @@
         "mainServer": "Main server",
         "load": "Load"
       },
-      "mtproto_fix_strip": "MTProto: proxy update available",
+      "mtproto_fix_strip": "Telegram proxy update available",
       "mtproto_fix_open_service": "Open Service",
       "rebootingCountdown": "Rebooting",
       "rebootTimeout": "The server didn't respond after the reboot. Try refreshing manually.",
@@ -2421,7 +2528,8 @@
     }
   },
   "secrets": {
-    "migration_failed": "Could not protect saved passwords. Connections keep working; I will try again at the next start."
+    "migration_failed": "Could not protect saved passwords. Connections keep working; I will try again at the next start.",
+    "old_store_unread": "Windows does not let me read its old password store. Connections keep working; I will try again at the next start."
   },
   "hotspot": {
     "sharing": {

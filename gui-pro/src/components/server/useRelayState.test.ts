@@ -57,10 +57,14 @@ const refuse = (code: string) => () => {
   throw code;
 };
 
-async function mount(users = ["anna"]) {
+async function mountView(users = ["anna"]) {
   const view = renderHook(() => useRelayState(MAIN, users, pushSnack, true, readServer));
   await waitFor(() => expect(view.result.current.loading).toBe(false));
-  return view.result;
+  return view;
+}
+
+async function mount(users = ["anna"]) {
+  return (await mountView(users)).result;
 }
 
 describe("useRelayState", () => {
@@ -71,6 +75,46 @@ describe("useRelayState", () => {
     expect(argsOf("relay_get_status")[0]).toMatchObject({ host: MAIN.host, look: true });
     expect(result.current.status).toEqual(ON);
     expect(result.current.saved).toEqual(SAVED);
+  });
+
+  it("a check by hand always says its answer, the first read says nothing", async () => {
+    answers.relay_get_status = ON;
+    const result = await mount();
+    expect(pushSnack).not.toHaveBeenCalled();
+    await act(() => result.current.refresh());
+    expect(pushSnack).toHaveBeenLastCalledWith("Релей работает.");
+
+    answers.relay_get_status = { ...ON, state: "relay_silent" };
+    await act(() => result.current.refresh());
+    expect(pushSnack).toHaveBeenLastCalledWith("Релей не отвечает", "error");
+
+    answers.relay_get_status = refuse("SSH_TIMEOUT");
+    await act(() => result.current.refresh());
+    expect(pushSnack).toHaveBeenLastCalledWith("Не удалось проверить состояние", "error");
+    expect(pushSnack).toHaveBeenCalledTimes(3);
+  });
+
+  it("a relay that is not there any more is an answer and no error", async () => {
+    answers.relay_get_status = ON;
+    const result = await mount();
+    answers.relay_get_status = OFF;
+    await act(() => result.current.refresh());
+    expect(pushSnack).toHaveBeenLastCalledWith("Выключен. Подключения идут прямо на сервер.");
+    answers.relay_get_status = { ...OFF, state: "unavailable" };
+    await act(() => result.current.refresh());
+    expect(pushSnack).toHaveBeenLastCalledWith("На сервере нет настроек VPN");
+  });
+
+  it("a check that ends after the user has left the server says nothing", async () => {
+    answers.relay_get_status = ON;
+    const view = await mountView();
+    let answer: (status: RelayStatus) => void = () => {};
+    answers.relay_get_status = () => new Promise<RelayStatus>((resolve) => (answer = resolve));
+    const check = view.result.current.refresh();
+    view.unmount();
+    answer({ ...ON, state: "relay_silent" });
+    await check;
+    expect(pushSnack).not.toHaveBeenCalled();
   });
 
   it("sets the relay up, shows each step and can be stopped until the certificate is asked for", async () => {

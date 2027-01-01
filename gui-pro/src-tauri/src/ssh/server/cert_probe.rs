@@ -241,7 +241,9 @@ pub async fn fetch_endpoint_cert(
     // with a timeout. A probe without ALPN works on standard TLS and is
     // what the baseline Light client also sends. Leave this comment so
     // the next person doesn't retry the same dead end.
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(crate::tls_provider::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls config: {e}"))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -301,15 +303,8 @@ pub async fn fetch_endpoint_cert(
         // the platform anchors. Omitting saves ~3 KB of payload, which
         // matters because a binary-mode QR code caps around 2.3 KB at ECC-M.
         //
-        // rustls-platform-verifier needs a CryptoProvider. tokio-rustls'
-        // default registration may not be installed yet, so install
-        // aws-lc-rs (already a transitive dep) best-effort — `set_default`
-        // silently returns Err if one's already set, which is fine.
         let is_system_verifiable = {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-            let provider = rustls::crypto::CryptoProvider::get_default()
-                .expect("crypto provider must be installed by now")
-                .clone();
+            let provider = crate::tls_provider::provider();
             let leaf = CertificateDer::from(leaf_der.clone());
             let now = UnixTime::now();
             // Verifier::new is fallible on Windows (needs a schannel handle).
@@ -332,10 +327,7 @@ pub async fn fetch_endpoint_cert(
         // whose certificate predates the SAN fix simply stays as it is instead of
         // dropping off the air.
         let pin_verifiable = {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-            let provider = rustls::crypto::CryptoProvider::get_default()
-                .expect("crypto provider must be installed by now")
-                .clone();
+            let provider = crate::tls_provider::provider();
             let mut roots = rustls::RootCertStore::empty();
             if roots.add(CertificateDer::from(leaf_der.clone())).is_ok() {
                 match rustls::client::WebPkiServerVerifier::builder_with_provider(
@@ -429,9 +421,9 @@ pub(crate) fn classify_mlkem_handshake(outcome: HandshakeOutcome) -> MlkemProbe 
 
 /// Client config for the probe: the hybrid group only, TLS 1.3 only, no ALPN.
 fn mlkem_client_config() -> Result<ClientConfig, String> {
-    // The app's default provider already offers the hybrid group first (prefer-post-quantum),
-    // so an unrestricted probe would succeed against any modern server. Narrowing the offer to
-    // this one group is what makes the handshake a test of the group.
+    // The app's default provider offers the usual groups before the hybrid one, so an unrestricted
+    // probe would succeed against any modern server. Narrowing the offer to this one group is what
+    // makes the handshake a test of the group.
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
     // The hybrid group exists in TLS 1.3 only. No ALPN, as in `fetch_endpoint_cert` (FIX-FF).
@@ -747,6 +739,73 @@ mod tests {
         assert_eq!(list_len, 4 + key_len, "one key share only");
         assert!(find(0x0010).is_none(), "no ALPN");
         assert!(find(0x0000).is_some(), "SNI is sent");
+    }
+
+    /// What an observer reads in a ClientHello: the suites, the extensions with what they say
+    /// (sorted: rustls shuffles them) and the kinds of keys. The name of the server and the keys
+    /// themselves differ every time.
+    fn hello_look(hs: &[u8]) -> String {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let mut i = 4 + 2 + 32;
+        i += 1 + hs[i] as usize;
+        let suites = u16::from_be_bytes([hs[i], hs[i + 1]]) as usize;
+        let mut look = vec![hex(&hs[i + 2..i + 2 + suites])];
+        let mut extensions = hello_extensions(hs);
+        extensions.sort();
+        for (kind, body) in extensions {
+            match kind {
+                0 => look.push("name".into()),
+                51 => {
+                    let mut k = 2;
+                    while k < body.len() {
+                        look.push(format!("key {}", hex(&body[k..k + 2])));
+                        k += 4 + u16::from_be_bytes([body[k + 2], body[k + 3]]) as usize;
+                    }
+                }
+                _ => look.push(format!("{kind} {}", hex(&body)).trim_end().into()),
+            }
+        }
+        look.join("\n")
+    }
+
+    /// An update of the TLS library can change how the app's own requests look from outside, and
+    /// nothing else would tell. When this fails, see what is new in the hello and whether it makes
+    /// the app stand out, then let the lines here follow.
+    #[tokio::test]
+    async fn the_hello_of_our_own_requests_is_the_one_we_know() {
+        crate::tls_provider::provider();
+        let known = |signatures: &str, http: &str| {
+            format!(
+                "130213011303c02cc02bcca9c030c02fcca800ff\nname\n5 0100000000\n\
+                 10 0008001d0017001811ec\n11 0100\n13 {signatures}\n{http}23\n35\n\
+                 43 0403040303\n45 0101\nkey 001d"
+            )
+        };
+        let (port, server) = loopback(Reply::Close).await;
+        let _ = fetch_endpoint_cert("127.0.0.1", port, "probe.example").await;
+        assert_eq!(
+            hello_look(&server.await.unwrap()),
+            known("0012080704030503080408050806040105010601", "")
+        );
+
+        // The requests to websites. Their list of signatures is the library's, HTTP is named.
+        let (port, server) = loopback(Reply::Close).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("probe.example", ([127, 0, 0, 1], port).into())
+            .build()
+            .unwrap();
+        let _ = client
+            .get(format!("https://probe.example:{port}/"))
+            .send()
+            .await;
+        assert_eq!(
+            hello_look(&server.await.unwrap()),
+            known(
+                "00140503040306030807080608050804060105010401",
+                "16 000c02683208687474702f312e31\n"
+            )
+        );
     }
 
     #[tokio::test]

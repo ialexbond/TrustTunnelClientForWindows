@@ -67,8 +67,8 @@ pub use server::{
     // UAT 2026-05-21 — pooled toggle verbs for the new Start/Stop buttons.
     mtproto_start,
     mtproto_stop,
-    mtproto_uninstall,
-    mtproto_upgrade,
+    mtproto_uninstall_alone,
+    mtproto_upgrade_alone,
     renew_cert,
     // Phase 17 — Server Benchmark Check.Place (simplified: no parse_signal/BenchmarkProgress)
     run_benchmark,
@@ -122,6 +122,10 @@ pub use server::{
 // keeps the defaults).
 pub use server::server_ssh_key::keyring_clear_pem as ssh_key_keyring_clear_pem;
 pub(crate) use server::{run_telemt_install, InstallOptions, SecretPolicy};
+// Phase 47 (TG-01, TG-02): MTProto, WEB or both.
+pub(crate) use server::server_camouflage::acquire_proxy_lock;
+pub(crate) use server::server_web_proxy::Kinds;
+pub(crate) use server::server_web_proxy_flow::telegram_proxy_set;
 // Phase 40 (CONN-11, R-08): the panel switch of an existing server to dual-stack.
 pub use server::server_ipv6::server_enable_ipv6;
 

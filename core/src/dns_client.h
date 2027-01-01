@@ -108,6 +108,12 @@ private:
     bool send_request(U8View request, uint16_t id, bool tcp);
 
     void connect_socket();
+
+    uint64_t m_udp_in_troubles = 0;
+    uint64_t m_udp_out_troubles = 0;
+
+    // Log a trouble with the UDP socket: numbers only, the first one and each thousandth.
+    void note_udp_trouble(const char *way, int code, uint64_t &count);
 };
 
 } // namespace ag

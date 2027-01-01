@@ -4,6 +4,7 @@ import i18n from "../shared/i18n";
 import StatusPanel from "./StatusPanel";
 import type { VpnStatus } from "../shared/types";
 import { __resetAdguardWaitForTests, setAdguardWait } from "../shared/hooks/useAdguardWait";
+import { __resetNetworkWaitForTests, setNetworkWait } from "../shared/hooks/useConnectWait";
 
 // 02-09 (UAT Gap #3): the error-banner dismiss must call the backend clear_vpn_error
 // command (so the clear broadcasts to ALL windows), not just flip local state. Mock the
@@ -61,6 +62,16 @@ describe("StatusPanel", () => {
     act(() => setAdguardWait(false));
     expect(screen.getByText("Подготавливаем подключение и списки сайтов…")).toBeVisible();
     __resetAdguardWaitForTests();
+  });
+
+  it("says that a connect waits for the network, and only while it connects", () => {
+    const { rerender } = render(<StatusPanel {...defaultProps} status="connecting" />);
+    act(() => setNetworkWait(true));
+    expect(screen.getByText("Ждём сеть")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Отмена/ })).toBeEnabled();
+    rerender(<StatusPanel {...defaultProps} status="disconnected" />);
+    expect(screen.queryByText("Ждём сеть")).not.toBeInTheDocument();
+    __resetNetworkWaitForTests();
   });
 
   it("renders connecting state with cancel button", () => {

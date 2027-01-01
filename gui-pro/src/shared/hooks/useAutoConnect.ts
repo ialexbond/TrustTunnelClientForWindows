@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { normalizePath, samePath } from "../utils/samePath";
 import { classifyStoredAppSetting, readAppSettingBoolean } from "./useAppSettings";
 import { setAdguardWait } from "./useAdguardWait";
+import { setNetworkWait } from "./useConnectWait";
 import { localizeVpnError } from "./vpnEventHelpers";
 import type { VpnConfig, VpnStatus } from "../types";
 import type { i18n as I18nType } from "i18next";
@@ -58,6 +59,10 @@ interface UseAutoConnectParams {
 // bounded budget elapses — then connect regardless, mirroring vpn_connect's
 // captive-network philosophy (never PERMANENTLY block a connect). MANUAL connects
 // are unaffected; only the silent startup auto-connect is gated.
+//
+// AUTOCONNECT-NO-NET-01: the bound holds only for a network that is there and does not answer. A PC
+// without any way out is no captive network: the core ends at once there, and a late Wi-Fi found the
+// app disconnected for good. Such a PC is waited for without a bound (`waitForWayOut` below).
 const NETWORK_READY_MAX_WAIT_MS = 30_000;
 const NETWORK_READY_POLL_MS = 1_000;
 
@@ -76,6 +81,14 @@ interface LastUsedCandidate {
   last_used: boolean;
 }
 
+/** What the launch connects to. */
+interface ConnectTarget {
+  path: string;
+  from: "last_used" | "active";
+  /** Is it the config the window shows as active? */
+  shown: boolean;
+}
+
 // G-32-8: the launch auto-connect used to write NOTHING — not to activity.log, not to app.log,
 // not even to the console. It has five terminal outcomes (toggle off / cancelled / a live status
 // already owns the session / no last-used target / connect invoked) and from outside all of them
@@ -86,10 +99,11 @@ interface LastUsedCandidate {
 // useActivityLog / MigrationOfferGate) — a logging failure must never affect the connect, and the
 // promise is never awaited so the timing of the flow it reports is unchanged.
 //
-// D-29: only a config PATH is ever written. The manifest entry is a whole record and the app
-// stores SSH credentials next to it; `JSON.stringify(entry)` in a log line would ship the user's
-// password into a plain-text file the app itself offers to collect and hand over. Callers pass
-// pre-formatted `key=value` fragments and nothing else.
+// D-29: not even the path of a config is written: the wizard names the file after the VPN login. The
+// manifest entry is a whole record and the app stores SSH credentials next to it;
+// `JSON.stringify(entry)` in a log line would ship the user's password into a plain-text file the
+// app itself offers to collect and hand over. Callers pass pre-formatted `key=value` fragments and
+// nothing else.
 const logAutoConnect = (
   message: string,
   tag: "STATE" | "ERROR" = "STATE",
@@ -120,7 +134,8 @@ const logAutoConnect = (
  * the network stack is up), then connects regardless if it never comes up. The
  * gate is best-effort — if the `network_ready` probe is unavailable / throws, it
  * proceeds immediately (captive-net-safe, and keeps existing call sites/tests that
- * don't mock the probe working).
+ * don't mock the probe working). A PC that has no way out at all is the one exception: there the
+ * connect waits for the network however long it takes, and the window says so.
  *
  * Extracted from App.tsx verbatim (Phase 12.5, D-03); boot guard added (T-22 B3);
  * target switched to the manifest last-used config (Phase 11, P11-03).
@@ -239,7 +254,6 @@ export function useAutoConnect({
     // makes us keep waiting; a missing/throwing probe (undefined) proceeds at once so
     // a captive net — or a test that doesn't mock the probe — is never blocked.
     const waitForNetworkThenConnect = async () => {
-      const deadline = Date.now() + NETWORK_READY_MAX_WAIT_MS;
       // Probe the network once; only an explicit `false` means "not ready, keep
       // waiting". A missing/throwing probe (undefined) is treated as ready (proceed)
       // so a captive net — or a test that doesn't mock the probe — is never blocked.
@@ -287,17 +301,143 @@ export function useAutoConnect({
         setStatus((s) => (s === "connecting" || s === "disconnecting" ? "disconnected" : s));
       };
 
+      const pause = () => new Promise((r) => setTimeout(r, NETWORK_READY_POLL_MS));
       // First check is immediate; subsequent checks are spaced by the poll interval.
       // Loop only while the probe explicitly reports the network is NOT ready and the
       // bounded budget has not elapsed.
+      const waitUntilReady = async () => {
+        const deadline = Date.now() + NETWORK_READY_MAX_WAIT_MS;
+        while (!stopped() && !(await probeReady()) && Date.now() < deadline) {
+          setNetworkWait(true);
+          await pause();
+        }
+      };
+      // Would a core that starts now find no way out to this server? Only an explicit `false` says
+      // so: a backend that cannot be asked never prolongs the wait.
+      const noWayOut = async (configPath: string): Promise<boolean> => {
+        try {
+          return (await invoke<boolean>("network_way_out", { configPath })) === false;
+        } catch {
+          return false;
+        }
+      };
+      // Waits for a way out without a bound. Returns why the wait is over for good, or null when
+      // there is a way out now. It can last for hours, so every turn asks what the last look before
+      // the connect asks as well, and whether the switch in the settings is still on.
+      const waitForWayOut = async (configPath: string): Promise<string | null> => {
+        for (;;) {
+          if (stopped()) return "cancelled";
+          if (!readAppSettingBoolean("autoConnectOnLaunch")) return "toggle_off";
+          if (statusRef.current !== "disconnected" && statusRef.current !== "connecting") {
+            return "status_not_idle";
+          }
+          const backend = await backendStatus();
+          if (backend !== undefined && backend !== "disconnected" && backend !== "error") {
+            return "backend_busy";
+          }
+          if (!(await noWayOut(configPath))) return null;
+          await pause();
+        }
+      };
+
+      // Phase 11 (P11-03): resolve the LAST-USED config from the manifest and connect
+      // to IT. The manifest is the source of truth; list_configs returns the entries
+      // with their last_used flag. A missing/empty manifest, a failed read, or no
+      // last-used entry all collapse to a clean no-op — auto-connect simply stands down
+      // (we roll our own optimistic "connecting" mark back, exactly like the cancelled
+      // path, so the UI does not stick on a spinner with nothing connecting).
+      const resolveTarget = async (): Promise<ConnectTarget | undefined> => {
+        try {
+          const list = await invoke<LastUsedCandidate[]>("list_configs");
+          const lastUsedPath = list?.find((c) => c.last_used)?.path;
+          // WR-05: reconcile the manifest last-used marker with the app-level active config
+          // (`config.configPath`) that the rest of the UI (status panel / Routing tab / the
+          // lead card) renders as active. The two are normally kept in sync — App.tsx
+          // `handleConnectConfig` promotes the chosen path to `config.configPath` after a
+          // switch — but they CAN diverge (the manifest last-used is mutated at runtime via
+          // set_last_used/switchTo, while the app-level pointer is its own state). If they
+          // disagree, auto-connecting the manifest last-used would silently reconnect a
+          // DIFFERENT server than the one shown active. The displayed active config is the
+          // user-facing source of truth, so prefer `config.configPath` when it is set and
+          // the manifest still lists it — keeping "what auto-connect reconnects to" equal to
+          // "what the UI shows active". Fall back to the manifest last-used only when no
+          // app-level active path exists (cold start before any in-session switch).
+          let activePath = config.configPath;
+          // WR-02 (38-20): the startup move can rename the active profile (a 3.2.0 import kept as
+          // `client.conf` becomes `client.toml`) before the window loads. The app-level pointer still
+          // names the old file until useConfigLifecycle repoints it, and this run can resolve its
+          // target first. The old path is then absent from the list, so the preference below would be
+          // skipped and the manifest's last-used entry, possibly a different server, would connect.
+          // Ask where the file went before falling back. A failed lookup keeps the stored path, which
+          // falls back exactly as before; it must not reach the outer catch and drop the target.
+          if (activePath && !list?.some((c) => samePath(c.path, activePath))) {
+            try {
+              const moved = await invoke<string | null>("moved_profile_path", {
+                configPath: activePath,
+              });
+              if (moved) activePath = moved;
+            } catch {
+              // Lookup unavailable: keep the stored path (the fallback below is unchanged).
+            }
+          }
+          // Raw-path-comparison class (30.1 class sweep — site 2 of 3). Two comparisons live here
+          // and they deliberately use DIFFERENT helpers:
+          //
+          //   • the membership test asks «is this the same file?» — `samePath`. With a byte `===`
+          //     the app-level active config looked ABSENT from a manifest that merely spelled its
+          //     path differently, so this whole preference was skipped and auto-connect launched
+          //     the manifest's last-used server instead of the one the UI shows active.
+          //   • the inequality asks «are these two paths different?» — and it must NOT be a negated
+          //     `samePath`, because `samePath` answers false whenever EITHER side is missing. A
+          //     negation would turn «we do not know» into «they differ», which is a different bug in
+          //     the same line. Compare the two normalized values instead; `normalizePath` is
+          //     exported for exactly this, so both forms derive equality the same way.
+          //
+          // Sites 1 and 3 of the class: `useVpnActions.markLastUsed`, `useConfigLifecycle`'s
+          // external-delete watcher.
+          if (
+            activePath &&
+            normalizePath(activePath) !== normalizePath(lastUsedPath ?? "") &&
+            list?.some((c) => samePath(c.path, activePath))
+          ) {
+            return { path: activePath, from: "active", shown: true };
+          }
+          return lastUsedPath
+            ? { path: lastUsedPath, from: "last_used", shown: samePath(lastUsedPath, activePath) }
+            : undefined;
+        } catch {
+          // Manifest unreadable → treat as "no target": stand down without an error.
+          return undefined;
+        }
+      };
+
+      await waitUntilReady();
+      // Without a server there is nothing to wait for, and one that the window does not show has no
+      // card with «Отмена»: both go on as after every bounded wait.
+      const awaited = networkProbe === "not_ready" && !stopped() ? await resolveTarget() : undefined;
       while (
-        !cancelled &&
-        !cancelledByUser() &&
-        !(await probeReady()) &&
-        Date.now() < deadline
+        awaited?.shown &&
+        !stopped() &&
+        networkProbe === "not_ready" &&
+        (await noWayOut(awaited.path))
       ) {
-        await new Promise((r) => setTimeout(r, NETWORK_READY_POLL_MS));
+        const wayOutWaitStartedAt = Date.now();
+        logAutoConnect("autoconnect.network_wait", "STATE", "state=started");
+        const endedBy = await waitForWayOut(awaited.path);
+        logAutoConnect(
+          "autoconnect.network_wait",
+          "STATE",
+          `state=ended by=${endedBy ?? "network"} waited_ms=${Date.now() - wayOutWaitStartedAt}`,
+        );
+        if (endedBy) {
+          setNetworkWait(false);
+          await standDown(`autoconnect.stood_down reason=${endedBy} stage=no_network`);
+          return;
+        }
+        // The adapter is there; its network may need some more seconds, as at a PC start.
+        await waitUntilReady();
       }
+      setNetworkWait(false);
 
       const adguardWaitStartedAt = Date.now();
       const adguardSettled = async (): Promise<boolean> => {
@@ -382,79 +522,13 @@ export function useAutoConnect({
         return;
       }
 
-      // Phase 11 (P11-03): resolve the LAST-USED config from the manifest and connect
-      // to IT. The manifest is the source of truth; list_configs returns the entries
-      // with their last_used flag. A missing/empty manifest, a failed read, or no
-      // last-used entry all collapse to a clean no-op — auto-connect simply stands down
-      // (we roll our own optimistic "connecting" mark back, exactly like the cancelled
-      // path, so the UI does not stick on a spinner with nothing connecting).
-      let lastUsedPath: string | undefined;
-      let target: "last_used" | "active" = "last_used";
-      try {
-        const list = await invoke<LastUsedCandidate[]>("list_configs");
-        lastUsedPath = list?.find((c) => c.last_used)?.path;
-        // WR-05: reconcile the manifest last-used marker with the app-level active config
-        // (`config.configPath`) that the rest of the UI (status panel / Routing tab / the
-        // lead card) renders as active. The two are normally kept in sync — App.tsx
-        // `handleConnectConfig` promotes the chosen path to `config.configPath` after a
-        // switch — but they CAN diverge (the manifest last-used is mutated at runtime via
-        // set_last_used/switchTo, while the app-level pointer is its own state). If they
-        // disagree, auto-connecting the manifest last-used would silently reconnect a
-        // DIFFERENT server than the one shown active. The displayed active config is the
-        // user-facing source of truth, so prefer `config.configPath` when it is set and
-        // the manifest still lists it — keeping "what auto-connect reconnects to" equal to
-        // "what the UI shows active". Fall back to the manifest last-used only when no
-        // app-level active path exists (cold start before any in-session switch).
-        let activePath = config.configPath;
-        // WR-02 (38-20): the startup move can rename the active profile (a 3.2.0 import kept as
-        // `client.conf` becomes `client.toml`) before the window loads. The app-level pointer still
-        // names the old file until useConfigLifecycle repoints it, and this run can resolve its
-        // target first. The old path is then absent from the list, so the preference below would be
-        // skipped and the manifest's last-used entry, possibly a different server, would connect.
-        // Ask where the file went before falling back. A failed lookup keeps the stored path, which
-        // falls back exactly as before; it must not reach the outer catch and drop the target.
-        if (activePath && !list?.some((c) => samePath(c.path, activePath))) {
-          try {
-            const moved = await invoke<string | null>("moved_profile_path", {
-              configPath: activePath,
-            });
-            if (moved) activePath = moved;
-          } catch {
-            // Lookup unavailable: keep the stored path (the fallback below is unchanged).
-          }
-        }
-        // Raw-path-comparison class (30.1 class sweep — site 2 of 3). Two comparisons live here
-        // and they deliberately use DIFFERENT helpers:
-        //
-        //   • the membership test asks «is this the same file?» — `samePath`. With a byte `===`
-        //     the app-level active config looked ABSENT from a manifest that merely spelled its
-        //     path differently, so this whole preference was skipped and auto-connect launched
-        //     the manifest's last-used server instead of the one the UI shows active.
-        //   • the inequality asks «are these two paths different?» — and it must NOT be a negated
-        //     `samePath`, because `samePath` answers false whenever EITHER side is missing. A
-        //     negation would turn «we do not know» into «they differ», which is a different bug in
-        //     the same line. Compare the two normalized values instead; `normalizePath` is
-        //     exported for exactly this, so both forms derive equality the same way.
-        //
-        // Sites 1 and 3 of the class: `useVpnActions.markLastUsed`, `useConfigLifecycle`'s
-        // external-delete watcher.
-        if (
-          activePath &&
-          normalizePath(activePath) !== normalizePath(lastUsedPath ?? "") &&
-          list?.some((c) => samePath(c.path, activePath))
-        ) {
-          lastUsedPath = activePath;
-          target = "active";
-        }
-      } catch {
-        // Manifest unreadable → treat as "no target": stand down without an error.
-        lastUsedPath = undefined;
-      }
+      // Asked again: the list may have changed during the waits.
+      const target = await resolveTarget();
       if (stopped()) {
         await standDown("autoconnect.stood_down reason=cancelled stage=resolve_target");
         return;
       }
-      if (!lastUsedPath) {
+      if (!target) {
         // No last-used config to connect to. Undo our own optimistic "connecting" mark
         // (functional updater leaves a backend-owned status untouched) and stop.
         //
@@ -510,17 +584,17 @@ export function useAutoConnect({
         // routing, spawn and handshake), so the marker moves only when the status effect sees
         // `connected`; a rejected connect drops the stamp in the catch below. No await sits
         // between the arm and the invoke, so a stand-down can never leave a stamp armed.
-        armLastUsedStamp?.(lastUsedPath);
-        armedPath = lastUsedPath;
+        armLastUsedStamp?.(target.path);
+        armedPath = target.path;
         await invoke("vpn_connect", {
-          configPath: lastUsedPath,
+          configPath: target.path,
           logLevel: config.logLevel,
         });
         // G-32-8: the success line — WHICH config was chosen (the reconciliation above can pick
         // the app-level active path over the manifest marker, and «it connected to the wrong
         // server» is a real report) and that `vpn_connect` was actually invoked and returned.
         // Never the path (D-29): the wizard names the file of a profile after the VPN login.
-        logAutoConnect(`autoconnect.connect_invoked target=${target}`);
+        logAutoConnect(`autoconnect.connect_invoked target=${target.from}`);
       } catch (e) {
         // IN-01: if the refusal came after the arm, drop the stamp BEFORE the cancelled check: a
         // cancelled run writes no status below, so App's status effect would see no edge and the

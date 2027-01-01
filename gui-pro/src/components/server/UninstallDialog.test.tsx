@@ -26,6 +26,9 @@ interface MockOpts {
   mtproto?: boolean;
   /** 18-09: MTProto ownership marker (`managedByUs`) reported by mtproto_get_status. */
   mtprotoManagedByUs?: boolean;
+  /** Phase 47: what the proxy has. */
+  mtprotoOn?: boolean;
+  web?: { on: boolean; lost: string | null; block?: string };
   bbr?: boolean;
   snapshot?: null | Record<string, unknown>;
   // 18-10: read_server_ownership_markers response (install/enable markers). Defaults to all
@@ -51,6 +54,8 @@ function mockInvoke(opts: MockOpts = {}) {
         return Promise.resolve({
           installed: opts.mtproto ?? false,
           managedByUs: opts.mtprotoManagedByUs ?? false,
+          mtprotoOn: opts.mtprotoOn ?? opts.mtproto ?? false,
+          web: opts.web ?? { on: false, lost: null },
         });
       case "detect_bbr_status":
         return Promise.resolve(opts.bbr ?? false);
@@ -172,6 +177,36 @@ describe("UninstallDialog", () => {
     mockInvoke({ mtproto: true, mtprotoManagedByUs: true, snapshot: null });
     renderDialog();
     expect(await screen.findByRole("checkbox", { name: L.mtproto() })).toBeInTheDocument();
+  });
+
+  // Phase 47: WEB stands on the protocol and its website, so it ends with them.
+  it.each([
+    ["on", { on: true, lost: null }],
+    ["switched on, but not working", { on: false, lost: "site" }],
+    ["not read", { on: false, lost: null, block: "unread" }],
+  ])("a proxy with WEB alone goes with the protocol (%s)", async (_name, web) => {
+    mockInvoke({ mtproto: true, mtprotoManagedByUs: true, mtprotoOn: false, web });
+    renderDialog();
+    const row = await screen.findByRole("checkbox", { name: L.mtproto() });
+    expect(row).toBeChecked();
+    expect(row).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("a proxy with both may stay, and its row says that WEB does not", async () => {
+    mockInvoke({ mtproto: true, mtprotoManagedByUs: true, web: { on: true, lost: null } });
+    renderDialog();
+    const row = await screen.findByRole("checkbox", { name: /WEB перестанет работать/ });
+    const before = row.getAttribute("aria-checked");
+    fireEvent.click(row);
+    expect(row).toHaveAttribute("aria-checked", before === "true" ? "false" : "true");
+  });
+
+  it("a proxy with MTProto whose WEB was not read says what happens to it if it is on", async () => {
+    const web = { on: false, lost: null, block: "unread" };
+    mockInvoke({ mtproto: true, mtprotoManagedByUs: true, web });
+    renderDialog();
+    const row = await screen.findByRole("checkbox", { name: /WEB, если включён, перестанет работать/ });
+    expect(row).not.toHaveAttribute("aria-disabled", "true");
   });
 
   it("(d5) 18-09: MTProto checkbox HIDDEN on a legacy server when managedByUs is false/undefined (D-05)", async () => {

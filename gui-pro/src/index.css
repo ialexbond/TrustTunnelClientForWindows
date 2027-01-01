@@ -24,7 +24,7 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
-  button, nav, header, aside, [data-tauri-drag-region] {
+  button, nav, header, aside {
     user-select: none;
   }
 }

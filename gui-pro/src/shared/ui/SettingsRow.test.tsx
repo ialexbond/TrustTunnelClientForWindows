@@ -151,6 +151,22 @@ describe("SettingsRow", () => {
     }
   });
 
+  it("a disabled row keeps its texts readable for everybody, and dims them but not the control", () => {
+    const { container } = render(
+      <SettingsRow
+        disabled
+        label="Исправление подключения"
+        description="Помогает там, где Telegram блокируют."
+        control={<button type="button">Действие</button>}
+      />,
+    );
+    expect(screen.getByText("Помогает там, где Telegram блокируют.")).toBeVisible();
+    const dimmed = container.querySelectorAll('[class*="--opacity-disabled"]');
+    expect(dimmed).toHaveLength(1);
+    expect(dimmed[0].contains(screen.getByText("Исправление подключения"))).toBe(true);
+    expect(dimmed[0].contains(screen.getByRole("button"))).toBe(false);
+  });
+
   // `controlAlign` is geometry too, so the only observable fact is the class pair that produces it:
   // the one exception to this file's no-Tailwind-class rule, because the class IS the contract here.
   describe("controlAlign", () => {

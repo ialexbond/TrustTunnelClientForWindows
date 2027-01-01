@@ -112,11 +112,11 @@
     },
     {
       "path": "conanfile.py",
-      "git_blob": "460fddba740a754f9c44ced8d9120f134b9b23d7"
+      "git_blob": "70dfba5c90d75de737bf91050d39f73513443e47"
     },
     {
       "path": "core/CMakeLists.txt",
-      "git_blob": "8732f01936b7320f9a7cf1b0baa4e5c8a48dd760"
+      "git_blob": "ba72f11d43b3e4a90a827d66d943730c8cd97775"
     },
     {
       "path": "core/include/vpn/internal/client_listener.h",
@@ -172,7 +172,7 @@
     },
     {
       "path": "core/include/vpn/internal/tunnel.h",
-      "git_blob": "726abe768f0a8a7b0f8720dafe88bafbd15c958b"
+      "git_blob": "397b28b9c5a1ed8c74880a5efbdc9c6dbda10db8"
     },
     {
       "path": "core/include/vpn/internal/utils.h",
@@ -180,7 +180,7 @@
     },
     {
       "path": "core/include/vpn/internal/vpn_client.h",
-      "git_blob": "248e9c22683ddd738317a88de54b8bd65319d898"
+      "git_blob": "d6c7a22c90faec85bfc3a97d4356f4ee020a3933"
     },
     {
       "path": "core/include/vpn/internal/vpn_connection.h",
@@ -196,7 +196,7 @@
     },
     {
       "path": "core/include/vpn/vpn.h",
-      "git_blob": "8c9cf9aa655d6f0d0500212bcebc771b55e8644c"
+      "git_blob": "5ad48c6193bf5bf6215c6f45ce4cb975a0dcddb4"
     },
     {
       "path": "core/src/connection_statistics.cpp",
@@ -216,23 +216,27 @@
     },
     {
       "path": "core/src/dns_client.cpp",
-      "git_blob": "bf6598bafeb4edca4d72172c8a1dbb6bad6f2549"
+      "git_blob": "c92252d79f2a68a89c0603addb479eeab38a81c5"
     },
     {
       "path": "core/src/dns_client.h",
-      "git_blob": "6ea6f6cee5883cdbc0711b923d3e855e3ee34a6c"
+      "git_blob": "fbc0b72a88c8d7648e188493b25c75ff1731efdf"
     },
     {
       "path": "core/src/dns_handler.cpp",
-      "git_blob": "92c328809370662996f07330069f193ee0d0f1ba"
+      "git_blob": "c09956e4da097f4b3f04caedd3a937aaf744186c"
     },
     {
       "path": "core/src/dns_handler.h",
-      "git_blob": "a8c768079fed5b90470311238243d2d1058c64dd"
+      "git_blob": "bfde918b1187273372a8948f59a56418b349d154"
     },
     {
       "path": "core/src/dns_proxy_accessor.cpp",
       "git_blob": "407761fd034dfcdf2830bdaf9a366f1a71ae7433"
+    },
+    {
+      "path": "core/src/dns_proxy_watch.h",
+      "git_blob": "cf170300999dc5e9d3ab1dd9f3e4e3af5066d37b"
     },
     {
       "path": "core/src/domain_extractor.cpp",
@@ -264,11 +268,11 @@
     },
     {
       "path": "core/src/http2_upstream.cpp",
-      "git_blob": "d6c01ac361c3e751de6930b0a3ea2da2253f8370"
+      "git_blob": "fb78c045938b5fd3f51db6f6b0b0eb80638a6640"
     },
     {
       "path": "core/src/http2_upstream.h",
-      "git_blob": "f81e45e09123f695c8552da9c62d1302210d188a"
+      "git_blob": "25ba3671a63f460de4926846f9ee158e62254ba9"
     },
     {
       "path": "core/src/http3_upstream.cpp",
@@ -344,7 +348,7 @@
     },
     {
       "path": "core/src/tunnel.cpp",
-      "git_blob": "b23fd21b576fe6f819c94570b1c626643316d705"
+      "git_blob": "e41167d7591da20bb6cbeb6f7c6cb665b72bcdb0"
     },
     {
       "path": "core/src/upstream_multiplexer.cpp",
@@ -364,7 +368,7 @@
     },
     {
       "path": "core/src/vpn_client.cpp",
-      "git_blob": "1e1837d64d06ce8c5d6280c0e3d6a33cb442eb59"
+      "git_blob": "99a210b99db531f533d759de3eb4827463a0c8ba"
     },
     {
       "path": "core/src/vpn_connection.cpp",
@@ -376,7 +380,7 @@
     },
     {
       "path": "core/src/vpn_fsm.cpp",
-      "git_blob": "615950b055721bda866224ccfa3bdf75b9810615"
+      "git_blob": "2d2a1f7ac49a9d5f9250a2f27e5f18640fa9020e"
     },
     {
       "path": "core/src/vpn_fsm.h",
@@ -384,11 +388,11 @@
     },
     {
       "path": "core/src/vpn_manager.cpp",
-      "git_blob": "6a520c52fc994b35c2a95b13e68c9d41247dcdb2"
+      "git_blob": "13ddca5b68122a1b41cb352d8bad3bc2eb5b36c9"
     },
     {
       "path": "core/src/vpn_manager.h",
-      "git_blob": "b5ceb1dabe2d9bb03bf8b51655364ca304666dec"
+      "git_blob": "3929128755282305f911ffca8dc3677dd76eecf6"
     },
     {
       "path": "core/test/fixtures/.gitattributes",
@@ -419,8 +423,12 @@
       "git_blob": "6f596e1ff83c0024e96ab8d79bec948f2c8c4159"
     },
     {
+      "path": "core/test/test_dns_proxy_watch.cpp",
+      "git_blob": "614f132b8d82ba98f041dde4d188e8df4cdc98c9"
+    },
+    {
       "path": "core/test/test_dns_routing.cpp",
-      "git_blob": "1dc31911d7ec47acc27fc01ecc50089889547a99"
+      "git_blob": "88476dc4fac59c19b5d912d72ca947b9a02db187"
     },
     {
       "path": "core/test/test_domain_extractor.cpp",
@@ -444,7 +452,7 @@
     },
     {
       "path": "core/test/test_http2_receive_window.cpp",
-      "git_blob": "de9626b701c50598dccc47f754f7418b98ee04c5"
+      "git_blob": "43275ae4377dd59f792dcb38c3f0d5874126bb44"
     },
     {
       "path": "core/test/test_http2_upstream.cpp",
@@ -472,7 +480,7 @@
     },
     {
       "path": "core/test/test_mock_vpn_client.cpp",
-      "git_blob": "e75cc6a10264c12fa3ec098692e1e8d740073b26"
+      "git_blob": "8307d25910dfeeecc994d2d7d22187819cd423b0"
     },
     {
       "path": "core/test/test_mock_vpn_client.h",
@@ -492,7 +500,7 @@
     },
     {
       "path": "core/test/test_tunnel.cpp",
-      "git_blob": "13d10dcb84ccc7c88bf061fe91a001a305a7f883"
+      "git_blob": "bc32dc8171d443f8cea74c1fd666b4cfc6c62cc6"
     },
     {
       "path": "core/test/test_upstream_multiplexer.cpp",
@@ -504,7 +512,7 @@
     },
     {
       "path": "core/test/test_vpn_client_fsm.cpp",
-      "git_blob": "98a645de0d8fb5ececbc883f8e3962d6c9b02202"
+      "git_blob": "d67cd7cbd1fbc6a17efc2f1debd76fd597e40007"
     },
     {
       "path": "core/test/test_vpn_client_live.cpp",
@@ -520,11 +528,11 @@
     },
     {
       "path": "core/test/test_vpn_manager_fsm_recovery.cpp",
-      "git_blob": "9b5a5a37c208996de71ad96db6d6d0dddedff4e3"
+      "git_blob": "ac8f4f635964810ad6d065f81ca9bb73d666ea8e"
     },
     {
       "path": "net/CMakeLists.txt",
-      "git_blob": "96be2d5ed69a45e4accfcc49ffe16716adea7223"
+      "git_blob": "f16a32105b663b67b8f09710387e0f7cec83d393"
     },
     {
       "path": "net/include/net/dns_manager.h",
@@ -540,7 +548,7 @@
     },
     {
       "path": "net/include/net/http_session.h",
-      "git_blob": "5358326f211ae7e30cbe640b71ef6a69f12ed698"
+      "git_blob": "82ba323725d749e84e99adcca821b3efb0dba6c2"
     },
     {
       "path": "net/include/net/locations_pinger.h",
@@ -632,7 +640,7 @@
     },
     {
       "path": "net/src/http2.cpp",
-      "git_blob": "0a98a8e507e1ed125dc255978b5dc3981a516b69"
+      "git_blob": "affcd9701f8dcb76d1fb0b7d0918a180ab0cc0af"
     },
     {
       "path": "net/src/http2.h",
@@ -716,7 +724,7 @@
     },
     {
       "path": "net/src/socks5_listener.cpp",
-      "git_blob": "0b66ac92a3a0dfaa0e654cc34b6757be704039a4"
+      "git_blob": "c972401ab05eb8795cf8e062003367764dcc14af"
     },
     {
       "path": "net/src/tcp_socket.cpp",
@@ -804,7 +812,7 @@
     },
     {
       "path": "net/test/test_http2_session.cpp",
-      "git_blob": "ef25625167d14ad8d91e3827c948335457f3c89a"
+      "git_blob": "c5ef4ad4b6cdc1eabb2f29bdf1f768443af13fa6"
     },
     {
       "path": "net/test/test_http_headers.cpp",
@@ -849,6 +857,10 @@
     {
       "path": "net/test/test_quic_parse.cpp",
       "git_blob": "b36a6388dde36fa759eee2c6d4dd3d062fc2156d"
+    },
+    {
+      "path": "net/test/test_socks5_listener.cpp",
+      "git_blob": "ec4fc47c8ce4ecd8aed81148532b876c1fda55b0"
     },
     {
       "path": "net/test/test_tcp_socket.cpp",
@@ -1444,7 +1456,7 @@
     },
     {
       "path": "third-party/lwip/lwip/src/core/tcp_in.c",
-      "git_blob": "6525eedaa0895e8be5ef4025e64d36a15a5a9a35"
+      "git_blob": "298417c0cad60590d0142f2fcba89b81e5f76825"
     },
     {
       "path": "third-party/lwip/lwip/src/core/tcp_out.c",
@@ -2452,7 +2464,7 @@
     },
     {
       "path": "third-party/lwip/lwip/test/unit/tcp/test_tcp_oos.c",
-      "git_blob": "a190e7dca3e762ad7f4b7b4c4d1bf6acf808efa6"
+      "git_blob": "6ce1e729178d7a74611a2734fc454460bcba5173"
     },
     {
       "path": "third-party/lwip/lwip/test/unit/tcp/test_tcp_oos.h",
@@ -2528,11 +2540,11 @@
     },
     {
       "path": "trusttunnel/include/vpn/trusttunnel/client.h",
-      "git_blob": "5bcaf15cc1f617e0fdc0bc46ded59b178f10d9a5"
+      "git_blob": "e33291c4debef3a8f8b057017c2d2e31a24a0c20"
     },
     {
       "path": "trusttunnel/include/vpn/trusttunnel/config.h",
-      "git_blob": "30d8cca57190760cb25be2e3ecf35500ad26e3c8"
+      "git_blob": "cdb57631c2a9f99dbdf9a358f71c81445a8120b5"
     },
     {
       "path": "trusttunnel/include/vpn/trusttunnel/connection_info.h",
@@ -2604,11 +2616,11 @@
     },
     {
       "path": "trusttunnel/src/client.cpp",
-      "git_blob": "50fb38fe1253fd8e5498ca9836790b9d1d988a78"
+      "git_blob": "266e1fd5b81856748e4f4c63b3fc0c9d6b08a099"
     },
     {
       "path": "trusttunnel/src/config.cpp",
-      "git_blob": "a6422bbbc161429553a497ffd5bc093a6413f4e9"
+      "git_blob": "1324151b13bc2ef2b3b8a974a07f36d5c176979b"
     },
     {
       "path": "trusttunnel/src/connection_info.cpp",
@@ -2636,7 +2648,7 @@
     },
     {
       "path": "trusttunnel/src/trusttunnel_client.cpp",
-      "git_blob": "c271566da5cb1158207ad1777af6e77f1147002e"
+      "git_blob": "58ab677e4cc3ad8123249a133276ddf5e4779613"
     },
     {
       "path": "trusttunnel/src/utils.cpp",
@@ -2648,7 +2660,7 @@
     },
     {
       "path": "trusttunnel/test/test_config_routing.cpp",
-      "git_blob": "4e0349dcec58832a06ded768901df0016b315df4"
+      "git_blob": "4ae5fc7af3f5121cd1bd47ef33e0f6dacaa3ed63"
     },
     {
       "path": "trusttunnel/test/test_endpoint_probe.cpp",

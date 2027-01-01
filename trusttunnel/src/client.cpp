@@ -363,7 +363,12 @@ bool TrustTunnelClient::process_client_packets(VpnPackets packets) {
 
 Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::set_system_dns() {
 #ifdef _WIN32
-    uint32_t if_index = vpn_win_detect_active_if();
+    // The adapter the direct sockets are bound to. The detector may prefer the one of another VPN program, whose DNS
+    // servers cannot be reached from here.
+    uint32_t if_index = vpn_network_manager_get_outbound_interface();
+    if (if_index == 0) {
+        if_index = vpn_win_detect_active_if();
+    }
     if (if_index == 0) {
         return make_error(ConnectResultError{}, "Couldn't detect active network interface");
     }
@@ -384,6 +389,24 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::set_system_dns()
     }
 #endif
     return {};
+}
+
+void TrustTunnelClient::refresh_system_dns() {
+#ifdef _WIN32
+    // Not a new choice of the adapter: the session has just opened through this one.
+    uint32_t if_index = vpn_network_manager_get_outbound_interface();
+    if (if_index == 0) {
+        return;
+    }
+    Result<SystemDnsServers, RetrieveInterfaceDnsError> result = retrieve_interface_dns_servers(if_index);
+    // An empty list would send the names of the direct list to public servers.
+    if (result.has_error() || result.value().main.empty()) {
+        infolog(m_logger, "System DNS servers: kept=1");
+        return;
+    }
+    infolog(m_logger, "System DNS servers: kept=0 n={}", result.value().main.size());
+    vpn_network_manager_update_system_dns(std::move(result.value()));
+#endif
 }
 
 Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_impl(
@@ -579,6 +602,7 @@ Error<TrustTunnelClient::ConnectResultError> TrustTunnelClient::connect_to_serve
                             .recovery =
                                     {
                                             .attempts = UINT32_MAX,
+                                            .postponement_window_ms = m_config.postponement_window_ms,
                                     },
                             .anti_dpi = m_config.location.anti_dpi,
                     },

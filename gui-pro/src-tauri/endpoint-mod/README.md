@@ -1,7 +1,7 @@
 # The server program with our repairs
 
-`trusttunnel_endpoint-x86_64.br` is the official TrustTunnel server 1.3.1 with the six patches in
-this folder. It reports the version `1.3.1-mod.3`. The app carries it and offers it in the server
+`trusttunnel_endpoint-x86_64.br` is the official TrustTunnel server 1.3.1 with the seven patches in
+this folder. It reports the version `1.3.1-mod.4`. The app carries it and offers it in the server
 panel next to the official releases; installing an official version there takes the server back.
 
 The protocol, the settings files and the command line are the official ones, so every client works
@@ -19,6 +19,7 @@ License: Apache 2.0, as the original (`LICENSE`). Sources: <https://github.com/T
 | `0004` | Links in the older format whenever the older format can carry them, so older clients can open them. | The same. |
 | `0005` | HTTP/3 under load, see below. | Ours. |
 | `0006` | A greeting in several TLS records, see below. | Ours. |
+| `0007` | Requests for the site behind the server, see below. | Ours. |
 
 `0001` to `0004` are commits of the official repository, taken over unchanged except for conflicts in
 tests and the changelog. Each names its commit.
@@ -62,6 +63,28 @@ and closes without a word. `lib/src/tls_listener.rs` now reads records until the
 Data that is not a TLS handshake goes to `rustls` at once, which answers with an alert as other TLS servers
 do. The official server waits ten seconds and closes in silence.
 
+### Requests for the site
+
+The server hands requests of strangers to the site named in `[reverse_proxy]`. The official one passes the
+body of such a request on only after the site has answered. A site that reads the request first never gets
+it, and both sides wait. The WEB proxy for Telegram stands behind that site and hangs on its first request.
+What is different, in `reverse_proxy.rs`, `http1_codec.rs`, `tunnel.rs`, `downstream.rs` and
+`http_downstream.rs` of `lib/src`:
+
+1. The body goes to the site while the answer is awaited.
+2. A request that is still running keeps its connection. The official server ends a connection that brings
+   no VPN request for `client_listener_timeout_secs` (the app writes 600), so every WebSocket and every
+   download from the site broke off after ten minutes.
+3. `X-Forwarded-For` carries the address the client really has. What the client writes there is dropped.
+4. Heads of up to 16 KB with 64 lines pass, instead of 1 KB with 32.
+5. `Expect` is dropped over HTTP/2 and HTTP/3: the first answer of the site is taken for the final one.
+6. HEAD over HTTP/3 gets its answer, and a site that breaks off without one gives 502.
+
+Requests without a body take the same way as before. So do later requests over one HTTP/1.1 connection:
+the server does not look into them. A body whose length the client does not name is passed on in chunks,
+with two gaps: over HTTP/3 its end can go unnoticed, and over HTTP/2 a broken connection looks like the
+end of the body. Browsers name the length.
+
 ## Build
 
 `bash build.sh` fetches the official release, applies the patches, builds in Docker and writes the
@@ -74,7 +97,7 @@ on the server before the change, so a server that is too old keeps its program.
 ## A new official release
 
 1. Change `RELEASE`, `COMMIT` and `VERSION` in `build.sh`; delete the patches the release contains.
-2. Apply `0005` and `0006` to the new sources and repair what does not fit. The three files named above are
-   the only ones they touch.
+2. Apply `0005` to `0007` to the new sources and repair what does not fit. The eight files named above and
+   their tests are the only ones they touch.
 3. Run both forms of `build.sh`, and compare the two programs under load as above before the switch.
 4. Change the versions and checksums in `src/ssh/endpoint_release.rs`.

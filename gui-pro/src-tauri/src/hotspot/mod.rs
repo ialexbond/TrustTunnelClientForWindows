@@ -1576,6 +1576,21 @@ mod tests {
         assert!(shutdown < drafts && drafts < dns && dns < log);
     }
 
+    /// The exit may take as long as the hotspot needs. A start in that time has to come up.
+    #[test]
+    fn the_exit_lets_go_of_the_lock_of_the_running_copy_first() {
+        let lib = include_str!("../lib.rs").replace("\r\n", "\n");
+        let arm = lib
+            .split("if let RunEvent::Exit = event {")
+            .nth(1)
+            .expect("the exit arm");
+        let first = arm
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"));
+        assert_eq!(first, Some("tauri_plugin_single_instance::destroy(app);"));
+    }
+
     #[test]
     fn setup_waits_for_the_sweep_at_most_eight_seconds() {
         use super::record::{Loaded, Record, Stage};

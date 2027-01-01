@@ -5,6 +5,7 @@
 #                  run-rust-lib-tests.ps1 --ignored --nocapture lab_panel      (needs the server the first one leaves)
 #                  TT_LAB_DOMAIN=trusttunnel.local, or main.example.org for a signed certificate and a site
 #                  run-rust-lib-tests.ps1 --ignored --nocapture lab_wizard_on_a_bare_server
+#                  run-rust-lib-tests.ps1 --ignored --nocapture lab_telegram_proxy    (main.example.org only)
 #   up.sh relay    tt-lab-main with a running endpoint, and tt-lab-relay, bare
 #                  TT_RELAY_LAB_MAIN=tt-lab-main TT_RELAY_LAB_RELAY=tt-lab-relay
 #                  run-rust-lib-tests.ps1 --ignored --nocapture lab_setup_repair_failures_and_removal
@@ -33,6 +34,8 @@ server)
   # Without the second unit only root may sign in, after a reboot as well.
   docker exec tt-lab-server systemctl enable --now ssh systemd-user-sessions
   docker exec tt-lab-server systemctl add-wants multi-user.target systemd-user-sessions
+  # The image has no unit switched on. With the package of a real system the firewall starts by itself.
+  docker exec tt-lab-server systemctl enable ufw
   # The authority that the stand-in for certbot signs with. The stand-in goes before the package that
   # the wizard installs.
   docker exec -i tt-lab-server bash -s <<'X'
@@ -104,5 +107,5 @@ U
 systemctl daemon-reload; systemctl enable --now trusttunnel 2>/dev/null; sleep 2; systemctl is-active trusttunnel
 X
   ;;
-*) sed -n '2,13s/^# \{0,1\}//p' up.sh; exit 1 ;;
+*) sed -n '2,14s/^# \{0,1\}//p' up.sh; exit 1 ;;
 esac

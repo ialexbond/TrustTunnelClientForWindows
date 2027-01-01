@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components -- the provider and its hooks are co-located by design */
 import { createContext, useContext } from "react";
 import type { VpnStatus } from "../types";
 

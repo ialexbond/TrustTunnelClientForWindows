@@ -1234,11 +1234,9 @@ async fn allow_mtproto(
     handle: &client::Handle<SshHandler>,
     sudo: &str,
 ) -> Result<(), String> {
-    let read = super::server_mtproto::build_telemt_port_read(sudo);
-    let (raw, _) = exec_command_quiet(handle, &read).await?;
-    match super::server_mtproto::parse_telemt_port_line(&raw) {
-        0 => Ok(()),
-        port => super::server_mtproto::open_telemt_firewall(handle, app, sudo, port).await,
+    match super::server_mtproto::read_public_mtproto_port(handle, sudo).await? {
+        None => Ok(()),
+        Some(port) => super::server_mtproto::open_telemt_firewall(handle, app, sudo, port).await,
     }
 }
 

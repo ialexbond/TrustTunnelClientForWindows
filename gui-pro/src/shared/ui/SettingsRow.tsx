@@ -41,6 +41,8 @@ export interface SettingsRowProps {
   control: ReactNode;
   /** Draw the hairline ABOVE this row. True for every row except the first one in a card. */
   separated?: boolean;
+  /** The setting does not apply right now: its texts dim. The control says the same for itself. */
+  disabled?: boolean;
 }
 
 /**
@@ -74,7 +76,9 @@ export function SettingsRow({
   labelExtra,
   control,
   separated = false,
+  disabled = false,
 }: SettingsRowProps) {
+  const dimmed = disabled ? "opacity-[var(--opacity-disabled)]" : "";
   return (
     <div
       className={`flex min-h-[44px] items-center gap-[var(--space-2)] py-[var(--space-3)] ${
@@ -89,14 +93,14 @@ export function SettingsRow({
           // does below it — no magic offset to re-tune when the type scale moves.
           className={`flex w-[var(--space-5)] shrink-0 justify-center ${
             iconAlign === "label" ? "h-5 items-center self-start" : ""
-          }`}
+          } ${dimmed}`}
           style={{ color: "var(--color-text-muted)" }}
           aria-hidden="true"
         >
           {icon}
         </span>
       )}
-      <div className="min-w-0 flex-1">
+      <div className={`min-w-0 flex-1 ${dimmed}`}>
         {/* A <div>, not a <p>: `labelExtra` is a HelpHint, whose Tooltip root element is a <div>,
             and <p> cannot legally contain one — React logs «<p> cannot contain a nested <div>» and
             an HTML parser (SSR, a static snapshot) would auto-close the <p> and split the label in

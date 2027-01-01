@@ -473,6 +473,19 @@ pub struct SidecarChild {
     pub override_copy: Option<crate::session_override::OverrideCopy>,
 }
 
+impl SidecarChild {
+    /// Ends the core at once and does not wait for its end.
+    ///
+    /// `CommandChild::kill` did exactly this until tauri-plugin-shell 2.6; now it waits as well, and
+    /// without a limit. A process that Windows cannot finish (a driver that keeps its I/O) would hold
+    /// the caller with it: a disconnect, or the exit with the restore of the DNS settings still ahead.
+    /// Whoever needs the end waits for it with a limit of its own (`kill_sidecar`).
+    pub(crate) fn end_now(&self) -> bool {
+        // `child` keeps a handle of the process open, so its number belongs to nobody else.
+        terminate(self.child.pid())
+    }
+}
+
 fn core_version_is_compatible(output: &str) -> bool {
     output.trim() == "trusttunnel_client 1.3.0"
 }
@@ -1558,7 +1571,7 @@ const GRACEFUL_SHUTDOWN_POLL_MS: u64 = 100;
 const ADAPTER_GONE_EXIT_GRACE_MS: u64 = 500;
 
 /// 3.2 R-KILL (F13): after the HARD kill, how long to poll for the process to actually EXIT before
-/// reporting the teardown complete. `child.kill()` (TerminateProcess) only INITIATES termination and
+/// reporting the teardown complete. `end_now` (TerminateProcess) only INITIATES termination and
 /// `taskkill /F` waits for the taskkill TOOL, not the target's exit — so a fast reconnect that lands
 /// while the .exe is still terminating (and the WinTUN adapter still releasing) races the teardown
 /// (F13). 5s is a generous ceiling for a TerminateProcess to finish; the common case breaks out of
@@ -1805,7 +1818,7 @@ fn holds_the_block(app: &tauri::AppHandle) -> bool {
 }
 
 /// Pure decision for T-22 B2 (honest `kill_sidecar`): given the outcomes of the
-/// two HARD-kill paths (the in-process `child.kill()` == `TerminateProcess`, and
+/// two HARD-kill paths (the in-process `end_now` == `TerminateProcess`, and
 /// the out-of-band `taskkill /F /PID`), should `kill_sidecar` report FAILURE?
 ///
 /// It is a failure ONLY when BOTH hard paths reported failure — in that case the
@@ -1820,7 +1833,7 @@ fn kill_succeeded(hard_kill_ok: bool, taskkill_ok: bool) -> bool {
 }
 
 /// 3.2 R-KILL (F13): after the bounded post-hard-kill liveness poll, is the sidecar teardown
-/// CONFIRMED complete? `child.kill()`/`taskkill` only INITIATE termination, so the ONLY authoritative
+/// CONFIRMED complete? `end_now`/`taskkill` only INITIATE termination, so the ONLY authoritative
 /// signal is the process actually being GONE (`!alive_after_poll`). The kill-call outcomes are
 /// advisory (the caller logs them): a reported success with the process still alive is NOT confirmed
 /// (it did not take — a fast reconnect would race a live sidecar holding the killswitch/adapter); a
@@ -1876,6 +1889,31 @@ pub(crate) fn process_is_alive(pid: u32) -> bool {
 pub(crate) fn process_is_alive(_pid: u32) -> bool {
     // Non-Windows builds don't run the real sidecar; assume gone so the kill path
     // is a no-op-friendly success (mirrors the job_object non-windows twin).
+    false
+}
+
+/// `TerminateProcess`: true when Windows took the request or the process had already ended.
+#[cfg(windows)]
+fn terminate(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    // SAFETY: documented Win32 calls on a handle opened here and closed on every path.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let taken = TerminateProcess(handle, 1) != 0;
+        let ended = taken || WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        ended
+    }
+}
+
+#[cfg(not(windows))]
+fn terminate(_pid: u32) -> bool {
     false
 }
 
@@ -1980,7 +2018,7 @@ pub fn stop_sidecar_on_exit(sidecar: SidecarChild) {
             &format!("[vpn] kill_sidecar: PID {pid} did not exit gracefully within {EXIT_GRACEFUL_TIMEOUT_MS}ms on app exit — hard kill"),
         );
     }
-    sidecar.child.kill().ok();
+    sidecar.end_now();
 }
 
 /// Tear down the session's sidecar (T-22 B1 + B2).
@@ -1998,7 +2036,7 @@ pub fn stop_sidecar_on_exit(sidecar: SidecarChild) {
 ///      and its `client->disconnect()` — adapter, routes and killswitch removed — and
 ///      WAIT a bounded window (`GRACEFUL_SHUTDOWN_TIMEOUT_MS`) for it to exit on its own.
 ///   2. FALLBACK (zombie-kill guarantee PRESERVED) — if it is still alive after that
-///      window, escalate to the existing HARD kill: the in-process `child.kill()`
+///      window, escalate to the existing HARD kill: the in-process `end_now`
 ///      (`TerminateProcess`) AND `taskkill /F /PID`. The KILL_ON_JOB_CLOSE Job Object
 ///      (job_object.rs) remains armed via the `SidecarChild` drop, so a hung sidecar
 ///      is ALWAYS killed regardless — we only ADDED a graceful attempt before it.
@@ -2019,8 +2057,8 @@ pub async fn kill_sidecar(sidecar: SidecarChild) -> Result<(), Box<dyn std::erro
             .ok();
 
     // ── 1. B1 — graceful stop FIRST, then a bounded wait ──────────
-    // We do NOT consume `sidecar.child` here — we keep it so the hard `child.kill()`
-    // fallback is still available if the graceful stop does not take.
+    // We keep `sidecar` so the hard `end_now` fallback is still available if the
+    // graceful stop does not take.
     let requested = tokio::task::spawn_blocking(move || request_graceful_stop(pid))
         .await
         .unwrap_or(false);
@@ -2082,8 +2120,8 @@ pub async fn kill_sidecar(sidecar: SidecarChild) -> Result<(), Box<dyn std::erro
             &format!("[vpn] kill_sidecar: PID {pid} did not exit gracefully within {GRACEFUL_SHUTDOWN_TIMEOUT_MS}ms — escalating to hard kill (fallback preserved)"),
         );
     }
-    // In-process TerminateProcess (consumes the child handle).
-    let hard_kill_ok = sidecar.child.kill().is_ok();
+    // In-process TerminateProcess.
+    let hard_kill_ok = sidecar.end_now();
     // Force-kill by PID as the belt-and-braces second hard path.
     let taskkill_ok = std::process::Command::new("taskkill")
         .args(["/F", "/PID", &pid.to_string()])
@@ -2093,7 +2131,7 @@ pub async fn kill_sidecar(sidecar: SidecarChild) -> Result<(), Box<dyn std::erro
         .unwrap_or(false);
 
     // ── 3. R-KILL (F13) — CONFIRM the process is actually GONE before reporting success ──
-    // `child.kill()` (TerminateProcess) only INITIATES termination and `taskkill /F` waits for the
+    // `end_now` (TerminateProcess) only INITIATES termination and `taskkill /F` waits for the
     // taskkill TOOL, not the target's exit — so both can "report success" while the .exe is still
     // terminating and the WinTUN adapter still releasing. The old code returned Ok as soon as EITHER
     // reported success (kill_succeeded), so `vpn_disconnect` wrote Disconnected while teardown was
@@ -4371,7 +4409,7 @@ mod tests {
             .find("request_graceful_stop(pid)")
             .expect("kill_sidecar lost the graceful stop");
         let hard = body
-            .find(".child.kill()")
+            .find(".end_now()")
             .expect("kill_sidecar lost the hard-kill fallback");
         assert!(
             graceful < hard,
@@ -4393,7 +4431,7 @@ mod tests {
             .find("request_graceful_stop(pid)")
             .expect("exit lost the graceful stop");
         let hard = body
-            .find(".child.kill()")
+            .find(".end_now()")
             .expect("exit lost the hard-kill fallback");
         assert!(graceful < hard);
         assert!(
@@ -4409,9 +4447,47 @@ mod tests {
             .expect("kill_sidecar_from_state moved");
         assert!(exit_body.contains("sidecar::stop_sidecar_on_exit(child)"));
         assert!(
-            !exit_body.contains(".child.kill()"),
+            !exit_body.contains(".end_now()"),
             "the exit path must not hard-kill first"
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_hard_kill_ends_a_process_and_takes_one_that_has_ended() {
+        let mut process = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("a process to end");
+        let pid = process.id();
+        assert!(process_is_alive(pid));
+        assert!(terminate(pid));
+        assert_eq!(process.wait().expect("its end").code(), Some(1));
+        // The handle in `process` is still open, as the one of the core is.
+        assert!(
+            terminate(pid),
+            "a process that has ended needs nothing more"
+        );
+        assert!(!process_is_alive(pid));
+    }
+
+    /// The `kill` of the shell plugin waits for the end of the process without a limit (2.6).
+    #[test]
+    fn no_core_is_ended_through_the_call_that_waits_without_a_limit() {
+        for (name, src) in [
+            ("sidecar.rs", production_source()),
+            ("vpn.rs", include_str!("./commands/vpn.rs").to_string()),
+            ("tray.rs", include_str!("./tray.rs").to_string()),
+            (
+                "connectivity.rs",
+                include_str!("./connectivity.rs").to_string(),
+            ),
+        ] {
+            let code = src.split("mod tests").next().unwrap_or_default();
+            assert!(!code.contains("child.kill()"), "{name}");
+        }
     }
 
     #[test]
@@ -6238,7 +6314,7 @@ mod tests {
     #[test]
     fn hard_kill_confirmed_only_when_process_is_gone() {
         // 3.2 R-KILL (F13): after the bounded liveness poll, the teardown is confirmed ONLY when the
-        // process is provably gone — child.kill()/taskkill merely INITIATE termination, so a
+        // process is provably gone — end_now/taskkill merely INITIATE termination, so a
         // "reported success" is not proof and disconnect must not complete while the .exe lingers.
         assert!(
             hard_kill_confirmed(false),
@@ -6943,7 +7019,7 @@ mod tests {
             .find("while requested && waited_ms < GRACEFUL_SHUTDOWN_TIMEOUT_MS")
             .expect("the graceful wait loop moved");
         let hard = body
-            .find(".child.kill()")
+            .find(".end_now()")
             .expect("the hard-kill fallback moved");
         let wait = &body[wait_start..hard];
         assert!(wait.contains("spawn_blocking(read_own_adapter)"));

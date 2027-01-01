@@ -50,6 +50,8 @@ function status(over?: Partial<MtProtoStatus>): MtProtoStatus {
     fixReason: null,
     needsUpgrade: true,
     tlsDomain: "example.org",
+    mtprotoOn: true,
+    web: { on: false, link: null, block: null, needs: [], lost: null },
     ...over,
   };
 }
@@ -673,7 +675,7 @@ describe("MtProtoUpgradeNotice", () => {
     render(<MtProtoUpgradeNotice variant="strip" onAction={open} />);
 
     const strip = screen.getByRole("status");
-    expect(strip).toHaveTextContent("MTProto: доступно обновление прокси");
+    expect(strip).toHaveTextContent("Доступно обновление прокси для Telegram");
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Открыть «Сервис»" }));
     expect(open).toHaveBeenCalledTimes(1);
@@ -864,7 +866,7 @@ describe("MtProtoUpgradeNotice disabled (UI-WR-03)", () => {
         await act(async () => {
           fireEvent.click(screen.getByRole("button", { name: "uninstall-now" }));
         });
-        await screen.findByText("Удалить MTProto Proxy?");
+        await screen.findByText("Удалить прокси для Telegram?");
         await act(async () => {
           fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
         });

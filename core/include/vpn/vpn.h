@@ -181,6 +181,13 @@ typedef struct {
      * If set to `0`, `VPN_DEFAULT_RECOVERY_ATTEMPTS` will be assigned.
      */
     uint32_t attempts;
+    /**
+     * How long after the session is lost new connections that belong into the tunnel wait for it to come back.
+     * Afterwards they are bypassed, or rejected if the kill switch is on. Counted once for each loss, however many
+     * recovery attempts and location updates it takes.
+     * If 0, `VPN_DEFAULT_POSTPONEMENT_WINDOW_MS` will be assigned.
+     */
+    uint32_t postponement_window_ms;
 } VpnUpstreamSessionRecoverySettings;
 
 typedef struct {

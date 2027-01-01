@@ -51,9 +51,9 @@ vi.mock("./useMtProtoState", async (importOriginal) => ({
     status: null,
     loading: false,
     error: null,
+    load: vi.fn(async () => {}),
     install: vi.fn(),
     uninstall: vi.fn(),
-    retry: vi.fn(),
     installSteps: [],
     currentStep: 0,
     stepStatus: "pending" as const,
@@ -70,6 +70,7 @@ vi.mock("./useCamouflageState", () => ({
     progress: 0,
     failure: null,
     refresh: vi.fn(async () => {}),
+    reload: vi.fn(async () => true),
     enable: vi.fn(async () => {}),
     disable: vi.fn(async () => {}),
     replaceManual: vi.fn(async () => {}),
@@ -292,7 +293,7 @@ describe("ServiceTabSection", () => {
     rerender(<ServiceTabSection state={makeState()} active />);
     expect(load).toHaveBeenCalledTimes(1);
 
-    mtproto({ installed: false, active: false });
+    mtproto({ installed: false, active: false, web: { on: false } });
     rerender(<ServiceTabSection state={makeState()} active={false} />);
     rerender(<ServiceTabSection state={makeState()} active />);
     expect(load).toHaveBeenCalledTimes(1);
@@ -444,6 +445,84 @@ describe("ServiceTabSection", () => {
     onServerChanged?.();
     expect(loadServerInfo).toHaveBeenCalledTimes(1);
     expect(loadServerInfo).toHaveBeenCalledWith(true);
+  });
+
+  // Phase 47: WEB of the proxy stands on the website and on the server program.
+  describe("the cards WEB depends on", () => {
+    const usualProxy = vi.mocked(useMtProtoState).getMockImplementation()!;
+    const usualSite = vi.mocked(useCamouflageState).getMockImplementation()!;
+    afterEach(() => {
+      vi.mocked(useMtProtoState).mockImplementation(usualProxy);
+      vi.mocked(useCamouflageState).mockImplementation(usualSite);
+    });
+
+    function show(proxy: Partial<ReturnType<typeof useMtProtoState>>, version = "1.3.1-mod.4") {
+      const load = vi.fn(async () => {});
+      const reload = vi.fn(async () => true);
+      vi.mocked(useMtProtoState).mockImplementation((...args) => ({
+        ...usualProxy(...args),
+        statusSettled: true,
+        load,
+        ...proxy,
+      }));
+      vi.mocked(useCamouflageState).mockImplementation((...args) => ({ ...usualSite(...args), reload }));
+      render(<ServiceTabSection state={makeState({ serverInfo: { version } as never })} />);
+      return { load, reload };
+    }
+
+    const withWeb = (web: object, managedByUs = true) =>
+      ({ installed: true, managedByUs, web }) as ReturnType<typeof useMtProtoState>["status"];
+    const WEB_OFF = withWeb({ on: false, block: null });
+
+    it.each([
+      ["on", { status: withWeb({ on: true, block: null }) }],
+      ["off", { status: WEB_OFF }],
+      // The proxy was read, its WEB was not.
+      ["unknown", { status: withWeb({ on: false, block: "unread" }) }],
+      // Nothing was read at all, and then not yet.
+      ["unknown", { status: null }],
+      ["off", { status: null, statusSettled: false }],
+      // WEB of somebody else's proxy is never read.
+      ["off", { status: withWeb({ on: false, block: "unread" }, false) }],
+      // Without a proxy there is none, whatever could not be read.
+      ["off", { status: { ...withWeb({ on: false, block: "unread" }), installed: false } as typeof WEB_OFF }],
+    ] as const)("hear what is known about WEB (%s)", (known, proxy) => {
+      show(proxy);
+      expect(vi.mocked(useCamouflageState).mock.lastCall?.[3]).toMatchObject({ proxyWeb: known });
+      expect(versionCard.proxyWeb).toBe(known);
+    });
+
+    it.each([
+      ["1.3.1", "off"],
+      ["1.3.1-mod.4", "unknown"],
+      // A program that does not say its version may be ours.
+      ["", "unknown"],
+    ])("a WEB nobody read is asked about only where it could be on (%s)", (version, known) => {
+      show({ status: null }, version);
+      expect(versionCard.proxyWeb).toBe(known);
+    });
+
+    it("the website is read again only when a change of the proxy touched it", () => {
+      const { reload } = show({ status: WEB_OFF });
+      const onServerChanged = vi.mocked(useMtProtoState).mock.lastCall?.[2];
+      onServerChanged?.({ site: false });
+      expect(reload).not.toHaveBeenCalled();
+      onServerChanged?.({ site: true });
+      expect(reload).toHaveBeenCalledTimes(1);
+    });
+
+    it("the proxy is read again, silently, after a change of the website and of the program", () => {
+      vi.useFakeTimers();
+      const { load } = show({ status: withWeb({ on: true, block: null }) });
+      vi.mocked(useCamouflageState).mock.lastCall?.[3]?.onChanged?.();
+      expect(load).toHaveBeenCalledExactlyOnceWith({ silent: true });
+      act(() => {
+        void versionCard.onSidecarUpdateApplied!();
+        vi.advanceTimersByTime(2500);
+      });
+      expect(load).toHaveBeenCalledTimes(2);
+      vi.useRealTimers();
+    });
   });
 
   it("D-14: the camouflage card sits directly after the MTProto card and before Benchmark", () => {

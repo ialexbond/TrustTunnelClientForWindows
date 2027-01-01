@@ -46,7 +46,7 @@ typedef struct {
 } HttpStreamProcessedEvent;
 
 typedef struct {
-    int stream_id;
+    int stream_id; // if 0, then the window of the whole session has grown (`length` is 0 as well)
     size_t length; // if 0, then stream polls for send resuming
 } HttpDataSentEvent;
 
@@ -198,7 +198,8 @@ int http_session_data_consume(HttpSession *session, int32_t stream_id, size_t le
 int http_session_set_recv_window(HttpSession *session, int32_t stream_id, size_t size);
 
 /**
- * Get number of bytes available to send through stream/session
+ * Get number of bytes available to send through stream/session.
+ * For a stream it is the smaller of its own window and the one of the session, less what already waits to be sent.
  * @param session HTTP session
  * @param stream_id Stream ID (if 0 return value is session-wide)
  */

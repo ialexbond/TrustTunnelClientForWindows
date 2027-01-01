@@ -3798,7 +3798,7 @@ QUJD
         const NEVER_IN_THE_COPY: [&str; 1] = [crate::session_override::SESSION_CACHE_KEY];
         // `endpoint` is sorted above. The rest says what goes into the tunnel and how, or how much
         // is logged; `dns_upstreams` can only lead to another address, where the certificate fails.
-        const NO_MATTER: [&str; 18] = [
+        const NO_MATTER: [&str; 19] = [
             "connect_retry",
             "dns_upstreams",
             "endpoint",
@@ -3813,6 +3813,7 @@ QUJD
             "listener",
             "loglevel",
             "post_quantum_group_enabled",
+            "postponement_window_ms",
             "process_block_file",
             "process_direct_file",
             "process_proxy_file",

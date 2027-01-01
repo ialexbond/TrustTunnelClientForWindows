@@ -24,6 +24,9 @@ static bool fail_dns_proxy_listener_init;
 // The exclusion lookups queued there go to the profile DNS only when the listener is up first.
 static int exclusions_updates;
 static int exclusions_updates_with_proxy;
+// `Tunnel::restart_system_dns_proxy()` calls, and how many exclusion updates there had been by the last of them
+static int system_dns_restarts;
+static int exclusions_updates_at_system_restart;
 
 static void vpn_handler(void *, vpn_client::Event what, void *) {
     last_raised_vpn_event = what;
@@ -105,6 +108,8 @@ public:
         fail_dns_proxy_listener_init = false;
         exclusions_updates = 0;
         exclusions_updates_with_proxy = 0;
+        system_dns_restarts = 0;
+        exclusions_updates_at_system_restart = 0;
     }
 
     void run_event_loop_once() { // NOLINT(readability-make-member-function-const)
@@ -309,6 +314,10 @@ bool Tunnel::update_dns_handler_parameters() {
     }
     return true;
 }
+void Tunnel::restart_system_dns_proxy() {
+    ++system_dns_restarts;
+    exclusions_updates_at_system_restart = exclusions_updates;
+}
 void Tunnel::on_bypass_availability_recomputed() {
 }
 void Tunnel::on_network_change() {
@@ -354,6 +363,24 @@ public:
         EXPECT_GE(dns_handler_param_updates_with_proxy, 1);
         EXPECT_TRUE(vpn.dns_health_check_id.has_value());
         EXPECT_EQ(last_raised_vpn_event, vpn_client::EVENT_CONNECTED);
+        EXPECT_EQ(system_dns_restarts, 0) << "the DNS handler has started the system resolver itself";
+    }
+
+    void connect_first_time() {
+        ASSERT_EQ(listen_with_dns_upstream().code, VPN_EC_NOERROR);
+        open_session();
+        run_event_loop_once();
+        expect_dns_proxy_started_once();
+    }
+
+    void close_session() const {
+        redirect_upstream->handler.func(redirect_upstream->handler.arg, SERVER_EVENT_SESSION_CLOSED, nullptr);
+    }
+
+    void come_back() {
+        ASSERT_EQ(vpn.connect(vpn_client::EndpointConnectionConfig{}).code, VPN_EC_NOERROR);
+        open_session();
+        run_event_loop_once();
     }
 };
 
@@ -399,6 +426,78 @@ TEST_F(VpnClientDnsOrderTest, SessionOpenedThenListenThenConnectedProxyStartFail
     EXPECT_EQ(last_raised_vpn_event, vpn_client::EVENT_DNS_UPSTREAM_UNAVAILABLE);
     EXPECT_EQ(vpn.dns_proxy_listener, nullptr);
     EXPECT_FALSE(vpn.dns_health_check_id.has_value());
+}
+
+// A closed session leaves the listener as it is, and a cut loopback connection leaves a proxy silent for good. So a
+// return replaces everything, before the lookups of the direct list are queued.
+TEST_F(VpnClientDnsOrderTest, ReturnMakesResolversAnew) {
+    ASSERT_NO_FATAL_FAILURE(connect_first_time());
+    std::string password = vpn.dns_proxy_listener_password;
+    int updates = exclusions_updates;
+    int updates_with_proxy = exclusions_updates_with_proxy;
+    vpn.dns_health_check_id.reset();
+
+    close_session();
+    ASSERT_NE(vpn.dns_proxy_listener, nullptr);
+    ASSERT_NO_FATAL_FAILURE(come_back());
+
+    EXPECT_EQ(last_raised_vpn_event, vpn_client::EVENT_CONNECTED);
+    EXPECT_EQ(socks_listener_inits, 3);
+    EXPECT_NE(vpn.dns_proxy_listener, nullptr);
+    EXPECT_NE(vpn.dns_proxy_listener_password, password);
+    EXPECT_EQ(system_dns_restarts, 1);
+    EXPECT_EQ(exclusions_updates_at_system_restart, updates);
+    EXPECT_EQ(exclusions_updates, updates + 1);
+    EXPECT_EQ(exclusions_updates_with_proxy, updates_with_proxy + 1);
+    EXPECT_TRUE(vpn.dns_health_check_id.has_value());
+
+    // Every return, not only the first one
+    close_session();
+    ASSERT_NO_FATAL_FAILURE(come_back());
+    EXPECT_EQ(socks_listener_inits, 4);
+    EXPECT_EQ(system_dns_restarts, 2);
+}
+
+// An error takes the listener down itself
+TEST_F(VpnClientDnsOrderTest, ReturnAfterErrorStartsListenerOnce) {
+    ASSERT_NO_FATAL_FAILURE(connect_first_time());
+    ServerError error = {NON_ID, {VPN_EC_ERROR, "test"}};
+    redirect_upstream->handler.func(redirect_upstream->handler.arg, SERVER_EVENT_ERROR, &error);
+    run_event_loop_once();
+    ASSERT_EQ(vpn.dns_proxy_listener, nullptr);
+
+    ASSERT_NO_FATAL_FAILURE(come_back());
+
+    EXPECT_EQ(last_raised_vpn_event, vpn_client::EVENT_CONNECTED);
+    EXPECT_EQ(socks_listener_inits, 3);
+    EXPECT_NE(vpn.dns_proxy_listener, nullptr);
+    EXPECT_EQ(system_dns_restarts, 1);
+}
+
+// A session without the DNS of the profile is refused, so the manager tries again, and the next return is whole
+TEST_F(VpnClientDnsOrderTest, ReturnWithoutListenerIsRefused) {
+    ASSERT_NO_FATAL_FAILURE(connect_first_time());
+    close_session();
+
+    fail_dns_proxy_listener_init = true;
+    ASSERT_NO_FATAL_FAILURE(come_back());
+    EXPECT_EQ(last_raised_vpn_event, vpn_client::EVENT_ERROR);
+    EXPECT_EQ(vpn.dns_proxy_listener, nullptr);
+
+    fail_dns_proxy_listener_init = false;
+    ASSERT_NO_FATAL_FAILURE(come_back());
+    EXPECT_EQ(last_raised_vpn_event, vpn_client::EVENT_CONNECTED);
+    EXPECT_NE(vpn.dns_proxy_listener, nullptr);
+    EXPECT_TRUE(vpn.dns_health_check_id.has_value());
+}
+
+// A client that has been stopped and started again is a new one
+TEST_F(VpnClientDnsOrderTest, StoppedClientForgetsItsSessions) {
+    ASSERT_NO_FATAL_FAILURE(connect_first_time());
+    ASSERT_TRUE(vpn.connected_before);
+    vpn.disconnect();
+    vpn.finalize_disconnect();
+    EXPECT_FALSE(vpn.connected_before);
 }
 
 // Without profile DNS upstreams no DNS proxy listener is started in any order

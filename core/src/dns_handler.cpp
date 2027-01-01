@@ -29,6 +29,13 @@ static constexpr size_t MAX_UDP_QUEUE_SIZE = 10;
 #define assert_use(x) assert(x)
 #endif
 
+static bool are_same_servers(const ag::SystemDnsServers &lh, const ag::SystemDnsServers &rh) {
+    return lh.fallback == rh.fallback && lh.bootstrap == rh.bootstrap
+            && std::ranges::equal(lh.main, rh.main, [](const ag::SystemDnsServer &a, const ag::SystemDnsServer &b) {
+                   return a.address == b.address && a.resolved_host == b.resolved_host;
+               });
+}
+
 struct ag::DnsHandlerServerUpstreamBase::ConnectionInfo {
     uint64_t upstream_conn_id;
     int proto;
@@ -407,14 +414,20 @@ void ag::DnsHandlerClientListenerBase::close_connection(uint64_t listener_conn_i
         return;
     }
 
-    if (!async) {
-        this->handler.func(this->handler.arg, CLIENT_EVENT_CONNECTION_CLOSED, &listener_conn_id);
-        return;
+    // The program may go on asking from the same port, and its next query needs a connection that is alive
+    if (auto id_it = m_conn_id_by_upstream_conn_id.find(it->second.upstream_conn_id);
+            id_it != m_conn_id_by_upstream_conn_id.end() && id_it->second == listener_conn_id) {
+        m_conn_id_by_upstream_conn_id.erase(id_it);
     }
 
-    m_closed_connections.push_back(listener_conn_id);
+    // The entry itself goes with the task: the callers up the stack may still be using it
+    (async ? m_closed_connections : m_dead_connections).push_back(listener_conn_id);
     if (!m_task.has_value()) {
         m_task = event_loop::submit(this->vpn->parameters.ev_loop, {this, on_async_task});
+    }
+
+    if (!async) {
+        this->handler.func(this->handler.arg, CLIENT_EVENT_CONNECTION_CLOSED, &listener_conn_id);
     }
 }
 
@@ -464,7 +477,8 @@ void ag::DnsHandlerClientListenerBase::turn_read(uint64_t id, bool read_enabled)
         log_listener(this, warn, "Connection L:{} does not exist", id);
         return;
     }
-    if (it->second.proto == IPPROTO_TCP && !it->second.read_enabled && read_enabled && !it->second.snd_buf.empty()) {
+    const bool has_unsent = !it->second.snd_buf.empty() || !it->second.udp_pending.empty();
+    if (!it->second.read_enabled && read_enabled && has_unsent) {
         m_connections_to_send.push_back(id);
         if (!m_task.has_value()) {
             m_task = event_loop::submit(this->vpn->parameters.ev_loop, {this, on_async_task});
@@ -490,7 +504,14 @@ void ag::DnsHandlerClientListenerBase::on_async_task(void *arg, TaskId /*task_id
     for (uint64_t id : to_close) {
         if (self->m_connections.contains(id)) {
             self->handler.func(self->handler.arg, CLIENT_EVENT_CONNECTION_CLOSED, &id);
+            self->m_dead_connections.push_back(id);
         }
+    }
+
+    std::vector<uint64_t> to_erase;
+    to_erase.swap(self->m_dead_connections);
+    for (uint64_t id : to_erase) {
+        self->m_connections.erase(id);
     }
 
     std::vector<uint64_t> to_send;
@@ -510,7 +531,8 @@ bool ag::DnsHandlerClientListenerBase::raise_read(Connection &conn) {
     }
 
     if (conn.proto == IPPROTO_UDP) {
-        while (!conn.udp_pending.empty()) {
+        // Each of them may use up the window, the rest then waits for the next one
+        while (conn.read_enabled && !conn.udp_pending.empty()) {
             auto &message = conn.udp_pending.front();
             ClientRead event{
                     .id = conn.listener_conn_id,
@@ -598,7 +620,12 @@ bool ag::DnsHandler::update_parameters(DnsHandlerParameters parameters) {
     }
     log_handler(this, dbg, "Restarting DNS proxy with new parameters");
     m_parameters = std::move(parameters);
-    return start_dns_proxy();
+    m_user_remake_task.reset();
+    if (!start_dns_proxy()) {
+        return false;
+    }
+    m_user_watch.on_started();
+    return true;
 }
 
 bool ag::DnsHandler::start_dns_proxy() {
@@ -670,6 +697,8 @@ bool ag::DnsHandler::start_dns_proxy() {
 // (with possibly broken DNS). Next start might succeed and recover DNS functionality.
 bool ag::DnsHandler::start_system_dns_proxy() {
     SystemDnsServers servers = dns_manager_get_system_servers(ServerUpstream::vpn->parameters.network_manager->dns);
+    m_system_servers = servers;
+    m_system_outbound_interface = vpn_network_manager_get_outbound_interface();
 
     bool used_fallback_servers = false;
     if (servers.main.empty()) {
@@ -815,6 +844,10 @@ void ag::DnsHandler::client_handler(PendingByClientId &map, DnsClientEvent what,
         assert(!node.empty());
         // The class was fixed when the query was sent; never recompute it here.
         stat_answered(node.mapped(), event->data);
+        // An empty one is the timeout of the client
+        if (!event->data.empty() && !node.mapped().tcp) {
+            watch_of(map).on_answer();
+        }
         if (!event->data.empty()) {
             forward_response(node.mapped().upstream_conn_id, event->data);
         } else {
@@ -833,14 +866,18 @@ void ag::DnsHandler::client_handler(PendingByClientId &map, DnsClientEvent what,
     }
 }
 
-// Ignore proxy start error on DNS/network change: we might succeed and recover on next change.
 void ag::DnsHandler::on_dns_change(void *arg) {
     auto *self = (DnsHandler *) arg;
-    log_handler(self, info, "Restarting system DNS proxy");
-    if (self->m_parameters.stats) {
-        ++self->m_parameters.stats->sysrst;
+    // The DNS manager notifies of every list it is given, a new one or not. After a return of the session the proxies
+    // already run with it, and to start them again would lose the lookups that have just been queued.
+    if ((self->m_system_client || self->m_system_client_ipv6)
+            && self->m_system_outbound_interface == vpn_network_manager_get_outbound_interface()
+            && are_same_servers(self->m_system_servers,
+                    dns_manager_get_system_servers(self->ServerUpstream::vpn->parameters.network_manager->dns))) {
+        log_handler(self, dbg, "System DNS servers are the same");
+        return;
     }
-    self->start_system_dns_proxy();
+    self->restart_system_dns_proxy();
 }
 
 #ifdef __APPLE__
@@ -853,11 +890,58 @@ void ag::DnsHandler::raise_check_local_network_permission() {
 void ag::DnsHandler::on_network_change() {
     // System proxy has to be restarted with a new `outbound_interface`.
     // Assume `vpn_network_manager_set_outbound_interface` has been called before `vpn_notify_network_change`.
+    restart_system_dns_proxy();
+}
+
+void ag::DnsHandler::restart_system_dns_proxy() {
     log_handler(this, info, "Restarting system DNS proxy");
     if (m_parameters.stats) {
         ++m_parameters.stats->sysrst;
     }
-    start_system_dns_proxy();
+    m_system_remake_task.reset();
+    // The IPv4 client alone is enough: it takes the queries of the IPv6 one as well
+    if (start_system_dns_proxy() || m_system_client) {
+        m_system_watch.on_started();
+        m_system_ipv6_watch.on_started();
+    } else {
+        schedule_remake(/*user*/ false, m_system_watch.on_start_failed());
+    }
+}
+
+ag::DnsProxyWatch &ag::DnsHandler::watch_of(const PendingByClientId &map) {
+    return &map == &m_upstream_conn_id_by_client_id                ? m_user_watch
+            : &map == &m_upstream_conn_id_by_system_client_ipv6_id ? m_system_ipv6_watch
+                                                                   : m_system_watch;
+}
+
+void ag::DnsHandler::watch_sent(const PendingByClientId &map) {
+    DnsProxyWatch &watch = watch_of(map);
+    if (!watch.on_query(SteadyClock::now(), silent_period)) {
+        return;
+    }
+    const bool user = &watch == &m_user_watch;
+    log_handler(this, info, "Resolvers anew: cause=2 user={} ipv6={}", int(user), int(&watch == &m_system_ipv6_watch));
+    // Not here: the caller still uses the client that the remake destroys
+    schedule_remake(user, Millis{0});
+}
+
+void ag::DnsHandler::schedule_remake(bool user, Millis after) {
+    (user ? m_user_remake_task : m_system_remake_task) = event_loop::schedule(
+            ServerUpstream::vpn->parameters.ev_loop,
+            [this, user] {
+                (user ? m_user_remake_task : m_system_remake_task).release();
+                if (!user) {
+                    restart_system_dns_proxy();
+                    return;
+                }
+                // This one works through the tunnel. Without a session there is nothing to repair, and its return makes
+                // the proxy anew.
+                if (ServerUpstream::vpn->tunnel->endpoint_upstream_connected
+                        && !ServerUpstream::vpn->restart_dns_proxy_listener()) {
+                    schedule_remake(/*user*/ true, m_user_watch.on_start_failed());
+                }
+            },
+            after);
 }
 
 void ag::DnsHandler::on_upstream_connection_closed(uint64_t upstream_conn_id) {
@@ -876,6 +960,7 @@ void ag::DnsHandler::send_request(bool system_proxy, bool ipv6, bool tcp, uint64
                     : (ipv6 && m_system_client_ipv6)    ? DnsStatClass::SYS6
                                                         : DnsStatClass::SYS4,
             .direct = direct && !res,
+            .tcp = tcp,
     };
     stat_sent(query);
     if (!client) {
@@ -894,6 +979,10 @@ void ag::DnsHandler::send_request(bool system_proxy, bool ipv6, bool tcp, uint64
                                              : m_upstream_conn_id_by_system_client_id;
     auto [_, placed] = map.emplace(*request_id, query);
     assert_use(placed);
+    // The TCP side connects again by itself, and its answers would hide a dead UDP socket.
+    if (!tcp) {
+        watch_sent(map);
+    }
 }
 
 void ag::DnsHandler::send_request_as_listener(const ConnectionInfo &info, U8View message, bool force_bypass) {
@@ -906,6 +995,8 @@ void ag::DnsHandler::shutdown() {
         dns_manager_unsubscribe_servers_change(
                 ServerUpstream::vpn->parameters.network_manager->dns, *m_dns_change_subscription_id);
     }
+    m_user_remake_task.reset();
+    m_system_remake_task.reset();
     DnsHandlerServerUpstreamBase::deinit();
     DnsHandlerClientListenerBase::deinit();
     m_pending_listener_queries.clear();
@@ -948,8 +1039,20 @@ void ag::DnsHandler::on_dns_request(const ConnectionInfo &info, U8View message) 
     // The core's own pre-resolve is counted apart (`res_*`), on whichever route it goes.
     bool res = m_parameters.stats && is_vpn_resolver_connection(info.upstream_conn_id);
 
+    DomainFilterMatchStatus status = ServerUpstream::vpn->domain_filter.match_domain(request.name);
+    bool included = (ServerUpstream::vpn->exclusions_mode == VPN_MODE_GENERAL) ? (status != DFMS_EXCLUSION)
+                                                                               : (status == DFMS_EXCLUSION);
+
     if (!ServerUpstream::vpn->tunnel->endpoint_upstream_connected) {
         if (!ServerUpstream::vpn->kill_switch_on) {
+            // The connections wait too. An address given by the DNS of the home would be used through the tunnel
+            // afterwards, and for a blocked site it may be a false one. Windows repeats the query by itself.
+            if (included && ServerUpstream::vpn->holding_for_tunnel
+                    && !vpn_network_manager_check_app_request_domain(request.name.c_str())) {
+                log_handler(
+                        this, dbg, "{} qname: {} dropped: not connected, waiting for the tunnel", info, request.name);
+                return;
+            }
             if (m_parameters.alt_exclusions_route) {
                 log_handler(this, dbg, "{} qname: {} -> direct upstream (not connected)", info, request.name);
                 send_request_as_listener(info, message, /*bypass*/ true);
@@ -973,10 +1076,6 @@ void ag::DnsHandler::on_dns_request(const ConnectionInfo &info, U8View message) 
         log_handler(this, dbg, "{} qname: {} dropped: not connected, kill switch enabled", info, request.name);
         return;
     }
-
-    DomainFilterMatchStatus status = ServerUpstream::vpn->domain_filter.match_domain(request.name);
-    bool included = (ServerUpstream::vpn->exclusions_mode == VPN_MODE_GENERAL) ? (status != DFMS_EXCLUSION)
-                                                                               : (status == DFMS_EXCLUSION);
 
     if (included && m_client) {
         log_handler(this, dbg, "{} qname: {} -> DNS proxy", info, request.name);

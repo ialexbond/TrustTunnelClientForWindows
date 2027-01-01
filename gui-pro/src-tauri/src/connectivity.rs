@@ -358,6 +358,33 @@ fn core_still_stuck(down_for: Option<Duration>) -> bool {
     down_for.is_some_and(|down| down >= Duration::from_secs(CORE_DOWN_LOSS_SECS))
 }
 
+/// How long until a core that has been recovering for `down_for` counts as lost; None once it does.
+fn until_core_stuck(down_for: Duration) -> Option<Duration> {
+    Duration::from_secs(CORE_DOWN_LOSS_SECS)
+        .checked_sub(down_for)
+        .filter(|left| !left.is_zero())
+}
+
+/// CORE-BYPASS-WINDOW-01: `work`, given up with None at the moment the core counts as lost. The core
+/// holds back what belongs into the tunnel for `BREAK_WINDOW_MS` only, so no probe may keep the
+/// declaration waiting; nor has it anything to say about a core that is stuck.
+async fn unless_core_stuck<T>(
+    down_for: impl Fn() -> Option<Duration>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let stuck = async {
+        // A core that starts to recover meanwhile cannot get there in less than the whole time.
+        while let Some(left) = until_core_stuck(down_for().unwrap_or_default()) {
+            tokio::time::sleep(left).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        done = work => Some(done),
+        () = stuck => None,
+    }
+}
+
 /// Restart both recovery clocks at a resume from suspend: an `Instant` runs on through the sleep.
 fn restart_core_recovery_clocks(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<crate::commands::AppState>() {
@@ -764,6 +791,44 @@ fn is_resume_gap(gap: Duration) -> bool {
     gap >= Duration::from_secs(RESUME_GAP_THRESHOLD_SECS)
 }
 
+/// Notices a sleep of the PC that falls into a look of the monitor and not into the wait before it.
+/// The questions of a look are over after some 20 s at the latest, so a longer one has slept. What
+/// it saw before that says nothing any more, and a recovering core has had no time since the wake.
+struct SleepWatch {
+    look_began: Instant,
+    slept_in_look: bool,
+}
+
+impl SleepWatch {
+    fn new(now: Instant) -> Self {
+        Self {
+            look_began: now,
+            slept_in_look: false,
+        }
+    }
+
+    /// A look begins, or goes on after a wait that has no bound of its own.
+    fn begin(&mut self, now: Instant) {
+        self.look_began = now;
+    }
+
+    /// Has the PC slept since the look began? Then the look declares nothing.
+    fn slept(&self, now: Instant) -> bool {
+        is_resume_gap(now.saturating_duration_since(self.look_began))
+    }
+
+    /// The look is over. True when the next one has to come at once.
+    fn end(&mut self, now: Instant) -> bool {
+        self.slept_in_look |= self.slept(now);
+        self.slept_in_look
+    }
+
+    /// Is this the first look after a sleep, be it in the last look or while it `waited` for this one?
+    fn resumed(&mut self, waited: Duration) -> bool {
+        std::mem::take(&mut self.slept_in_look) || is_resume_gap(waited)
+    }
+}
+
 /// What the monitor does with a held core on one step (D-11a, E-04).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeldMonitorStep {
@@ -861,11 +926,11 @@ fn look_for_another_vpn(app: &tauri::AppHandle) {
 /// supervisor, it only checks whether the hold core is stuck. A resume from suspend starts the
 /// silence count again, so the first verdict after a wake needs a full window (E-07). Log lines
 /// are fixed phrases (D-29).
-async fn held_monitor_tick(app: &tauri::AppHandle, slept_for: Duration) {
+async fn held_monitor_tick(app: &tauri::AppHandle, resumed: bool) {
     let Some(state) = app.try_state::<crate::commands::AppState>() else {
         return;
     };
-    if is_resume_gap(slept_for) {
+    if resumed {
         log_app(
             "INFO",
             "[hold] resume from suspend while held - the silence count starts again (E-07)",
@@ -1362,6 +1427,11 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
         // every PROBE_SUMMARY_INTERVAL instead of one line per probe.
         let mut probe_stats = ProbeStats::new(Instant::now());
 
+        // How long the core has been recovering, read at the moment of the question.
+        let core_down_for = || read_session_view(&app).down_for;
+
+        let mut looks = SleepWatch::new(Instant::now());
+
         log_app("INFO", "[connectivity] Monitor started");
 
         loop {
@@ -1386,10 +1456,20 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
             // whether the select resolved via the notify arm; below we coalesce a burst
             // so a flapping NIC cannot bypass the cadence sleep back-to-back.
             let before_sleep = Instant::now();
+            let at_once = looks.end(before_sleep);
             let mut woke_via_event = false;
             let mut woke_via_core = false;
-            let cap = sleep_cap.take();
-            let sleep_for = cap.map_or(cadence.poll, |cap| cap.min(cadence.poll));
+            // The moment a recovering core counts as lost is measured anew: the probes of the last
+            // iteration have used up a part of the time that was left.
+            let cap = [sleep_cap.take(), core_down_for().and_then(until_core_stuck)]
+                .into_iter()
+                .flatten()
+                .min();
+            let sleep_for = if at_once {
+                Duration::ZERO
+            } else {
+                cap.map_or(cadence.poll, |cap| cap.min(cadence.poll))
+            };
             tokio::select! {
                 _ = tokio::time::sleep(sleep_for) => {}
                 _ = wake.notified() => {
@@ -1402,6 +1482,7 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                 }
             }
             let slept_for = before_sleep.elapsed();
+            looks.begin(Instant::now());
 
             // WR-01 debounce: only honor an EVENT-driven immediate re-check if at least
             // EVENT_WAKE_MIN_INTERVAL_MS has elapsed since the last one. The first wake
@@ -1444,6 +1525,8 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                 end_core_recovery_episode(&app);
             }
 
+            let resumed = looks.resumed(slept_for);
+
             // R-02 / D-11a / E-07: while the hold is up the monitor declares no loss, runs no
             // recovery flow and starts no supervisor: a respawn would reopen the leak gap. It only
             // watches for a stuck hold core. The run state is reset like a VPN-down gap, so the
@@ -1467,7 +1550,9 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                 connected_at = None;
                 first_probe_success = false;
                 busy = BusyGate::default();
-                held_monitor_tick(&app, slept_for).await;
+                held_monitor_tick(&app, resumed).await;
+                // A new hold core waits for a network as long as it takes.
+                looks.begin(Instant::now());
                 continue;
             }
 
@@ -1515,7 +1600,9 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
 
             // G-36-2: a core-state wake only starts the grace clock; it never runs a probe cycle
             // of its own (a core that recovers by itself must change nothing).
-            if woke_via_core && !matches!(recovery, CoreRecovery::DeclareLoss | CoreRecovery::Stuck)
+            if woke_via_core
+                && !resumed
+                && !matches!(recovery, CoreRecovery::DeclareLoss | CoreRecovery::Stuck)
             {
                 continue;
             }
@@ -1528,7 +1615,7 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
             // immediate connectivity re-check so a stale "connected" after resume is
             // corrected within seconds — not held for a full cadence. A mid-retry supervisor
             // is unaffected: it is generation-guarded, and we never touch its attempt count.
-            if is_resume_gap(slept_for) {
+            if resumed {
                 log_app(
                     "INFO",
                     "[connectivity] resume from suspend detected — re-baselining monitor (02-10)",
@@ -1723,7 +1810,13 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                     //                    to the normal flow (the slow tunnel-probe path below).
                     // This keeps the common true-uplink-loss case fast AND eliminates the
                     // false-kill hardware-agnostically.
-                    let tunnel_alive = check_tunnel_alive().await;
+                    let tunnel_alive = unless_core_stuck(core_down_for, check_tunnel_alive())
+                        .await
+                        .unwrap_or(false);
+                    // Windows takes the adapters away before the PC sleeps: no loss, see `SleepWatch`.
+                    if looks.slept(Instant::now()) {
+                        continue;
+                    }
                     if !should_declare_offline_after_corroboration(true, tunnel_alive) {
                         log_app(
                             "WARN",
@@ -1773,6 +1866,7 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                         // then composes the «Переподключение» phase via the supervisor once the
                         // net returns, or surfaces Error(recovery-timeout) if it never does.
                         run_recovery_flow(&app, &vpn_status).await;
+                        looks.begin(Instant::now());
                         // WR-05: re-arm the post-connect grace skip (see the MAX_FAILURES
                         // branch) so a recovery-driven reconnect doesn't probe a freshly
                         // restarted DNS proxy and false-positive an offline drop.
@@ -1843,7 +1937,11 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                 // D-16: the interval of this probe starts here, not at the previous cycle.
                 let before = busy.sample();
                 busy.set_baseline(before);
-                let alive = probe_traffic_once(Duration::from_secs(FRESH_PROBE_TIMEOUT_SECS)).await;
+                let probe = probe_traffic_once(Duration::from_secs(FRESH_PROBE_TIMEOUT_SECS));
+                let Some(alive) = unless_core_stuck(core_down_for, probe).await else {
+                    sleep_cap = Some(Duration::ZERO);
+                    continue;
+                };
                 // DIAG-02: the mark's lenient probe is one "gate" cycle.
                 probe_stats.record(&ProbeReport::lenient(alive));
                 let after = busy.sample();
@@ -1893,7 +1991,11 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                         LivenessProbe::Strict(probe_budget)
                     }
                 };
-                let report = run_liveness_probe(probe).await;
+                let probe = run_liveness_probe(probe);
+                let Some(report) = unless_core_stuck(core_down_for, probe).await else {
+                    sleep_cap = Some(Duration::ZERO);
+                    continue;
+                };
                 probe_stats.record(&report);
                 let alive = report.alive();
                 let sample = busy.sample();
@@ -1907,10 +2009,15 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                         let eligible = dns_check_eligible(
                             cadence.armed_by_confirmation,
                             first_probe_success,
-                            recovering_for.is_some(),
+                            recovering_for.is_some() || down_for.is_some(),
                         );
                         if eligible {
-                            let result = crate::tunnel_dns::check().await;
+                            let question = crate::tunnel_dns::check();
+                            let Some(result) = unless_core_stuck(core_down_for, question).await
+                            else {
+                                sleep_cap = Some(Duration::ZERO);
+                                continue;
+                            };
                             log_app("INFO", &dns_line(result));
                             last_dns = Some(result);
                             if dns_decision(eligible, last_dns) == DnsDecision::Count {
@@ -1934,6 +2041,10 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                 }
                 alive
             };
+            // The answer to a question that the PC slept over is worth nothing, see `SleepWatch`.
+            if looks.slept(Instant::now()) {
+                continue;
+            }
 
             // DIAG-02: the routine is one line per window; a due summary goes out here, after the
             // cycle was counted.
@@ -2139,7 +2250,9 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                     //
                     // G-36-2: a fresh HTTP/3 session skips that probe too. It only colours this
                     // line and costs up to its connect timeout, which the fast path cannot spare.
-                    let skip_gateway = cadence.armed_by_confirmation || core_loss;
+                    // Neither can a core that is recovering, see `unless_core_stuck`.
+                    let core_is_down = core_loss || down_for.is_some();
+                    let skip_gateway = cadence.armed_by_confirmation || core_is_down;
                     let gateway_reachable = if adapter_present && !skip_gateway {
                         check_adapter_online().await
                     } else {
@@ -2154,6 +2267,10 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                     } else if core_loss {
                         "[diagnose] drop verdict: adapter=present, gateway=not-checked (core recovery), the core reported HTTP/3 recovery for 2 s and the traffic probe failed — treated as a server-side drop"
                             .to_string()
+                    } else if core_is_down {
+                        format!(
+                            "[diagnose] drop verdict: adapter=present, gateway=not-checked (core recovery), {failed_phrase} — treated as a server-side drop"
+                        )
                     } else if skip_gateway {
                         format!(
                             "[diagnose] drop verdict: adapter=present, gateway=not-checked (fresh HTTP/3 session), {failed_phrase} — treated as a server-side drop"
@@ -2213,6 +2330,7 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                     // mirror of the fast uplink-loss short-circuit above.
                     if reason == INTERNET_LOST_REASON {
                         run_recovery_flow(&app, &vpn_status).await;
+                        looks.begin(Instant::now());
                         consecutive_failures = 0;
                         first_failure_at = None;
                         failed_run_since = None;
@@ -2254,6 +2372,7 @@ pub fn start_monitor(app: tauri::AppHandle, vpn_status: Arc<Mutex<VpnStatus>>) {
                     // keep the legacy adapter-recovery wait so the UI still gets a
                     // recovery signal. Now wait for the physical network adapter to come back.
                     let recovered = await_adapter_recovery(&app, &vpn_status).await;
+                    looks.begin(Instant::now());
 
                     // Reset state for next monitoring cycle
                     consecutive_failures = 0;
@@ -11207,7 +11326,7 @@ mod fresh_http3_tests {
         let body = body_of(&format!("{} {}(", "pub fn", "start_monitor"));
         for needle in [
             "cadence.poll",
-            "run_liveness_probe(probe)",
+            "unless_core_stuck(core_down_for, probe)",
             "liveness_probe_for(&cadence)",
             "consecutive_failures >= cadence.max_failures",
             "cadence.armed_by_confirmation",
@@ -11273,7 +11392,7 @@ mod fresh_http3_tests {
         assert!(alive.contains("DNS_FREE_PROBES") || alive.contains("probe_client("));
         assert!(alive.contains("HOST_PROBES"));
         let monitor = body_of(&format!("{} {}(", "pub fn", "start_monitor"));
-        assert!(monitor.contains("let report = run_liveness_probe(probe).await"));
+        assert!(monitor.contains("let probe = run_liveness_probe(probe);"));
         assert!(monitor.contains("report.alive()"));
         let source = include_str!("./connectivity.rs");
         assert!(source.contains("fn run_liveness_probe(probe: LivenessProbe) -> ProbeReport"));
@@ -11290,7 +11409,7 @@ mod fresh_http3_tests {
         ));
         let gate = monitor.find("&& pause.holds()").expect("the pause");
         let probe = monitor
-            .find("run_liveness_probe(probe).await")
+            .find("run_liveness_probe(probe)")
             .expect("the probe");
         assert!(gate < probe);
         // Without it the question waits for the next even step of the monitor.
@@ -11434,7 +11553,8 @@ mod fresh_http3_tests {
             "CoreRecovery::Wait(",
             "let online = if core_mark",
             "core_mark_decision(alive, verdict)",
-            "let skip_gateway = cadence.armed_by_confirmation || core_loss;",
+            "let core_is_down = core_loss || down_for.is_some();",
+            "let skip_gateway = cadence.armed_by_confirmation || core_is_down;",
             "sleep_cap",
         ] {
             assert!(body.contains(needle), "the monitor must use `{needle}`");
@@ -11444,9 +11564,10 @@ mod fresh_http3_tests {
             .find("declare_offline_and_handoff(")
             .expect("the handoff");
         let declare = body
-            .find("|| core_loss")
-            .expect("the core loss joins the declaration condition");
+            .find("if declare_now(")
+            .expect("the declaration condition");
         assert!(declare < handoff);
+        assert!(between(&body[declare..], "if declare_now(", ") {").contains("core_loss,"));
         // a pure wake of the core-state arm never runs a probe cycle of its own
         let wake_skip = body
             .find("if woke_via_core")
@@ -11477,6 +11598,72 @@ mod fresh_http3_tests {
             CoreRecovery::Stuck
         );
         assert_eq!(CORE_DOWN_LOSS_SECS, 15);
+    }
+
+    /// Until the loss is declared the card says «Подключено», so nothing may go past the VPN yet.
+    #[test]
+    fn nothing_goes_past_the_vpn_before_the_loss_is_declared() {
+        // After the mark there may be a burst of adapter events, the settling after one and the look
+        // whether the uplink is gone.
+        let latest = CORE_DOWN_LOSS_SECS * 1000
+            + EVENT_WAKE_MIN_INTERVAL_MS
+            + crate::lifecycle::ADAPTER_EVENT_SETTLE_MS
+            + u64::from(UPLINK_CONFIRM_CHECKS - 1) * UPLINK_CONFIRM_INTERVAL_MS;
+        assert!(latest + 1000 < u64::from(crate::session_override::BREAK_WINDOW_MS));
+        // Every question to the network ends at the mark, and the loop is awake for it.
+        let body = body_of(&format!("{} {}(", "pub fn", "start_monitor"));
+        let compact: String = body.split_whitespace().collect();
+        for needle in [
+            "core_down_for().and_then(until_core_stuck)",
+            "unless_core_stuck(core_down_for,check_tunnel_alive()).await.unwrap_or(false)",
+            "letprobe=probe_traffic_once(Duration::from_secs(FRESH_PROBE_TIMEOUT_SECS));",
+            "letSome(alive)=unless_core_stuck(core_down_for,probe).awaitelse{sleep_cap=Some(Duration::ZERO);continue;}",
+            "letSome(report)=unless_core_stuck(core_down_for,probe).awaitelse{sleep_cap=Some(Duration::ZERO);continue;}",
+            "letSome(result)=unless_core_stuck(core_down_for,question).awaitelse{sleep_cap=Some(Duration::ZERO);continue;}",
+        ] {
+            assert!(compact.contains(needle), "the monitor must use `{needle}`");
+        }
+    }
+
+    #[test]
+    fn the_time_left_until_the_mark_ends_with_it() {
+        let mark = secs(CORE_DOWN_LOSS_SECS);
+        assert_eq!(until_core_stuck(Duration::ZERO), Some(mark));
+        assert_eq!(until_core_stuck(mark - secs(4)), Some(secs(4)));
+        // Over: a loop that slept for it would never sleep at all.
+        assert_eq!(until_core_stuck(mark), None);
+        assert_eq!(until_core_stuck(mark + secs(4)), None);
+    }
+
+    #[tokio::test]
+    async fn a_question_ends_when_the_core_counts_as_lost() {
+        use std::future::pending;
+        let mark = secs(CORE_DOWN_LOSS_SECS);
+        let started = Instant::now();
+        let nearly = mark - Duration::from_millis(50);
+        assert_eq!(
+            unless_core_stuck(|| Some(nearly + started.elapsed()), pending::<bool>()).await,
+            None
+        );
+        assert!(
+            started.elapsed() < secs(5),
+            "it does not wait for the answer"
+        );
+        // An answer that is there counts, whatever the core does.
+        assert_eq!(
+            unless_core_stuck(|| Some(mark), async { true }).await,
+            Some(true)
+        );
+        // A core that connects again in time ends nothing.
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            true
+        };
+        let started = Instant::now();
+        let back_in_time = || {
+            (started.elapsed() < Duration::from_millis(20)).then_some(nearly + started.elapsed())
+        };
+        assert_eq!(unless_core_stuck(back_in_time, answer).await, Some(true));
     }
 
     #[test]
@@ -11539,6 +11726,79 @@ mod fresh_http3_tests {
             None,
             "a stopped clock stays off"
         );
+    }
+
+    #[test]
+    fn a_sleep_in_the_middle_of_a_look_is_a_resume_for_the_next_one() {
+        let began = Instant::now();
+        let mut looks = SleepWatch::new(began);
+        // The longest look there is, and the wait after it.
+        assert!(!looks.slept(began + secs(24)));
+        assert!(!looks.end(began + secs(24)));
+        assert!(!looks.resumed(secs(POLL_INTERVAL_SECS)));
+
+        // The lid is closed while the look waits for an answer.
+        looks.begin(began);
+        let awake = began + secs(3600);
+        assert!(looks.slept(awake), "nothing is declared from this look");
+        assert!(looks.end(awake), "the next one comes at once");
+        // A burst of adapter events ends that one early; the sleep is not forgotten over it.
+        looks.begin(awake);
+        assert!(looks.end(awake + secs(1)));
+        looks.begin(awake + secs(1));
+        assert!(looks.resumed(Duration::ZERO));
+        assert!(!looks.resumed(Duration::ZERO), "one start anew is enough");
+        // A sleep in the wait, as ever.
+        assert!(looks.resumed(secs(3600)));
+    }
+
+    #[test]
+    fn no_look_that_was_awake_is_taken_for_a_sleep() {
+        let settling = Duration::from_millis(
+            crate::lifecycle::ADAPTER_EVENT_SETTLE_MS
+                + u64::from(UPLINK_CONFIRM_CHECKS - 1) * UPLINK_CONFIRM_INTERVAL_MS,
+        );
+        let questions = secs(TUNNEL_PROBE_TIMEOUT_SECS)
+            + BUSY_RUN_PROBE_TIMEOUT
+            + crate::tunnel_dns::DNS_CHECK_TIMEOUT;
+        assert!(settling + questions + secs(5) < secs(RESUME_GAP_THRESHOLD_SECS));
+        // What has no bound of its own is not counted into the look.
+        let body = body_of(&format!("{} {}(", "pub fn", "start_monitor"));
+        let compact: String = body.split_whitespace().collect();
+        let rebegun = "looks.begin(Instant::now());";
+        for (unbounded, times) in [
+            ("run_recovery_flow(&app,&vpn_status).await;", 2),
+            ("await_adapter_recovery(&app,&vpn_status).await;", 1),
+        ] {
+            assert_eq!(compact.matches(unbounded).count(), times);
+            assert_eq!(
+                compact.matches(&format!("{unbounded}{rebegun}")).count(),
+                times,
+                "`{unbounded}`"
+            );
+        }
+        let held = compact.find("held_monitor_tick(&app,resumed).await;");
+        assert!(compact[held.expect("the held step")..].find(rebegun) < Some(150));
+    }
+
+    #[test]
+    fn nothing_is_declared_from_a_look_the_pc_slept_over() {
+        let body = body_of(&format!("{} {}(", "pub fn", "start_monitor"));
+        let compact: String = body.split_whitespace().collect();
+        let guard = "iflooks.slept(Instant::now()){continue;}";
+        for (question, verdict) in [
+            (
+                "unless_core_stuck(core_down_for,check_tunnel_alive())",
+                "should_declare_offline_after_corroboration(true,tunnel_alive)",
+            ),
+            ("letonline=ifcore_mark", "ifdeclare_now("),
+        ] {
+            let asked = compact.find(question).expect("the question");
+            let judged = asked + compact[asked..].find(verdict).expect("the verdict");
+            assert!(compact[asked..judged].contains(guard), "`{question}`");
+        }
+        // A line of the core that comes right at the wake does not hide the sleep either.
+        assert!(compact.contains("ifwoke_via_core&&!resumed&&"));
     }
 
     #[test]
@@ -11887,11 +12147,11 @@ mod busy_tunnel_tests {
         // failure ignored, and hands a counted failure back to the gate.
         let body = body_of(&format!("{} {}(", "pub fn", "start_monitor"));
         let from = body
-            .find("let report = run_liveness_probe(probe).await;")
+            .find("let probe = run_liveness_probe(probe);")
             .expect("the strict probe branch");
         let branch = &body[from..];
         let check = branch
-            .find("crate::tunnel_dns::check().await")
+            .find("crate::tunnel_dns::check()")
             .expect("the DNS check");
         let line = branch
             .find("not counted (D-16)")
@@ -12603,7 +12863,7 @@ mod busy_tunnel_tests {
         let guard = compact.find("dns_check_eligible(").expect("guard");
         let call = compact.find("tunnel_dns::check(").expect("call");
         assert!(guard < call, "the guard comes before the check");
-        assert!(compact.contains("recovering_for.is_some()"));
+        assert!(compact.contains("recovering_for.is_some()||down_for.is_some()"));
     }
 
     #[test]
@@ -13811,9 +14071,7 @@ mod near_drop_rule_tests {
         let down = monitor.find("if!vpn_up{").expect("the VPN-down branch");
         let down_end = down + monitor[down..].find("continue;").expect("it continues");
         assert!(monitor[down..down_end].contains("near.clear();"));
-        let resume = monitor
-            .find("ifis_resume_gap(slept_for){")
-            .expect("the resume re-baseline");
+        let resume = monitor.find("ifresumed{").expect("the resume re-baseline");
         let resume_end = resume
             + monitor[resume..]
                 .find("letonline_now=")
@@ -14189,7 +14447,7 @@ mod hold_wiring_site_tests {
             "GiveUpPath::SidecarTerminated",
             &["VpnStatus::Error", "teardown_in_background("],
         );
-        decision_before(&vpn, "GiveUpPath::ConnectTimeout", &["child.child.kill()"]);
+        decision_before(&vpn, "GiveUpPath::ConnectTimeout", &["child.end_now()"]);
     }
 
     /// The core that runs has the block. A new one ends at once while the PC has no network, and

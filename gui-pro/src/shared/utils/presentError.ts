@@ -195,6 +195,7 @@ export const BARE_ERROR_CODES: ReadonlySet<string> = new Set([
   "LOG_ARCHIVE_NOT_ZIP",
   "LOG_ARCHIVE_WRITE_FAILED",
   "LOG_RETENTION_INVALID",
+  "MTPROTO_BUSY",
   "MTPROTO_FIX_FAILED",
   "MTPROTO_FOREIGN_PRESENT",
   "MTPROTO_INSTALL_CANCELLED",
@@ -356,6 +357,23 @@ export const BARE_ERROR_CODES: ReadonlySet<string> = new Set([
   "UPDATE_SERVER_DOWN",
   "VPN_TOML_RESTART_FAILED",
   "WATCHDOG_TIMEOUT",
+  "WEB_BUSY",
+  "WEB_CHANGED_MEANWHILE",
+  "WEB_CHECK_FAILED",
+  "WEB_CONFIG_UNREADABLE",
+  "WEB_CONNECTION_LOST",
+  "WEB_NGINX_BROKEN",
+  "WEB_NOTHING_LEFT",
+  "WEB_NO_DOMAIN",
+  "WEB_NO_ROOT",
+  "WEB_OWN_SITE",
+  "WEB_PORT",
+  "WEB_PROCESSOR",
+  "WEB_ROLLBACK_FAILED",
+  "WEB_SITE_BUSY",
+  "WEB_SITE_CHANGED",
+  "WEB_START_FAILED",
+  "WEB_VPN_STOPPED",
   "WIZARD_PENDING_MARK_FAILED",
 ]);
 
@@ -364,8 +382,8 @@ export const BARE_ERROR_CODES: ReadonlySet<string> = new Set([
  * backend emits. It is the head before the first `|` of a `CODE|detail` error, the `kind`
  * or `code` field of a JSON error body, or a whole bare text that is a member of
  * `BARE_ERROR_CODES`. Every candidate must also match `^[A-Z][A-Z0-9_]{2,63}$`. Anything
- * else (free text, an empty value, a host or name typed in capitals) is `UNMAPPED`. The
- * error tail never takes part.
+ * else (free text, an empty value, a host or name typed in capitals) is `UNMAPPED`. Of the
+ * tail only the code of an inner step may follow, and only one from `BARE_ERROR_CODES`.
  */
 export function errorLogCode(e: unknown): string {
   const text = formatError(e).trim();
@@ -386,7 +404,10 @@ export function errorLogCode(e: unknown): string {
   const bar = text.indexOf("|");
   if (bar >= 0) {
     const head = text.slice(0, bar).trim();
-    return CODE_SHAPE_RE.test(head) ? head : UNMAPPED_CODE;
+    if (!CODE_SHAPE_RE.test(head)) return UNMAPPED_CODE;
+    // `WEB_PROGRAM|UPDATE_ROLLED_BACK`: the code of a step inside a longer change says why.
+    const inner = text.slice(bar + 1).split("|")[0].trim();
+    return BARE_ERROR_CODES.has(inner) ? `${head}|${inner}` : head;
   }
   return BARE_ERROR_CODES.has(text) ? text : UNMAPPED_CODE;
 }
@@ -416,6 +437,9 @@ const PROFILE_CODES: Record<string, string> = {
   // A removal stopped before it touched the server because a site step of this app was still
   // running for the whole 5-minute wait (R2-CAM-WR-07); the user is asked to try again later.
   UNINSTALL_SITE_BUSY: "errors.uninstall_site_busy",
+  // The Telegram proxy is being changed at that moment: the removal of the protocol takes it along,
+  // so it has to wait (phase 47).
+  MTPROTO_BUSY: "server.service.mtproto.errors.MTPROTO_BUSY",
 };
 
 export function presentError(

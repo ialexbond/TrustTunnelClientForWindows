@@ -43,6 +43,7 @@ clearme.com | self-describing benchmark-history key: the record that must be cle
 de-fra.trusttunnel.net | invented demo endpoint under the product's own brand, Frankfurt region code, for the planned multi-server UI
 domain.com | the word «domain» as a placeholder, including the i18n hint the user reads
 dup.com | self-describing routing fixture: the duplicate that must be collapsed
+e.io | not a host: `e.io` is a field read in Rust code of a patch, and .io is a country domain
 empty-arr.com | self-describing benchmark-history key: the record whose array is empty
 ends-with-dot.com | self-describing invalid input for the domain validator
 evil-githubusercontent.com | adversary host whose name PREFIXES an allowlisted one — the lookalike must still fail
@@ -78,6 +79,8 @@ ru2.com | self-describing routing fixture: second of two geo-tagged rules
 rutube.ru | a large public Russian video service, one of the suggested Fake-TLS fronts (assumption A3); a public site name, nobody's server
 s.bg | not a host: `{s.bg}` is a property read in a Storybook swatch map, and .bg is Bulgaria
 secret | invented account name in `C:/Users/secret/...`, chosen to look alarming so a test can prove the backend's own words never reach the screen
+server.service.mtproto.change.stayed.site | an i18n key whose last segment `.site` the matcher reads as a host; not a host
+server.service.mtproto.web.needs.site | an i18n key whose last segment `.site` the matcher reads as a host; not a host
 server.uninstall.components.site | an i18n key whose last segment `.site` the matcher reads as a host; not a host
 sni.com | the word «sni» as a throwaway host in dirty-tracking tests
 static.42.113.0.203.clients.your-server.de | a hosting provider's reverse-DNS pattern wrapped around 203.0.113.42 read backwards — the address inside it is RFC 5737 TEST-NET-3, so this capture was already sanitized
@@ -108,6 +111,7 @@ email | gui-pro/src/components/wizard/EndpointStep.test.tsx | test@test.com | 1
 email | gui-pro/src/components/wizard/EndpointStep.test.tsx | valid@test.com | 1
 email | gui-pro/src/components/wizard/persist.test.ts | a@b.com | 2
 email | gui-pro/src/components/wizard/useWizardState.test.ts | a@b.com | 3
+hostname | gui-pro/src-tauri/endpoint-mod/0007-requests-for-the-site.patch | e.io | 1
 hostname | gui-pro/src-tauri/src/commands/config.rs | h.win | 17
 hostname | gui-pro/src-tauri/src/commands/manifest.rs | foo.com | 2
 hostname | gui-pro/src-tauri/src/commands/manifest.rs | getstarted.example.ru | 1
@@ -169,8 +173,10 @@ hostname | gui-pro/src/components/server/benchmark/history.test.ts | nonexistent
 hostname | gui-pro/src/components/server/benchmark/history.test.ts | overwrite.com | 3
 hostname | gui-pro/src/components/server/DomainCheckBlock.stories.tsx | ozon.ru | 1
 hostname | gui-pro/src/components/server/DomainCheckBlock.test.tsx | ozon.ru | 12
+hostname | gui-pro/src/components/server/mtProtoErrors.ts | server.service.mtproto.change.stayed.site | 1
 hostname | gui-pro/src/components/server/MtProtoModal.stories.tsx | ozon.ru | 2
 hostname | gui-pro/src/components/server/MtProtoModal.test.tsx | ozon.ru | 7
+hostname | gui-pro/src/components/server/MtProtoModal.test.tsx | server.service.mtproto.web.needs.site | 1
 hostname | gui-pro/src/components/server/UninstallDialog.tsx | server.uninstall.components.site | 1
 hostname | gui-pro/src/components/server/useMtProtoState.test.ts | ozon.ru | 6
 hostname | gui-pro/src/components/server/UserConfigModal.test.tsx | overridden.com | 2

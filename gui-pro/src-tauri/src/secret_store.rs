@@ -42,8 +42,8 @@
 //!
 //! # Error codes (D-29, E-10)
 //!
-//! Every error matches `^SECRET_[A-Z_]+(\|[A-Za-z]+)?$` and carries no value, key, file name, SID
-//! or path. This module logs nothing.
+//! Every error matches `^SECRET_[A-Z_]+(\|[A-Za-z]+\d*)?$` and carries no value, key, file name, SID
+//! or path; the digits are the number of a Windows error. This module logs nothing.
 //!
 //! # Credential Manager (D-02, D-08)
 //!
@@ -65,7 +65,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{LocalFree, ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, HLOCAL};
+use windows::Win32::Foundation::{LocalFree, ERROR_NOT_FOUND, HLOCAL};
 use windows::Win32::Security::Credentials::{
     CredDeleteW, CredEnumerateW, CredFree, CREDENTIALW, CRED_ENUMERATE_FLAGS, CRED_TYPE_GENERIC,
 };
@@ -550,12 +550,14 @@ pub(crate) enum MigrationKind {
     Ssh,
 }
 
-/// Failures noted since the last [`take_secret_migration_warning`]: how many per kind and the
-/// code of the first one (the earliest failure is the root cause, later ones usually repeat it).
+/// Failures noted since the last [`take_secret_migration_warning`]: how many per kind, the code of
+/// the first one (the earliest failure is the root cause, later ones usually repeat it) and the
+/// number of the Windows error behind it, when it has one.
 struct MigrationState {
     vpn: u32,
     ssh: u32,
     cause: Option<String>,
+    os: Option<u32>,
 }
 
 /// A leaf lock: nothing is called while it is held, so it may be taken under any other lock.
@@ -563,6 +565,7 @@ static MIGRATION: Mutex<MigrationState> = Mutex::new(MigrationState {
     vpn: 0,
     ssh: 0,
     cause: None,
+    os: None,
 });
 
 /// Serialises the tests that note or take a migration failure: the state is process-wide.
@@ -580,11 +583,11 @@ fn is_code_shaped(code: &str) -> bool {
 
 /// Note that a migration or protect step failed and the old copy was kept (D-04, D-05).
 ///
-/// Only the part of `cause_code` before the first `|` is considered: the class after it is dropped,
-/// so `SECRET_CM_DELETE_FAILED|Remained` is noted as `SECRET_CM_DELETE_FAILED`. That part is kept
-/// only when it has the shape of a stable code, otherwise `UNMAPPED` is kept: the caller can never
-/// put a value, a name or a path into the warning by mistake. The first cause since the last take
-/// is the one reported. Logs nothing (D-29).
+/// Of the class after the first `|` only the number of a Windows error is kept (see [`cm_code`]),
+/// so `SECRET_CM_DELETE_FAILED|Remained` is noted as `SECRET_CM_DELETE_FAILED`. The part before it
+/// is kept only when it has the shape of a stable code, otherwise `UNMAPPED` is kept: the caller
+/// can never put a value, a name or a path into the warning by mistake. The first cause since the
+/// last take is the one reported. Logs nothing (D-29).
 pub(crate) fn note_migration_failure(kind: MigrationKind, cause_code: &str) {
     let mut state = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
     match kind {
@@ -592,28 +595,33 @@ pub(crate) fn note_migration_failure(kind: MigrationKind, cause_code: &str) {
         MigrationKind::Ssh => state.ssh = state.ssh.saturating_add(1),
     }
     if state.cause.is_none() {
-        let head = cause_code.split('|').next().unwrap_or_default();
+        let (head, class) = cause_code.split_once('|').unwrap_or((cause_code, ""));
         let kept = if is_code_shaped(head) {
             head
         } else {
             "UNMAPPED"
         };
         state.cause = Some(kept.to_string());
+        state.os = class.strip_prefix(OS_CLASS).and_then(|n| n.parse().ok());
     }
 }
 
 /// The D-05 warning for this app start, or `None` when no migration or protect step failed.
 ///
-/// Returns `SECRET_MIGRATION_INCOMPLETE|vpn=<n>,ssh=<n>,cause=<CODE>` once and clears the state,
-/// so the next call is `None` until a new failure is noted. The frontend asks once at start and
-/// shows the text (38-12); nothing but counts and a code-shaped cause is in the string.
+/// Returns `SECRET_MIGRATION_INCOMPLETE|vpn=<n>,ssh=<n>,cause=<CODE>` once, with `,os=<n>` after it
+/// when a Windows error is behind the cause, and clears the state, so the next call is `None` until
+/// a new failure is noted. The frontend asks once at start and shows the text (38-12); nothing but
+/// numbers and a code-shaped cause is in the string.
 #[tauri::command]
 pub fn take_secret_migration_warning() -> Option<String> {
     let mut state = MIGRATION.lock().unwrap_or_else(|e| e.into_inner());
     let cause = state.cause.take()?;
+    let os = state.os.take().map(|n| format!(",os={n}"));
     let text = format!(
-        "{MIGRATION_INCOMPLETE}|vpn={},ssh={},cause={}",
-        state.vpn, state.ssh, cause
+        "{MIGRATION_INCOMPLETE}|vpn={},ssh={},cause={cause}{}",
+        state.vpn,
+        state.ssh,
+        os.unwrap_or_default()
     );
     state.vpn = 0;
     state.ssh = 0;
@@ -634,13 +642,20 @@ pub(crate) fn legacy_target_kind(target: &str) -> Option<(SecretKind, String)> {
     (!user.is_empty()).then(|| (kind, user.to_string()))
 }
 
+/// The class of a code that carries the number of a Windows error: `Os5`.
+const OS_CLASS: &str = "Os";
+
+/// The code of a refused Credential Manager call with the number Windows gave: the Win32 error the
+/// HRESULT wraps, or the whole HRESULT when it wraps none.
 fn cm_code(prefix: &str, error: &windows::core::Error) -> String {
-    let class = if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
-        "Denied"
+    const WIN32: u32 = 0x8007;
+    let hresult = error.code().0 as u32;
+    let number = if hresult >> 16 == WIN32 {
+        hresult & 0xFFFF
     } else {
-        "Other"
+        hresult
     };
-    format!("{prefix}|{class}")
+    format!("{prefix}|{OS_CLASS}{number}")
 }
 
 /// Every generic Credential Manager target name of the current account (NULL filter).
@@ -2009,7 +2024,10 @@ mod tests {
         code.starts_with("SECRET_")
             && code.len() > "SECRET_".len()
             && code.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
-            && suffix.is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()))
+            && suffix.is_none_or(|s| {
+                let word = s.trim_end_matches(|c: char| c.is_ascii_digit());
+                !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphabetic())
+            })
     }
 
     #[test]
@@ -2024,9 +2042,9 @@ mod tests {
         for literal in &literals {
             assert!(matches_code_shape(literal), "bad code shape: {literal}");
         }
-        // Dynamic suffixes are built only from an io kind or a fixed class word.
+        // Dynamic suffixes are built only from an io kind or the number of a Windows error.
         assert!(src.contains("format!(\"{prefix}|{:?}\", error.kind())"));
-        assert!(src.contains("format!(\"{prefix}|{class}\")"));
+        assert!(src.contains("format!(\"{prefix}|{OS_CLASS}{number}\")"));
     }
 
     #[test]
@@ -2037,6 +2055,7 @@ mod tests {
         assert!(secret_code_literals("a \"SECRET_X|Y\" b \"SECRET_Z\"").len() == 2);
         assert!(matches_code_shape("SECRET_EMPTY"));
         assert!(matches_code_shape("SECRET_LIST_FAILED|NotFound"));
+        assert!(matches_code_shape("SECRET_CM_LIST_FAILED|Os1312"));
         assert!(!matches_code_shape("SECRET_empty"));
         assert!(!matches_code_shape("SECRET_X|12"));
         assert!(!matches_code_shape("SECRET_X|"));
@@ -2132,7 +2151,7 @@ mod tests {
             Some("SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=1,cause=SECRET_CM_DELETE_FAILED")
         );
         note_migration_failure(MigrationKind::Ssh, CM_DELETE_REMAINED);
-        note_migration_failure(MigrationKind::Ssh, "SECRET_CM_LIST_FAILED|Denied");
+        note_migration_failure(MigrationKind::Ssh, "SECRET_CM_LIST_FAILED|Os5");
         assert_eq!(
             take_secret_migration_warning().as_deref(),
             Some("SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=2,cause=SECRET_CM_DELETE_FAILED"),
@@ -2149,13 +2168,48 @@ mod tests {
     fn the_warning_text_has_one_fixed_shape() {
         let _g = migration_lock();
         let _ = take_secret_migration_warning();
-        note_migration_failure(MigrationKind::Ssh, "SECRET_CM_DELETE_FAILED");
-        let text = take_secret_migration_warning().unwrap();
         let shape = regex::Regex::new(
-            r"^SECRET_MIGRATION_INCOMPLETE\|vpn=\d+,ssh=\d+,cause=[A-Z][A-Z0-9_]*$",
+            r"^SECRET_MIGRATION_INCOMPLETE\|vpn=\d+,ssh=\d+,cause=[A-Z][A-Z0-9_]*(,os=\d+)?$",
         )
         .unwrap();
-        assert!(shape.is_match(&text), "{text}");
+        for code in ["SECRET_CM_DELETE_FAILED", "SECRET_CM_LIST_FAILED|Os1312"] {
+            note_migration_failure(MigrationKind::Ssh, code);
+            let text = take_secret_migration_warning().unwrap();
+            assert!(shape.is_match(&text), "{text}");
+        }
+    }
+
+    /// SECRETS-NOTICE-01: three starts told the user that his passwords were not protected, and
+    /// nothing said what Windows had answered.
+    #[test]
+    fn the_number_of_the_windows_error_reaches_the_warning() {
+        use windows::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_NO_SUCH_LOGON_SESSION, E_FAIL,
+        };
+        let code = |hresult| cm_code(CM_LIST_FAILED, &windows::core::Error::from_hresult(hresult));
+        assert_eq!(
+            code(ERROR_ACCESS_DENIED.to_hresult()),
+            "SECRET_CM_LIST_FAILED|Os5"
+        );
+        assert_eq!(code(E_FAIL), "SECRET_CM_LIST_FAILED|Os2147500037");
+        let _g = migration_lock();
+        let _ = take_secret_migration_warning();
+        note_migration_failure(
+            MigrationKind::Ssh,
+            &code(ERROR_NO_SUCH_LOGON_SESSION.to_hresult()),
+        );
+        note_migration_failure(MigrationKind::Ssh, &code(ERROR_ACCESS_DENIED.to_hresult()));
+        assert_eq!(
+            take_secret_migration_warning().as_deref(),
+            Some("SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=2,cause=SECRET_CM_LIST_FAILED,os=1312"),
+            "the first error, as for the cause"
+        );
+        // The number belongs to its own cause and to one take.
+        note_migration_failure(MigrationKind::Ssh, "SECRET_CM_CONFLICT");
+        assert_eq!(
+            take_secret_migration_warning().as_deref(),
+            Some("SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=1,cause=SECRET_CM_CONFLICT")
+        );
     }
     // ── legacy read-through and migration (38-13: D-02, D-04, E-05) ───────────────────────
 

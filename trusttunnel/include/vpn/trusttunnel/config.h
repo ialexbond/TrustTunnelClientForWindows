@@ -76,6 +76,8 @@ struct TrustTunnelConfig {
     bool killswitch_enabled = false;
     /// Only the app's hold core sets `recovery`; a normal connect keeps the default attempts.
     ConnectRetry connect_retry = ConnectRetry::ATTEMPTS;
+    /// How long new connections wait for a lost tunnel before they go direct; 0 is the library default.
+    uint32_t postponement_window_ms = 0;
     std::string killswitch_allow_ports;
     bool post_quantum_group_enabled = true;
     bool exclusions_tcp_early_ack_enabled = false;

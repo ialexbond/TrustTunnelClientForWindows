@@ -379,12 +379,12 @@ describe("ServerTabs", () => {
       },
     } as unknown as Partial<ReturnType<typeof makeState>>;
 
-    it("lights for the MTProto upgrade alone, named «Доступно обновление MTProto»", () => {
+    it("lights for the MTProto upgrade alone, named «Доступно обновление прокси для Telegram»", () => {
       renderTabs({ state: fixState as never, hasSidecarUpdate: false });
       const dot = screen.getByTestId("service-tab-update-dot");
       expect(dot).toBeVisible();
       expect(dot).toHaveAttribute("role", "status");
-      expect(dot).toHaveAttribute("aria-label", "Доступно обновление MTProto");
+      expect(dot).toHaveAttribute("aria-label", "Доступно обновление прокси для Telegram");
       expect(dot.closest('[role="tab"]')?.getAttribute("id")).toBe("tab-service");
     });
 

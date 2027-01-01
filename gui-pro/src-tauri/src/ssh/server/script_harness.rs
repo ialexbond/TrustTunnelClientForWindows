@@ -31,7 +31,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Server paths that are rebased into the temporary root. Anything else absolute is refused.
-const SERVER_PREFIXES: [&str; 23] = [
+const SERVER_PREFIXES: [&str; 24] = [
     "/etc/letsencrypt",
     "/etc/systemd/system",
     "/etc/sysctl.d",
@@ -50,6 +50,7 @@ const SERVER_PREFIXES: [&str; 23] = [
     "/opt/telemt",
     "/opt/MTProxy",
     "/opt/mtpr-simple",
+    "/proc",
     "/usr/sbin/policy-rc.d",
     "/usr/local/sbin/trusttunnel-cert-renew.sh",
     "/tmp/tt-telemt.",
@@ -70,7 +71,7 @@ const TOOL_DIRS: [&str; 6] = [
 /// Absolute paths that never leave the machine in a harmful way.
 const ALLOWED_ABSOLUTE: [&str; 4] = ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
 
-/// Stub tools that exist by default. `nginx` is opt-in (`enable_stub`).
+/// Stub tools that exist by default. `nginx` and `curl` are opt-in (`enable_stub`).
 const DEFAULT_STUBS: [&str; 19] = [
     "certbot",
     "systemctl",
@@ -319,6 +320,8 @@ fn scan_outside_root_with(root: &str, text: &str) -> Vec<String> {
     }
     stripped.push_str(rest);
     // 2. Collect the words that start with an absolute path.
+    // `https://name/…` is no path; without a network tool nothing can follow it either.
+    let stripped = stripped.replace("https://", "https:");
     let chars: Vec<char> = stripped.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -557,6 +560,11 @@ impl ScriptHarness {
         .expect("write the fail rule");
     }
 
+    /// Make a stub or logged tool fail as long as there is a file at `server_path`.
+    pub(crate) fn fail_while_exists(&self, command: &str, server_path: &str) {
+        self.fail(command, &format!("\n{}{server_path}\n", self.root_posix));
+    }
+
     /// From now on `pkill -f <pattern>` ends the running script when the pattern occurs in the
     /// script text, the way the real tool ends the shell whose command line holds its own
     /// pattern (an SSH exec runs `sh -c "<command>"`). Off by default: a script that reaches the
@@ -728,6 +736,28 @@ impl ScriptHarness {
             .expect("write ufw.status");
     }
 
+    /// From now on `curl -K <file>` answers a request whose settings contain `text` with this
+    /// status and body, as long as the file at `server_path` contains `needs`. The rule that was
+    /// added last is asked first; without one that fits nobody answers.
+    pub(crate) fn curl_answers(
+        &self,
+        text: &str,
+        (server_path, needs): (&str, &str),
+        status: u16,
+        body: &[u8],
+    ) {
+        let rules = self.root.join(".harness/curl");
+        fs::create_dir_all(&rules).expect("create the curl rules");
+        let next = 999 - fs::read_dir(&rules).expect("read the curl rules").count() / 2;
+        let rule = format!(
+            "{text}\n{}{server_path}\n{needs}\n{status}\n",
+            self.root_posix
+        );
+        fs::write(rules.join(format!("{next}.rule")), rule).expect("write a curl rule");
+        fs::write(rules.join(format!("{next}.body")), body).expect("write a curl body");
+        self.enable_stub("curl");
+    }
+
     /// What `nginx -T` prints.
     pub(crate) fn set_nginx_dump(&self, text: &str) {
         fs::write(self.root.join(".harness/nginx-T.out"), text).expect("write nginx-T.out");
@@ -873,11 +903,12 @@ const INSTALL_FN: &str = r##"install() {
 
 const HELPERS: &str = r##"_tt_log() { printf '%s\n' "$*" >> "$TT_H/calls.log"; }
 _tt_failed() {
-  local n=$1 want=''
+  local n=$1 want='' path=''
   shift
   [ -e "$TT_H/fail/$n" ] || return 1
   [ -s "$TT_H/fail/$n" ] || return 0
-  IFS= read -r want < "$TT_H/fail/$n" || true
+  { IFS= read -r want; IFS= read -r path; } < "$TT_H/fail/$n" || true
+  if [ -n "$path" ] && [ ! -e "$path" ]; then return 1; fi
   case "$*" in *"$want"*) return 0 ;; esac
   return 1
 }
@@ -1110,6 +1141,32 @@ fn stub_text(name: &str) -> Option<&'static str> {
 }
 "##
         }
+        // Only the form with a settings file: what a request carries must not be on a command line.
+        "curl" => {
+            r##"curl() {
+  _tt_log "curl $*"
+  if _tt_failed curl "$@"; then return 7; fi
+  local file='' out='' rule text path needs status
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -K) file=$2; shift ;;
+      -o) out=$2; shift ;;
+    esac
+    shift
+  done
+  for rule in "$TT_H"/curl/*.rule; do
+    { IFS= read -r text; IFS= read -r path; IFS= read -r needs; IFS= read -r status; } < "$rule" || continue
+    command grep -qF -e "$text" "$file" || continue
+    command grep -qF -e "$needs" "$path" 2>/dev/null || continue
+    command cat "${rule%.rule}.body" > "$out"
+    printf '%s' "$status"
+    return 0
+  done
+  printf 000
+  return 7
+}
+"##
+        }
         "timeout" => {
             r##"timeout() {
   _tt_log "timeout $*"
@@ -1158,6 +1215,12 @@ mod tests {
     fn scan_reports_every_absolute_path_outside_the_root() {
         let found = scan_outside_root_with(TEST_ROOT, "touch /etc/x\n/usr/sbin/foo --help\n");
         assert_eq!(found, vec!["/etc/x", "/usr/sbin/foo"]);
+    }
+
+    #[test]
+    fn scan_lets_an_address_of_the_web_pass_and_still_sees_a_path_behind_one() {
+        let found = scan_outside_root_with(TEST_ROOT, "url = \"https://%s/x\" -o /etc/y\n");
+        assert_eq!(found, vec!["/etc/y"]);
     }
 
     #[test]

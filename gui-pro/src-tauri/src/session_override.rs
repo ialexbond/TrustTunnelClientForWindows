@@ -2289,6 +2289,22 @@ fn keep_dns_inside(doc: &mut DocumentMut) -> bool {
     true
 }
 
+/// How long new connections wait for a tunnel that broke before they go past it. The card says
+/// «Подключено» until the loss is declared, 15 s after the break and a few seconds more while the
+/// adapters settle, and nothing should go past the VPN until then. Much longer would only outlast
+/// the patience of the programs that wait.
+pub(crate) const BREAK_WINDOW_MS: u32 = 20_000;
+
+/// Ask the core for [`BREAK_WINDOW_MS`]. With Kill Switch on nothing goes past the VPN anyway, but
+/// there too a program that waits through a short break notices nothing, and one that is refused
+/// shows an error. An older core does not know the key and keeps its six seconds.
+fn hold_through_a_break(doc: &mut DocumentMut) {
+    doc.insert(
+        "postponement_window_ms",
+        toml_edit::value(i64::from(BREAK_WINDOW_MS)),
+    );
+}
+
 /// Apply the session edits to `doc`. Whitelisted edits only (SAFETY-01); the combination sweep in
 /// the tests proves no combination turns Kill Switch off, adds a port other than 67 and 68, or
 /// removes an excluded route other than the five LAN ranges and the IPv6 ranges named in the module
@@ -2516,6 +2532,8 @@ fn prepare_with_writer(
     let bound = crate::net_egress::apply_egress_edits(&mut doc, decision);
     let applied = apply_session_overrides(&mut doc, overrides, step, &key);
     let dns_kept = dns_inside && keep_dns_inside(&mut doc);
+    // Not a reason to refuse the start below: without the copy the core keeps its own six seconds.
+    hold_through_a_break(&mut doc);
     // E-13: a copy is always written, also when nothing was edited. After the password strip the
     // real file cannot start the core, and the copy is the only file that carries the password.
     let facts = SessionFacts {
@@ -3016,6 +3034,35 @@ mod tests {
     }
 
     #[test]
+    fn every_session_waits_through_a_break() {
+        let _g = lock();
+        let own = format!("postponement_window_ms = 1\n{}", profile("http2"));
+        let off =
+            profile("http2").replace("killswitch_enabled = true", "killswitch_enabled = false");
+        for (name, text) in [
+            ("t46-break-on", &profile("http2")),
+            ("t46-break-off", &off),
+            ("t46-break-own", &own),
+        ] {
+            let real = write_profile(name, text);
+            let prepared = prepare_with_decision(
+                &real.to_string_lossy(),
+                &SessionOverrides::default(),
+                StepProtocol::Profile,
+                &none(),
+            )
+            .expect("the profile starts");
+            let doc: DocumentMut = copy_text(&prepared).parse().unwrap();
+            assert_eq!(
+                doc["postponement_window_ms"].as_integer(),
+                Some(i64::from(BREAK_WINDOW_MS)),
+                "{name}"
+            );
+            assert_eq!(&std::fs::read_to_string(&real).unwrap(), text, "{name}");
+        }
+    }
+
+    #[test]
     fn a_file_of_tls_sessions_never_reaches_the_core() {
         let _g = lock();
         let cached = format!("{SESSION_CACHE_KEY} = 'C:\\Users\\Public\\sessions'\n");
@@ -3039,7 +3086,10 @@ mod tests {
             )
         };
         let prepared = start(crate::net_egress::write_override_copy).expect("the profile starts");
-        assert_eq!(copy_text(&prepared), text.replace(&cached, ""));
+        let asked = format!("postponement_window_ms = {BREAK_WINDOW_MS}\n");
+        let copy = copy_text(&prepared);
+        assert!(copy.contains(&asked));
+        assert_eq!(copy.replace(&asked, ""), text.replace(&cached, ""));
         assert_eq!(std::fs::read_to_string(&real).unwrap(), text);
         // Without a copy the core would read the key from the real file.
         assert_eq!(

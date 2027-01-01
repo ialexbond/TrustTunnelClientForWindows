@@ -19,14 +19,12 @@
 //! - every script runs inside `root_script::wrap`, so a session that broke in between is never
 //!   read as an answer, and every script can run twice.
 
-use super::root_script::{has, is_complete, value};
+use super::root_script::{b64, has, is_complete, sha256, unb64, value};
 use super::server_camouflage::validate_camouflage_host;
 use crate::ssh::deploy::{
     build_renewal_hook, open_in_ufw, CERTBOT_TIMERS, RENEWAL_HOOK_PATH, RENEWAL_PATH,
 };
 use crate::ssh::ENDPOINT_DIR;
-use base64::Engine;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -43,17 +41,6 @@ const RELAY_RULE_TAG: &str = "trusttunnel-relay";
 /// has a name of its own: the app's job of a main server with Let's Encrypt says that the app got
 /// the certificate of that server.
 pub(crate) const RELAY_RENEWAL_JOB: &str = "/etc/cron.d/trusttunnel-relay-renew";
-
-fn b64(text: &str) -> String {
-    base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
-}
-
-fn unb64(text: &str) -> Option<String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(text.trim())
-        .ok()?;
-    String::from_utf8(bytes).ok()
-}
 
 /// The domain of a relay: the whitelist of the camouflage, in lower case, with a dot in it.
 pub(crate) fn normalize_relay_domain(domain: &str) -> Result<String, &'static str> {
@@ -1188,10 +1175,6 @@ pub(crate) fn parse_certificate(out: &str) -> Result<bool, String> {
         })
         .unwrap_or("other");
     Err(format!("RELAY_CERT_FAILED|{reason}"))
-}
-
-fn sha256(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 /// Replace `hosts.toml` and let the running endpoint read it, without a restart and without a

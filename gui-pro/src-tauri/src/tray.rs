@@ -481,7 +481,7 @@ pub fn tray_vpn_connect(app: tauri::AppHandle) {
                     return;
                 }
                 if let Some(child) = guard.take() {
-                    child.child.kill().ok();
+                    child.end_now();
                 }
                 crate::logging::log_app(
                     "WARN",

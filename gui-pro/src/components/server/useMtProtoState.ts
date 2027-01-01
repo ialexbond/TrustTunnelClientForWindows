@@ -5,24 +5,31 @@ import { listen } from "@tauri-apps/api/event";
 import { useLeftRef } from "../../shared/hooks/useLeftRef";
 import { formatError } from "../../shared/utils/formatError";
 import {
+  presentError,
   redactErrorDetail,
   usePresentError,
   type PresentedError,
 } from "../../shared/utils/presentError";
 import { useConfirm } from "../../shared/ui/useConfirm";
+import { asBeforeText, changeErrorText, lookupMtProtoError, stayedText } from "./mtProtoErrors";
+import {
+  isLongChange,
+  isProxyStep,
+  needsKey,
+  planSteps,
+  PROXY_STEPS,
+  stepRows,
+  WEB_UNREAD,
+  type ProxyKind,
+  type ProxyKinds,
+  type ProxyStepRow,
+  type ProxyWeb,
+  type StepReports,
+} from "./proxyKinds";
+import type { ChangeStepStatus } from "./ChangeSteps";
 
-// 18-UAT: map a backend MTProto error code — which may carry a `|`-delimited payload, e.g.
-// "MTPROTO_PORT_BUSY|8443|nginx" — to a friendly localized message under
-// `server.service.mtproto.errors.<CODE>`. null when the code has no entry.
-function lookupMtProtoError(translate: (key: string) => string, error: string): string | null {
-  const code = error.split("|")[0];
-  // Whitelist-first: free server prose must never reach the i18n lookup, where ":" and "."
-  // are namespace/key separators and would resolve to a fragment of the sentence.
-  if (!/^[A-Z][A-Z0-9_]*$/.test(code)) return null;
-  const key = `server.service.mtproto.errors.${code}`;
-  const translated = translate(key);
-  return translated === key ? null : translated;
-}
+/** The backend's answer to a run the user stopped: an outcome, not an error. */
+const CANCELLED = "MTPROTO_INSTALL_CANCELLED";
 
 // Phase 39 (D-08, D-24): the upgrade error codes name what happened to the server.
 //  - `MTPROTO_UPGRADE_FAILED|config|download|backup`: nothing was changed.
@@ -60,8 +67,8 @@ export interface MtProtoStatus {
   /** The app's own marker proves it installed this proxy; the fix controls render only then (D-07). */
   managedByUs: boolean;
   /**
-   * The server runs the official MTProxy the app did not install (G-39-36): installed, not ours,
-   * only its port is known (never a secret or link). A plain install is refused over it.
+   * The server runs the official MTProxy the app did not install (G-39-36): installed, not ours. Its
+   * port is known, and its link when it is clear (TG-04). A plain install is refused over it.
    */
   legacyMtproxy: boolean;
   /** Version recorded in the app's state file, null for a proxy without one. */
@@ -73,6 +80,10 @@ export interface MtProtoStatus {
   needsUpgrade: boolean;
   /** `[censorship] tls_domain` of the proxy, empty when unknown. */
   tlsDomain: string;
+  /** The proxy takes MTProto from everybody; without it there is no `proxy_link` (phase 47). */
+  mtprotoOn: boolean;
+  /** WEB on this server, also when no proxy is installed yet. */
+  web: ProxyWeb;
   /** Client only: set on the status remembered from the cache, absent on anything the server answered. */
   fromCache?: boolean;
 }
@@ -93,6 +104,20 @@ export function isForeignProxy(status: MtProtoStatus | null): boolean {
  */
 export function proxyUnread(state: Pick<MtProtoState, "status" | "statusSettled">): boolean {
   return state.statusSettled && (!state.status || Boolean(state.status.fromCache));
+}
+
+/** WEB of the proxy as the cards see it that can end it: the website and the server program. */
+export type WebKnown = "on" | "off" | "unknown";
+
+/**
+ * `unknown` when the server did not answer: those cards ask first then, too. WEB of a proxy the app
+ * did not install is not the app's to know (D-09), and without a proxy there is none.
+ */
+export function webKnown(state: Pick<MtProtoState, "status" | "statusSettled">): WebKnown {
+  const { status } = state;
+  if (status?.web.on) return "on";
+  if (isForeignProxy(status) || status?.installed === false) return "off";
+  return proxyUnread(state) || status?.web.block === "unread" ? "unknown" : "off";
 }
 
 /**
@@ -155,6 +180,17 @@ export interface MtProtoUpgradeFailure {
   detail: string;
 }
 
+/** The running change of the kinds (phase 47). */
+export interface ProxyChange {
+  /** What the proxy will have. */
+  kinds: ProxyKinds;
+  /** The switch that started it; an install has none. */
+  pressed?: ProxyKind;
+  /** The window shows the steps in place of the settings, and goes on doing so to the end. */
+  long: boolean;
+  steps: ProxyStepRow[];
+}
+
 /** Last `mtproto-upgrade-step` event of the running upgrade. */
 export interface MtProtoUpgradeStep {
   step: string;
@@ -195,9 +231,17 @@ const NO_SERVER_FACTS = {
   fixReason: null,
   needsUpgrade: false,
   tlsDomain: "",
+  web: WEB_UNREAD,
 } as const satisfies Pick<
   MtProtoStatus,
-  "managedByUs" | "legacyMtproxy" | "telemtVersion" | "fixState" | "fixReason" | "needsUpgrade" | "tlsDomain"
+  | "managedByUs"
+  | "legacyMtproxy"
+  | "telemtVersion"
+  | "fixState"
+  | "fixReason"
+  | "needsUpgrade"
+  | "tlsDomain"
+  | "web"
 >;
 
 function getCacheKey(host: string): string {
@@ -234,7 +278,8 @@ function saveCache(host: string, status: MtProtoStatus): void {
   // IN-20: the cache is a convenience; a storage that refuses the write (quota, private mode)
   // must not turn the action that just succeeded into a reported failure.
   try {
-    if (status.installed && status.proxy_link) {
+    // The link of an MTProxy the app did not install (TG-04) is shown, not kept on this PC.
+    if (status.installed && status.proxy_link && !status.legacyMtproxy) {
       localStorage.setItem(getCacheKey(host), JSON.stringify({
         proxy_link: status.proxy_link,
         port: status.port,
@@ -283,8 +328,11 @@ const STEP_INDEX: Record<string, number> = {
 export function useMtProtoState(
   sshParams: SshParams,
   pushSuccess: PushSuccess,
-  /** Called after an upgrade or forced reinstall changed the server (the Overview reloads silently). */
-  onServerChanged?: () => void,
+  /**
+   * Called after a change on the server (the Overview reloads silently). `site` says that the change
+   * may have put the website there, whose card has to be read again.
+   */
+  onServerChanged?: (changed?: { site: boolean }) => void,
 ) {
   const { t } = useTranslation();
 
@@ -299,6 +347,7 @@ export function useMtProtoState(
         port: cached.port,
         secret: "",
         proxy_link: cached.proxy_link,
+        mtprotoOn: true, // the link kept on this PC is one of MTProto
         ...NO_SERVER_FACTS,
         fromCache: true,
       };
@@ -336,9 +385,13 @@ export function useMtProtoState(
   // action opens its confirm: a queued second confirm would run after the first change finished.
   // Read-only calls (load, checkDomain, the probe inside replaceForeign) never take it.
   const inFlightRef = useRef(false);
+  // Counts the actions: an answer that was asked for before one began describes the server as it
+  // was, and must not cover what the action left.
+  const turnRef = useRef(0);
   const exclusive = useCallback(async (action: () => Promise<void>) => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
+    turnRef.current += 1;
     try {
       await action();
     } finally {
@@ -374,18 +427,24 @@ export function useMtProtoState(
   // ── Load status from server (per D-08) ──
   // `silent` is for the re-read after an action that already changed the card (39-43): the last
   // known status stays on screen instead of dropping to «Проверка состояния…».
+  // `read` is for the actions themselves and returns what the server answered, null when there is
+  // nothing new to show. `load` is for everybody else: what an action is changing at that moment
+  // is not worth reading, the action shows the result when it ends.
   const leftRef = useLeftRef();
-  const load = useCallback(async (options?: { silent?: boolean }) => {
-    if (leftRef.current) return;
+  const read = useCallback(async (options?: { silent?: boolean }): Promise<MtProtoStatus | null> => {
+    if (leftRef.current) return null;
     const silent = options?.silent === true;
+    const turn = turnRef.current;
     if (!silent) setLoading(true);
     setError(null);
     try {
       const s = await invoke<MtProtoStatus>("mtproto_get_status", { host, port, user, password, keyPath });
+      if (turn !== turnRef.current) return null;
       setStatus(s);
       // Persist to localStorage per MTPROTO-06. Only a SUCCESSFUL probe is
       // authoritative: if it reports not-installed, saveCache clears the cache.
       saveCache(host, s);
+      return s;
     } catch {
       // E-13 (09-08): a transient SSH hiccup (channel failure, timeout) is
       // indistinguishable from "telemt genuinely not installed". Previously the
@@ -395,11 +454,18 @@ export function useMtProtoState(
       // rehydrated status — keep the last-known cached state. Only the SUCCESS
       // path above is allowed to clear the cache. We swallow the error (no
       // red toast) because the cached link is still the user's best guess.
+      return null;
     } finally {
       if (!silent) setLoading(false);
       setStatusSettled(true);
     }
   }, [host, port, user, password, keyPath, leftRef]);
+  const load = useCallback(
+    async (options?: { silent?: boolean }): Promise<void> => {
+      if (!inFlightRef.current) await read(options);
+    },
+    [read],
+  );
 
   // Auto-load on sshParams change (per D-08)
   useEffect(() => { void load(); }, [load]);
@@ -408,12 +474,13 @@ export function useMtProtoState(
   // after an install of the app's own proxy the tg:// link may arrive after the install call
   // returned. While that proxy is running without a link, ask again every 3 s, 20 times at most.
   // Two limits keep the window steady:
-  //  - A foreign or legacy proxy has no link the app reads, so there is nothing to wait for.
+  //  - A foreign or legacy proxy tells its link at once or not at all: nothing to wait for. The
+  //    same holds for WEB: its link is made from the settings, and with MTProto off there is no other.
   //  - An answer read while an action runs describes a half-changed server. It is dropped; the
   //    action sets the final status itself when it ends.
   useEffect(() => {
     if (!status?.installed || !status?.active) return;
-    if (!status.managedByUs || status.legacyMtproxy) return;
+    if (!status.managedByUs || status.legacyMtproxy || !status.mtprotoOn) return;
     if (status.proxy_link && status.proxy_link.length > 0) return;
     let cancelled = false;
     let attempts = 0;
@@ -449,7 +516,7 @@ export function useMtProtoState(
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [status?.installed, status?.active, status?.managedByUs, status?.legacyMtproxy, status?.proxy_link, host, port, user, password, keyPath]);
+  }, [status?.installed, status?.active, status?.managedByUs, status?.legacyMtproxy, status?.mtprotoOn, status?.proxy_link, host, port, user, password, keyPath]);
 
   // ── Listen for install step events ──
   // The event carries only the step and its status. An old MTProxy is named before the install
@@ -477,6 +544,7 @@ export function useMtProtoState(
     setCurrentStep(0);
     setStepStatus("active");
     setError(null);
+    setChangeFailure(null);
     try {
       // NOTE: param name is mtprotoPort (camelCase) which Tauri serde maps to mtproto_port (snake_case) on Rust side
       const result = await invoke<MtProtoStatus>("mtproto_install", {
@@ -497,10 +565,12 @@ export function useMtProtoState(
     } catch (e) {
       const msg = formatError(e);
       setInstalling(false);
+      // What is on the server now decides what the window offers next. The read clears `error`
+      // when it starts, so it runs before the error below is set.
+      void read({ silent: true });
       // UAT 2026-05-20 — explicit cancel is NOT an error: don't set error state,
       // don't show a red toast. The user knowingly cancelled; we just reset UI.
-      if (msg.includes("MTPROTO_INSTALL_CANCELLED")) {
-        setError(null);
+      if (msg.includes(CANCELLED)) {
         pushSuccess(t("server.service.mtproto.snack.cancelled"));
         return;
       }
@@ -510,7 +580,134 @@ export function useMtProtoState(
     }
   };
 
-  const install = (mtprotoPort: number) => exclusive(() => runInstall(mtprotoPort));
+  // ── MTProto, WEB or both (phase 47) ──
+  // One command installs the proxy with the wanted kinds or gives an installed one other kinds. The
+  // server reports its steps; the window shows them as a list when there is more to do than to
+  // write settings. The status is read when the run is over, however it ended: a step that was
+  // finished stays. Neither a link nor anything typed is logged (D-29).
+  const [change, setChange] = useState<ProxyChange | null>(null);
+  const [changeFailure, setChangeFailure] = useState<PresentedError | null>(null);
+
+  const runSetKinds = async (
+    kinds: ProxyKinds,
+    start: { pressed?: ProxyKind; port?: number | null },
+  ) => {
+    if (!status) return;
+    const isNew = !status.installed;
+    const worked = status.mtprotoOn || status.web.on;
+    const needs = kinds.web ? status.web.needs : [];
+    const needed = needsKey(needs);
+    // The install window says the same next to its button, so there the button is the consent.
+    if (!isNew && needed) {
+      const ok = await confirm({
+        title: t("server.service.mtproto.web.confirm_title"),
+        message: t(`server.service.mtproto.web.needs.${needed}`),
+        variant: "warning",
+        confirmText: t("server.service.mtproto.web.confirm_action"),
+      });
+      if (!ok) return;
+    }
+    const planned = planSteps(status, kinds);
+    const reports: StepReports = {};
+    let long = false;
+    const show = () => {
+      const steps = stepRows(planned, reports);
+      long ||= isLongChange(steps);
+      setChange({ kinds, pressed: start.pressed, long, steps });
+    };
+    show();
+    setError(null);
+    setChangeFailure(null);
+    let unlisten: (() => void) | null = null;
+    try {
+      // Registered before the call so no early step is missed.
+      unlisten = await listen<{ step: string; status: ChangeStepStatus }>("telegram-proxy-step", (event) => {
+        const { step, status: reported } = event.payload;
+        if (!isProxyStep(step)) return;
+        reports[step] = reported;
+        show();
+      });
+    } catch {
+      // no listener: the list stays as it was planned, and the change runs all the same
+    }
+    const finished = () => PROXY_STEPS.filter((step) => reports[step] === "done");
+    // The website and the server program restart the VPN: a session through it is dead.
+    const readResult = async () => {
+      if (needs.length > 0 || reports.program || reports.site) await resetSshPool();
+      return read({ silent: true });
+    };
+    try {
+      await invoke("telegram_proxy_set", {
+        host, port, user, password, keyPath,
+        mtproto: kinds.mtproto,
+        web: kinds.web,
+        // The port and the domain are MTProto's, and an installed proxy keeps both.
+        ...(isNew && kinds.mtproto
+          ? { mtprotoPort: start.port, ...(installTlsDomain ? { tlsDomain: installTlsDomain } : {}) }
+          : {}),
+      });
+      // Changed, but not read: the window must not go on showing what was before.
+      if (!(await readResult())) setStatus(null);
+      setUpgradeFailure(null);
+      pushSuccess(
+        t(
+          start.pressed
+            ? `server.service.mtproto.snack.${start.pressed}_${kinds[start.pressed] ? "on" : "off"}`
+            : "server.service.mtproto.snack.installed",
+        ),
+      );
+      onServerChangedRef.current?.({ site: Boolean(reports.site) });
+    } catch (e) {
+      const raw = formatError(e);
+      await readResult();
+      if (raw.includes(CANCELLED)) {
+        const say = (key: string) => t(key);
+        const stayed = stayedText(say, finished());
+        const said = isNew
+          ? t("server.service.mtproto.snack.cancelled") + (stayed ? "." : "")
+          : `${t("server.service.mtproto.change.cancelled")} ${asBeforeText(say, worked)}`;
+        pushSuccess([said, stayed].filter(Boolean).join(" "));
+      } else {
+        const action = isNew
+          ? "server.service.mtproto.snack.install_error"
+          : "server.service.mtproto.change.error";
+        const base = present(e, action);
+        const loginText = (code: string) => {
+          const { text } = presentError(code, t, action);
+          return text === t(action) ? null : text;
+        };
+        const text = changeErrorText((key) => t(key), raw, { kinds, isNew, worked, done: finished() }, loginText);
+        const stayed = stayedText((key) => t(key), finished());
+        // An error nobody has a sentence for: the general one stands without a full stop.
+        setChangeFailure({ ...base, text: text ?? (stayed ? `${base.text}. ${stayed}` : base.text) });
+      }
+      // A step that began may have changed the server, also when nobody saw it end.
+      if (Object.keys(reports).some((step) => step !== "check")) {
+        onServerChangedRef.current?.({ site: Boolean(reports.site) });
+      }
+    } finally {
+      unlisten?.();
+      setChange(null);
+    }
+  };
+
+  /** Moves one switch of an installed proxy. */
+  const changeKinds = (kinds: ProxyKinds, pressed: ProxyKind) =>
+    exclusive(() => runSetKinds(kinds, { pressed }));
+
+  /** `mtprotoPort` is null for a proxy without MTProto: then it has WEB. */
+  const install = (mtprotoPort: number | null, web = false) =>
+    exclusive(() =>
+      mtprotoPort === null || web
+        ? runSetKinds({ mtproto: mtprotoPort !== null, web }, { port: mtprotoPort })
+        : runInstall(mtprotoPort),
+    );
+
+  /** Closes the notice about a change that did not finish. */
+  const dismissFailure = useCallback(() => {
+    setChangeFailure(null);
+    setError(null);
+  }, []);
 
   // ── Cancel install (UAT 2026-05-20) ──
   // Sets the AppState flag; the next exec_command checkpoint inside
@@ -532,6 +729,7 @@ export function useMtProtoState(
   const runStart = useCallback(async () => {
     setToggling(true);
     setError(null);
+    setChangeFailure(null);
     try {
       const s = await invoke<MtProtoStatus>("mtproto_start", {
         host, port, user, password, keyPath,
@@ -558,6 +756,7 @@ export function useMtProtoState(
   const runStop = useCallback(async () => {
     setToggling(true);
     setError(null);
+    setChangeFailure(null);
     try {
       const s = await invoke<MtProtoStatus>("mtproto_stop", {
         host, port, user, password, keyPath,
@@ -584,6 +783,7 @@ export function useMtProtoState(
   const runSetFix = useCallback(
     async (enabled: boolean) => {
       setFixBusy(true);
+      setChangeFailure(null);
       try {
         const s = await invoke<MtProtoStatus>("mtproto_set_fix", {
           host, port, user, password, keyPath, enabled,
@@ -631,6 +831,7 @@ export function useMtProtoState(
     setUpgradeStep(null);
     setUpgradeFailure(null);
     setError(null);
+    setChangeFailure(null);
     let unlisten: (() => void) | null = null;
     try {
       // Registered before the call so no early step is missed. Progress is cosmetic: if the
@@ -652,13 +853,13 @@ export function useMtProtoState(
       const presented = present(e, "server.service.mtproto.snack.upgrade_error");
       const failure = classifyUpgradeError(raw, redactErrorDetail(raw, [password, host, user]));
       // UI-WR-04: whatever failed, the card may no longer match the server (the restore may be
-      // what failed, or the connection dropped mid-swap), so read it again. load() clears `error`
+      // what failed, or the connection dropped mid-swap), so read it again. read() clears `error`
       // when it starts, which is why it runs before the error below is set; it never touches
       // `upgradeFailure`, so the banner stays. The re-read is silent (39-43): the card keeps the
       // last status instead of sticking at «Проверка состояния…». After a lost connection the
       // pooled session is dead, so it is closed first and the re-read opens a fresh one.
       if (failure?.partKey === "connection") await resetSshPool();
-      void load({ silent: true });
+      void read({ silent: true });
       if (failure) {
         setUpgradeFailure(failure);
         // Even the way back failed: the Overview mark must follow what the server really has.
@@ -672,7 +873,7 @@ export function useMtProtoState(
       setUpgradeStep(null);
       setUpgradeBusy(false);
     }
-  }, [host, port, user, password, keyPath, pushSuccess, t, present, pushError, load, resetSshPool]);
+  }, [host, port, user, password, keyPath, pushSuccess, t, present, pushError, read, resetSshPool]);
   const upgrade = useCallback(() => exclusive(runUpgrade), [exclusive, runUpgrade]);
 
   // D-24: the forced path replaces the proxy with a fresh one (new secret, old links die). It
@@ -689,6 +890,7 @@ export function useMtProtoState(
     setUpgradeStep({ step: "reinstall", status: "running" });
     setUpgradeFailure(null);
     setError(null);
+    setChangeFailure(null);
     try {
       const s = await invoke<MtProtoStatus>("mtproto_reinstall_clean", {
         host, port, user, password, keyPath,
@@ -705,12 +907,12 @@ export function useMtProtoState(
       pushError(presented);
       // The server restores the previous proxy when the clean install fails, but the answer may
       // have been lost on the way: show what the server really has.
-      void load({ silent: true });
+      void read({ silent: true });
     } finally {
       setUpgradeStep(null);
       setUpgradeBusy(false);
     }
-  }, [confirm, status, host, port, user, password, keyPath, pushSuccess, t, present, pushError, load]);
+  }, [confirm, status, host, port, user, password, keyPath, pushSuccess, t, present, pushError, read]);
   const forceReinstall = useCallback(() => exclusive(runForceReinstall), [exclusive, runForceReinstall]);
 
   // ── Fake-TLS domain check (Phase 39, D-05) ──
@@ -804,6 +1006,7 @@ export function useMtProtoState(
     if (!ok) return;
     setDomainBusy(true);
     setError(null);
+    setChangeFailure(null);
     try {
       const s = await invoke<MtProtoStatus>("mtproto_reinstall_clean", {
         host, port, user, password, keyPath,
@@ -823,12 +1026,12 @@ export function useMtProtoState(
       pushError(presented);
       // The server restores the previous proxy when the clean install fails, but the answer may
       // have been lost on the way: show what the server really has.
-      void load();
+      void read();
     } finally {
       setReinstallStep(null);
       setDomainBusy(false);
     }
-  }, [domainCheck, status, confirm, host, port, user, password, keyPath, pushSuccess, t, present, pushError, load, checkDomain]);
+  }, [domainCheck, status, confirm, host, port, user, password, keyPath, pushSuccess, t, present, pushError, read, checkDomain]);
   const reinstallWithDomain = useCallback(
     () => exclusive(runReinstallWithDomain),
     [exclusive, runReinstallWithDomain],
@@ -843,6 +1046,7 @@ export function useMtProtoState(
   const runReplaceForeign = useCallback(async () => {
     setForeignBusy(true);
     setError(null);
+    setChangeFailure(null);
     try {
       let probe: ForeignProbe;
       try {
@@ -853,7 +1057,7 @@ export function useMtProtoState(
       }
       if (!probe.installed || probe.managedByUs) {
         // Nothing foreign there any more (the card was stale): show the real state, ask nothing.
-        void load();
+        void read();
         return;
       }
       const parts = [
@@ -901,14 +1105,14 @@ export function useMtProtoState(
           setError(presented);
           pushError(presented);
           // A started replacement may have changed the server: show what it really has.
-          void load();
+          void read();
         }
       }
     } finally {
       setReinstallStep(null);
       setForeignBusy(false);
     }
-  }, [confirm, host, port, user, password, keyPath, pushSuccess, t, present, pushError, load]);
+  }, [confirm, host, port, user, password, keyPath, pushSuccess, t, present, pushError, read]);
   const replaceForeign = useCallback(() => exclusive(runReplaceForeign), [exclusive, runReplaceForeign]);
 
   // ── Uninstall (per D-10, D-11, MTPROTO-08) ──
@@ -929,22 +1133,27 @@ export function useMtProtoState(
   const doUninstall = async () => {
     setUninstalling(true);
     setError(null);
+    setChangeFailure(null);
     try {
       await invoke("mtproto_uninstall", { host, port, user, password, keyPath });
-      const notInstalled: MtProtoStatus = {
-        installed: false,
-        active: false,
-        port: 0,
-        secret: "",
-        proxy_link: "",
-        ...NO_SERVER_FACTS,
-      };
-      setStatus(notInstalled);
+      // The window offers a new install next, and only the server says whether WEB can be part of it.
+      if (!(await read({ silent: true }))) {
+        const notInstalled: MtProtoStatus = {
+          installed: false,
+          active: false,
+          port: 0,
+          secret: "",
+          proxy_link: "",
+          mtprotoOn: false,
+          ...NO_SERVER_FACTS,
+        };
+        setStatus(notInstalled);
+        // Clear localStorage cache per MTPROTO-06
+        saveCache(host, notInstalled);
+      }
       // R2-UI-WR-01: a "could not restore" card about a proxy that is gone would offer a button
       // that acts on a server with no proxy.
       setUpgradeFailure(null);
-      // Clear localStorage cache per MTPROTO-06
-      saveCache(host, notInstalled);
       pushSuccess(t("server.service.mtproto.snack.uninstalled"));
       // UI-WR-05: without the proxy the Overview mark "connection fix available" must go.
       onServerChangedRef.current?.();
@@ -957,16 +1166,17 @@ export function useMtProtoState(
     }
   };
 
-  // ── Retry (per D-07 error state) ──
-  const retry = (mtprotoPort: number) => {
-    setError(null);
-    void install(mtprotoPort);
-  };
-
   // Phase 39 (UI-WR-03): one server change at a time. Every running change, whichever control
   // started it, turns the other controls off and holds the window open.
   const anyBusy =
-    installing || uninstalling || toggling || fixBusy || upgradeBusy || domainBusy || foreignBusy;
+    installing ||
+    change !== null ||
+    uninstalling ||
+    toggling ||
+    fixBusy ||
+    upgradeBusy ||
+    domainBusy ||
+    foreignBusy;
 
   // ── Translated step labels ──
   const steps = INSTALL_STEPS.map(s => ({ key: s.key, label: t(s.labelKey) }));
@@ -981,6 +1191,10 @@ export function useMtProtoState(
     toggling,
     fixBusy,
     anyBusy,
+    change,
+    changeFailure,
+    changeKinds,
+    dismissFailure,
     setFixEnabled,
     upgradeBusy,
     upgradeStep,
@@ -1006,7 +1220,6 @@ export function useMtProtoState(
     start,
     stop,
     requestUninstall,
-    retry,
     sshParams,
   };
 }

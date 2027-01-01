@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { beforeEach, describe, it, expect, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import { TitleBar } from "./TitleBar";
 
 // TitleBar: displays app name + PRO badge + WindowControls slot
@@ -50,17 +51,45 @@ describe("TitleBar", () => {
     expect(screen.getByTestId("wc")).toBeInTheDocument();
   });
 
-  it("has data-tauri-drag-region on the root element", () => {
-    const { container } = render(<TitleBar />);
-    const root = container.firstChild as HTMLElement;
-    expect(root.hasAttribute("data-tauri-drag-region")).toBe(true);
-  });
+  describe("moving the window", () => {
+    beforeEach(() => {
+      vi.mocked(invoke).mockReset();
+      vi.mocked(invoke).mockResolvedValue(null);
+    });
 
-  it("brand area also has data-tauri-drag-region", () => {
-    const { container } = render(<TitleBar />);
-    // Brand div should be draggable too
-    const draggable = container.querySelectorAll("[data-tauri-drag-region]");
-    expect(draggable.length).toBeGreaterThanOrEqual(1);
+    it("a press on the bar, on the name or on the badge hands the window over to Windows", () => {
+      const { container } = render(<TitleBar />);
+      for (const place of [
+        container.firstChild as HTMLElement,
+        screen.getByText("Tunnel"),
+        screen.getByText("PRO"),
+      ]) {
+        vi.mocked(invoke).mockClear();
+        // `fireEvent` answers false when the press was taken: the field in use keeps the focus.
+        expect(fireEvent.mouseDown(place, { button: 0 })).toBe(false);
+        expect(vi.mocked(invoke).mock.calls).toEqual([["drag_window"]]);
+      }
+    });
+
+    it("the window buttons and the other mouse buttons move nothing", () => {
+      const { container } = render(
+        <TitleBar>
+          <button>
+            <svg data-testid="icon" />
+          </button>
+        </TitleBar>,
+      );
+      expect(fireEvent.mouseDown(screen.getByTestId("icon"), { button: 0 })).toBe(true);
+      fireEvent.mouseDown(container.firstChild as HTMLElement, { button: 2 });
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    // Tauri would take the same press as well, and its own way sticks after a short tap.
+    it("leaves the press to our own command alone", () => {
+      const { container } = render(<TitleBar />);
+      expect(container.querySelector("[data-tauri-drag-region]")).toBeNull();
+      expect((container.firstChild as HTMLElement).hasAttribute("data-tauri-drag-region")).toBe(false);
+    });
   });
 
   it("has transparent background (seamless design — inherits from body)", () => {

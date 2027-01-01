@@ -53,8 +53,8 @@
 //!   manifest that is PRESENT and unreadable refuses before anything is copied rather than
 //!   defaulting to an empty list and writing that emptiness back over the user's `name`, `order`
 //!   and `last_used` (phase 32 review CR-02).
-//! * `tauri_plugin_single_instance` ends a second process only when it finds the window of the
-//!   first one (OPEN-5), so one that is launched at the same moment, or in another Windows session,
+//! * `tauri_plugin_single_instance` ends a second process of the same Windows session (OPEN-5), so
+//!   one that is launched in another session, or while the previous copy finishes its exit,
 //!   gets all the way through adoption. The marker gate cannot cover that — both processes can
 //!   observe it absent. Hence: an exclusive create-new lock file around the whole operation.
 //!
@@ -1682,8 +1682,8 @@ mod tests {
 
     #[test]
     fn two_threads_entering_adoption_against_one_root_perform_exactly_one_adoption() {
-        // GUARDS: OPEN-5. `tauri_plugin_single_instance` does not end a second process launched at
-        // the same moment or in another Windows session, so one executes its FULL adoption. The
+        // GUARDS: OPEN-5. `tauri_plugin_single_instance` does not end a second process launched in
+        // another Windows session, so one executes its FULL adoption. The
         // marker gate cannot cover that — both processes can observe it absent at the same instant
         // — which is why this test exists: it is what forces the exclusive lock. Threads stand in
         // for processes; the lock is a filesystem object and does not care which it is.

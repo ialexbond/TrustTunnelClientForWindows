@@ -61,6 +61,13 @@ pub(crate) const CAMOUFLAGE_LOCK: &str = "/opt/trusttunnel/camouflage/.lock";
 pub(crate) const NGINX_MARKER_PATH: &str = "/opt/trusttunnel/.tt-installed-nginx";
 pub(crate) const NGINX_CONF_PATH: &str = "/etc/nginx/conf.d/tt-camouflage.conf";
 pub(crate) const SITE_ROOT: &str = "/var/www/tt-site";
+/// Locations other parts of the app put into the site. nginx takes a missing folder for an empty
+/// one.
+pub(crate) const SITE_PARTS_DIR: &str = "/etc/nginx/tt-site.d";
+pub(crate) const SITE_PARTS_LINE: &str = "    include /etc/nginx/tt-site.d/*.conf;";
+/// What telemt shows to a stranger who asks for the path of the WEB proxy: the same site on
+/// another loopback address.
+pub(crate) const WEB_DECOY_CONF: &str = "/etc/nginx/conf.d/tt-web-proxy.conf";
 /// The loopback ports the page server may take, the first free one from the bottom. Owner,
 /// 2026-11-14: a server where another program already held 8080 (a hand-made site left from a
 /// test) refused the camouflage with «порт занят», and the user had no way to fix it from the
@@ -234,7 +241,7 @@ server {
     add_header Referrer-Policy same-origin always;
     add_header X-Frame-Options DENY always;
 
-"#;
+@PARTS@"#;
 
 /// Locations of the generated site: a status answer and a sign-in endpoint that refuses every
 /// attempt and discards the body unread. The addresses and the answers differ on every server.
@@ -308,6 +315,29 @@ pub(crate) fn render_nginx_conf(site: &SiteConf, port: u16) -> String {
     conf.push_str(NGINX_TAIL);
     conf.replace("@ORIGIN@", &site_origin(port))
         .replace("@ROOT@", SITE_ROOT)
+        .replace("@PARTS@", &format!("{SITE_PARTS_LINE}\n\n"))
+}
+
+/// The site once more for telemt, so that an answer from there and one of the site itself are the
+/// same to the last header. The generated locations are left out: under the path of the WEB proxy
+/// every page is an unknown one.
+pub(crate) fn render_web_decoy(port: u16) -> String {
+    format!("{NGINX_HEAD}{NGINX_TAIL}")
+        .replace("@ORIGIN@", &web_decoy_origin(port))
+        .replace("@ROOT@", SITE_ROOT)
+        .replace("@PARTS@", "")
+}
+
+pub(crate) fn web_decoy_origin(port: u16) -> String {
+    format!("127.0.0.2:{port}")
+}
+
+/// The loopback port a conf of the app listens on.
+pub(crate) fn site_conf_port(conf: &str) -> Option<u16> {
+    conf.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("listen 127.0.0.1:")?;
+        rest.split([' ', ';']).next()?.parse().ok()
+    })
 }
 
 // ── State file ──────────────────────────────────────────────────────────────────────────
@@ -1201,10 +1231,19 @@ pub(crate) fn build_site_swap(sudo: &str, stage: &str, conf: &str) -> String {
         &delim,
         conf,
     );
+    // The decoy of the WEB proxy listens on the port of the site. After a move to another port the
+    // old one may belong to another program, and nginx would not start any more.
+    let web = site_conf_port(conf).map_or(String::new(), |port| {
+        format!(
+            "if {sudo}test -f {WEB_DECOY_CONF} && ! {sudo}grep -qF 'listen {} ' {WEB_DECOY_CONF}; then {sudo}rm -f {WEB_DECOY_CONF}; {sudo}rm -rf {SITE_PARTS_DIR}; fi\n",
+            web_decoy_origin(port)
+        )
+    });
     format!(
         "{sudo}mkdir -p {CAMOUFLAGE_DIR} /etc/nginx/conf.d\n\
 if {sudo}test -f {NGINX_CONF_PATH}; then {sudo}cp -p {NGINX_CONF_PATH} {NGINX_CONF_BACKUP}; else {sudo}rm -f {NGINX_CONF_BACKUP}; fi\n\
 {write}\n\
+{web}\
 {sudo}chmod 0644 {NGINX_CONF_PATH}\n\
 {sudo}chmod -R a+rX {stage}\n\
 {sudo}rm -rf {SITE_PREV}\n\
@@ -1268,7 +1307,8 @@ pub(crate) fn build_site_prev_cleanup(sudo: &str) -> String {
 
 const REMOVAL_COMMON: &str = r#"systemctl stop @GUARD@.timer 2>/dev/null || true
 systemctl stop @GUARD@.service 2>/dev/null || true
-rm -f @CONF@
+rm -f @CONF@ @WEB_DECOY@
+rm -rf @SITE_PARTS@
 rm -rf @SITE_ROOT@ @SITE_PREV@ /var/www/.tt-site-stage.*
 rm -rf @CAMOUFLAGE_DIR@
 "#;
@@ -1328,7 +1368,8 @@ fi
 /// (R2-CAM-WR-08, D-21, the D-23 pattern). Anything else, a missing `apt-get`, or a failed
 /// purge prints `NGINX_KEPT` and leaves the marker, so a later removal can decide again.
 /// Otherwise nginx is left as it is and only reloaded after a passing `nginx -t`. The
-/// administrator's sites are never touched and `vpn.toml` is not edited here.
+/// administrator's sites are never touched and `vpn.toml` is not edited here. The files of the WEB
+/// proxy live in the site and go with it.
 pub(crate) fn build_site_files_removal(nginx_pkg_ours: bool) -> String {
     let tail = if nginx_pkg_ours {
         REMOVAL_OURS
@@ -1338,6 +1379,8 @@ pub(crate) fn build_site_files_removal(nginx_pkg_ours: bool) -> String {
     format!("{REMOVAL_COMMON}{tail}")
         .replace("@GUARD@", GUARD_UNIT)
         .replace("@CONF@", NGINX_CONF_PATH)
+        .replace("@WEB_DECOY@", WEB_DECOY_CONF)
+        .replace("@SITE_PARTS@", SITE_PARTS_DIR)
         .replace("@SITE_ROOT@", SITE_ROOT)
         .replace("@SITE_PREV@", SITE_PREV)
         .replace("@CAMOUFLAGE_DIR@", CAMOUFLAGE_DIR)
@@ -1392,6 +1435,45 @@ pub(crate) trait CamouflageProgress: Send + Sync {
     fn cancelled(&self) -> bool {
         false
     }
+}
+
+/// The steps in the order a window saw them. Cancels when a named step has finished.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct SeenSteps {
+    pub(super) seen: Mutex<Vec<String>>,
+    pub(super) cancel_after: Option<&'static str>,
+}
+
+#[cfg(test)]
+impl CamouflageProgress for SeenSteps {
+    fn step(&self, key: &str, status: &str) {
+        self.seen.lock().unwrap().push(format!("{key}:{status}"));
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel_after.is_some_and(|key| {
+            let done = format!("{key}:{STATUS_DONE}");
+            self.seen.lock().unwrap().contains(&done)
+        })
+    }
+}
+
+/// Runs one step and reports how it went.
+pub(super) async fn reported<T>(
+    progress: &dyn CamouflageProgress,
+    key: &str,
+    work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    progress.step(key, STATUS_RUNNING);
+    let result = work.await;
+    let status = if result.is_ok() {
+        STATUS_DONE
+    } else {
+        STATUS_FAILED
+    };
+    progress.step(key, status);
+    result
 }
 
 /// `Err(SSH_DEPLOY_CANCELLED|superseded)` when the caller cancelled the run. The enable pipeline
@@ -1451,6 +1533,26 @@ impl PanelProgress {
 impl CamouflageProgress for PanelProgress {
     fn step(&self, key: &str, status: &str) {
         emit_camouflage_step(&self.app, key, status);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.is_set()
+    }
+}
+
+/// The reporter of another window of the panel: the same two words per step, under the name that
+/// window listens to.
+pub(super) struct WindowSteps {
+    pub(super) app: tauri::AppHandle,
+    pub(super) event: &'static str,
+    pub(super) cancel: PanelCancel,
+}
+
+impl CamouflageProgress for WindowSteps {
+    fn step(&self, key: &str, status: &str) {
+        let _ = self
+            .app
+            .emit(self.event, camouflage_step_payload(key, status));
     }
 
     fn cancelled(&self) -> bool {
@@ -1695,13 +1797,13 @@ async fn settle_pending_change(
     super::server_config::refuse_while_site_change_pending(handle, sudo).await
 }
 
-/// Server keys (`host:port`) with a site action running in this app.
+/// Servers with work going on in this app: what is changed there, and `host:port`.
 fn site_locks() -> &'static Mutex<HashSet<String>> {
     static LOCKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Holds one server's site lock until it is dropped.
+/// Holds one lock of one server until it is dropped.
 pub(crate) struct SiteLockGuard {
     key: String,
 }
@@ -1715,19 +1817,28 @@ impl Drop for SiteLockGuard {
     }
 }
 
-/// One site action per server at a time in this app: a second click, a second window or a
-/// retry right after a lost connection is refused with `CAMOUFLAGE_BUSY` (D-18). Another host
-/// or another SSH port is never blocked. The key never reaches a log line or an error string.
-pub(crate) fn acquire_site_lock(host: &str, port: u16) -> Result<SiteLockGuard, String> {
-    let key = format!("{}:{}", host.to_ascii_lowercase(), port);
+/// `None` while the same work goes on at the same server. The key never reaches a log line or an
+/// error string.
+fn lock_server(work: &str, host: &str, port: u16) -> Option<SiteLockGuard> {
+    let key = format!("{work} at {}:{port}", host.to_ascii_lowercase());
     let mut held = site_locks()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if held.insert(key.clone()) {
-        Ok(SiteLockGuard { key })
-    } else {
-        Err("CAMOUFLAGE_BUSY".to_string())
-    }
+    // Built only when the key is ours: a guard that is dropped gives the lock back.
+    held.insert(key.clone()).then(|| SiteLockGuard { key })
+}
+
+/// One site action per server at a time in this app: a second click, a second window or a
+/// retry right after a lost connection is refused with `CAMOUFLAGE_BUSY` (D-18). Another host
+/// or another SSH port is never blocked.
+pub(crate) fn acquire_site_lock(host: &str, port: u16) -> Result<SiteLockGuard, String> {
+    lock_server("site", host, port).ok_or_else(|| "CAMOUFLAGE_BUSY".to_string())
+}
+
+/// The same for whatever writes the settings of the Telegram proxy. Work that needs both locks
+/// takes this one first.
+pub(crate) fn acquire_proxy_lock(host: &str, port: u16) -> Result<SiteLockGuard, String> {
+    lock_server("telegram proxy", host, port).ok_or_else(|| "MTPROTO_BUSY".to_string())
 }
 
 /// The service state, read in a fresh exec after a restart.
@@ -1749,7 +1860,7 @@ pub(crate) fn is_connection_error(error: &str) -> bool {
     error.starts_with("SSH_CHANNEL_FAILED") || error.starts_with("SSH_EXEC_FAILED")
 }
 
-async fn read_camouflage_probe(
+pub(crate) async fn read_camouflage_probe(
     handle: &client::Handle<SshHandler>,
     sudo: &str,
 ) -> Result<CamouflageProbe, String> {
@@ -4664,6 +4775,18 @@ mod tests {
     }
 
     #[test]
+    fn the_proxy_lock_is_another_one_than_the_site_lock() {
+        let _site = acquire_site_lock("lock-d.example.com", 22).expect("site");
+        let _proxy = acquire_proxy_lock("lock-d.example.com", 22).expect("proxy");
+        assert_eq!(
+            acquire_proxy_lock("lock-d.example.com", 22)
+                .err()
+                .as_deref(),
+            Some("MTPROTO_BUSY")
+        );
+    }
+
+    #[test]
     fn the_site_lock_never_blocks_another_host_or_port() {
         let _a = acquire_site_lock("lock-b.example.com", 22).expect("a");
         assert!(acquire_site_lock("lock-c.example.com", 22).is_ok());
@@ -5243,6 +5366,8 @@ mod tests {
                 "/var/www/tt-site",
                 "/var/www/tt-site.prev",
                 "/opt/trusttunnel/camouflage",
+                "/etc/nginx/conf.d/tt-web-proxy.conf",
+                "/etc/nginx/tt-site.d",
             ] {
                 assert!(script.contains(path), "ours={ours}: missing {path}");
             }
@@ -5271,6 +5396,8 @@ mod tests {
                         "/var/www/tt-site.prev",
                         "/opt/trusttunnel/camouflage",
                         "/opt/trusttunnel/.tt-installed-nginx",
+                        "/etc/nginx/conf.d/tt-web-proxy.conf",
+                        "/etc/nginx/tt-site.d",
                     ];
                     assert!(
                         allowed.contains(&target) || target.starts_with("/var/www/.tt-site-stage."),
@@ -7693,6 +7820,41 @@ mod tests {",
         assert_eq!(h.read(&format!("{SITE_PREV}/index.html")), "old\n");
         assert_eq!(h.read(NGINX_CONF_PATH), "new conf\n");
         assert_eq!(h.read(NGINX_CONF_BACKUP), "old conf\n");
+    }
+
+    /// The decoy of the WEB proxy names the port of the site. It goes when the site moves: the old
+    /// port may belong to another program, and nginx would not start.
+    #[test]
+    fn harness_a_swap_to_another_port_takes_the_files_of_the_web_proxy_away() {
+        let Some(h) = ScriptHarness::new() else {
+            return;
+        };
+        let location = format!("{SITE_PARTS_DIR}/web-proxy.conf");
+        for (port, stays) in [(SITE_PORT_FIRST, true), (SITE_PORT_FIRST + 1, false)] {
+            site_before_a_swap(&h);
+            h.write(WEB_DECOY_CONF, &render_web_decoy(SITE_PORT_FIRST));
+            h.write(&location, "location\n");
+            let conf = render_nginx_conf(&SiteConf::Custom, port);
+            let run = h.run(&build_site_swap("", SWAP_STAGE, &conf));
+            assert!(run.printed("SWAP_OK"), "{run:?}");
+            assert_eq!(h.exists(WEB_DECOY_CONF), stays, "{port}");
+            assert_eq!(h.exists(&location), stays, "{port}");
+        }
+    }
+
+    /// A stranger must not see a difference between the site and what telemt answers with.
+    #[test]
+    fn the_decoy_of_the_web_proxy_is_the_site_on_another_address() {
+        let site = render_nginx_conf(&SiteConf::Custom, 8083);
+        let decoy = render_web_decoy(8083);
+        assert_eq!(
+            site.replace(&format!("{SITE_PARTS_LINE}\n\n"), "")
+                .replace("listen 127.0.0.1:8083 ", "listen 127.0.0.2:8083 "),
+            decoy
+        );
+        assert!(!decoy.contains('@') && !decoy.contains("include"));
+        assert_eq!(site_conf_port(&site), Some(8083));
+        assert_eq!(site_conf_port(&decoy), None);
     }
 
     #[test]

@@ -371,13 +371,17 @@ static void clean_up_connections(Socks5Listener *listener) {
     ids.reserve(kh_size(listener->connections));
     for (khiter_t i = kh_begin(listener->connections); i != kh_end(listener->connections); ++i) {
         if (kh_exist(listener->connections, i)) {
-            ids.push_back(i);
+            ids.push_back(kh_value(listener->connections, i)->id);
         }
     }
 
     for (uint64_t id : ids) {
-        Connection *conn = kh_value(listener->connections, id);
-        destroy_connection(listener, conn);
+        khiter_t i = kh_get(connections_by_id, listener->connections.get(), id);
+        if (i == kh_end(listener->connections)) {
+            continue; // the handler has closed it already
+        }
+        destroy_connection(listener, kh_value(listener->connections, i));
+        // The ids are shared with the other listeners: a wrong one would close a connection of theirs
         Socks5ConnectionClosedEvent event = {.id = id};
         listener->handler.func(listener->handler.arg, SOCKS5L_EVENT_CONNECTION_CLOSED, &event);
     }

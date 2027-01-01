@@ -927,7 +927,9 @@ TEST_F(FakeConnectionTest, NonscannablePort) {
     // 2) Establish the connection through VPN endpoint
     size_t size_before = redirect_upstream->connections.size();
     std::optional<VpnConnectAction> action = tun.finalize_connect_action({client_id, VPN_CA_DEFAULT, "some", 1});
-    ASSERT_FALSE(action.has_value());
+    // Nothing on this port tells the name, so there is no wait: an address that may be one of the list goes
+    // through the VPN
+    ASSERT_EQ(action, VPN_CA_FORCE_REDIRECT);
     tun.complete_connect_request(client_id, action);
     ASSERT_GT(redirect_upstream->connections.size(), size_before);
     redirect_id = redirect_upstream->connections.back();

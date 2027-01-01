@@ -1,12 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, Download } from "lucide-react";
+import { Download } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { Modal } from "../../shared/ui/Modal";
 import { Button } from "../../shared/ui/Button";
 import { Skeleton } from "../../shared/ui/Skeleton";
-import { Tooltip } from "../../shared/ui/Tooltip";
 import { ErrorBanner } from "../../shared/ui/ErrorBanner";
 import { SegmentedControl } from "../../shared/ui/SegmentedControl";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
@@ -20,6 +19,7 @@ import { cn } from "../../shared/lib/cn";
 import { buildConfigFileName } from "../../shared/utils/configFileName";
 import { saveFileDialog } from "../../shared/utils/saveFileDialog";
 import { COPY_FAILED_LOG_CODE, copyText } from "../../shared/utils/copyText";
+import { CopyLinkField } from "./CopyLinkField";
 import { readCachedCountryCode } from "./useServerGeoIp";
 import { exportUserLink, hasAddressLimit } from "./userLink";
 import type { RelayForLinks } from "./relayView";
@@ -536,40 +536,13 @@ export function UserConfigModal({
           </p>
 
           {/* Deeplink read-only input with Copy icon. */}
-          <div className="relative mt-[var(--space-4)]">
-            <input
-              type="text"
-              readOnly
+          <div className="mt-[var(--space-4)]">
+            <CopyLinkField
               value={effectiveDeeplink}
               aria-label={t("server.users.deeplink_aria")}
-              onFocus={(e) => e.currentTarget.select()}
-              className={cn(
-                "h-8 w-full pl-3 pr-10 text-sm font-mono rounded-[var(--radius-md)]",
-                "border border-[var(--color-input-border)]",
-                "bg-[var(--color-input-bg)]",
-                "text-[var(--color-text-primary)]",
-                "outline-none",
-                "focus-visible:border-[var(--color-input-focus)] focus-visible:shadow-[var(--focus-ring)]",
-              )}
+              copyLabel={t("server.users.copy_deeplink_tooltip")}
+              onCopy={() => void handleCopyLink()}
             />
-            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center leading-none">
-              <Tooltip text={t("server.users.copy_deeplink_tooltip")}>
-                <button
-                  type="button"
-                  aria-label={t("server.users.copy_deeplink_tooltip")}
-                  onClick={() => void handleCopyLink()}
-                  className={cn(
-                    "p-1 rounded flex items-center",
-                    "text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]",
-                    "focus-visible:shadow-[var(--focus-ring)] outline-none",
-                    "transition-[color,transform] duration-[var(--transition-fast)]",
-                    "active:scale-[0.92]"
-                  )}
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-              </Tooltip>
-            </div>
           </div>
 
           {/* Download button. Button primitive itself renders a Loader2 when loading=true. */}

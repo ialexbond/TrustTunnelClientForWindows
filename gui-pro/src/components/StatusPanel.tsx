@@ -18,7 +18,7 @@ import { AdguardDnsHint } from "./connection/AdguardDnsHint";
 import { DnsNotice } from "./connection/DnsNotice";
 import { HeldNotice } from "./connection/HeldNotice";
 import { heldView, useVpnHeld } from "../shared/hooks/useVpnHeld";
-import { useAdguardWait } from "../shared/hooks/useAdguardWait";
+import { useConnectWait } from "../shared/hooks/useConnectWait";
 
 interface StatusPanelProps {
   status: VpnStatus;
@@ -99,7 +99,7 @@ function StatusPanel({
   // to get the link back, the panel says so and offers one way out. `heldView` ignores a stale flag
   // on any other status.
   const { held } = useVpnHeld();
-  const waitsForAdguard = useAdguardWait(status);
+  const connectWait = useConnectWait(status);
   const showHeld = heldView(held, status);
   // «Отключить» was pressed during this hold; reset while rendering when the layout turns off (React's
   // «state from a changed prop» pattern) so a later hold starts with a fresh enabled button.
@@ -235,7 +235,7 @@ function StatusPanel({
     status === "recovering"
       ? t("status.recovering_detail")
       : status === "connecting"
-        ? t(waitsForAdguard ? "status.adguard_wait" : "status.connecting_detail")
+        ? t(connectWait ?? "status.connecting_detail")
         : null;
 
   return (

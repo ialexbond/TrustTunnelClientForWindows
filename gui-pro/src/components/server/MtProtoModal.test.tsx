@@ -4,7 +4,8 @@ import MtProtoModalSource from "./MtProtoModal.tsx?raw";
 import i18n from "../../shared/i18n";
 import { MtProtoModal } from "./MtProtoModal";
 import { invoke } from "@tauri-apps/api/core";
-import { useMtProtoState, type DomainCheck, type MtProtoState, type MtProtoStatus, type SshParams } from "./useMtProtoState";
+import { useMtProtoState, type DomainCheck, type MtProtoState, type MtProtoStatus, type ProxyChange, type SshParams } from "./useMtProtoState";
+import type { ProxyWeb } from "./proxyKinds";
 import type { PresentedError } from "../../shared/utils/presentError";
 import { renderWithProviders as render } from "../../test/test-utils";
 
@@ -56,6 +57,8 @@ const STEPS = [
   { key: "complete", label: "Готово" },
 ];
 
+const WEB_READY: ProxyWeb = { on: false, link: null, block: null, needs: [], lost: null };
+
 function mkState(statusOverride?: Partial<MtProtoStatus> | null, extras?: Partial<{
   installing: boolean;
   uninstalling: boolean;
@@ -68,7 +71,11 @@ function mkState(statusOverride?: Partial<MtProtoStatus> | null, extras?: Partia
   stepStatus: "active" | "error" | "completed";
   install: ReturnType<typeof vi.fn>;
   requestUninstall: ReturnType<typeof vi.fn>;
-  retry: ReturnType<typeof vi.fn>;
+  cancelInstall: ReturnType<typeof vi.fn>;
+  change: ProxyChange | null;
+  changeFailure: PresentedError | null;
+  changeKinds: ReturnType<typeof vi.fn>;
+  dismissFailure: ReturnType<typeof vi.fn>;
   fixBusy: boolean;
   setFixEnabled: ReturnType<typeof vi.fn>;
   upgradeBusy: boolean;
@@ -99,6 +106,9 @@ function mkState(statusOverride?: Partial<MtProtoStatus> | null, extras?: Partia
           fixReason: null,
           needsUpgrade: false,
           tlsDomain: "",
+          // An installed proxy has MTProto unless the test says otherwise; WEB could be switched on.
+          mtprotoOn: Boolean(statusOverride?.installed),
+          web: WEB_READY,
           ...(statusOverride ?? {}),
         };
 
@@ -114,7 +124,7 @@ function mkState(statusOverride?: Partial<MtProtoStatus> | null, extras?: Partia
     anyBusy:
       extras?.anyBusy ??
       Boolean(
-        extras?.installing || extras?.uninstalling || extras?.toggling || extras?.fixBusy ||
+        extras?.installing || extras?.change || extras?.uninstalling || extras?.toggling || extras?.fixBusy ||
           extras?.upgradeBusy || extras?.domainBusy || extras?.foreignBusy,
       ),
     currentStep: extras?.currentStep ?? 0,
@@ -123,7 +133,11 @@ function mkState(statusOverride?: Partial<MtProtoStatus> | null, extras?: Partia
     load: vi.fn().mockResolvedValue(undefined),
     install: extras?.install ?? vi.fn().mockResolvedValue(undefined),
     requestUninstall: extras?.requestUninstall ?? vi.fn().mockResolvedValue(undefined),
-    retry: extras?.retry ?? vi.fn(),
+    cancelInstall: extras?.cancelInstall ?? vi.fn().mockResolvedValue(undefined),
+    change: extras?.change ?? null,
+    changeFailure: extras?.changeFailure ?? null,
+    changeKinds: extras?.changeKinds ?? vi.fn().mockResolvedValue(undefined),
+    dismissFailure: extras?.dismissFailure ?? vi.fn(),
     sshParams: SSH_PARAMS,
     fixBusy: extras?.fixBusy ?? false,
     setFixEnabled: extras?.setFixEnabled ?? vi.fn().mockResolvedValue(undefined),
@@ -189,7 +203,7 @@ describe("MtProtoModal", () => {
       screen.getByDisplayValue("tg://proxy?server=example.com&port=4443&secret=aabb"),
     ).toBeInTheDocument();
     // Buttons
-    expect(screen.getByRole("button", { name: /скопировать/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Скопировать ссылку MTProto" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /удалить/i })).toBeInTheDocument();
   });
 
@@ -212,9 +226,10 @@ describe("MtProtoModal", () => {
     );
     const input = screen.getByPlaceholderText("8443") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "5555" } });
+    fireEvent.click(screen.getByRole("switch", { name: "WEB" }));
     fireEvent.click(screen.getByTestId("mtproto-install-button"));
     await waitFor(() => {
-      expect(installFn).toHaveBeenCalledWith(5555);
+      expect(installFn).toHaveBeenCalledWith(5555, false);
     });
   });
 
@@ -340,7 +355,7 @@ describe("MtProtoModal", () => {
 
     // WR-19: the typed SSH host is never logged; the port number stays.
     const lines = activityLogSpy.mock.calls.map((c) => String(c[1]));
-    expect(lines).toContain("mtproto.install.start port=4443");
+    expect(lines).toContain("mtproto.install.start port=4443 web=on");
     expect(lines).toContain("mtproto.uninstall.start");
     expect(lines).toContain("mtproto.link.copied");
     for (const line of lines) {
@@ -372,57 +387,30 @@ describe("MtProtoModal", () => {
     );
   });
 
-  // ─── E-14 (09-08): retry must validate the port range (never send 0) ───
-  //
-  // Root cause (MtProtoModal.tsx:414-419): the retry branch called
-  // state.retry(parseInt(portInput,10) || 0), bypassing handleInstall's range
-  // validation. An empty port → parseInt("") === NaN → `|| 0` → retry(0) fired
-  // with port 0 and a confusing backend error. Fix routes retry through the
-  // same guard handleInstall uses.
-  it("E-14: retry with a cleared port does NOT call retry/install with 0", async () => {
-    const retryFn = vi.fn();
-    const installFn = vi.fn().mockResolvedValue(undefined);
-    const state = mkState(
-      { installed: false },
-      { error: { text: "network down" }, retry: retryFn, install: installFn },
-    );
+  // ─── E-14 (09-08): another attempt goes through the same port check, never with port 0 ───
+
+  it("E-14: after a failed install a cleared port is refused, not sent as 0", () => {
+    const install = vi.fn().mockResolvedValue(undefined);
+    const state = mkState({ installed: false }, { error: { text: "network down" }, install });
     render(
       <MtProtoModal isOpen={true} onClose={vi.fn()} state={state} sshParams={SSH_PARAMS} />,
     );
-    // In error state the button reads «Повторить».
-    const btn = screen.getByTestId("mtproto-install-button");
-    expect(btn.textContent).toContain("Повторить");
+    fireEvent.change(screen.getByPlaceholderText("8443"), { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("mtproto-install-button"));
 
-    // Clear the port input (default 8443 → empty).
-    const input = screen.getByPlaceholderText("8443") as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "" } });
-
-    fireEvent.click(btn);
-
-    // Neither retry nor install may fire with an invalid/zero port.
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toBeInTheDocument();
-    });
-    expect(retryFn).not.toHaveBeenCalled();
-    expect(retryFn).not.toHaveBeenCalledWith(0);
-    expect(installFn).not.toHaveBeenCalled();
+    expect(screen.getByText(i18n.t("server.service.mtproto.port_validation_error"))).toBeVisible();
+    expect(install).not.toHaveBeenCalled();
   });
 
-  it("E-14 positive control: retry with a valid port retries with that port", async () => {
-    const retryFn = vi.fn();
-    const state = mkState(
-      { installed: false },
-      { error: { text: "network down" }, retry: retryFn },
-    );
+  it("E-14 positive control: another attempt takes the port that stands in the field", () => {
+    const install = vi.fn().mockResolvedValue(undefined);
+    const state = mkState({ installed: false }, { error: { text: "network down" }, install });
     render(
       <MtProtoModal isOpen={true} onClose={vi.fn()} state={state} sshParams={SSH_PARAMS} />,
     );
-    const input = screen.getByPlaceholderText("8443") as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "9443" } });
+    fireEvent.change(screen.getByPlaceholderText("8443"), { target: { value: "9443" } });
     fireEvent.click(screen.getByTestId("mtproto-install-button"));
-    await waitFor(() => {
-      expect(retryFn).toHaveBeenCalledWith(9443);
-    });
+    expect(install).toHaveBeenCalledWith(9443, true);
   });
 
   // ─── 09-25: footer standard (owner §6) ───
@@ -493,12 +481,12 @@ describe("MtProtoModal", () => {
   it("FIX-03 the inline error shows the sentence and a copy button, never the raw detail", () => {
     const state = mkState({}, {
       error: {
-        text: "Не удалось запустить MTProto Proxy",
+        text: "Не удалось запустить прокси",
         detail: "Job for telemt.service failed",
       },
     });
     render(<MtProtoModal isOpen={true} onClose={vi.fn()} state={state} sshParams={SSH_PARAMS} />);
-    expect(screen.getByText("Не удалось запустить MTProto Proxy")).toBeVisible();
+    expect(screen.getByText("Не удалось запустить прокси")).toBeVisible();
     expect(
       screen.getByRole("button", { name: i18n.t("errors.copy_details") }),
     ).toBeVisible();
@@ -506,7 +494,7 @@ describe("MtProtoModal", () => {
   });
 
   it("FIX-03 an inline error without detail has no copy button", () => {
-    const state = mkState({}, { error: { text: "Не удалось запустить MTProto Proxy" } });
+    const state = mkState({}, { error: { text: "Не удалось запустить прокси" } });
     render(<MtProtoModal isOpen={true} onClose={vi.fn()} state={state} sshParams={SSH_PARAMS} />);
     expect(
       screen.queryByRole("button", { name: i18n.t("errors.copy_details") }),
@@ -568,7 +556,7 @@ describe("MtProtoModal pinned footer", () => {
     fireEvent.click(uninstall);
     await waitFor(() => expect(requestUninstall).toHaveBeenCalledTimes(1));
     expect(within(screen.getByTestId("modal-header")).getByRole("heading", { level: 2 })).toHaveTextContent(
-      i18n.t("server.service.mtproto.modal_title_configure"),
+      "Прокси для Telegram",
     );
     expect(within(screen.getByTestId("modal-body")).queryByTestId("mtproto-stop-button")).not.toBeInTheDocument();
   });
@@ -821,7 +809,7 @@ describe("MtProtoModal port hint and MEKO credit", () => {
     expect(banner.compareDocumentPosition(screen.getByText(HINT)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("G-39-20 (owner rule 5): with no notice the copy link is the first row of the body", () => {
+  it("G-39-20 (owner rule 5): with no notice the first row of the body is MTProto with its link", () => {
     render(
       <MtProtoModal
         isOpen={true}
@@ -830,8 +818,11 @@ describe("MtProtoModal port hint and MEKO credit", () => {
         sshParams={SSH_PARAMS}
       />,
     );
-    const column = screen.getByTestId("modal-body").firstElementChild;
-    expect(column?.firstElementChild?.contains(screen.getByTestId("mtproto-proxy-link"))).toBe(true);
+    const words = screen.getByTestId("modal-body").textContent ?? "";
+    expect(words.startsWith("MTProto")).toBe(true);
+    const link = screen.getByTestId("mtproto-proxy-link");
+    const web = screen.getByRole("switch", { name: "WEB" });
+    expect(link.compareDocumentPosition(web) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("does not show the blocked-port hint before the proxy is installed", () => {
@@ -873,9 +864,9 @@ describe("MtProtoModal port hint and MEKO credit", () => {
   });
 
   it("D-11: the uninstall dialog names the firewall rules of MTProto", () => {
-    expect(i18n.t("server.uninstall.components.mtproto")).toBe("MTProto Proxy и его правила брандмауэра");
+    expect(i18n.t("server.uninstall.components.mtproto")).toBe("Прокси для Telegram и его правила брандмауэра");
     void i18n.changeLanguage("en");
-    expect(i18n.t("server.uninstall.components.mtproto")).toBe("MTProto Proxy and its firewall rules");
+    expect(i18n.t("server.uninstall.components.mtproto")).toBe("Telegram proxy and its firewall rules");
   });
 
   // ─── Phase 39 (D-07): the upgrade notice in the configured view ───
@@ -933,7 +924,7 @@ describe("MtProtoModal port hint and MEKO credit", () => {
       />,
     );
     expect(screen.getByRole("button", { name: i18n.t("buttons.close") })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Удалить MTProto" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Удалить" })).toBeDisabled();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
   });
@@ -1047,7 +1038,7 @@ describe("MtProtoModal — domain check (D-05)", () => {
       />,
     );
     expect(screen.getByRole("button", { name: i18n.t("buttons.close") })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Удалить MTProto" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Удалить" })).toBeDisabled();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
   });
@@ -1068,6 +1059,8 @@ describe("MtProtoModal with the real hook — changing the domain of an installe
     fixReason: null,
     needsUpgrade: false,
     tlsDomain: "vpn.example.com",
+    mtprotoOn: true,
+    web: WEB_READY,
   };
 
   function Connected() {
@@ -1196,6 +1189,12 @@ describe("MtProtoModal — proxy installed outside the app (D-09)", () => {
     expect(screen.getByTestId("mtproto-foreign")).toBeVisible();
   });
 
+  it("a port nobody could read is not shown as 0", () => {
+    renderModal(mkState({ ...FOREIGN, port: 0 }));
+    expect(screen.getByTestId("mtproto-foreign")).toBeVisible();
+    expect(screen.queryByText("Порт")).not.toBeInTheDocument();
+  });
+
   it("G-39-46: a foreign proxy without a link yet shows no skeleton either", () => {
     renderModal(mkState({ ...FOREIGN, proxy_link: "" }));
     expect(screen.queryByTestId("mtproto-proxy-link-skeleton")).not.toBeInTheDocument();
@@ -1241,7 +1240,9 @@ describe("MtProtoModal — proxy installed outside the app (D-09)", () => {
 
   it("a running replacement shows its install step", () => {
     renderModal(mkState(FOREIGN, { foreignBusy: true, reinstallStep: 2 }));
-    expect(screen.getByRole("progressbar", { name: STEPS[2].label })).toBeVisible();
+    const running = screen.getAllByRole("listitem").filter((row) => row.getAttribute("aria-current") === "step");
+    expect(running).toHaveLength(1);
+    expect(running[0]).toHaveTextContent(STEPS[2].label);
   });
 
   it.each([
@@ -1309,6 +1310,19 @@ describe("MtProtoModal — MTProxy the app did not install (G-39-36)", () => {
     expect(replaceForeign).toHaveBeenCalledTimes(1);
   });
 
+  it("TG-04: shows its link when it is clear", () => {
+    const link = "tg://proxy?server=203.0.113.7&port=8443&secret=dd00";
+    renderModal(mkState({ ...LEGACY, proxy_link: link }));
+    expect(screen.getByRole("textbox", { name: i18n.t("server.service.mtproto.proxy_link_label") })).toHaveValue(link);
+    expect(screen.getByRole("button", { name: i18n.t("server.service.mtproto.copy") })).toBeVisible();
+  });
+
+  it("TG-04: without a clear link there is no row and nothing is awaited", () => {
+    renderModal(mkState({ ...LEGACY, proxy_link: "" }));
+    expect(screen.queryByTestId("mtproto-proxy-link")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("mtproto-proxy-link-skeleton")).not.toBeInTheDocument();
+  });
+
   it("offers no install form", () => {
     renderModal(mkState(LEGACY));
     expect(screen.queryByTestId("mtproto-install-button")).not.toBeInTheDocument();
@@ -1355,6 +1369,8 @@ describe("MtProtoModal with the real hook — replacing a foreign proxy (T-39-58
     fixReason: null,
     needsUpgrade: false,
     tlsDomain: "",
+    mtprotoOn: true,
+    web: WEB_READY,
   };
   const PROBE = {
     installed: true,
@@ -1475,7 +1491,7 @@ describe("MtProtoModal — one server change at a time (UI-WR-03)", () => {
   it("while the upgrade runs Stop, Uninstall, the fix switch, the domain change and the corner × are disabled", () => {
     renderModal(mkState(MANAGED, { upgradeBusy: true, domainCheck: UNSUPPORTED }));
     expect(screen.getByTestId("mtproto-stop-button")).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Удалить MTProto" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Удалить" })).toBeDisabled();
     expect(fixSwitch()).toBeDisabled();
     expect(screen.getByRole("button", { name: "Переустановить с другим доменом" })).toBeDisabled();
     expect(screen.getByRole("button", { name: i18n.t("buttons.close") })).toBeDisabled();
@@ -1483,14 +1499,14 @@ describe("MtProtoModal — one server change at a time (UI-WR-03)", () => {
 
   it("while the stopped proxy is being started the others are disabled", () => {
     renderModal(mkState({ ...MANAGED, active: false }, { toggling: true, domainCheck: UNSUPPORTED }));
-    expect(screen.getByRole("button", { name: "Удалить MTProto" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Удалить" })).toBeDisabled();
     expect(fixSwitch()).toBeDisabled();
     expect(screen.getByRole("button", { name: "Переустановить с другим доменом" })).toBeDisabled();
   });
 
   it("while the fix switch runs Uninstall and Stop are disabled", () => {
     renderModal(mkState(MANAGED, { fixBusy: true }));
-    expect(screen.getByRole("button", { name: "Удалить MTProto" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Удалить" })).toBeDisabled();
     expect(screen.getByTestId("mtproto-stop-button")).toBeDisabled();
   });
 
@@ -1517,7 +1533,7 @@ describe("MtProtoModal — one server change at a time (UI-WR-03)", () => {
   it("nothing running: the controls are enabled", () => {
     renderModal(mkState(MANAGED, { domainCheck: UNSUPPORTED }));
     expect(screen.getByTestId("mtproto-stop-button")).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Удалить MTProto" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Удалить" })).toBeEnabled();
     expect(fixSwitch()).toBeEnabled();
     expect(screen.getByRole("button", { name: "Переустановить с другим доменом" })).toBeEnabled();
     expect(screen.getByRole("button", { name: i18n.t("buttons.close") })).toBeEnabled();
@@ -1553,12 +1569,13 @@ describe("MtProtoModal before and without an answer of the server", () => {
   it("offers no install over a proxy that may be there", () => {
     const state = mkState(null);
     show(state);
-    expect(screen.getByRole("heading", { name: "MTProto Proxy" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Прокси для Telegram" })).toBeVisible();
     expect(screen.getByText("Не удалось проверить состояние")).toBeVisible();
     expect(screen.queryByTestId("mtproto-install-button")).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     expect(state.checkDomain).not.toHaveBeenCalled();
 
+    vi.mocked(state.load).mockClear(); // the opening reads the server too
     fireEvent.click(again());
     expect(state.load).toHaveBeenCalledTimes(1);
   });
@@ -1566,6 +1583,8 @@ describe("MtProtoModal before and without an answer of the server", () => {
   it("the install waits for the first answer", () => {
     show(mkState(null, { statusSettled: false, loading: true }));
     expect(screen.getByTestId("mtproto-install-button")).toBeDisabled();
+    expect(screen.getByText("Проверка состояния…")).toBeVisible();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument(); // nothing is known to choose from
   });
 
   it.each([
@@ -1584,15 +1603,254 @@ describe("MtProtoModal before and without an answer of the server", () => {
   });
 });
 
+// ─── Phase 47: MTProto, WEB or both ───
+
+describe("MtProtoModal — MTProto, WEB or both (phase 47)", () => {
+  const LINK = "tg://proxy?server=proxy.example.com&port=8443&secret=ee0011";
+  const WEB_LINK = "tg://webproxy?server=proxy.example.com%2Fa1b2c3&secret=cN0011";
+  const WEB_ON: ProxyWeb = { ...WEB_READY, on: true, link: WEB_LINK };
+  const RUNNING: Partial<MtProtoStatus> = {
+    installed: true, active: true, port: 8443, managedByUs: true, fixState: "on", proxy_link: LINK,
+  };
+  const BOTH = { mtproto: true, web: true };
+  const way = (name: "MTProto" | "WEB") => screen.getByRole("switch", { name });
+  const show = (state: MtProtoState) =>
+    render(<MtProtoModal isOpen={true} onClose={vi.fn()} state={state} sshParams={SSH_PARAMS} />);
+  const lines = () => activityLogSpy.mock.calls.map(([, line]) => String(line));
+
+  describe("before the install", () => {
+    it("offers both, and names what WEB brings to the server whatever its switch says", () => {
+      const state = mkState({ installed: false, web: { ...WEB_READY, needs: ["program", "site"] } });
+      show(state);
+      const needs = i18n.t("server.service.mtproto.web.needs.both");
+      expect(way("MTProto")).toBeChecked();
+      expect(way("WEB")).toBeChecked();
+      expect(screen.getByText(needs)).toBeVisible();
+
+      fireEvent.click(way("WEB"));
+      expect(way("WEB")).not.toBeChecked();
+      expect(screen.getByText(needs)).toBeVisible();
+      fireEvent.click(screen.getByTestId("mtproto-install-button"));
+      expect(state.install).toHaveBeenCalledWith(8443, false);
+      expect(lines()).toContain("mtproto.install.start port=8443");
+    });
+
+    it("without MTProto the port keeps its place, and the install sends none", () => {
+      const state = mkState({ installed: false });
+      show(state);
+      const port = screen.getByPlaceholderText("8443");
+      fireEvent.change(port, { target: { value: "100" } });
+      fireEvent.click(way("MTProto"));
+      expect(port).toBeVisible();
+      expect(port).toBeDisabled();
+      fireEvent.click(screen.getByTestId("mtproto-install-button"));
+      expect(state.install).toHaveBeenCalledWith(null, true);
+      expect(lines()).toContain("mtproto.install.start port=none web=on");
+    });
+
+    it("the last way cannot be switched off", async () => {
+      show(mkState({ installed: false }));
+      fireEvent.click(way("WEB"));
+      fireEvent.click(way("MTProto"));
+      expect(way("MTProto")).toBeChecked();
+      expect(await screen.findByText("Хотя бы один способ должен быть включён.")).toBeInTheDocument();
+    });
+
+    it("a server that cannot have WEB gets MTProto, with the reason in the row", () => {
+      const state = mkState({ installed: false, web: { ...WEB_READY, block: "no_domain", needs: ["site"] } });
+      show(state);
+      expect(way("WEB")).not.toBeChecked();
+      expect(way("WEB")).toBeDisabled();
+      expect(way("WEB")).toHaveAccessibleDescription(i18n.t("server.service.mtproto.web.block.no_domain"));
+      expect(screen.queryByText(i18n.t("server.service.mtproto.web.needs.site"))).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("mtproto-install-button"));
+      expect(state.install).toHaveBeenCalledWith(8443, false);
+    });
+  });
+
+  describe("on a server with the proxy", () => {
+    it("every way shows its link, and a switch changes the server at once", () => {
+      const state = mkState({ ...RUNNING, web: WEB_ON });
+      show(state);
+      expect(screen.getByTestId("mtproto-proxy-link")).toHaveValue(LINK);
+      expect(screen.getByTestId("mtproto-web-link")).toHaveValue(WEB_LINK);
+      fireEvent.click(way("MTProto"));
+      expect(state.changeKinds).toHaveBeenCalledExactlyOnceWith({ mtproto: false, web: true }, "mtproto");
+      expect(lines()).toContain("mtproto.kinds.change mtproto=off web=on");
+    });
+
+    it("the last way cannot be switched off", async () => {
+      const state = mkState(RUNNING);
+      show(state);
+      fireEvent.click(way("MTProto"));
+      expect(await screen.findByText("Хотя бы один способ должен быть включён.")).toBeInTheDocument();
+      expect(state.changeKinds).not.toHaveBeenCalled();
+    });
+
+    it("nothing can be switched while WEB could not be read: a change would switch it off", () => {
+      const state = mkState({ ...RUNNING, mtprotoOn: false, web: { ...WEB_READY, block: "unread" } });
+      show(state);
+      expect(way("MTProto")).toBeDisabled();
+      expect(way("WEB")).toBeDisabled();
+      expect(way("WEB")).toHaveAccessibleDescription(i18n.t("server.service.mtproto.web.block.unread"));
+    });
+
+    it("without a link the field stays and says what to do", () => {
+      show(mkState({ ...RUNNING, mtprotoOn: false, proxy_link: "", web: WEB_ON }));
+      expect(screen.getByTestId("mtproto-proxy-link")).toBeDisabled();
+      expect(screen.getByPlaceholderText("Включите MTProto, и здесь появится ссылка")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Скопировать ссылку MTProto" })).not.toBeInTheDocument();
+    });
+
+    it("the rows of MTProto keep their places without it, and do nothing", () => {
+      const domainCheck: DomainCheck = {
+        result: "unsupported", domain: "vpn.example.com", suggestedDomain: "example.org", isIp: false,
+      };
+      const state = mkState({ ...RUNNING, mtprotoOn: false, web: WEB_ON }, { domainCheck });
+      show(state);
+      expect(screen.getByRole("switch", { name: "Исправление подключения" })).toBeDisabled();
+      expect(screen.getByText("8443")).toBeVisible();
+      expect(screen.getByRole("button", { name: /другим доменом/ }).closest("[inert]")).not.toBeNull();
+      expect(state.checkDomain).not.toHaveBeenCalled();
+    });
+
+    it("a stopped proxy is started before anything else", () => {
+      show(mkState({ ...RUNNING, active: false, web: { ...WEB_ON, link: null } }));
+      for (const name of ["MTProto", "WEB"] as const) expect(way(name)).toBeDisabled();
+      expect(screen.getAllByPlaceholderText("Запустите прокси, и здесь появится ссылка")).toHaveLength(2);
+      expect(screen.getByTestId("mtproto-start-button")).toBeEnabled();
+    });
+
+    it("D-29: copying the WEB link logs that it was copied, never the link", async () => {
+      show(mkState({ ...RUNNING, web: WEB_ON }));
+      fireEvent.click(screen.getByRole("button", { name: "Скопировать ссылку WEB" }));
+      await waitFor(() => expect(navigator.clipboard.writeText).toHaveBeenCalledWith(WEB_LINK));
+      await waitFor(() => expect(lines()).toContain("mtproto.web_link.copied"));
+      expect(JSON.stringify(activityLogSpy.mock.calls)).not.toMatch(/tg:|a1b2c3|cN0011|proxy\.example/);
+    });
+
+    it("every opening reads the server again and closes the last notice", () => {
+      const state = mkState(RUNNING);
+      const { rerender } = render(<MtProtoModal isOpen={false} onClose={vi.fn()} state={state} />);
+      expect(state.load).not.toHaveBeenCalled();
+      rerender(<MtProtoModal isOpen={true} onClose={vi.fn()} state={state} />);
+      rerender(<MtProtoModal isOpen={true} onClose={vi.fn()} state={{ ...state }} />);
+      expect(state.load).toHaveBeenCalledExactlyOnceWith({ silent: true });
+      expect(state.dismissFailure).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("while a change runs", () => {
+    const run = (extras: Partial<ProxyChange>): ProxyChange => ({
+      kinds: BOTH, pressed: "web", long: false, steps: [{ step: "check", status: "running" }], ...extras,
+    });
+    const LONG = run({
+      long: true,
+      steps: [
+        { step: "check", status: "done" },
+        { step: "program", status: "running" },
+        { step: "site", status: "pending" },
+        { step: "settings", status: "pending" },
+      ],
+    });
+
+    it("a short one keeps the window as it is: the pressed switch waits where it was moved to", () => {
+      show(mkState(RUNNING, { change: run({}) }));
+      expect(way("WEB")).toBeChecked();
+      expect(way("WEB")).toHaveAttribute("aria-busy", "true");
+      expect(way("MTProto")).toBeDisabled();
+      expect(screen.getByTestId("mtproto-proxy-link")).toHaveValue(LINK);
+      expect(screen.getByTestId("mtproto-stop-button")).toBeDisabled();
+      expect(screen.queryByTestId("mtproto-cancel-install-button")).not.toBeInTheDocument();
+    });
+
+    it("a long one shows its steps and can be stopped once", () => {
+      const state = mkState(RUNNING, { change: LONG });
+      show(state);
+      const steps = screen.getByRole("list", { name: i18n.t("server.service.mtproto.change.steps_label") });
+      expect(within(steps).getAllByRole("listitem")).toHaveLength(4);
+      expect(within(steps).getByText("Ставим мод сервера")).toBeVisible();
+      expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("mtproto-cancel-install-button"));
+      expect(state.cancelInstall).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("mtproto-cancel-install-button")).toHaveTextContent("Отменяем…");
+      expect(screen.getByTestId("mtproto-cancel-install-button")).toBeDisabled();
+      expect(screen.getByText(i18n.t("server.service.mtproto.change.cancel_note"))).toBeVisible();
+    });
+
+    it("the new settings are the point of no return", () => {
+      const steps = LONG.steps.map((row) => ({ ...row, status: row.step === "settings" ? "running" : "done" }) as const);
+      show(mkState(RUNNING, { change: { ...LONG, steps } }));
+      expect(screen.getByTestId("mtproto-cancel-install-button")).toBeDisabled();
+    });
+
+    it("a failed one says why until it is closed", () => {
+      const text = "WEB не прошёл проверку. Прокси работает как раньше.";
+      const state = mkState(RUNNING, { changeFailure: { text, detail: "WEB_CHECK_FAILED|restored" } });
+      show(state);
+      vi.mocked(state.dismissFailure).mockClear();
+      const notice = screen.getByTestId("mtproto-failure");
+      expect(notice).toHaveTextContent(text);
+      expect(notice).not.toHaveTextContent("WEB_CHECK_FAILED");
+      fireEvent.click(within(notice).getByRole("button", { name: i18n.t("buttons.close") }));
+      expect(state.dismissFailure).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("a WEB that stopped working", () => {
+    const LOST: Partial<MtProtoStatus> = { ...RUNNING, web: { ...WEB_READY, needs: ["site"], lost: "site" } };
+
+    it("says why, and one button brings it back", () => {
+      const state = mkState(LOST);
+      show(state);
+      expect(way("WEB")).toBeChecked();
+      expect(screen.getByTestId("mtproto-web-lost")).toHaveTextContent(
+        "WEB не работает: выключена маскировка под сайт.",
+      );
+      fireEvent.click(screen.getByTestId("mtproto-web-restore-button"));
+      expect(state.changeKinds).toHaveBeenCalledExactlyOnceWith(BOTH, "web");
+    });
+
+    it("its switch gives it up, and the notice can be closed", () => {
+      const state = mkState(LOST);
+      show(state);
+      const notice = screen.getByTestId("mtproto-web-lost");
+      fireEvent.click(within(notice).getByRole("button", { name: i18n.t("buttons.close") }));
+      expect(screen.queryByTestId("mtproto-web-lost")).not.toBeInTheDocument();
+      fireEvent.click(way("WEB"));
+      expect(state.changeKinds).toHaveBeenCalledExactlyOnceWith({ mtproto: true, web: false }, "web");
+    });
+
+    it("something in its way is named instead of the button, and does not hold up the other way", () => {
+      const blocked: ProxyWeb = { ...WEB_READY, block: "own_site", needs: ["site"], lost: "site" };
+      const state = mkState({ ...LOST, mtprotoOn: false, web: blocked });
+      show(state);
+      expect(screen.getByTestId("mtproto-web-lost")).toHaveTextContent(
+        i18n.t("server.service.mtproto.web.block.own_site"),
+      );
+      expect(screen.queryByTestId("mtproto-web-restore-button")).not.toBeInTheDocument();
+      fireEvent.click(way("MTProto"));
+      expect(state.changeKinds).toHaveBeenCalledExactlyOnceWith({ mtproto: true, web: false }, "mtproto");
+    });
+
+    it("a stopped proxy says only that it is stopped", () => {
+      show(mkState({ ...LOST, active: false }));
+      expect(screen.getByTestId("mtproto-stopped-banner")).toBeVisible();
+      expect(screen.queryByTestId("mtproto-web-lost")).not.toBeInTheDocument();
+    });
+  });
+});
+
 // Owner rule 5 (2026-11-12, «ошибки текстовые тоже проверить»): the Russian copy of the MTProto
 // screen uses one term per thing and shows no command to the user (39-62 proofread).
 describe("MtProtoModal Russian copy (39-62)", () => {
   const ru = (key: string) => i18n.t(key, { lng: "ru" });
   const en = (key: string) => i18n.t(key, { lng: "en" });
 
-  it("calls the firewall «брандмауэр» in the uninstall confirmation, as the install step does", () => {
+  it("calls the firewall «брандмауэр» in its step, and the uninstall confirmation speaks of the port", () => {
     const message = ru("server.service.mtproto.confirm_uninstall_message");
-    expect(message).toContain("брандмауэра");
+    expect(message).toContain("порт закроется");
     expect(message).not.toMatch(/файрвол/i);
     expect(ru("server.service.mtproto.step.open_firewall")).toContain("брандмауэра");
   });

@@ -341,6 +341,8 @@ describe("errorLogCode", () => {
     ["a bare SSH secret store code", "SSH_SECRET_SAVE_FAILED", "SSH_SECRET_SAVE_FAILED"],
     ["a bare secret store code", "SECRET_FOLDER_UNSAFE", "SECRET_FOLDER_UNSAFE"],
     ["the bare secret erase code", "SECRET_ERASE_FAILED", "SECRET_ERASE_FAILED"],
+    ["a code with the code of its step", "WEB_PROGRAM|UPDATE_ROLLED_BACK", "WEB_PROGRAM|UPDATE_ROLLED_BACK"],
+    ["a code whose tail only looks like one", "WEB_SITE|MY_HOST|restored", "WEB_SITE"],
   ])("returns the code for %s", (_name, input, expected) => {
     expect(errorLogCode(new Error(input))).toBe(expected);
   });

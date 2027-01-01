@@ -299,7 +299,6 @@ const LATIN_ONLY_RU_ALLOWED = new Set([
   "YouTube",
   "Discord",
   "Let's Encrypt",
-  "MTProto Proxy",
   "Ping",
   // Protocol names: the card shows the protocol in use as the bare name (37.1-13).
   "HTTP/2",

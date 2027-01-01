@@ -1,31 +1,36 @@
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
 
 interface TitleBarProps {
   children?: ReactNode;
+}
+
+/** A press anywhere on the bar moves the window; the buttons in it keep their clicks. */
+function dragWindow(event: MouseEvent<HTMLElement>) {
+  if (event.button !== 0 || (event.target as Element).closest("button")) return;
+  // The field in use keeps the focus, and no text is selected on the way.
+  event.preventDefault();
+  void invoke("drag_window").catch(() => {});
 }
 
 /**
  * Compact title bar — brand on the left, spacer (draggable), window controls on the right.
  * 32px height, seamless design.
  *
- * Drag восстановлен через нативный `data-tauri-drag-region` — он
- * хорошо работает со snap'ами Windows и не конфликтует с click'ами на
- * WindowControls. Dblclick-to-maximize блокируется на Rust-слое
- * (см. lib.rs on_window_event → Maximized → set_maximized(false)).
+ * The window is moved by our own command, not by `data-tauri-drag-region`: after a very short press
+ * or a tap of a finger the way of Tauri refuses every further move (see window_drag.rs). Windows does
+ * the moving in both cases, so snapping works as with any other window.
  */
 export function TitleBar({ children }: TitleBarProps) {
   return (
     <div
-      className="flex items-center shrink-0"
-      data-tauri-drag-region
+      className="flex items-center shrink-0 select-none"
+      onMouseDown={dragWindow}
       style={{ height: 32 }}
     >
       {/* Brand — compact. Outfit для wordmark + theme-swapped SVG логотип.
           CSS-only swap через .only-dark / .only-light (см. index.css). */}
-      <div
-        className="flex items-center gap-1.5 pl-3"
-        data-tauri-drag-region
-      >
+      <div className="flex items-center gap-1.5 pl-3">
         <img
           src="/logo/shield-dark.svg"
           alt=""
@@ -76,10 +81,10 @@ export function TitleBar({ children }: TitleBarProps) {
         </span>
       </div>
 
-      {/* Spacer — draggable, между brand'ом и WindowControls */}
-      <div className="flex-1" data-tauri-drag-region />
+      {/* Spacer между brand'ом и WindowControls */}
+      <div className="flex-1" />
 
-      {/* Window controls slot — HAS own click handlers, drag НЕ навешиваем */}
+      {/* Window controls slot */}
       {children}
     </div>
   );

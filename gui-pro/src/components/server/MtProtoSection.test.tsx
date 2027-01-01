@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { screen, fireEvent } from "@testing-library/react";
 import i18n from "../../shared/i18n";
 import { MtProtoSection } from "./MtProtoSection";
+import type { ProxyWeb } from "./proxyKinds";
 import type { MtProtoState, MtProtoStatus, SshParams } from "./useMtProtoState";
 import { renderWithProviders as render } from "../../test/test-utils";
 
@@ -29,6 +30,8 @@ const STEPS = [
   { key: "complete", label: "Готово" },
 ];
 
+const WEB_READY: ProxyWeb = { on: false, link: null, block: null, needs: [], lost: null };
+
 function mkState(
   statusOverride?: Partial<MtProtoStatus> | null,
 ): MtProtoState {
@@ -48,6 +51,9 @@ function mkState(
           fixReason: null,
           needsUpgrade: false,
           tlsDomain: "",
+          // An installed proxy has MTProto unless the test says otherwise; WEB could be switched on.
+          mtprotoOn: Boolean(statusOverride?.installed),
+          web: WEB_READY,
           ...(statusOverride ?? {}),
         };
 
@@ -63,7 +69,10 @@ function mkState(
     load: vi.fn().mockResolvedValue(undefined),
     install: vi.fn().mockResolvedValue(undefined),
     requestUninstall: vi.fn().mockResolvedValue(undefined),
-    retry: vi.fn(),
+    change: null,
+    changeFailure: null,
+    changeKinds: vi.fn().mockResolvedValue(undefined),
+    dismissFailure: vi.fn(),
     sshParams: SSH_PARAMS,
     upgradeBusy: false,
     upgradeStep: null,
@@ -113,10 +122,10 @@ describe("MtProtoSection", () => {
     const btn = screen.getByTestId("mtproto-open-button");
     expect(btn).toBeVisible();
     expect(btn.textContent).toContain("Настроить");
-    // StatusIndicator should have success aria-label (содержит "Активен на порту 4443")
+    // StatusIndicator should have success aria-label (содержит "MTProto на порту 4443")
     const indicator = screen.getByRole("img");
     expect(indicator).toBeVisible();
-    expect(indicator.getAttribute("aria-label")).toContain("Активен на порту 4443");
+    expect(indicator.getAttribute("aria-label")).toContain("MTProto на порту 4443");
   });
 
   it("click button opens MtProtoModal (modal install button appears)", () => {
@@ -145,14 +154,14 @@ describe("MtProtoSection", () => {
     expect(screen.queryByText(/Установлен, не запущен/)).toBeNull();
   });
 
-  it("E-12: after probe resolves active, shows «Активен на порту …» (no loading)", () => {
+  it("E-12: after probe resolves active, shows «Работает: MTProto на порту …» (no loading)", () => {
     const state = mkState({ installed: true, active: true, port: 8443, managedByUs: true });
     (state as { loading: boolean }).loading = false;
     render(<MtProtoSection state={state} sshParams={SSH_PARAMS} />);
 
     // Real status surfaced once loading is done.
     const indicator = screen.getByRole("img");
-    expect(indicator.getAttribute("aria-label")).toContain("Активен на порту 8443");
+    expect(indicator.getAttribute("aria-label")).toContain("Работает: MTProto на порту 8443");
   });
 
   it("E-12: after probe resolves installed-but-stopped, the warning IS shown", () => {
@@ -215,7 +224,7 @@ describe("MtProtoSection", () => {
     const open = screen.getByTestId("mtproto-open-button");
     expect(open.textContent).toContain("Настроить");
     expect(dot.parentElement).toContainElement(open);
-    expect(open).toHaveAccessibleDescription("Доступно обновление MTProto");
+    expect(open).toHaveAccessibleDescription("Доступно обновление прокси для Telegram");
   });
 
   it("D-07: clicking «Настроить» opens the window, where the notice is visible", () => {
@@ -255,8 +264,8 @@ describe("MtProtoSection on ServiceCard", () => {
 
   it("keeps title, status dot, subtitle and the action in the header row; an update adds no body", () => {
     const { container } = render(<MtProtoSection state={mkState(DUE)} sshParams={SSH_PARAMS} />);
-    expect(screen.getByRole("heading", { name: "MTProto Proxy" })).toBeVisible();
-    expect(screen.getByRole("img", { name: /Активен на порту 8443/ })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Прокси для Telegram" })).toBeVisible();
+    expect(screen.getByRole("img", { name: /Работает: MTProto на порту 8443/ })).toBeVisible();
     const open = screen.getByTestId("mtproto-open-button");
     expect(open.textContent).toContain("Настроить");
     // The offer lives in the window: the card has no body, so no box and no empty gap under the header.
@@ -294,12 +303,65 @@ describe("MtProtoSection on ServiceCard", () => {
       detail: "",
     };
     render(<MtProtoSection state={state} sshParams={SSH_PARAMS} />);
-    expect(screen.getByText("Активен на порту 8443")).toBeVisible();
+    expect(screen.getByText("Работает: MTProto на порту 8443")).toBeVisible();
     expect(screen.queryByText("Проверка состояния…")).not.toBeInTheDocument();
     expect(screen.getByTestId("service-card-action-dot")).toBeInTheDocument();
     expect(screen.queryByText("Связь с сервером прервалась")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("mtproto-open-button"));
     expect(screen.getByText("Связь с сервером прервалась")).toBeVisible();
+  });
+});
+
+// ─── Phase 47: what a running proxy does ───
+
+describe("MtProtoSection — MTProto, WEB or both (phase 47)", () => {
+  const ON: ProxyWeb = { ...WEB_READY, on: true, link: "tg://webproxy?server=example.com&secret=cN00" };
+  const LOST: ProxyWeb = { ...WEB_READY, lost: "domain", block: "no_domain" };
+
+  it.each([
+    ["both", { web: ON }, "Работает: MTProto на порту 8443 и WEB", "success"],
+    ["WEB alone", { mtprotoOn: false, web: ON }, "Работает: WEB", "success"],
+    ["a lost WEB", { web: LOST }, "MTProto работает, WEB нет", "warning"],
+    ["a lost WEB alone", { mtprotoOn: false, web: LOST }, "WEB не работает", "warning"],
+    ["neither", { mtprotoOn: false }, "Установлен, оба способа выключены", "warning"],
+  ] as const)("%s", (_name, over, label, tone) => {
+    render(
+      <MtProtoSection
+        state={mkState({ installed: true, active: true, port: 8443, managedByUs: true, ...over })}
+        sshParams={SSH_PARAMS}
+      />,
+    );
+    expect(screen.getByText(label)).toBeVisible();
+    const dot = screen.getByRole("img");
+    expect(dot).toHaveAccessibleName(label);
+    expect(dot.className).toContain(tone === "success" ? "--color-status-connected" : "--color-status-connecting");
+  });
+});
+
+describe("MtProtoSection — a WEB that could not be read", () => {
+  const UNREAD: ProxyWeb = { ...WEB_READY, block: "unread" };
+  const show = (over: Partial<MtProtoStatus>) =>
+    render(
+      <MtProtoSection
+        state={mkState({ installed: true, active: true, port: 8443, managedByUs: true, web: UNREAD, ...over })}
+        sshParams={SSH_PARAMS}
+      />,
+    );
+
+  it("without MTProto the card says that nothing is known, and the window stays within reach", () => {
+    show({ mtprotoOn: false });
+    expect(screen.getByRole("img")).toHaveAccessibleName("Не удалось проверить состояние");
+    expect(screen.getByTestId("mtproto-open-button")).toHaveTextContent("Настроить");
+  });
+
+  it("with MTProto it works all the same", () => {
+    show({});
+    expect(screen.getByRole("img")).toHaveAccessibleName("Работает: MTProto на порту 8443");
+  });
+
+  it("a stopped proxy is only stopped", () => {
+    show({ active: false, mtprotoOn: false });
+    expect(screen.getByRole("img")).toHaveAccessibleName("Установлен, не запущен");
   });
 });
 
@@ -315,7 +377,7 @@ describe("MtProtoSection — proxy installed outside the app (D-09)", () => {
     expect(indicator.getAttribute("aria-label")).toBe("Установлен вне приложения");
     expect(indicator.className).toContain("--color-status-info");
     expect(screen.queryByTestId("mtproto-upgrade-notice")).not.toBeInTheDocument();
-    expect(screen.queryByText(/Активен на порту/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Работает/)).not.toBeInTheDocument();
   });
 
   it("a stopped foreign proxy is still named foreign", () => {
@@ -347,7 +409,7 @@ describe("MtProtoSection — proxy installed outside the app (D-09)", () => {
     render(
       <MtProtoSection state={mkState({ ...FOREIGN, managedByUs: true, needsUpgrade: false })} sshParams={SSH_PARAMS} />,
     );
-    expect(screen.getByText("Активен на порту 8443")).toBeVisible();
+    expect(screen.getByText("Работает: MTProto на порту 8443")).toBeVisible();
   });
 
   it("English text exists", async () => {

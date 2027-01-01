@@ -1781,9 +1781,10 @@ fn fire_plate_tail(
     // so a plate shown from hidden while another app is foreground is never re-inserted into the
     // topmost Z-band and renders BEHIND the active window. A bare `set_always_on_top(true)` is a NO-OP
     // (flag already true → empty diff → early return), so we TOGGLE false→true to force a non-empty
-    // diff and make tao emit the SetWindowPos. SWP_NOACTIVATE + the persisted MARKER_DONT_FOCUS keep
-    // the show NON-activating: no focus steal, still absent from Alt+Tab (skip_taskbar unaffected).
-    // Root cause + fix adversarially verified against vendored tao 0.34.6 — see 13-UAT.md test 6.
+    // diff and make tao emit the SetWindowPos. That call carries SWP_NOACTIVATE, and the show after it
+    // takes no focus because the window is built `.focusable(false)` (lib.rs): still absent from
+    // Alt+Tab (skip_taskbar unaffected). Seen in a real window with tao 0.38.1; look again when tao
+    // changes, 0.38.0 did take the focus here.
     let _ = win.set_always_on_top(false);
     let _ = win.set_always_on_top(true);
     let _ = win.show();

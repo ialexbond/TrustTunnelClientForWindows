@@ -21,9 +21,13 @@ pub(crate) mod server_camouflage;
 pub(crate) mod server_ipv6;
 // Phase 42 (RELAY-02): the relay in front of the server. Callers use the full module path.
 mod root_script;
+mod root_session;
 pub(crate) mod server_relay;
 pub(crate) mod server_relay_flow;
 pub mod server_rules;
+// Phase 47 (TG-01 … TG-03): MTProto, WEB or both. Callers use the full module path.
+pub(crate) mod server_web_proxy;
+pub(crate) mod server_web_proxy_flow;
 // Phase 39 (R2-MTP-IN-03): contained bash harness that runs generated server scripts in tests.
 #[cfg(test)]
 pub(crate) mod script_harness;

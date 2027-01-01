@@ -876,12 +876,19 @@ if [ "$settled" = 1 ]; then echo TELEMT_SETTLED; else echo TELEMT_UNSETTLED; fi
 /// agent wait; the swap and upgrade flows call it before the point of no return.
 pub(crate) fn build_telemt_settle_check(sudo: &str, port: Option<u16>) -> String {
     let delim = format!("SETTLE_EOF_{}", uuid::Uuid::new_v4().simple());
-    let want = port.map(|p| format!(":{p}$")).unwrap_or_default();
-    let body = SETTLE_CHECK_BODY
-        .replace("@WANT@", &want)
-        .replace("@BIND@", &SETTLE_BIND_POLLS.to_string())
-        .replace("@STEADY@", &SETTLE_STEADY_POLLS.to_string());
+    let body = telemt_settle_body(port);
     format!("{sudo}bash <<'{delim}'\n{body}{delim}\n")
+}
+
+/// The same check for a script that runs as root anyway.
+pub(crate) fn telemt_settle_body(port: Option<u16>) -> String {
+    SETTLE_CHECK_BODY
+        .replace(
+            "@WANT@",
+            &port.map(|p| format!(":{p}$")).unwrap_or_default(),
+        )
+        .replace("@BIND@", &SETTLE_BIND_POLLS.to_string())
+        .replace("@STEADY@", &SETTLE_STEADY_POLLS.to_string())
 }
 
 /// Did the settle check report a settled proxy? Only a whole-line `TELEMT_SETTLED` counts, and a

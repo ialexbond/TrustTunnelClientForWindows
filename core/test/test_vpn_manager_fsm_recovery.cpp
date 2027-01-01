@@ -97,6 +97,7 @@ struct ConnectingVpnManagerTest : MockedTest {
     void TearDown() override {
         vpn_stop(vpn);
         vpn_close(vpn);
+        SteadyClock::reset_time_shift();
         MockedTest::TearDown();
     }
 
@@ -254,6 +255,34 @@ TEST_F(ConnectingRecoveryPolicyTest, FatalErrorStillDisconnects) {
     ASSERT_EQ(VPN_EC_AUTH_REQUIRED, vpn_error.code);
 }
 
+// The network goes and returns before the first connect: that one ends the window as a recovery does.
+TEST_F(ConnectingRecoveryPolicyTest, FirstConnectEndsThePostponementWindow) {
+    auto &c = test_mock::g_client;
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    c.reset();
+    ASSERT_NE(nullptr, vpn->postponement_window_timer.get());
+    VpnConnectionInfo info{.id = 1, .action = VPN_CA_DEFAULT};
+    vpn_complete_connect_request(vpn, &info);
+    loop_once();
+    ASSERT_EQ(0, c.completed_connect_requests.size());
+
+    notify_network_change(VPN_NS_NOT_CONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_FOR_NETWORK));
+    notify_network_change(VPN_NS_CONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_CONNECTING));
+    loop_once(); // the ping begins and forgets the endpoint
+    vpn->selected_endpoint.emplace(vpn_endpoint_clone(ENDPOINTS.data()), std::nullopt);
+    vpn->client.endpoint_upstream = std::make_unique<TestUpstream>();
+    raise_client_event(vpn_client::EVENT_CONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_CONNECTED));
+
+    ASSERT_EQ(nullptr, vpn->postponement_window_timer.get());
+    ASSERT_FALSE(vpn->client.holding_for_tunnel);
+    ASSERT_EQ(1, c.completed_connect_requests.size());
+    ASSERT_EQ(VPN_CA_DEFAULT, c.completed_connect_requests.back().action);
+}
+
 // The TUN can be up before the session opens. The answer from the ping knows nothing of it.
 TEST_F(ConnectedVpnManagerTest, CompletedConnectLooksAgainWhatCanGoDirect) {
     ASSERT_EQ(test_mock::g_client.bypass_availability_updates, 1u);
@@ -340,7 +369,8 @@ TEST_F(ConnectedVpnManagerTest, KillSwitchOff) {
 
     ASSERT_EQ(0, c.completed_connect_requests.size());
 
-    std::this_thread::sleep_for(std::chrono::milliseconds{VPN_DEFAULT_POSTPONEMENT_WINDOW_MS * 2});
+    // Not much longer: a timer that is very late is taken for a sleep of the computer.
+    std::this_thread::sleep_for(std::chrono::milliseconds{VPN_DEFAULT_POSTPONEMENT_WINDOW_MS + 200});
     ASSERT_TRUE(await_state_change(VPN_SS_RECOVERING));
 
     ASSERT_EQ(1, c.completed_connect_requests.back().id);
@@ -376,7 +406,8 @@ TEST_F(ConnectedVpnManagerTest, KillSwitchOn) {
     ASSERT_EQ(0, c.rejected_connect_requests.size());
     ASSERT_EQ(0, c.completed_connect_requests.size());
 
-    std::this_thread::sleep_for(std::chrono::milliseconds{VPN_DEFAULT_POSTPONEMENT_WINDOW_MS * 2});
+    // Not much longer: a timer that is very late is taken for a sleep of the computer.
+    std::this_thread::sleep_for(std::chrono::milliseconds{VPN_DEFAULT_POSTPONEMENT_WINDOW_MS + 200});
     ASSERT_TRUE(await_state_change(VPN_SS_RECOVERING));
 
     ASSERT_EQ(1, c.rejected_connect_requests.back());
@@ -392,6 +423,152 @@ TEST_F(ConnectedVpnManagerTest, KillSwitchOn) {
 
     ASSERT_EQ(0, c.reset_connections.size());
     ASSERT_EQ(0, c.completed_connect_requests.size());
+}
+
+// The location is refreshed again and again during a long break. The window must not come back with it.
+TEST_F(ConnectedVpnManagerTest, PostponementWindowIsArmedOnceForEachBreak) {
+    auto &c = test_mock::g_client;
+    c.reset();
+    vpn->client.kill_switch_on = false;
+    vpn->upstream_config->recovery.attempts = 100;
+    vpn->upstream_config->recovery.location_update_period_ms = 1;
+    // Shorter than the pause before the first attempt
+    vpn->upstream_config->recovery.postponement_window_ms = 300;
+
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    ASSERT_NE(nullptr, vpn->postponement_window_timer.get());
+    ASSERT_TRUE(vpn->client.holding_for_tunnel);
+    VpnConnectionInfo info{.id = 1, .action = VPN_CA_DEFAULT};
+    vpn_complete_connect_request(vpn, &info);
+    loop_once();
+    ASSERT_EQ(0, c.completed_connect_requests.size());
+
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_NO_FATAL_FAILURE(fail_recovery_attempt()) << "attempt " << i;
+        ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY)) << "attempt " << i;
+        ASSERT_EQ(nullptr, vpn->postponement_window_timer.get()) << "attempt " << i;
+        ASSERT_FALSE(vpn->client.holding_for_tunnel) << "attempt " << i;
+    }
+    ASSERT_EQ(1, c.completed_connect_requests.size());
+    ASSERT_EQ(1, c.completed_connect_requests.back().id);
+    ASSERT_EQ(VPN_CA_FORCE_BYPASS, c.completed_connect_requests.back().action);
+
+    info.id = 2;
+    vpn_complete_connect_request(vpn, &info);
+    loop_once();
+    ASSERT_EQ(2, c.completed_connect_requests.size());
+    ASSERT_EQ(2, c.completed_connect_requests.back().id);
+    ASSERT_EQ(VPN_CA_FORCE_BYPASS, c.completed_connect_requests.back().action);
+}
+
+// The countdown goes on while the computer sleeps, the recovery does not. The requests get a whole window after the wake.
+TEST_F(ConnectedVpnManagerTest, PostponementWindowBeginsAnewAfterSleep) {
+    auto &c = test_mock::g_client;
+    c.reset();
+    vpn->client.kill_switch_on = false;
+    vpn->upstream_config->recovery.attempts = 100;
+    vpn->upstream_config->recovery.postponement_window_ms = 300;
+    auto run_past = [&](SteadyClock::time_point ts) {
+        while (SteadyClock::now() < ts + Millis{100}) {
+            vpn_event_loop_exit(vpn->ev_loop.get(), Millis{20});
+            vpn_event_loop_run(vpn->ev_loop.get());
+        }
+    };
+
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    VpnConnectionInfo info{.id = 1, .action = VPN_CA_DEFAULT};
+    vpn_complete_connect_request(vpn, &info);
+    loop_once();
+
+    const auto first_end = vpn->postponement_window_end;
+    while (SteadyClock::now() < first_end) {
+        std::this_thread::sleep_for(Millis{10});
+    }
+    SteadyClock::add_time_shift(std::chrono::hours{1});
+    // The clock of the timer is coarser than this one
+    vpn_event_loop_exit(vpn->ev_loop.get(), Millis{50});
+    vpn_event_loop_run(vpn->ev_loop.get());
+    ASSERT_GT(vpn->postponement_window_end, first_end);
+    ASSERT_NE(nullptr, vpn->postponement_window_timer.get());
+    ASSERT_TRUE(vpn->client.holding_for_tunnel);
+    info.id = 2;
+    vpn_complete_connect_request(vpn, &info);
+    loop_once();
+    ASSERT_EQ(0, c.completed_connect_requests.size());
+
+    // The second one ends on time
+    run_past(vpn->postponement_window_end);
+    ASSERT_EQ(nullptr, vpn->postponement_window_timer.get());
+    ASSERT_FALSE(vpn->client.holding_for_tunnel);
+    ASSERT_EQ(2, c.completed_connect_requests.size());
+    for (const auto &request : c.completed_connect_requests) {
+        ASSERT_EQ(VPN_CA_FORCE_BYPASS, request.action) << request.id;
+    }
+}
+
+// A window longer than the period of the location update goes on through it, and the request then takes the tunnel.
+TEST_F(ConnectedVpnManagerTest, LongPostponementWindowOutlivesLocationUpdates) {
+    auto &c = test_mock::g_client;
+    c.reset();
+    vpn->client.kill_switch_on = false;
+    vpn->upstream_config->recovery.attempts = 100;
+    vpn->upstream_config->recovery.location_update_period_ms = 1;
+    vpn->upstream_config->recovery.postponement_window_ms = 60 * 1000;
+
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    const event *timer = vpn->postponement_window_timer.get();
+    ASSERT_NE(nullptr, timer);
+    VpnConnectionInfo info{.id = 1, .action = VPN_CA_DEFAULT};
+    vpn_complete_connect_request(vpn, &info);
+    loop_once();
+
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_NO_FATAL_FAILURE(fail_recovery_attempt()) << "attempt " << i;
+        ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY)) << "attempt " << i;
+        // The countdown goes on, it is not begun anew
+        ASSERT_EQ(timer, vpn->postponement_window_timer.get()) << "attempt " << i;
+        ASSERT_EQ(0, c.completed_connect_requests.size()) << "attempt " << i;
+    }
+
+    ASSERT_TRUE(wait_state(VPN_SS_RECOVERING));
+    vpn->selected_endpoint.emplace(vpn_endpoint_clone(ENDPOINTS.data()), std::nullopt);
+    vpn->client.endpoint_upstream = std::make_unique<TestUpstream>();
+    raise_client_event(vpn_client::EVENT_CONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_CONNECTED));
+    ASSERT_FALSE(vpn->client.holding_for_tunnel);
+    ASSERT_EQ(1, c.completed_connect_requests.size());
+    ASSERT_EQ(VPN_CA_DEFAULT, c.completed_connect_requests.back().action);
+    ASSERT_EQ(0, c.reset_connections.size());
+}
+
+// The network goes and returns inside the window: a request that waits already must not wait for a second one.
+TEST_F(ConnectedVpnManagerTest, PostponementWindowIsNotBegunAnewByTheNetwork) {
+    raise_client_event(vpn_client::EVENT_DISCONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    const event *timer = vpn->postponement_window_timer.get();
+    ASSERT_NE(nullptr, timer);
+    notify_network_change(VPN_NS_NOT_CONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_FOR_NETWORK));
+    notify_network_change(VPN_NS_CONNECTED);
+    ASSERT_TRUE(wait_state(VPN_SS_WAITING_RECOVERY));
+    ASSERT_EQ(timer, vpn->postponement_window_timer.get());
+    ASSERT_TRUE(vpn->client.holding_for_tunnel);
+}
+
+TEST_F(ConnectedVpnManagerTest, EachBreakHasItsOwnPostponementWindow) {
+    ASSERT_EQ(VPN_DEFAULT_POSTPONEMENT_WINDOW_MS, vpn->upstream_config->recovery.postponement_window_ms);
+    for (int i = 0; i < 2; ++i) {
+        raise_client_event(vpn_client::EVENT_DISCONNECTED);
+        ASSERT_TRUE(await_state_change(VPN_SS_WAITING_RECOVERY)) << "break " << i;
+        ASSERT_NE(nullptr, vpn->postponement_window_timer.get()) << "break " << i;
+        ASSERT_TRUE(await_state_change(VPN_SS_RECOVERING)) << "break " << i;
+        raise_client_event(vpn_client::EVENT_CONNECTED);
+        ASSERT_TRUE(await_state_change(VPN_SS_CONNECTED)) << "break " << i;
+        ASSERT_EQ(nullptr, vpn->postponement_window_timer.get()) << "break " << i;
+    }
 }
 
 TEST_F(ConnectedVpnManagerTest, Connected) {

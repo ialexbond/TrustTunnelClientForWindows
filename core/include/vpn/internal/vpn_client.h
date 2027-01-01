@@ -165,12 +165,20 @@ public:
 
     void on_network_change();
 
+    /**
+     * Make the user DNS proxy and the SOCKS listener it goes through anew, with the DNS servers of the profile.
+     * Must be called on the event loop, and never from a callback of a DNS client: it destroys that client.
+     * @return false if they could not be started: there is no user DNS proxy then, and the caller may try again later
+     */
+    bool restart_dns_proxy_listener();
+
     Fsm fsm;
     std::unique_ptr<Tunnel> tunnel = std::make_unique<Tunnel>(); // tunnel connections manager
     vpn_client::Parameters parameters = {};
     VpnListenerConfig listener_config = {};                    // common listener configuration
     vpn_client::EndpointConnectionConfig upstream_config = {}; // upstream configuration
     bool kill_switch_on = false;
+    bool holding_for_tunnel = false; // the session is lost, and whatever belongs into the tunnel waits for its return
     OwnSocketRegistry own_sockets; // the core's own connecting direct sockets, to recognise them looping into the TUN
     bool exclusions_tcp_early_ack_enabled = false;
     bool exclusions_preresolve_enabled = false;
@@ -199,6 +207,7 @@ public:
     SocketAddress socks_listener_address{}; // The address the SOCKS listener is bound to
     bool bypass_upstream_session_opened = false;
     bool in_disconnect = false;
+    bool connected_before = false; // a session with the endpoint has been open since the client was started
     VpnMode exclusions_mode = VPN_MODE_GENERAL;
 
     // One of these is handed off from the pinger. An upstream can then snatch it up.

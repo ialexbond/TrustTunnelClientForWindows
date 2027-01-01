@@ -1,0 +1,868 @@
+Subject: Requests for the site: pass the body on at once, keep the connection of a long one
+
+diff --git a/lib/src/downstream.rs b/lib/src/downstream.rs
+index 986c20a..c037a20 100644
+--- a/lib/src/downstream.rs
++++ b/lib/src/downstream.rs
+@@ -6,6 +6,7 @@ use bytes::Bytes;
+ use std::fmt::{Debug, Formatter};
+ use std::io;
+ use std::net::{IpAddr, SocketAddr};
++use std::sync::Weak;
+ 
+ #[derive(Debug, Hash, PartialEq, Eq)]
+ pub(crate) struct UdpDatagramMeta {
+@@ -113,6 +114,10 @@ pub(crate) trait Downstream: Send {
+ 
+     /// Get the domain name used for TLS session (SNI)
+     fn tls_domain(&self) -> &str;
++
++    /// Get the mark every running request for the reverse proxy holds, besides the downstream itself.
++    /// Such a request does not make [`Self::listen`] return.
++    fn site_requests(&self) -> Weak<()>;
+ }
+ 
+ impl Debug for UdpDatagram {
+diff --git a/lib/src/http1_codec.rs b/lib/src/http1_codec.rs
+index bc3e17e..2ea4e76 100644
+--- a/lib/src/http1_codec.rs
++++ b/lib/src/http1_codec.rs
+@@ -13,8 +13,10 @@ use std::sync::Arc;
+ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+ use tokio::sync::{mpsc, Notify};
+ 
+-pub(crate) const MAX_RAW_HEADERS_SIZE: usize = 1024;
+-pub(crate) const MAX_HEADERS_NUM: usize = 32;
++/// Browsers send more than 1 KiB as soon as a site has cookies, and sites answer with more
++pub(crate) const MAX_RAW_HEADERS_SIZE: usize = 16 * 1024;
++pub(crate) const MAX_HEADERS_NUM: usize = 64;
++const HEADERS_BUFFER_CAPACITY: usize = 1024;
+ 
+ pub(crate) struct Http1Codec<IO> {
+     state: State,
+@@ -94,7 +96,7 @@ where
+ 
+         Self {
+             state: State::WaitingRequest(WaitingRequest {
+-                buffer: BytesMut::with_capacity(MAX_RAW_HEADERS_SIZE),
++                buffer: BytesMut::with_capacity(HEADERS_BUFFER_CAPACITY),
+             }),
+             transport_stream,
+             download_rx,
+diff --git a/lib/src/http_downstream.rs b/lib/src/http_downstream.rs
+index 35b1893..832a091 100644
+--- a/lib/src/http_downstream.rs
++++ b/lib/src/http_downstream.rs
+@@ -16,7 +16,7 @@ use std::collections::LinkedList;
+ use std::io;
+ use std::io::ErrorKind;
+ use std::net::IpAddr;
+-use std::sync::Arc;
++use std::sync::{Arc, Weak};
+ 
+ const HEALTH_CHECK_AUTHORITY: &str = "_check";
+ const UDP_AUTHORITY: &str = "_udp2";
+@@ -34,6 +34,7 @@ pub(crate) struct HttpDownstream {
+     codec: Box<dyn HttpCodec>,
+     tls_domain: String,
+     request_demux: HttpDemux,
++    site_requests: Arc<()>,
+ }
+ 
+ struct TcpConnection {
+@@ -72,6 +73,7 @@ impl HttpDownstream {
+             context,
+             codec,
+             tls_domain,
++            site_requests: Arc::new(()),
+         }
+     }
+ }
+@@ -160,7 +162,9 @@ impl Downstream for HttpDownstream {
+                     log_id!(trace, stream_id, "HTTP downstream: reverse proxy request");
+                     tokio::spawn({
+                         let sni = self.tls_domain.clone();
++                        let running = self.site_requests.clone();
+                         async move {
++                            let _running = running;
+                             reverse_proxy::listen(
+                                 context,
+                                 Box::new(http_codec::stream_into_codec(stream, protocol)),
+@@ -201,6 +205,10 @@ impl Downstream for HttpDownstream {
+     fn tls_domain(&self) -> &str {
+         &self.tls_domain
+     }
++
++    fn site_requests(&self) -> Weak<()> {
++        Arc::downgrade(&self.site_requests)
++    }
+ }
+ 
+ macro_rules! impl_stream_id {
+diff --git a/lib/src/reverse_proxy.rs b/lib/src/reverse_proxy.rs
+index 00984bd..d23b845 100644
+--- a/lib/src/reverse_proxy.rs
++++ b/lib/src/reverse_proxy.rs
+@@ -1,11 +1,11 @@
+ use crate::forwarder::TcpConnector;
+ use crate::http_codec::HttpCodec;
+ use crate::net_utils::TcpDestination;
+-use crate::pipe::DuplexPipe;
++use crate::pipe::{DuplexPipe, SimplexPipe};
+ use crate::tcp_forwarder::TcpForwarder;
+ use crate::tls_demultiplexer::Protocol;
+-use crate::{core, forwarder, http1_codec, http_codec, log_id, log_utils, pipe, tunnel};
+-use bytes::{Buf, BufMut, BytesMut};
++use crate::{core, forwarder, http1_codec, http_codec, log_id, log_utils, net_utils, pipe, tunnel};
++use bytes::{Buf, BufMut, Bytes, BytesMut};
+ use std::io;
+ use std::io::ErrorKind;
+ use std::net::Ipv4Addr;
+@@ -14,6 +14,7 @@ use std::sync::Arc;
+ 
+ static ORIGINAL_PROTOCOL_HEADER: http::HeaderName =
+     http::HeaderName::from_static("x-original-protocol");
++static FORWARDED_FOR_HEADER: http::HeaderName = http::HeaderName::from_static("x-forwarded-for");
+ const H3_BUFFERED_BODY_LIMIT: usize = 2 * 1024 * 1024;
+ 
+ #[derive(Default)]
+@@ -21,6 +22,118 @@ struct SessionManager {
+     active_streams_num: AtomicUsize,
+ }
+ 
++/// How the body of a request goes to the server, which always gets HTTP/1.1
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum BodyFraming {
++    /// As many bytes as `Content-Length` says
++    Length(u64),
++    /// Everything an HTTP/1.1 client sends, its next requests over the same connection too
++    AsIs,
++    /// HTTP/2 and HTTP/3 do without a length, HTTP/1.1 needs chunks then
++    Chunked,
++}
++
++impl BodyFraming {
++    /// Returns [`None`] if the request has no body
++    fn of(request: &http_codec::RequestHeaders, protocol: Protocol) -> Option<Self> {
++        if let Some(length) = request.headers.get(http::header::CONTENT_LENGTH) {
++            let length = length.to_str().ok()?.trim().parse().ok()?;
++            return (length > 0).then_some(match protocol {
++                Protocol::Http1 => Self::AsIs,
++                Protocol::Http2 | Protocol::Http3 => Self::Length(length),
++            });
++        }
++        match protocol {
++            Protocol::Http1 => request
++                .headers
++                .contains_key(http::header::TRANSFER_ENCODING)
++                .then_some(Self::AsIs),
++            Protocol::Http2 | Protocol::Http3 => matches!(
++                request.method,
++                http::Method::POST | http::Method::PUT | http::Method::PATCH
++            )
++            .then_some(Self::Chunked),
++        }
++    }
++}
++
++/// The body of a request on its way to the server. Ends with the request.
++struct Upload(tokio::task::JoinHandle<()>);
++
++impl Upload {
++    fn start(
++        client_source: Box<dyn pipe::Source>,
++        server_sink: Box<dyn pipe::Sink>,
++        framing: BodyFraming,
++    ) -> Self {
++        Self(tokio::spawn(async move {
++            let _open = send_body(client_source, server_sink, framing).await;
++            std::future::pending::<()>().await
++        }))
++    }
++}
++
++impl Drop for Upload {
++    fn drop(&mut self) {
++        self.0.abort();
++    }
++}
++
++/// Returns both ends, which have to stay open until the response is through. Over HTTP/1.1 the codec
++/// closes the connection when nobody reads from the client any more, and a server may take the end of
++/// its input for a client that is gone.
++async fn send_body(
++    mut client_source: Box<dyn pipe::Source>,
++    server_sink: Box<dyn pipe::Sink>,
++    framing: BodyFraming,
++) -> (Box<dyn pipe::Source>, Option<Box<dyn pipe::Sink>>) {
++    let mut server_sink = Some(server_sink);
++    let mut left = match framing {
++        BodyFraming::Length(x) => x,
++        BodyFraming::AsIs | BodyFraming::Chunked => u64::MAX,
++    };
++    while left > 0 {
++        let (chunk, is_last) = match client_source.read().await {
++            Ok(pipe::Data::Chunk(x)) => (x, false),
++            Ok(pipe::Data::Eof) if framing == BodyFraming::Chunked => (Bytes::new(), true),
++            // The client is gone, and the server learns it from the end of the connection
++            Ok(pipe::Data::Eof) | Err(_) => return (client_source, None),
++        };
++        let received = chunk.len();
++        let body = chunk.slice(..usize::try_from(left).map_or(received, |x| x.min(received)));
++        left -= body.len() as u64;
++        if let Some(sink) = server_sink.as_mut() {
++            // A server that has answered already reads no further, and its response is on the way.
++            // The rest of the body is read and dropped then, so that the client gets to it.
++            if (is_last || !body.is_empty())
++                && send_body_chunk(sink.as_mut(), body, framing).await.is_err()
++            {
++                server_sink = None;
++            }
++        }
++        if is_last || client_source.consume(received).is_err() {
++            break;
++        }
++    }
++    (client_source, server_sink)
++}
++
++/// An empty chunk ends the body of [`BodyFraming::Chunked`]
++async fn send_body_chunk(
++    sink: &mut dyn pipe::Sink,
++    body: Bytes,
++    framing: BodyFraming,
++) -> io::Result<()> {
++    if framing != BodyFraming::Chunked {
++        return sink.write_all(body).await;
++    }
++    let mut chunk = BytesMut::with_capacity(body.len() + 20);
++    chunk.put(format!("{:x}\r\n", body.len()).as_bytes());
++    chunk.put(body);
++    chunk.put(&b"\r\n"[..]);
++    sink.write_all(chunk.freeze()).await
++}
++
+ pub(crate) async fn listen(
+     context: Arc<core::Context>,
+     mut codec: Box<dyn HttpCodec>,
+@@ -153,6 +266,35 @@ async fn handle_stream(
+         &ORIGINAL_PROTOCOL_HEADER,
+         http::HeaderValue::from_static(protocol.as_str()),
+     );
++    if !matches!(protocol, Protocol::Http1) {
++        // The first answer of the server is taken for the final one, and `100 Continue` is not
++        request_headers.headers.remove(http::header::EXPECT);
++    }
++    // What the client says about its address counts for nothing
++    request_headers.headers.remove(&FORWARDED_FOR_HEADER);
++    if let Ok(address) = request.client_address() {
++        let address = net_utils::unmap_ipv6(address).to_string();
++        if let Ok(address) = http::HeaderValue::try_from(address) {
++            request_headers
++                .headers
++                .insert(&FORWARDED_FOR_HEADER, address);
++        }
++    }
++    let body = BodyFraming::of(&request_headers, protocol);
++    if body.is_some() && !matches!(protocol, Protocol::Http1) {
++        // The server gets one request per connection, and the end of the connection is the end of an
++        // answer that names no length. While the body is open, the server does not see that end.
++        request_headers.headers.insert(
++            http::header::CONNECTION,
++            http::HeaderValue::from_static("close"),
++        );
++    }
++    if body == Some(BodyFraming::Chunked) {
++        request_headers.headers.insert(
++            http::header::TRANSFER_ENCODING,
++            http::HeaderValue::from_static("chunked"),
++        );
++    }
+ 
+     let encoded = http1_codec::encode_request(&request_headers);
+     log_id!(
+@@ -163,14 +305,23 @@ async fn handle_stream(
+     );
+     server_sink.write_all(encoded).await?;
+ 
++    // The body does not wait for the response: a server may need the whole request before it answers
++    let (_upload, idle) = match body {
++        Some(framing) => (
++            Some(Upload::start(request.finalize(), server_sink, framing)),
++            None,
++        ),
++        None => (None, Some((request, server_sink))),
++    };
++
+     let mut buffer = BytesMut::new();
+     let (response, chunk, is_chunked) = loop {
+-        match server_source.read().await? {
+-            pipe::Data::Chunk(chunk) => {
++        match server_source.read().await {
++            Ok(pipe::Data::Chunk(chunk)) => {
+                 server_source.consume(chunk.len())?;
+                 buffer.put(chunk);
+             }
+-            pipe::Data::Eof => {
++            Ok(pipe::Data::Eof) | Err(_) => {
+                 // Upstream closed before sending a valid HTTP response. Reply with 502
+                 // to avoid surfacing this as an H2 stream cancel to the client.
+                 return send_bad_gateway(respond, original_version);
+@@ -217,6 +368,10 @@ async fn handle_stream(
+         .and_then(|x| x.parse::<usize>().ok());
+     // H3 streaming is fragile in practice; buffer reasonably small bodies to avoid truncation.
+     if matches!(protocol, Protocol::Http3)
++        && !http_codec::response_has_no_body(
++            &request_headers.method,
++            Some(response.status.as_u16()),
++        )
+         && content_length.is_some_and(|x| x <= H3_BUFFERED_BODY_LIMIT)
+     {
+         let total = content_length.unwrap();
+@@ -404,20 +559,37 @@ async fn handle_stream(
+         return Ok(());
+     }
+ 
+-    let mut pipe = DuplexPipe::new(
+-        (
+-            pipe::SimplexDirection::Outgoing,
+-            request.finalize(),
+-            server_sink,
+-        ),
+-        (pipe::SimplexDirection::Incoming, server_source, client_sink),
+-        |_, _| (),
+-    );
+-
+-    match pipe
+-        .exchange(context.settings.tcp_connections_timeout)
++    let timeout = context.settings.tcp_connections_timeout;
++    let result = match idle {
++        Some((request, server_sink)) => {
++            DuplexPipe::new(
++                (
++                    pipe::SimplexDirection::Outgoing,
++                    request.finalize(),
++                    server_sink,
++                ),
++                (pipe::SimplexDirection::Incoming, server_source, client_sink),
++                |_, _| (),
++            )
++            .exchange(timeout)
++            .await
++        }
++        None => SimplexPipe::new(
++            server_source,
++            client_sink,
++            |_, _| (),
++            pipe::SimplexDirection::Incoming,
++        )
++        .exchange((), timeout)
+         .await
+-    {
++        .map_err(|e| e.io)
++        .and_then(|status| match status {
++            pipe::ExchangeOnceStatus::Finished(()) => Ok(()),
++            pipe::ExchangeOnceStatus::TimedOut(()) => Err(ErrorKind::TimedOut.into()),
++        }),
++    };
++
++    match result {
+         Ok(()) => Ok(()),
+         // HTTP/2 (and sometimes HTTP/3) can surface graceful stream closure
+         // as UnexpectedEof once the response has already been delivered.
+diff --git a/lib/src/tunnel.rs b/lib/src/tunnel.rs
+index a6c2aaa..ad2206c 100644
+--- a/lib/src/tunnel.rs
++++ b/lib/src/tunnel.rs
+@@ -127,12 +127,19 @@ impl Tunnel {
+     async fn listen_inner(&mut self) -> io::Result<()> {
+         loop {
+             log_id!(trace, self.id, "Tunnel waiting for request");
+-            let request = match tokio::time::timeout(
+-                self.context.settings.client_listener_timeout,
+-                self.downstream.listen(),
+-            )
+-            .await
+-            {
++            let site_requests = self.downstream.site_requests();
++            let listened = {
++                let timeout = self.context.settings.client_listener_timeout;
++                let mut listen = self.downstream.listen();
++                loop {
++                    match tokio::time::timeout(timeout, &mut listen).await {
++                        // A WebSocket or a long download from the site is no idle connection
++                        Err(_) if site_requests.strong_count() > 1 => (),
++                        x => break x,
++                    }
++                }
++            };
++            let request = match listened {
+                 Ok(Ok(None)) => {
+                     log_id!(debug, self.id, "Tunnel closed gracefully");
+                     return Ok(());
+diff --git a/lib/tests/reverse_proxy.rs b/lib/tests/reverse_proxy.rs
+index f83443f..05cb6f4 100644
+--- a/lib/tests/reverse_proxy.rs
++++ b/lib/tests/reverse_proxy.rs
+@@ -4,7 +4,7 @@ use http::{Request, Response};
+ use http_body_util::combinators::BoxBody;
+ use http_body_util::{BodyExt, StreamBody};
+ use hyper::body::Incoming;
+-use hyper_util::rt::TokioIo;
++use hyper_util::rt::{TokioExecutor, TokioIo};
+ use log::info;
+ use once_cell::sync::Lazy;
+ use ring::digest::{digest, SHA256};
+@@ -12,7 +12,8 @@ use std::convert::Infallible;
+ use std::future::Future;
+ use std::net::{Ipv4Addr, SocketAddr};
+ use std::time::Duration;
+-use tokio::net::TcpListener;
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::{TcpListener, TcpStream};
+ use trusttunnel::net_utils;
+ use trusttunnel::settings::{
+     Http1Settings, Http2Settings, ListenProtocolSettings, QuicSettings, ReverseProxySettings,
+@@ -182,6 +183,411 @@ async fn path_h1_private_network_disallowed() {
+     }
+ }
+ 
++const REQUEST_BODY_SIZE: usize = 300_000;
++
++fn request_body() -> Bytes {
++    (0..REQUEST_BODY_SIZE)
++        .map(|x| (x % 251) as u8)
++        .collect::<Vec<_>>()
++        .into()
++}
++
++/// A body whose length the client does not name
++fn body_in_pieces() -> BoxBody<Bytes, Infallible> {
++    let pieces = request_body()
++        .chunks(7_000)
++        .map(|x| Ok::<_, Infallible>(http_body::Frame::data(Bytes::copy_from_slice(x))))
++        .collect::<Vec<_>>();
++    box_body(StreamBody::new(stream::iter(pieces)))
++}
++
++fn body_in_one() -> BoxBody<Bytes, Infallible> {
++    box_body(http_body_util::Full::from(request_body()))
++}
++
++async fn send(
++    endpoint_address: &SocketAddr,
++    version: http::Version,
++    request: Request<BoxBody<Bytes, Infallible>>,
++) -> (http::response::Parts, Bytes) {
++    let alpn = (version == http::Version::HTTP_2).then_some(net_utils::HTTP2_ALPN.as_bytes());
++    let stream =
++        common::establish_tls_connection(common::MAIN_DOMAIN_NAME, endpoint_address, alpn).await;
++    let io = TokioIo::new(stream);
++    let response = if version == http::Version::HTTP_2 {
++        let (mut sender, connection) =
++            hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
++                .await
++                .unwrap();
++        tokio::spawn(connection);
++        sender.send_request(request).await.unwrap()
++    } else {
++        let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
++        tokio::spawn(connection);
++        sender.send_request(request).await.unwrap()
++    };
++    let (parts, body) = response.into_parts();
++    (parts, body.collect().await.unwrap().to_bytes())
++}
++
++fn post(endpoint_address: &SocketAddr, body: BoxBody<Bytes, Infallible>) -> RequestWithBody {
++    Request::post(format!(
++        "https://{}:{}/hello/post",
++        common::MAIN_DOMAIN_NAME,
++        endpoint_address.port()
++    ))
++    .header(http::header::HOST, common::MAIN_DOMAIN_NAME)
++    .header("x-forwarded-for", "198.51.100.7")
++    .body(body)
++    .unwrap()
++}
++
++type RequestWithBody = Request<BoxBody<Bytes, Infallible>>;
++
++/// Runs `client` against an endpoint in front of `server`, which gets one connection
++async fn with_server<S, C, F>(
++    server: impl FnOnce(TcpStream) -> S,
++    client: impl FnOnce(SocketAddr) -> C,
++) -> F
++where
++    S: Future<Output = ()>,
++    C: Future<Output = F>,
++{
++    with_server_and_timeout(Settings::default_client_listener_timeout(), server, client).await
++}
++
++async fn with_server_and_timeout<S, C, F>(
++    listener_timeout: Duration,
++    server: impl FnOnce(TcpStream) -> S,
++    client: impl FnOnce(SocketAddr) -> C,
++) -> F
++where
++    S: Future<Output = ()>,
++    C: Future<Output = F>,
++{
++    common::set_up_logger();
++    let endpoint_address = common::make_endpoint_address();
++    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++    let server_address = listener.local_addr().unwrap();
++    let server = async {
++        server(listener.accept().await.unwrap().0).await;
++        std::future::pending::<()>().await
++    };
++    let client = async {
++        tokio::time::sleep(Duration::from_secs(1)).await;
++        client(endpoint_address).await
++    };
++    tokio::select! {
++        _ = run_endpoint_with_timeout(
++            &endpoint_address,
++            &server_address,
++            true,
++            listener_timeout,
++        ) => unreachable!(),
++        _ = server => unreachable!(),
++        x = client => x,
++        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("Timed out"),
++    }
++}
++
++/// Answers with the body as soon as it has the whole of it, and says whom it takes for the client
++async fn echo_server(socket: TcpStream) {
++    async fn handler(
++        request: Request<Incoming>,
++    ) -> Result<Response<BoxBody<Bytes, Infallible>>, hyper::Error> {
++        let (parts, body) = request.into_parts();
++        let body = body.collect().await?.to_bytes();
++        let addresses = parts.headers.get_all("x-forwarded-for").iter();
++        let addresses = addresses.map(|x| x.to_str().unwrap()).collect::<Vec<_>>();
++        Ok(Response::builder()
++            .header("x-seen-address", addresses.join("|"))
++            .body(box_body(http_body_util::Full::from(body)))
++            .unwrap())
++    }
++    let _ = hyper::server::conn::http1::Builder::new()
++        .serve_connection(TokioIo::new(socket), hyper::service::service_fn(handler))
++        .await;
++}
++
++fn assert_echo((response, body): (http::response::Parts, Bytes)) {
++    assert_eq!(response.status, http::StatusCode::OK);
++    assert_eq!(response.headers["x-seen-address"], "127.0.0.1");
++    assert_eq!(body.len(), REQUEST_BODY_SIZE);
++    assert!(body == request_body(), "another body");
++}
++
++macro_rules! body_reaches_a_server_that_waits_for_it {
++    ($($name:ident: $version:expr, $body:expr,)*) => {
++    $(
++        #[tokio::test]
++        async fn $name() {
++            assert_echo(with_server(echo_server, |address| async move {
++                send(&address, $version, post(&address, $body)).await
++            }).await);
++        }
++    )*
++    }
++}
++
++body_reaches_a_server_that_waits_for_it! {
++    post_h1: http::Version::HTTP_11, body_in_one(),
++    post_h1_chunked: http::Version::HTTP_11, body_in_pieces(),
++    post_h2: http::Version::HTTP_2, body_in_one(),
++    post_h2_without_length: http::Version::HTTP_2, body_in_pieces(),
++}
++
++#[tokio::test]
++async fn client_that_expects_continue() {
++    for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
++        let echo = with_server(echo_server, |address| async move {
++            let mut request = post(&address, body_in_one());
++            request
++                .headers_mut()
++                .insert(http::header::EXPECT, "100-continue".parse().unwrap());
++            send(&address, version, request).await
++        });
++        assert_echo(echo.await);
++    }
++}
++
++#[tokio::test]
++async fn post_h3() {
++    let echo = with_server(echo_server, |address| async move {
++        let mut session =
++            common::Http3Session::connect(&address, common::MAIN_DOMAIN_NAME, None).await;
++        let mut request = post(&address, body_in_one());
++        request.headers_mut().remove(http::header::HOST);
++        request
++            .headers_mut()
++            .insert(http::header::CONTENT_LENGTH, REQUEST_BODY_SIZE.into());
++        session.exchange(request).await
++    });
++    assert_echo(echo.await);
++}
++
++/// Reads the head of a request and leaves the rest in the connection
++async fn read_head(socket: &mut TcpStream) -> String {
++    let mut head = Vec::new();
++    while !head.ends_with(b"\r\n\r\n") {
++        head.push(socket.read_u8().await.unwrap());
++    }
++    String::from_utf8(head).unwrap()
++}
++
++#[tokio::test]
++async fn answer_before_the_end_of_the_body() {
++    for version in [http::Version::HTTP_11, http::Version::HTTP_2] {
++        let (response, body) = with_server(
++            |mut socket| async move {
++                read_head(&mut socket).await;
++                let answer = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\n\r\nbig";
++                socket.write_all(answer.as_bytes()).await.unwrap();
++                // Nobody reads the body
++                std::future::pending::<()>().await
++            },
++            |address| async move { send(&address, version, post(&address, body_in_one())).await },
++        )
++        .await;
++        assert_eq!(response.status, http::StatusCode::PAYLOAD_TOO_LARGE);
++        assert_eq!(body, "big");
++    }
++}
++
++#[tokio::test]
++async fn upgraded_connection() {
++    upgraded_connection_with_pauses(Settings::default_client_listener_timeout(), Duration::ZERO)
++        .await;
++}
++
++#[tokio::test]
++async fn upgraded_connection_outlives_the_listener_timeout() {
++    upgraded_connection_with_pauses(Duration::from_secs(1), Duration::from_millis(2_500)).await;
++}
++
++async fn upgraded_connection_with_pauses(listener_timeout: Duration, pause: Duration) {
++    with_server_and_timeout(
++        listener_timeout,
++        |mut socket| async move {
++            let head = read_head(&mut socket).await.to_lowercase();
++            assert!(head.contains("upgrade: websocket"), "{head}");
++            assert!(!head.contains("transfer-encoding"), "{head}");
++            let answer = "HTTP/1.1 101 Switching Protocols\r\n\
++                Connection: Upgrade\r\nUpgrade: websocket\r\n\r\nfirst";
++            socket.write_all(answer.as_bytes()).await.unwrap();
++            let (mut rx, mut tx) = socket.split();
++            tokio::io::copy(&mut rx, &mut tx).await.unwrap();
++        },
++        |address| async move {
++            let mut stream =
++                common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &address, None).await;
++            let request = format!(
++                "GET /hello/ws HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\n\
++                Upgrade: websocket\r\n\r\n",
++                common::MAIN_DOMAIN_NAME
++            );
++            stream.write_all(request.as_bytes()).await.unwrap();
++            let mut head = Vec::new();
++            while !head.ends_with(b"\r\n\r\nfirst") {
++                head.push(stream.read_u8().await.unwrap());
++            }
++            assert!(head.starts_with(b"HTTP/1.1 101 "));
++            for message in ["one", "another"] {
++                tokio::time::sleep(pause).await;
++                stream.write_all(message.as_bytes()).await.unwrap();
++                let mut echo = vec![0; message.len()];
++                stream.read_exact(&mut echo).await.unwrap();
++                assert_eq!(echo, message.as_bytes());
++            }
++        },
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn connection_without_requests_ends_at_the_listener_timeout() {
++    with_server_and_timeout(Duration::from_secs(1), echo_server, |address| async move {
++        let alpn = Some(net_utils::HTTP2_ALPN.as_bytes());
++        let stream =
++            common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &address, alpn).await;
++        let (mut sender, connection) =
++            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
++                .await
++                .unwrap();
++        let connection = tokio::spawn(connection);
++        let request = post(&address, body_in_one());
++        let response = sender.send_request(request).await.unwrap();
++        response.into_body().collect().await.unwrap();
++        // The client keeps the connection, the server ends it
++        let _ = connection.await.unwrap();
++        drop(sender);
++    })
++    .await;
++}
++
++/// Answers without a length or a body, and keeps the connection unless it is asked not to
++async fn server_without_answer(socket: TcpStream) {
++    async fn handler(request: Request<Incoming>) -> Result<Response<String>, hyper::Error> {
++        request.into_body().collect().await?;
++        let answer = Response::builder().status(http::StatusCode::NO_CONTENT);
++        Ok(answer.body(String::new()).unwrap())
++    }
++    let _ = hyper::server::conn::http1::Builder::new()
++        .serve_connection(TokioIo::new(socket), hyper::service::service_fn(handler))
++        .await;
++}
++
++#[tokio::test]
++async fn answer_without_a_body() {
++    let (response, body) = with_server(server_without_answer, |address| async move {
++        send(
++            &address,
++            http::Version::HTTP_2,
++            post(&address, body_in_one()),
++        )
++        .await
++    })
++    .await;
++    assert_eq!(response.status, http::StatusCode::NO_CONTENT);
++    assert!(body.is_empty());
++}
++
++#[tokio::test]
++async fn several_requests_over_one_http1_connection() {
++    with_server(server_without_answer, |address| async move {
++        let stream =
++            common::establish_tls_connection(common::MAIN_DOMAIN_NAME, &address, None).await;
++        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
++            .await
++            .unwrap();
++        tokio::spawn(connection);
++        for _ in 0..3 {
++            sender.ready().await.unwrap();
++            let request = post(&address, body_in_one());
++            let response = sender.send_request(request).await.unwrap();
++            assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
++        }
++    })
++    .await;
++}
++
++#[tokio::test]
++async fn server_that_resets_the_connection() {
++    let (response, _) = with_server(
++        |socket| async move {
++            // Closed with a request that nobody has read, the connection ends in a reset
++            socket.readable().await.unwrap();
++        },
++        |address| async move {
++            send(
++                &address,
++                http::Version::HTTP_2,
++                post(&address, body_in_one()),
++            )
++            .await
++        },
++    )
++    .await;
++    assert_eq!(response.status, http::StatusCode::BAD_GATEWAY);
++}
++
++#[tokio::test]
++async fn head_h3() {
++    let (response, body) = with_server(
++        |mut socket| async move {
++            let head = read_head(&mut socket).await;
++            assert!(head.starts_with("HEAD "), "{head}");
++            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
++            socket.write_all(answer.as_bytes()).await.unwrap();
++        },
++        |address| async move {
++            let mut session =
++                common::Http3Session::connect(&address, common::MAIN_DOMAIN_NAME, None).await;
++            let request = Request::head(format!(
++                "https://{}:{}/hello/head",
++                common::MAIN_DOMAIN_NAME,
++                address.port()
++            ))
++            .body(common::EmptyBody::new())
++            .unwrap();
++            session.exchange(request).await
++        },
++    )
++    .await;
++    assert_eq!(response.status, http::StatusCode::OK);
++    assert!(body.is_empty());
++}
++
++#[tokio::test]
++async fn long_heads() {
++    let long = "x".repeat(6_000);
++    let head = with_server(
++        |mut socket| {
++            let long = long.clone();
++            async move {
++                let head = read_head(&mut socket).await;
++                assert!(head.contains(&long));
++                // In two pieces, as a slow server sends it
++                let head = format!("HTTP/1.1 200 OK\r\nX-Long: {long}\r\n");
++                socket.write_all(head.as_bytes()).await.unwrap();
++                tokio::time::sleep(Duration::from_millis(200)).await;
++                let rest = "Content-Length: 2\r\n\r\nok";
++                socket.write_all(rest.as_bytes()).await.unwrap();
++                std::future::pending::<()>().await
++            }
++        },
++        |address| {
++            let mut request = post(&address, body_in_one());
++            request
++                .headers_mut()
++                .insert(http::header::COOKIE, long.parse().unwrap());
++            async move { send(&address, http::Version::HTTP_11, request).await }
++        },
++    )
++    .await;
++    assert_eq!(head.0.headers["x-long"].len(), long.len());
++    assert_eq!(head.1, "ok");
++}
++
+ fn assert_body_matches(body: &Bytes) {
+     assert_eq!(body.len(), RESPONSE_BODY.len(), "response length mismatch");
+     let expected_hash = digest(&SHA256, RESPONSE_BODY.as_ref());
+@@ -292,6 +698,21 @@ async fn run_endpoint(
+     endpoint_address: &SocketAddr,
+     proxy_address: &SocketAddr,
+     allow_private_network_connections: bool,
++) {
++    run_endpoint_with_timeout(
++        endpoint_address,
++        proxy_address,
++        allow_private_network_connections,
++        Settings::default_client_listener_timeout(),
++    )
++    .await
++}
++
++async fn run_endpoint_with_timeout(
++    endpoint_address: &SocketAddr,
++    proxy_address: &SocketAddr,
++    allow_private_network_connections: bool,
++    listener_timeout: Duration,
+ ) {
+     let settings = Settings::builder()
+         .listen_address(endpoint_address)
+@@ -310,6 +731,8 @@ async fn run_endpoint(
+                 .unwrap(),
+         )
+         .allow_private_network_connections(allow_private_network_connections)
++        .client_listener_timeout(listener_timeout)
++        .connection_establishment_timeout(Duration::from_secs(1))
+         .build()
+         .unwrap();
+ 

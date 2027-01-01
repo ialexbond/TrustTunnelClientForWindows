@@ -1,18 +1,23 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { StrictMode, createElement, type ReactNode } from "react";
 import { render, renderHook, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import i18n from "../i18n";
 import { SnackBarProvider, useSnackBar } from "../ui/SnackBarContext";
-import { useSecretMigrationNotice } from "./useSecretMigrationNotice";
+import { SECOND_LOOK_AFTER_MS, UNREAD_KEY, useSecretMigrationNotice } from "./useSecretMigrationNotice";
 
 const WARNING = "SECRET_MIGRATION_INCOMPLETE|vpn=2,ssh=0,cause=SECRET_FOLDER_UNSAFE";
+/** The old Windows password store could not be read; 1312 is what Windows says without a logon session. */
+const UNREAD = "SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=1,cause=SECRET_CM_LIST_FAILED,os=1312";
 
-function mockBackend(result: string | null | Error) {
+type Answer = string | null | Error;
+
+function mockBackend(result: Answer, second: Answer = null) {
   vi.mocked(invoke).mockImplementation(((cmd: string) => {
-    if (cmd === "take_secret_migration_warning") {
-      return result instanceof Error ? Promise.reject(result) : Promise.resolve(result);
-    }
+    const answer = (value: Answer) =>
+      value instanceof Error ? Promise.reject(value) : Promise.resolve(value);
+    if (cmd === "take_secret_migration_warning") return answer(result);
+    if (cmd === "retry_ssh_secret_migration") return answer(second);
     return Promise.resolve(undefined);
   }) as unknown as typeof invoke);
 }
@@ -24,16 +29,17 @@ const logLines = () =>
 describe("useSecretMigrationNotice (D-05)", () => {
   beforeEach(() => {
     vi.mocked(invoke).mockReset();
+    localStorage.clear();
   });
 
-  it("pushes one calm warning with the string as copyable detail and logs the code head only", async () => {
+  it("pushes one calm warning with the string as copyable detail and logs the same string", async () => {
     mockBackend(WARNING);
     const push = vi.fn();
     renderHook(() => useSecretMigrationNotice(push));
     await waitFor(() => expect(push).toHaveBeenCalledTimes(1));
     expect(push).toHaveBeenCalledWith(i18n.t("secrets.migration_failed"), "warning", { detail: WARNING });
     expect(logLines()).toEqual([
-      expect.objectContaining({ message: "secrets.migration.failed code=SECRET_MIGRATION_INCOMPLETE" }),
+      expect.objectContaining({ message: `secrets.migration.failed code=${WARNING} try=1` }),
     ]);
     expect(logLines()[0].details).toBeUndefined();
   });
@@ -64,6 +70,7 @@ describe("useSecretMigrationNotice (D-05)", () => {
     "SECRET_MIGRATION_INCOMPLETE|vpn=1,ssh=0,cause=C:\\Users\\x",
     "SECRET_MIGRATION_INCOMPLETE|vpn=1,ssh=0,cause=BAD_CODE hunter2",
     "SECRET_MIGRATION_INCOMPLETE|vpn=1,ssh=0,cause=OK\nC:\\Users\\x\\profile.toml",
+    "SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=1,cause=SECRET_CM_LIST_FAILED,os=hunter2",
     "password=hunter2 at C:\\Users\\x",
   ])("shows only the code head as detail for an unexpected string %j", async (odd) => {
     mockBackend(odd);
@@ -74,7 +81,7 @@ describe("useSecretMigrationNotice (D-05)", () => {
       detail: "SECRET_MIGRATION_INCOMPLETE",
     });
     const logged = JSON.stringify(logLines());
-    expect(logged).toContain("secrets.migration.failed code=SECRET_MIGRATION_INCOMPLETE");
+    expect(logged).toContain("secrets.migration.failed code=SECRET_MIGRATION_INCOMPLETE try=1");
     expect(logged).not.toContain("Users");
     expect(logged).not.toContain("hunter2");
   });
@@ -102,5 +109,88 @@ describe("useSecretMigrationNotice (D-05)", () => {
     expect(item).toHaveAttribute("aria-live", "polite");
     expect(screen.getByRole("button", { name: i18n.t("errors.copy_details") })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+// SECRETS-NOTICE-01: seconds after the sign-in Windows may refuse to list its old password store.
+// The user read that as "my passwords are not protected", although none was left to move.
+describe("useSecretMigrationNotice, an old store that could not be read", () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    localStorage.clear();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const start = async () => {
+    const push = vi.fn();
+    renderHook(() => useSecretMigrationNotice(push));
+    await vi.advanceTimersByTimeAsync(SECOND_LOOK_AFTER_MS - 1);
+    expect(calls("retry_ssh_secret_migration")).toHaveLength(0);
+    expect(push).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls("retry_ssh_secret_migration")).toHaveLength(1);
+    return push;
+  };
+  const messages = () => logLines().map((line) => line.message);
+
+  it("looks again a little later and stays silent when that works", async () => {
+    localStorage.setItem(UNREAD_KEY, "true");
+    mockBackend(UNREAD);
+    const push = await start();
+    expect(push).not.toHaveBeenCalled();
+    expect(messages()).toEqual([
+      `secrets.migration.failed code=${UNREAD} try=1`,
+      "secrets.migration.second_look_ok",
+    ]);
+    expect(localStorage.getItem(UNREAD_KEY)).toBeNull();
+  });
+
+  it("tells the user only when the start before it failed the same way", async () => {
+    mockBackend(UNREAD, UNREAD);
+    const first = await start();
+    expect(first).not.toHaveBeenCalled();
+    expect(messages()).toEqual([
+      `secrets.migration.failed code=${UNREAD} try=1`,
+      `secrets.migration.failed code=${UNREAD} try=2`,
+    ]);
+
+    vi.mocked(invoke).mockClear();
+    const second = await start();
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledWith(i18n.t("secrets.old_store_unread"), "warning", {
+      detail: UNREAD,
+    });
+  });
+
+  it("forgets the failed start once the store could be read", async () => {
+    localStorage.setItem(UNREAD_KEY, "true");
+    mockBackend(null);
+    renderHook(() => useSecretMigrationNotice(vi.fn()));
+    await vi.advanceTimersByTimeAsync(SECOND_LOOK_AFTER_MS);
+    expect(calls("retry_ssh_secret_migration")).toHaveLength(0);
+    expect(localStorage.getItem(UNREAD_KEY)).toBeNull();
+  });
+
+  it("tells at once when the second look finds a password that stayed in the old store", async () => {
+    const stayed = "SECRET_MIGRATION_INCOMPLETE|vpn=0,ssh=1,cause=SECRET_WRITE_FAILED";
+    mockBackend(UNREAD, stayed);
+    const push = await start();
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith(i18n.t("secrets.migration_failed"), "warning", {
+      detail: stayed,
+    });
+    expect(localStorage.getItem(UNREAD_KEY)).toBeNull();
+  });
+
+  it("does not wait when a VPN password failed as well", async () => {
+    mockBackend("SECRET_MIGRATION_INCOMPLETE|vpn=1,ssh=1,cause=SECRET_CM_LIST_FAILED,os=5");
+    const push = vi.fn();
+    renderHook(() => useSecretMigrationNotice(push));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push.mock.calls[0][0]).toBe(i18n.t("secrets.migration_failed"));
   });
 });

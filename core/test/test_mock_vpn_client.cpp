@@ -90,3 +90,7 @@ void VpnClient::update_bypass_ip_availability() {
 
 void VpnClient::on_network_change() {
 }
+
+bool VpnClient::restart_dns_proxy_listener() {
+    return true;
+}

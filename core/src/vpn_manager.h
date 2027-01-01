@@ -48,6 +48,8 @@ struct RecoveryInfo {
         bool no_network = false;                                           // the last ping has found no way out
     } time;
     uint32_t attempts = 0;
+    // Not a part of `time`, which starts over when the location is refreshed in the middle of a recovery
+    bool postponement_window_armed = false;
     event_loop::AutoTaskId task;
 };
 
@@ -134,9 +136,13 @@ struct Vpn {
     std::vector<ConnectRequestResult> postponed_requests;
 
     // This timer counts down the time during which connect requests can be postponed.
-    // It is started when recovery starts and reset when recovery is done.
-    // If it expires before recovery is done, all postponed connect requests are bypassed.
+    // It is started once, when recovery starts, and reset when recovery is done. Only a sleep of the computer in the
+    // meantime makes it start over.
+    // If it expires before recovery is done, all postponed connect requests are bypassed (or rejected if the kill
+    // switch is on), and so are the new ones until the end of the recovery.
     DeclPtr<event, &event_free> postponement_window_timer;
+    // When the timer above has to fire. One that fires much later has been overtaken by a sleep of the computer.
+    SteadyClock::time_point postponement_window_end{};
 
     /**
      * Protects `executor_thread`/`ev_loop` and serializes control operations, except that `vpn_listen()` and

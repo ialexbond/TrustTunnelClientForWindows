@@ -167,6 +167,9 @@ struct Tunnel {
 
     bool update_dns_handler_parameters();
 
+    /** Make the system DNS proxies anew. Unlike `on_network_change()`, leaves the verdict on direct IPv6 alone. */
+    void restart_system_dns_proxy();
+
     void on_network_change();
 
     /**

@@ -2444,6 +2444,12 @@ bool Tunnel::update_dns_handler_parameters() {
     return this->dns_handler->update_parameters(std::move(*parameters));
 }
 
+void Tunnel::restart_system_dns_proxy() {
+    if (this->dns_handler) {
+        this->dns_handler->restart_system_dns_proxy();
+    }
+}
+
 void Tunnel::on_bypass_availability_recomputed() {
     // A recompute replaced the availability the loop verdict was written into, so the verdict is void, and so is
     // the backoff that followed it.

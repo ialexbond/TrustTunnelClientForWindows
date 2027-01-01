@@ -135,6 +135,9 @@ private:
     static int send_data_callback(ServerUpstream *upstream, uint64_t stream_id, U8View data);
     static void consume_callback(ServerUpstream *upstream, uint64_t stream_id, size_t size);
     void report_health_check_error(bool need_result, VpnError error);
+    /** Every connection is asked anew whether it may send */
+    void report_can_send();
+    void report_udp_can_send();
 };
 
 } // namespace ag

@@ -536,6 +536,8 @@ std::optional<TrustTunnelConfig> TrustTunnelConfig::build_config(const toml::tab
         errlog(g_logger, "Unexpected connect_retry: {}", streamable_to_string(config["connect_retry"]));
         return std::nullopt;
     }
+    // A wrong value is no reason to stay without a connection
+    result.postponement_window_ms = config["postponement_window_ms"].value_or<uint32_t>(0);
     if (const auto *x = config["killswitch_allow_ports"].as_array(); x != nullptr) {
         for (const auto &a : *x) {
             if (const auto *i = a.as_integer()) {

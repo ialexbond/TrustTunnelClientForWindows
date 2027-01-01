@@ -12,11 +12,28 @@
 /// Deliberately a WARNING-style gate, mirroring `vpn_connect`'s captive-network
 /// philosophy (cross-AI: never PERMANENTLY block a connect — corporate / captive nets
 /// can block the gateway while still allowing the VPN). The frontend uses this only to
-/// WAIT a BOUNDED time for the network to come up, then connects regardless. Returns
-/// `true` when the adapter looks online, `false` otherwise.
+/// WAIT a BOUNDED time for the network to come up, then connects regardless, unless the PC
+/// has no way out at all (`network_way_out`): then it waits on. Returns `true` when the
+/// adapter looks online, `false` otherwise.
 #[tauri::command]
 pub async fn network_ready() -> bool {
     crate::connectivity::check_adapter_online().await
+}
+
+/// AUTOCONNECT-NO-NET-01: is there a way out that a core would take? The core looks once, at its
+/// start, and ends where it finds none, so a connect without one can only fail. The automatic
+/// connect asks this when `network_ready` kept saying no: with a way out it connects anyway (a
+/// captive network, a router that does not answer), without one it goes on waiting.
+/// `config_path` is the profile it is going to connect: a server in the home network, or behind a
+/// route of its own, is reached without a way out to anywhere else.
+#[tauri::command]
+pub async fn network_way_out(config_path: Option<String>) -> bool {
+    let ask = move || {
+        crate::connectivity::core_finds_a_way_out()
+            || config_path.is_some_and(|path| crate::commands::ping::server_is_within_reach(&path))
+    };
+    // A question that could not be asked is no reason to wait.
+    tokio::task::spawn_blocking(ask).await.unwrap_or(true)
 }
 
 /// Run a simple speed test using Cloudflare endpoints.
@@ -164,13 +181,6 @@ impl HealthCheckResult {
     }
 }
 
-/// Install the aws-lc-rs provider best-effort (an already installed default is fine) and return
-/// the process default.
-fn crypto_provider() -> Option<Arc<CryptoProvider>> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    CryptoProvider::get_default().cloned()
-}
-
 enum Mode {
     Skip {
         schemes: Vec<SignatureScheme>,
@@ -208,7 +218,7 @@ impl HealthVerifier {
     ) -> Result<Self, &'static str> {
         let verify_name =
             ServerName::try_from(verify_name.to_string()).map_err(|_| CODE_PROFILE_UNREADABLE)?;
-        let provider = crypto_provider().ok_or(CODE_TLS_UNTRUSTED)?;
+        let provider = crate::tls_provider::provider();
         let pinned_pem = pinned_pem.filter(|p| !p.trim().is_empty());
         let mode = if skip_verification {
             Mode::Skip {
@@ -536,9 +546,7 @@ async fn probe_address(profile: &EndpointProfile, addr: &str) -> Attempt {
         Err(code) => return Attempt::Failed(code),
     };
     let kind = verifier.kind();
-    let Some(provider) = crypto_provider() else {
-        return Attempt::Failed(CODE_TLS_UNTRUSTED);
-    };
+    let provider = crate::tls_provider::provider();
     let Ok(config) = build_client_config(Arc::new(verifier), provider) else {
         return Attempt::Failed(CODE_TLS_UNTRUSTED);
     };
@@ -1014,7 +1022,7 @@ addresses = [\"{}\", \"{}\"]
 
     #[test]
     fn the_client_config_offers_no_alpn() {
-        let provider = crypto_provider().unwrap();
+        let provider = crate::tls_provider::provider();
         let verifier = Arc::new(HealthVerifier::new(true, None, "health.test").unwrap());
         let config = build_client_config(verifier, provider).unwrap();
         assert!(config.alpn_protocols.is_empty());

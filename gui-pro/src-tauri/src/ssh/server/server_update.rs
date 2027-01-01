@@ -8,8 +8,9 @@
 //! through the VPN of this very server. The script leaves its answer in a file, and the app
 //! comes back for it.
 //!
-//! Settings, users and certificates stay as they are. After a success a server set up by an older
-//! app also gets the hook that loads a renewed certificate (`run_update`).
+//! Users, certificates and what somebody has set by hand stay as they are. A server set up by an
+//! older app gets the HTTP/2 windows of today with the change, and after a success the hook that
+//! loads a renewed certificate (`run_update`).
 //!
 //! The steps go to the window as `update-protocol-step` events. Their seven keys are a contract
 //! with `useUpdateProgress.ts`. An event carries a step, a number and a code, never a path or a
@@ -477,6 +478,7 @@ async fn run_update(
     app: &tauri::AppHandle,
     params: SshParams,
     version: &str,
+    seen: Step<'_>,
 ) -> Result<(), String> {
     let handle = params.connect_with_app(app.clone()).await?;
     let again = app.clone();
@@ -498,8 +500,14 @@ async fn run_update(
         if matches!(key, "restart" | "verify") {
             restart::note_restart();
         }
-        emit_update_step(app, key, status, percent, "");
+        seen(key, status, percent);
     };
+    // Before the change, so that its one restart applies them. Every program reads these settings,
+    // and when the change fails they wait for the next start.
+    session
+        .run(crate::ssh::deploy::speed_refresh(), &|_| {})
+        .await
+        .ok();
     let result = replace(&session, &program, &step).await;
     if result.is_ok() {
         // A server set up by an older app gets this repair on the way.
@@ -525,6 +533,29 @@ static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// the run for good.
 const LONGEST_RUN: Duration = Duration::from_secs(30 * 60);
 
+async fn update_alone(
+    app: &tauri::AppHandle,
+    params: SshParams,
+    version: &str,
+    seen: Step<'_>,
+) -> Result<(), String> {
+    match RUNNING.try_lock() {
+        Ok(_alone) => tokio::time::timeout(LONGEST_RUN, run_update(app, params, version, seen))
+            .await
+            .unwrap_or_else(|_| Err(UNKNOWN.into())),
+        Err(_) => Err(BUSY.into()),
+    }
+}
+
+/// The app's own build, as a step of another change of the panel. The window of the update hears
+/// nothing of it.
+pub(super) async fn put_own_program(
+    app: &tauri::AppHandle,
+    params: SshParams,
+) -> Result<(), String> {
+    update_alone(app, params, OWN_VERSION, &|_, _, _| {}).await
+}
+
 /// Replace the server program by `target_version`. There is no cancel: until the change nothing
 /// has happened, and after it the server finishes by itself within a minute.
 pub async fn update_sidecar(
@@ -534,12 +565,10 @@ pub async fn update_sidecar(
 ) -> Result<(), String> {
     validate_version(&target_version)?;
     let version = target_version.trim_start_matches('v');
-    let result = match RUNNING.try_lock() {
-        Ok(_alone) => tokio::time::timeout(LONGEST_RUN, run_update(app, params, version))
-            .await
-            .unwrap_or_else(|_| Err(UNKNOWN.into())),
-        Err(_) => Err(BUSY.into()),
+    let seen = |key: &str, status: &str, percent: u32| {
+        emit_update_step(app, key, status, percent, "");
     };
+    let result = update_alone(app, params, version, &seen).await;
     match &result {
         Ok(()) => emit_update_step(app, "complete", "completed", 100, ""),
         Err(code) => emit_update_step(app, "complete", "failed", 100, code),

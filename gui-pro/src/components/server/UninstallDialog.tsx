@@ -194,12 +194,20 @@ export function UninstallDialog({
               />
             )}
 
-            {/* MTProto — offered ONLY when detected AND snapshot-proves-ours (D-05). */}
+            {/* The Telegram proxy — offered ONLY when detected AND ours (D-05). One with WEB alone
+                cannot stay without the protocol, so its row is fixed (phase 47). */}
             {detected.mtproto && (
               <Checkbox
-                checked={selection.mtproto}
+                checked={detected.web === "alone" || selection.mtproto}
+                disabled={detected.web === "alone"}
                 onChange={(v) => setField("mtproto", v)}
-                label={t("server.uninstall.components.mtproto")}
+                label={t(
+                  detected.web === "with_mtproto"
+                    ? "server.uninstall.components.mtproto_with_web"
+                    : detected.web === "unread"
+                      ? "server.uninstall.components.mtproto_web_unread"
+                      : "server.uninstall.components.mtproto",
+                )}
               />
             )}
           </div>

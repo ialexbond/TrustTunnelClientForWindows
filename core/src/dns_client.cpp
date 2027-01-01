@@ -71,7 +71,7 @@ void ag::DnsClient::udp_socket_handler(void *arg, UdpSocketEvent what, void *dat
             if (ret < 0) {
                 int error = evutil_socket_geterror(udp_socket_get_fd(self->m_udp_socket.get()));
                 if (error && !AG_ERR_IS_EAGAIN(error)) {
-                    log_client(self, dbg, "recv(): ({}) {}", error, evutil_socket_error_to_string(error));
+                    self->note_udp_trouble("in", error, self->m_udp_in_troubles);
                 }
                 break;
             }
@@ -82,6 +82,13 @@ void ag::DnsClient::udp_socket_handler(void *arg, UdpSocketEvent what, void *dat
     case UDP_SOCKET_EVENT_TIMEOUT:
         // Socket timeout is ignored.
         break;
+    }
+}
+
+void ag::DnsClient::note_udp_trouble(const char *way, int code, uint64_t &count) {
+    // A dead socket has one for each query
+    if (count++ % 1000 == 0) {
+        log_client(this, info, "UDP {}: code={} n={}", way, code, count);
     }
 }
 
@@ -298,7 +305,10 @@ bool ag::DnsClient::send_request(U8View request, uint16_t id, bool tcp) {
         }
         std::memcpy(buffer, request.data(), size);
         std::memcpy(buffer, &wire_id, sizeof(wire_id));
-        udp_socket_write(m_udp_socket.get(), buffer, size);
+        // The query counts as sent all the same: it will time out
+        if (VpnError error = udp_socket_write(m_udp_socket.get(), buffer, size); error.code != 0) {
+            note_udp_trouble("out", error.code, m_udp_out_troubles);
+        }
     }
 
     auto [it, placed] = m_original_id_by_request_id.emplace(id, original_id);

@@ -64,6 +64,12 @@ export interface DetectedComponents {
   bbr: boolean;
   /** True ONLY when telemt is detected AND ours — the .tt-installed-mtproto marker is present (WR-8, D-05). */
   mtproto: boolean;
+  /**
+   * WEB of that proxy stands on the protocol and its website, so it ends with them. "alone": the
+   * proxy has nothing else and goes with the protocol, whatever the box says. "unread": there is
+   * MTProto, and the server did not say whether there is WEB as well.
+   */
+  web: "alone" | "with_mtproto" | "unread" | null;
   /** True ONLY when the app manages a site on the server (Phase 39, D-21); a hand-made site never counts. */
   site: boolean;
 }
@@ -78,6 +84,8 @@ interface MtProtoStatusLite {
   /** 18-09: POSITIVE ownership marker (`/opt/trusttunnel/.tt-installed-mtproto`). Serde
    *  camelCase from Rust `MtProtoStatus.managed_by_us` (`#[serde(rename = "managedByUs")]`). */
   managedByUs?: boolean;
+  mtprotoOn?: boolean;
+  web?: { on?: boolean; lost?: string | null; block?: string | null };
 }
 interface CamouflageStatusLite {
   /** Serde camelCase from Rust `CamouflageStatus.managed_by_us`: the app's own site state exists. */
@@ -97,6 +105,7 @@ const EMPTY_DETECTED: DetectedComponents = {
   fail2ban: false,
   bbr: false,
   mtproto: false,
+  web: null,
   site: false,
 };
 
@@ -166,12 +175,19 @@ export function useUninstallSelection(sshParams: UninstallSshParams, open: boole
     // bbr = bbrPriorMarker (.tt-bbr-prior, content-validated backend-side per IN-3).
     const mtprotoIsOurs = mtprotoDetected && mtproto?.managedByUs === true;
     const bbrIsOurs = bbrDetected && markers?.bbrPriorMarker === true;
+    // Switched on is enough: one that does not work right now is still part of the proxy. Without
+    // MTProto a WEB that could not be read is what the proxy has.
+    const web = mtprotoIsOurs ? mtproto?.web : undefined;
+    const webIsOn = Boolean(web?.on || web?.lost);
+    const webMayBeOn = webIsOn || web?.block === "unread";
+    const withMtproto = webIsOn ? "with_mtproto" : "unread";
 
     const nextDetected: DetectedComponents = {
       ufw: ufwDetected,
       fail2ban: fail2banDetected,
       bbr: bbrIsOurs, // ownership-gated — D-02b
       mtproto: mtprotoIsOurs, // ownership-gated — D-05
+      web: webMayBeOn ? (mtproto?.mtprotoOn ? withMtproto : "alone") : null,
       site: camouflage?.managedByUs === true, // the app's own site only — D-21
     };
 

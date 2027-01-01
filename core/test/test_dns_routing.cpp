@@ -38,6 +38,8 @@ public:
 
     std::vector<uint64_t> connections;
     size_t last_send = 0;
+    size_t sent_packets = 0;
+    size_t window = SIZE_MAX; // packets it still takes
     TunnelAddress last_destination;
 
     TestUpstream()
@@ -72,12 +74,14 @@ public:
 
     ssize_t send(uint64_t, const uint8_t *, size_t length) override {
         last_send = length;
+        ++sent_packets;
+        --window;
         return ssize_t(length);
     }
     void consume(uint64_t id, size_t length) override {
     }
     size_t available_to_send(uint64_t) override {
-        return 1;
+        return window;
     }
     void update_flow_control(uint64_t id, TcpFlowCtrlInfo info) override {
     }
@@ -1409,6 +1413,15 @@ public:
         return pred();
     }
 
+    // `run_for()` can end early: a mock server that has done its part schedules an exit of the loop
+    void wait_full(ag::Millis duration) {
+        run_until(
+                [] {
+                    return false;
+                },
+                duration);
+    }
+
     ClientConnectRequest udp_request(bool ipv6) {
         return {
                 .id = this->vpn.listener_conn_id_generator.get(),
@@ -1431,6 +1444,37 @@ public:
         }
         ASSERT_NO_FATAL_FAILURE(accept_and_send(event, AG_FMT("{}.", name), LDNS_RR_TYPE_A));
     }
+
+    // Six queries, the last one `period` after the others. The mock servers ignore what they do not expect.
+    void ask_in_vain(std::string_view name, ag::Millis period) {
+        for (int i = 0; i < 5; ++i) {
+            ASSERT_NO_FATAL_FAILURE(send_query(name));
+        }
+        wait_full(period);
+        ASSERT_NO_FATAL_FAILURE(send_query(name));
+        wait_full(ag::Millis{100});
+    }
+
+#ifdef _WIN32
+    // Ends the pending overlapped reads of all UDP sockets of this process on 127.0.0.1, as a filter driver does when
+    // it is unloaded. Only the DNS proxies have such reads: everything else here waits for readiness.
+    static int cancel_udp_reads() {
+        int cancelled = 0;
+        for (uintptr_t handle = 4; handle < 0x20000; handle += 4) {
+            sockaddr_in addr{};
+            int addr_size = sizeof(addr);
+            int type = 0;
+            int type_size = sizeof(type);
+            if (0 == getsockname(SOCKET(handle), (sockaddr *) &addr, &addr_size) && addr.sin_family == AF_INET
+                    && addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK)
+                    && 0 == getsockopt(SOCKET(handle), SOL_SOCKET, SO_TYPE, (char *) &type, &type_size)
+                    && type == SOCK_DGRAM && CancelIoEx(HANDLE(handle), nullptr)) {
+                ++cancelled;
+            }
+        }
+        return cancelled;
+    }
+#endif // _WIN32
 
     static MockDnsServer::Spec answer_a(std::string_view name) {
         return {
@@ -1588,6 +1632,136 @@ TEST_F(DnsStatTest, InvariantAcrossProxyRestart) {
     EXPECT_EQ(stats().sys4.lost, 2u);
     EXPECT_EQ(stats().dir_bad, 2u);
     EXPECT_EQ(stats().sysrst, restarts_before + 1);
+    expect_dns_stat_invariant(stats());
+}
+
+// The DNS manager notifies of every list it is given. The same one must not cost the queries in flight.
+TEST_F(DnsStatTest, SameServersDoNotRestart) {
+    vpn_network_manager_update_system_dns(dns_manager_get_system_servers(network_manager->dns));
+    wait_full(ag::Millis{100});
+    EXPECT_EQ(stats().sysrst, 0u);
+}
+
+// The trap: the DNS handler has given its list of servers away to the proxy that ran before. A proxy without servers
+// is no proxy, and the names would go past the DNS of the profile.
+TEST_F(DnsStatTest, UserResolverMadeAnewKeepsProfileDns) {
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_TRUE(vpn.restart_dns_proxy_listener());
+    ASSERT_TRUE(vpn.restart_dns_proxy_listener());
+
+    ASSERT_NO_FATAL_FAILURE(send_query("github.com"));
+    user_server->expect(answer_a("github.com"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().vpn.a == 1;
+            },
+            STAT_RUN_LIMIT));
+    EXPECT_EQ(stats().sys4.q, 0u);
+    expect_dns_stat_invariant(stats());
+}
+
+// Queries go out and nothing comes back: the proxy is made anew, once, and then not before the pause is over. A break
+// without Kill Switch, when every name goes there, is no exception.
+TEST_F(DnsStatTest, SilentSystemResolverMadeAnewOnce) {
+    vpn.tunnel->dns_handler->silent_period = ag::Millis{200};
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    std::string password = vpn.dns_proxy_listener_password;
+    vpn.tunnel->endpoint_upstream_connected = false;
+    ASSERT_NO_FATAL_FAILURE(ask_in_vain("example.org", ag::Millis{300}));
+    EXPECT_EQ(stats().sysrst, 1u);
+    EXPECT_EQ(stats().sys4.lost, 6u);
+
+    // Still silent, but the pause holds
+    ASSERT_NO_FATAL_FAILURE(ask_in_vain("example.org", ag::Millis{300}));
+    EXPECT_EQ(stats().sysrst, 1u);
+    EXPECT_EQ(vpn.dns_proxy_listener_password, password) << "the user resolver is not touched";
+    vpn.tunnel->endpoint_upstream_connected = true;
+}
+
+// One answer among the queries shows that the sockets work
+TEST_F(DnsStatTest, AnswerEndsSilence) {
+    vpn.tunnel->dns_handler->silent_period = ag::Millis{40};
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org example.net");
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    }
+    ASSERT_NO_FATAL_FAILURE(send_query("example.net"));
+    system_server->expect(answer_rcode("example.net", LDNS_RCODE_REFUSED));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4.bad == 1 || stats().sys4.a == 1;
+            },
+            STAT_RUN_LIMIT));
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    }
+    wait_full(ag::Millis{100});
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    wait_full(ag::Millis{100});
+    EXPECT_EQ(stats().sysrst, 0u);
+}
+
+#ifdef _WIN32
+// What the logs of a PC with another filter have shown: the filter ends the pending reads of the loopback sockets, and
+// the library of the proxy never begins another one. The proxy runs on, deaf.
+TEST_F(DnsStatTest, DeafSystemResolverIsHealed) {
+    vpn.tunnel->dns_handler->silent_period = ag::Millis{200};
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    ASSERT_GT(cancel_udp_reads(), 0);
+    system_server->expect(answer_a("example.org"));
+    ASSERT_NO_FATAL_FAILURE(ask_in_vain("example.org", ag::Millis{300}));
+    EXPECT_EQ(stats().sys4.a, 0u) << "it was not deaf";
+    EXPECT_EQ(stats().sysrst, 1u);
+
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().sys4.a == 1;
+            },
+            STAT_RUN_LIMIT));
+    expect_dns_stat_invariant(stats());
+}
+#endif // _WIN32
+
+// Without Kill Switch new connections wait for a while when the session is lost, and so do the names they need. Names
+// of the direct list and those the application itself needs to come back do not.
+TEST_F(DnsStatTest, TunnelNamesWaitWithTheConnections) {
+    vpn_network_manager_notify_app_request_domain("example.com", -1);
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    vpn.tunnel->endpoint_upstream_connected = false;
+    vpn.holding_for_tunnel = true;
+    ASSERT_NO_FATAL_FAILURE(send_query("github.com"));
+    EXPECT_EQ(stats().sys4.q, 0u);
+    ASSERT_NO_FATAL_FAILURE(send_query("example.org"));
+    EXPECT_EQ(stats().sys4.q, 1u);
+    ASSERT_NO_FATAL_FAILURE(send_query("example.com"));
+    EXPECT_EQ(stats().sys4.q, 2u);
+
+    vpn.holding_for_tunnel = false;
+    ASSERT_NO_FATAL_FAILURE(send_query("github.com"));
+    EXPECT_EQ(stats().sys4.q, 3u);
+    EXPECT_EQ(stats().vpn.q, 0u);
+    vpn.tunnel->endpoint_upstream_connected = true;
+    vpn_network_manager_notify_app_request_domain("example.com", 0);
+}
+
+// The same for the names that go through the VPN: the listener and the proxy behind it are both new, and they answer.
+TEST_F(DnsStatTest, SilentUserResolverMadeAnew) {
+    vpn.tunnel->dns_handler->silent_period = ag::Millis{200};
+    vpn.update_exclusions(VPN_MODE_GENERAL, "example.org");
+    std::string password = vpn.dns_proxy_listener_password;
+    ASSERT_NO_FATAL_FAILURE(ask_in_vain("github.com", ag::Millis{300}));
+    EXPECT_NE(vpn.dns_proxy_listener_password, password);
+
+    ASSERT_NO_FATAL_FAILURE(send_query("github.com"));
+    user_server->expect(answer_a("github.com"));
+    ASSERT_TRUE(run_until(
+            [&] {
+                return stats().vpn.a == 1;
+            },
+            STAT_RUN_LIMIT));
+    EXPECT_EQ(stats().sysrst, 0u);
+    EXPECT_EQ(stats().sys4.q, 0u);
     expect_dns_stat_invariant(stats());
 }
 
@@ -1824,6 +1998,64 @@ TEST_F(DnsStatListenerTest, UnansweredQueryOfClosedConnectionCountsLost) {
 
     EXPECT_EQ(stats().vpn.lost, 1u);
     expect_dns_stat_invariant(stats());
+}
+
+// The session that carried the core's connection has broken, and the program asks again from the same port. The old
+// connection would only swallow its query.
+TEST_F(DnsStatListenerTest, QueryAfterABrokenSessionOpensAnotherConnection) {
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    uint64_t broken = NON_ID;
+    for (int breaks = 0; breaks < 2; ++breaks) {
+        send_query("github.com");
+        run_event_loop_once();
+        ASSERT_FALSE(redirect_upstream->connections.empty());
+        uint64_t server_id = redirect_upstream->connections.back();
+        ASSERT_NE(server_id, broken);
+        vpn.tunnel->upstream_handler(redirect_upstream, SERVER_EVENT_CONNECTION_OPENED, &server_id);
+        vpn.tunnel->upstream_handler(redirect_upstream, SERVER_EVENT_CONNECTION_CLOSED, &server_id);
+        broken = server_id;
+    }
+    run_event_loop_once(); // now nothing is left of the broken ones
+
+    std::vector<uint8_t> query = send_query("github.com");
+    run_event_loop_once();
+    ASSERT_NE(redirect_upstream->connections.back(), broken);
+    ASSERT_NO_FATAL_FAILURE(answer_from_endpoint(query, 0));
+    EXPECT_EQ(stats().vpn.a, 1u);
+
+    vpn.tunnel->reset_connection(client_id);
+    run_event_loop_once();
+    EXPECT_EQ(stats().vpn.lost, 2u);
+    expect_dns_stat_invariant(stats());
+}
+
+// The window of the upstream is used up, and the program asks again from the same port. Its queries go out as soon as
+// the window opens, no more of them than it takes.
+TEST_F(DnsStatListenerTest, QueriesWaitForTheWindow) {
+    auto open_window = [this] {
+        redirect_upstream->window = 1;
+        ServerDataSentEvent event{.id = redirect_upstream->connections.back()};
+        vpn.tunnel->upstream_handler(redirect_upstream, SERVER_EVENT_DATA_SENT, &event);
+        run_event_loop_once();
+    };
+    redirect_upstream->window = 1;
+    ASSERT_NO_FATAL_FAILURE(open_connection());
+    send_query("github.com");
+    run_event_loop_once();
+    ASSERT_FALSE(redirect_upstream->connections.empty());
+    uint64_t server_id = redirect_upstream->connections.back();
+    vpn.tunnel->upstream_handler(redirect_upstream, SERVER_EVENT_CONNECTION_OPENED, &server_id);
+    ASSERT_EQ(redirect_upstream->sent_packets, 1u);
+
+    send_query("github.com");
+    send_query("github.com");
+    run_event_loop_once();
+    ASSERT_EQ(redirect_upstream->sent_packets, 1u);
+
+    for (size_t sent = 2; sent <= 3; ++sent) {
+        open_window();
+        ASSERT_EQ(redirect_upstream->sent_packets, sent);
+    }
 }
 
 class DnsStatAltTest : public DnsRoutingBase {

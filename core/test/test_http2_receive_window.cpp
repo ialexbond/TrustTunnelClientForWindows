@@ -5,6 +5,8 @@
 #include "vpn/platform.h"
 
 #include <chrono>
+#include <set>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -26,8 +28,14 @@ class Http2ReceiveWindowTest : public ::testing::Test {
 public:
     DeclPtr<VpnEventLoop, &vpn_event_loop_destroy> ev_loop{vpn_event_loop_create()};
     VpnClient vpn{vpn_client::Parameters{.ev_loop = ev_loop.get()}};
-    Http2Upstream upstream{
-            VpnUpstreamProtocolConfig{}, 0, &vpn, ServerHandler{[](void *, ServerEvent, void *) {}, nullptr}};
+    std::set<uint64_t> woken; // the connections that have been told that they may send
+    Http2Upstream upstream{VpnUpstreamProtocolConfig{}, 0, &vpn,
+            ServerHandler{[](void *arg, ServerEvent what, void *data) {
+                              if (what == SERVER_EVENT_DATA_SENT) {
+                                  ((Http2ReceiveWindowTest *) arg)->woken.insert(((ServerDataSentEvent *) data)->id);
+                              }
+                          },
+                    this}};
     DeclPtr<nghttp2_session, &nghttp2_session_del> endpoint;
     evutil_socket_t endpoint_fd = -1;
     bool ping_seen = false;
@@ -116,6 +124,35 @@ public:
                                                     : upstream.m_tcp_connections.at(conn_id).stream_id;
         return nghttp2_session_get_stream_remote_window_size(endpoint.get(), (int32_t) stream_id);
     }
+
+    void upload(uint64_t conn_id, size_t size) {
+        std::string data(size, 'x');
+        ASSERT_EQ((ssize_t) size, upstream.send(conn_id, (const uint8_t *) data.data(), data.size()));
+    }
+
+    size_t available(uint64_t conn_id) {
+        return upstream.available_to_send(conn_id);
+    }
+
+    /** The endpoint takes more on this stream (0: in the whole session), without having read anything new */
+    void grow_window(int32_t stream_id, int32_t size) {
+        ASSERT_EQ(0, nghttp2_submit_window_update(endpoint.get(), NGHTTP2_FLAG_NONE, stream_id, size));
+        const uint8_t *data = nullptr;
+        for (ssize_t n; 0 < (n = nghttp2_session_mem_send(endpoint.get(), &data));) {
+            ASSERT_EQ(n, http_session_input(upstream.m_session.get(), data, n));
+        }
+    }
+
+    int32_t udp_stream_id() {
+        return (int32_t) upstream.m_udp_mux.get_stream_id().value();
+    }
+
+    /** The socket has written what it was given. The endpoint reads none of it. */
+    void flush() {
+        for (int i = 0; i < 20; ++i) {
+            event_base_loop(vpn_event_loop_get_base(ev_loop.get()), EVLOOP_NONBLOCK);
+        }
+    }
 };
 
 } // namespace ag
@@ -144,4 +181,40 @@ TEST_F(Http2ReceiveWindowTest, ReceivedBytesAreCounted) {
 TEST_F(Http2ReceiveWindowTest, FirstStreamsDoNotWaitForTheEndpoint) {
     EXPECT_EQ(ag::MEGABYTE, open_and_get_credit(1, IPPROTO_TCP));
     EXPECT_EQ(ag::MEGABYTE, open_and_get_credit(2, IPPROTO_UDP));
+}
+
+// The window of the session is shared: a connection that has sent nothing yet waits as well, and has nothing queued that
+// would wake it
+TEST_F(Http2ReceiveWindowTest, EveryWaitingUploadIsWoken) {
+    answer_settings();
+    open_and_get_credit(1, IPPROTO_TCP);
+    open_and_get_credit(2, IPPROTO_TCP);
+    open_and_get_credit(3, IPPROTO_UDP);
+    upload(3, 100);
+    upload(1, 65535); // the whole window of the session
+    EXPECT_EQ(0u, available(1));
+    EXPECT_EQ(0u, available(2));
+    EXPECT_EQ(0u, available(3));
+    flush();
+    woken.clear();
+    grow_window(0, 100000);
+    EXPECT_EQ((std::set<uint64_t>{1, 2, 3}), woken);
+    EXPECT_GT(available(2), 0u);
+    EXPECT_GT(available(3), 0u);
+}
+
+// All UDP packets share one stream. When its own window opens again, nothing else tells the connections.
+TEST_F(Http2ReceiveWindowTest, WaitingPacketsAreWoken) {
+    grow_window(0, 1000000);
+    answer_settings();
+    open_and_get_credit(1, IPPROTO_UDP);
+    for (int i = 0; i < 100 && available(1) > 0; ++i) {
+        upload(1, 1400);
+    }
+    ASSERT_EQ(0u, available(1));
+    flush();
+    woken.clear();
+    grow_window(udp_stream_id(), 100000);
+    EXPECT_EQ((std::set<uint64_t>{1}), woken);
+    EXPECT_GT(available(1), 0u);
 }

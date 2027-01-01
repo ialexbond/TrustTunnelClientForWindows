@@ -127,9 +127,81 @@ public:
     }
 };
 
+/** The endpoint gives a stream much and the session little, and gives nothing back by itself */
+class Http2SendWindowTest : public Http2SessionTest {
+public:
+    static constexpr int32_t SECOND_STREAM = 3;
+    std::set<int32_t> woken;
+
+    void SetUp() override {
+        auto *self = static_cast<Http2SessionTest *>(this);
+        HttpSessionParams params = {0, {on_event_or_wake, self}, 1024 * 1024, HTTP_VER_2_0};
+        client = http_session_open(&params);
+        ASSERT_NE(nullptr, client);
+
+        nghttp2_session_callbacks *callbacks = nullptr;
+        ASSERT_EQ(0, nghttp2_session_callbacks_new(&callbacks));
+        nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, on_frame);
+        nghttp2_session_callbacks_set_on_header_callback(callbacks, on_header);
+        nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, on_data);
+        nghttp2_option *option = nullptr;
+        ASSERT_EQ(0, nghttp2_option_new(&option));
+        nghttp2_option_set_no_auto_window_update(option, 1);
+        ASSERT_EQ(0, nghttp2_session_server_new2(&server, callbacks, self, option));
+        nghttp2_option_del(option);
+        nghttp2_session_callbacks_del(callbacks);
+        nghttp2_settings_entry window = {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1024 * 1024};
+        ASSERT_EQ(0, nghttp2_submit_settings(server, NGHTTP2_FLAG_NONE, &window, 1));
+        ASSERT_EQ(0, http_session_send_settings(client));
+        deliver();
+        answer();
+        send_request(FIRST_STREAM);
+        send_request(SECOND_STREAM);
+        received.clear();
+    }
+
+    static void on_event_or_wake(void *arg, HttpEventId id, void *data) {
+        on_event(arg, id, data);
+        if (id == HTTP_EVENT_DATA_SENT && ((HttpDataSentEvent *) data)->length == 0) {
+            static_cast<Http2SendWindowTest *>((Http2SessionTest *) arg)
+                    ->woken.insert(((HttpDataSentEvent *) data)->stream_id);
+        }
+    }
+
+    void upload(int32_t stream_id, size_t size) {
+        std::string data(size, 'x');
+        ASSERT_EQ(0, http_session_send_data(client, stream_id, (const uint8_t *) data.data(), data.size(), false));
+        deliver();
+    }
+};
+
 } // namespace ag
 
+using ag::Http2SendWindowTest;
 using ag::Http2SessionTest;
+
+TEST_F(Http2SendWindowTest, StreamsShareTheWindowOfTheSession) {
+    upload(FIRST_STREAM, 60000);
+    EXPECT_GT(ag::http_session_available_to_write(client, SECOND_STREAM), 0u);
+    EXPECT_LE(ag::http_session_available_to_write(client, SECOND_STREAM), 65535u - 60000u);
+    upload(SECOND_STREAM, 20000);
+    EXPECT_EQ(0u, ag::http_session_available_to_write(client, FIRST_STREAM));
+    EXPECT_EQ(0u, ag::http_session_available_to_write(client, SECOND_STREAM));
+}
+
+// An upload that waits for the session hears that it may go on, and what was queued arrives
+TEST_F(Http2SendWindowTest, SessionWindowUpdateWakesTheWaiting) {
+    upload(FIRST_STREAM, 60000);
+    upload(SECOND_STREAM, 20000);
+    ASSERT_LT(received.size(), 80000u);
+    woken.clear();
+    ASSERT_EQ(0, nghttp2_session_set_local_window_size(server, NGHTTP2_FLAG_NONE, 0, 65535 + 100000));
+    answer();
+    EXPECT_EQ(1u, woken.count(0));
+    EXPECT_EQ(80000u, received.size());
+    EXPECT_GT(ag::http_session_available_to_write(client, FIRST_STREAM), 0u);
+    EXPECT_GT(ag::http_session_available_to_write(client, SECOND_STREAM), 0u);
+}
 
 TEST_F(Http2SessionTest, OpensLikeChrome) {
     ASSERT_EQ(1u, written.size());

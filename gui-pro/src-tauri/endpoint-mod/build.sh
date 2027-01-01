@@ -8,7 +8,7 @@ export MSYS_NO_PATHCONV=1
 
 RELEASE=v1.3.1
 COMMIT=113cdc89559b9d2698e1477b3d0af89e95c0b7cf
-VERSION=1.3.1-mod.3
+VERSION=1.3.1-mod.4
 
 here="$(cd "$(dirname "$0")" && pwd)"
 native() { if command -v cygpath >/dev/null; then cygpath -m "$1"; else echo "$1"; fi; }
@@ -37,6 +37,6 @@ if [ "${1:-}" = test ]; then
   exit
 fi
 in_container "cargo build --release --locked -p trusttunnel_endpoint && strip -o /out/program /t/release/trusttunnel_endpoint && /out/program --version"
-node "$here/pack.cjs" "$work/out/program" "$(native "$here")/trusttunnel_endpoint-x86_64.br"
+node "$(native "$here")/pack.cjs" "$work/out/program" "$(native "$here")/trusttunnel_endpoint-x86_64.br"
 echo "SHA-256 of the program (OWN_SHA256 in src/ssh/endpoint_release.rs):"
 sha256sum < "$work/out/program"

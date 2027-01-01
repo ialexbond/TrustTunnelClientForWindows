@@ -8,9 +8,10 @@
 //! away.
 
 use super::root_script::{is_complete, wrap};
+use super::root_session::{RootSession, SessionCodes};
 use super::server_camouflage::{
-    acquire_site_lock, as_root, is_connection_error, CamouflageProgress, CancelFlagGuard,
-    PanelCancel, STATUS_DONE, STATUS_FAILED, STATUS_RUNNING,
+    acquire_site_lock, as_root, reported, CamouflageProgress, CancelFlagGuard, PanelCancel,
+    WindowSteps,
 };
 use super::server_relay::*;
 use crate::ssh::deploy::connect_auth_failure_code;
@@ -21,8 +22,6 @@ use serde::Serialize;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
-use tauri::Emitter;
 
 pub(crate) const STEP_CHECK: &str = "check";
 pub(crate) const STEP_INSTALL: &str = "install";
@@ -138,17 +137,7 @@ async fn step<T>(
     if progress.cancelled() {
         return Err("RELAY_CANCELLED".into());
     }
-    progress.step(key, STATUS_RUNNING);
-    let result = work.await;
-    progress.step(
-        key,
-        if result.is_ok() {
-            STATUS_DONE
-        } else {
-            STATUS_FAILED
-        },
-    );
-    result
+    reported(progress, key, work).await
 }
 
 struct Checked {
@@ -451,67 +440,16 @@ pub(crate) async fn relay_self(
     Ok(parse_self_probe(&out)?)
 }
 
-/// Far more than the slowest package mirror needs: a server that only keeps the app waiting must
-/// not hold the setup for good.
-const LONGEST_SCRIPT: Duration = Duration::from_secs(20 * 60);
-
-struct Session {
-    app: tauri::AppHandle,
-    params: SshParams,
-    sudo: &'static str,
-    handle: tokio::sync::Mutex<Option<client::Handle<SshHandler>>>,
-}
-
-impl Session {
-    async fn open(app: &tauri::AppHandle, params: SshParams) -> Result<Self, String> {
-        let handle = params.connect_with_app(app.clone()).await?;
-        let sudo = quiet_sudo(&handle).await;
-        Ok(Self {
-            app: app.clone(),
-            params,
-            sudo,
-            handle: tokio::sync::Mutex::new(Some(handle)),
-        })
-    }
-
-    /// One script, and once more over a fresh session when the answer was cut off.
-    async fn run(&self, script: &str) -> Result<String, String> {
-        let command = as_root(self.sudo, &wrap(script));
-        let mut slot = self.handle.lock().await;
-        for attempt in 0..2 {
-            if slot.is_none() {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                *slot = Some(self.params.connect_with_app(self.app.clone()).await?);
-            }
-            let Some(handle) = slot.as_ref() else {
-                break;
-            };
-            let answer = tokio::time::timeout(LONGEST_SCRIPT, exec_command_quiet(handle, &command))
-                .await
-                .unwrap_or_else(|_| Err("RELAY_CONNECTION_LOST".into()));
-            match answer {
-                Ok((out, _)) if is_complete(&out) => return Ok(out),
-                // A server that lets this user do nothing as root answers with nothing.
-                Ok((out, code)) if code > 0 && out.trim().is_empty() && !self.sudo.is_empty() => {
-                    return Err("RELAY_NO_ROOT".into());
-                }
-                Ok(_) => {}
-                Err(error) if is_connection_error(&error) => {}
-                Err(error) => return Err(error),
-            }
-            if attempt == 0 {
-                *slot = None;
-            }
-        }
-        Err("RELAY_CONNECTION_LOST".into())
-    }
-}
+const CODES: SessionCodes = SessionCodes {
+    no_root: "RELAY_NO_ROOT",
+    connection_lost: "RELAY_CONNECTION_LOST",
+};
 
 /// The two sessions of one run. The relay's session may be missing: a removal on the main server
 /// only, or the status, needs none.
 struct SshIo {
-    main: Session,
-    relay: Option<Session>,
+    main: RootSession,
+    relay: Option<RootSession>,
 }
 
 impl RelayIo for SshIo {
@@ -561,31 +499,12 @@ impl RelayIo for PooledMain<'_> {
     }
 }
 
-#[derive(Clone, Serialize)]
-struct RelayStepPayload {
-    step: String,
-    status: String,
-}
-
 /// The panel's reporter: one `relay-step` event per call, with the step and its status only.
-struct RelayProgress {
-    app: tauri::AppHandle,
-    cancel: PanelCancel,
-}
-
-impl CamouflageProgress for RelayProgress {
-    fn step(&self, key: &str, status: &str) {
-        let _ = self.app.emit(
-            "relay-step",
-            RelayStepPayload {
-                step: key.to_string(),
-                status: status.to_string(),
-            },
-        );
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancel.is_set()
+fn window_steps(app: &tauri::AppHandle, cancel: PanelCancel) -> WindowSteps {
+    WindowSteps {
+        app: app.clone(),
+        event: "relay-step",
+        cancel,
     }
 }
 
@@ -609,24 +528,15 @@ pub async fn relay_enable(
     }
     let _lock = acquire_site_lock(&main.host, main.port).map_err(|_| "RELAY_BUSY")?;
     let _cancel_flag = CancelFlagGuard::take(cancel.clone());
-    let progress = RelayProgress {
-        app: app.clone(),
-        cancel: PanelCancel::watching(cancel),
-    };
-    let main_session = Session::open(app, main.clone()).await?;
-    let relay_session = Session::open(app, input.relay.clone())
+    let progress = window_steps(app, PanelCancel::watching(cancel));
+    let main_session = RootSession::open(app, main.clone(), CODES).await?;
+    let relay_session = RootSession::open(app, input.relay.clone(), CODES)
         .await
         .map_err(|code| relay_ssh_code(&code))?;
-    let main_v6 = {
-        let slot = main_session.handle.lock().await;
-        match slot.as_ref() {
-            Some(handle) => super::server_ipv6::probe_ipv6(app, handle)
-                .await
-                .ok()
-                .and_then(|probe| super::server_ipv6::export_ipv6_for(&probe)),
-            None => None,
-        }
-    };
+    let main_v6 = super::server_ipv6::probe_ipv6(app, &*main_session.connected().await?)
+        .await
+        .ok()
+        .and_then(|probe| super::server_ipv6::export_ipv6_for(&probe));
     let plan = RelayPlan {
         domain,
         relay_port: input.port,
@@ -647,21 +557,18 @@ pub async fn relay_disable(
     relay: Option<SshParams>,
 ) -> Result<RelayStatus, String> {
     let _lock = acquire_site_lock(&main.host, main.port).map_err(|_| "RELAY_BUSY")?;
-    let progress = RelayProgress {
-        app: app.clone(),
-        cancel: PanelCancel::none(),
-    };
+    let progress = window_steps(app, PanelCancel::none());
     let main_only = relay.is_none();
     let relay = match relay {
         Some(params) => Some(
-            Session::open(app, params)
+            RootSession::open(app, params, CODES)
                 .await
                 .map_err(|code| relay_ssh_code(&code))?,
         ),
         None => None,
     };
     let io = SshIo {
-        main: Session::open(app, main).await?,
+        main: RootSession::open(app, main, CODES).await?,
         relay,
     };
     remove(&io, &progress, main_only).await
@@ -678,29 +585,8 @@ pub async fn relay_get_status(
 mod tests {
     use super::*;
     use crate::ssh::server::root_script::END_TOKEN;
+    use crate::ssh::server::server_camouflage::SeenSteps as Steps;
     use std::sync::Mutex;
-
-    /// Steps in the order the window saw them; cancels when a named step has finished.
-    #[derive(Default)]
-    struct Steps {
-        seen: Mutex<Vec<String>>,
-        cancel_after: Option<&'static str>,
-    }
-
-    impl CamouflageProgress for Steps {
-        fn step(&self, key: &str, status: &str) {
-            self.seen.lock().unwrap().push(format!("{key}:{status}"));
-        }
-
-        fn cancelled(&self) -> bool {
-            self.cancel_after.is_some_and(|key| {
-                self.seen
-                    .lock()
-                    .unwrap()
-                    .contains(&format!("{key}:{STATUS_DONE}"))
-            })
-        }
-    }
 
     const DOMAIN: &str = "relay.example.net";
     const HOSTS: &str = "[[main_hosts]]\nhostname = \"main.example.com\"\ncert_chain_path = \"/etc/letsencrypt/live/main.example.com/fullchain.pem\"\nprivate_key_path = \"/etc/letsencrypt/live/main.example.com/privkey.pem\"\n";

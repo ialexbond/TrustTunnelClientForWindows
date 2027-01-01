@@ -89,6 +89,12 @@ public:
     Error<ConnectResultError> connect(ListenerSettings listener_settings, ConnectOptions options);
     Error<ConnectResultError> set_system_dns();
 
+    /**
+     * Read the DNS servers of the outbound adapter again after the connection has come back. Keeps the ones it has
+     * when there is nothing to read. Does nothing outside Windows, where the network monitor sees to it.
+     */
+    void refresh_system_dns();
+
     int disconnect();
 
     void notify_network_change(VpnNetworkState state);

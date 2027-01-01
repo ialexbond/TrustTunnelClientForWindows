@@ -689,6 +689,14 @@ impl UninstallSelection {
             mtproto: true,
         }
     }
+
+    /// A proxy that carries WEB alone is reached through the VPN's own port. Without the protocol
+    /// it serves nobody, so it goes too, ticked or not. One with MTProto lives on without the VPN.
+    fn with_a_proxy_of_web_alone(mut self, telemt_toml: &str) -> Self {
+        let (kinds, _) = super::server_web_proxy::read_kinds(telemt_toml);
+        self.mtproto |= kinds.web && !kinds.mtproto;
+        self
+    }
 }
 
 impl Default for UninstallSelection {
@@ -1471,6 +1479,11 @@ pub async fn uninstall_server(
     let waiting_since = std::time::Instant::now();
     crate::ssh::deploy::await_deploy_idle(4000).await;
 
+    // A change of the Telegram proxy that still runs would write into what this removes. Its lock
+    // comes before the site's, as in the change itself.
+    let _proxy_lock = super::server_camouflage::acquire_proxy_lock(&params.host, params.port)
+        .inspect_err(|e| emit_step(app, "uninstall", "error", e))?;
+
     // R2-CAM-WR-07: the idle wait does not cover the web-server step (one bounded exec a cancel
     // cannot interrupt), so the removal also waits for the per-server site lock that step holds,
     // and keeps it to the end: no site action can start under the removal. A lock that stays held
@@ -1555,6 +1568,18 @@ pub async fn uninstall_server(
         )
         .await?;
         marker_out.contains("MARKER_PRESENT")
+    };
+    // Read quietly: the file holds the secret.
+    let (telemt_toml, _) = exec_command_quiet(
+        &handle,
+        &format!("{sudo}cat /etc/telemt/telemt.toml 2>/dev/null || echo ''"),
+    )
+    .await
+    .unwrap_or_default();
+    let selection = selection.with_a_proxy_of_web_alone(&telemt_toml);
+    let telemt_port = match telemt_port {
+        0 => super::server_mtproto::proxy_port(&telemt_toml),
+        port => port,
     };
 
     // 18-10: read the ufw/fail2ban INSTALL-markers (`/opt/trusttunnel/.tt-installed-*`) so
@@ -4792,7 +4817,6 @@ private_key_path = "/etc/letsencrypt/live/vpn.example.com/privkey.pem"
         // `[access.users] trusttunnel = "<hex>"` secret line into stderr + the deploy-log
         // event + app.log on EVERY uninstall.
         let cmd = super::super::server_mtproto::build_telemt_port_read("sudo ");
-        assert!(cmd.contains("grep"), "port read must grep, not cat: {cmd}");
         assert!(
             !cmd.contains("cat /etc/telemt/telemt.toml"),
             "port read must NOT cat the whole telemt.toml (that leaks the secret): {cmd}"
@@ -5354,6 +5378,37 @@ private_key_path = "/etc/letsencrypt/live/vpn.example.com/privkey.pem"
         selection.mtproto = false;
         let s = mtproto_script(&ours, &selection);
         assert!(!s.contains("apt-get purge -y nftables"), "script:\n{s}");
+    }
+
+    #[test]
+    fn a_proxy_with_web_alone_goes_with_the_protocol() {
+        let toml = |ip: &str, enabled: bool| {
+            format!(
+                "[server]\nport = 8443\n[[server.listeners]]\nip = \"{ip}\"\nport = 8443\n\
+                 [[server.listeners]]\nip = \"127.0.0.1\"\nport = 18080\ntransport = \"web\"\n\
+                 [web]\nenabled = {enabled}\n"
+            )
+        };
+        for (telemt_toml, goes) in [
+            (toml("127.0.0.1", true), true),
+            (toml("0.0.0.0", true), false),
+            // Somebody put MTProto behind a program of their own.
+            (toml("127.0.0.1", false), false),
+            (String::new(), false),
+        ] {
+            let mut unticked = UninstallSelection::restore_all();
+            unticked.mtproto = false;
+            assert_eq!(
+                unticked.with_a_proxy_of_web_alone(&telemt_toml).mtproto,
+                goes,
+                "{telemt_toml}"
+            );
+            assert!(
+                UninstallSelection::restore_all()
+                    .with_a_proxy_of_web_alone(&telemt_toml)
+                    .mtproto
+            );
+        }
     }
 
     #[test]

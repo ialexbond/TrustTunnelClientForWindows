@@ -22,7 +22,7 @@ import { Http2SwitchNotice } from "./Http2SwitchNotice";
 import { SwitchFailedNotice, type RevertNotice } from "./SwitchFailedNotice";
 import { HeldNotice } from "./HeldNotice";
 import { heldView, useVpnHeld } from "../../shared/hooks/useVpnHeld";
-import { useAdguardWait } from "../../shared/hooks/useAdguardWait";
+import { useConnectWait } from "../../shared/hooks/useConnectWait";
 import { TruncatedText } from "./TruncatedText";
 
 /**
@@ -208,7 +208,7 @@ function ConfigCardImpl({
   // flag on any other status, so a connected card never shows it.
   const { held } = useVpnHeld();
   const showHeld = leadCard && heldView(held, status);
-  const waitsForAdguard = useAdguardWait(status);
+  const connectWait = useConnectWait(status);
   // «Отключить» was pressed during this hold: shows loading until the held layout ends. Reset while
   // rendering when the layout turns off (React's «state from a changed prop» pattern, as DnsNotice
   // does), so a later hold starts with a fresh enabled button.
@@ -486,12 +486,12 @@ function ConfigCardImpl({
                 {t("status.held_detail")}
               </span>
             )}
-            {/* CONN-DNS-04: after a PC start this can take some seconds, so the card says what it
-                waits for. The line fits under the badge, in the height kept for the attempt line, so
-                nothing moves. */}
-            {waitsForAdguard && (
+            {/* CONN-DNS-04, AUTOCONNECT-NO-NET-01: after a PC start this can take a while, so the
+                card says what it waits for. The line fits under the badge, in the height kept for the
+                attempt line, so nothing moves. */}
+            {connectWait && (
               <span className="min-w-0 select-none truncate text-xs text-[var(--color-text-muted)]">
-                {t("status.adguard_wait")}
+                {t(connectWait)}
               </span>
             )}
             {/* F20 (14-UAT round 2): show the reconnect attempt progress so the user sees it is

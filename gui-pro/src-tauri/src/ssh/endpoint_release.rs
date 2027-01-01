@@ -49,11 +49,14 @@ pub(crate) fn official_arch(uname: &str) -> Option<&'static str> {
 
 /// Our build. It travels inside the app, so nothing has to be fetched and nobody can change it
 /// on the way.
-pub(crate) const OWN_VERSION: &str = "1.3.1-mod.3";
+pub(crate) const OWN_VERSION: &str = "1.3.1-mod.4";
+/// The first build of ours that carries the WEB proxy of Telegram. It stays when `OWN_VERSION`
+/// moves on: a server with an older build that carries WEB needs no change for it.
+pub(crate) const WEB_SINCE: &str = "1.3.1-mod.4";
 pub(crate) const OWN_ARCH: &str = "x86_64";
 /// SHA-256 of the unpacked program.
 pub(crate) const OWN_SHA256: &str =
-    "a761f9c42f446995fc5e4a2cfc601079c57a2e54d54a5b29d59d94877e743d27";
+    "60e9c4af33ae0088aeb4709e6b6fd7d9ac862b36381df728a1ea4f3393078aae";
 /// Brotli takes a third less room in the app than gzip, and its reader is in the app anyway.
 const OWN_PROGRAM_BR: &[u8] = include_bytes!("../../endpoint-mod/trusttunnel_endpoint-x86_64.br");
 
@@ -209,6 +212,7 @@ mod tests {
             .windows(OWN_VERSION.len())
             .any(|window| window == OWN_VERSION.as_bytes()));
         assert!(version(OWN_VERSION).is_own());
+        assert!(!version(WEB_SINCE).is_newer_than(version(OWN_VERSION)));
         assert!(crate::ssh::sanitize::validate_version(OWN_VERSION).is_ok());
     }
 

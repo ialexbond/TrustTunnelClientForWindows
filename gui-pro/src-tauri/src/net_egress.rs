@@ -90,6 +90,11 @@ const VM_ADAPTER_PATTERNS: &[&str] = &[
     "npcap",
 ];
 
+/// The products among [`VM_ADAPTER_PATTERNS`]. An adapter of theirs may hold the default route, in a
+/// guest it always does, and it is never another VPN. The general words "virtual ethernet" are left
+/// out on purpose: some VPN programs use them.
+const VM_PRODUCT_PATTERNS: &[&str] = &["virtualbox", "vmware", "hyper-v", "npcap"];
+
 /// Does an adapter description hold one of the patterns?
 fn describes(description: &str, patterns: &[&str]) -> bool {
     let lower = description.to_lowercase();
@@ -204,6 +209,11 @@ mod imp {
 
         pub fn is_of_another_vpn(&self) -> bool {
             describes(&self.description, VPN_ADAPTER_PATTERNS)
+        }
+
+        /// The network card of a virtual machine, or the switch such machines hang on.
+        pub fn is_of_a_virtual_machine(&self) -> bool {
+            !self.is_of_another_vpn() && describes(&self.description, VM_PRODUCT_PATTERNS)
         }
 
         /// Is this OUR tunnel adapter? Matched on the connection NAME (`TrustTunnel (<host>)`),
@@ -560,6 +570,9 @@ mod imp {
         pub fn is_of_another_vpn(&self) -> bool {
             false
         }
+        pub fn is_of_a_virtual_machine(&self) -> bool {
+            false
+        }
         pub fn is_own_tunnel(&self) -> bool {
             false
         }
@@ -607,13 +620,19 @@ pub(crate) struct WaysOut {
     bound: Option<u32>,
 }
 
+/// An adapter that a core may be bound to, and that is not another VPN program's: that one is up
+/// and has a route to everywhere also when Wi-Fi is off.
+fn is_an_own_way(adapter: &imp::AdapterRow) -> bool {
+    adapter.is_physical() && !adapter.is_of_another_vpn()
+}
+
 /// Does an adapter of this PC lead to a network? The one of another VPN program does not by itself:
 /// it is up and holds a default route also when Wi-Fi is off. An adapter of a virtual machine does
 /// only with a default route, a real one always: a VPN program may have taken its route away.
 fn a_network_is_there(adapters: &[imp::AdapterRow], default_routes: &HashSet<u32>) -> bool {
     adapters
         .iter()
-        .filter(|a| a.is_physical() && !a.is_of_another_vpn())
+        .filter(|a| is_an_own_way(a))
         .any(|a| !a.looks_virtual() || default_routes.iter().any(|index| a.owns(*index)))
 }
 
@@ -629,7 +648,7 @@ fn goes_out_by_itself(
     let dialled = if v4.is_disjoint(physical) { v6 } else { v4 };
     adapters
         .iter()
-        .filter(|a| a.is_physical() && !a.is_of_another_vpn())
+        .filter(|a| is_an_own_way(a))
         .any(|a| dialled.iter().any(|index| a.owns(*index)))
 }
 
@@ -766,8 +785,10 @@ fn foreign_rows<'a>(
 
 /// Foreign VPN-ish adapters currently able to hijack our egress, by the name Windows shows the user.
 ///
-/// This is the single definition of "another VPN is in the way", shared by the connect-time egress
-/// guard and the UI's second-VPN banner (`commands::vpn::detect_conflicting_adapters`). The banner
+/// The list behind the UI's second-VPN banner (`commands::vpn::detect_conflicting_adapters`): what
+/// the connect-time egress guard suspects ([`foreign_rows`]), without the network cards of virtual
+/// machines. Such a card can be the only way out of the PC, so the guard has to know it, but to call
+/// it another VPN is wrong (SECOND-VPN-VM-01). The banner
 /// used to run its own PowerShell scan with a substring match on
 /// `WireGuard|Wintun|TAP-Windows|tun|Amnezia|OpenVPN`, which was wrong in three ways at once: the
 /// bare `tun` matched Windows' own hidden `… Tunneling Adapter` pseudo-devices and any description
@@ -779,7 +800,16 @@ fn foreign_rows<'a>(
 pub fn foreign_adapters_on_default_route() -> Vec<String> {
     let adapters = imp::enumerate_adapters();
     let (route_v4, route_v6) = imp::default_route_ifs();
-    foreign_rows(&adapters, &route_v4, &route_v6)
+    names_of_other_vpns(&adapters, &route_v4, &route_v6)
+}
+
+fn names_of_other_vpns(
+    adapters: &[imp::AdapterRow],
+    route_v4: &HashSet<u32>,
+    route_v6: &HashSet<u32>,
+) -> Vec<String> {
+    foreign_rows(adapters, route_v4, route_v6)
+        .filter(|a| !a.is_of_a_virtual_machine())
         .map(|a| {
             if a.friendly_name.is_empty() {
                 a.description.clone()
@@ -788,6 +818,21 @@ pub fn foreign_adapters_on_default_route() -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Does this PC reach `server` through an adapter of its own? A server in the home network or behind
+/// a route of its own has one without any default route, and [`decide`] names it to the core.
+/// `server` may look up a name, so it is asked only where some adapter is up.
+pub(crate) fn leads_to(server: impl FnOnce() -> Option<IpAddr>) -> bool {
+    let adapters = imp::enumerate_adapters();
+    adapters.iter().any(is_an_own_way)
+        && server()
+            .and_then(imp::best_interface_for)
+            .is_some_and(|index| goes_an_own_way(index, &adapters))
+}
+
+fn goes_an_own_way(index: u32, adapters: &[imp::AdapterRow]) -> bool {
+    adapters.iter().any(|a| a.owns(index) && is_an_own_way(a))
 }
 
 /// Inspect this machine and decide whether the core needs its egress interface pinned.
@@ -971,8 +1016,9 @@ pub(crate) fn apply_egress_edits(
     }
 
     // DNS rider, ONLY on a machine we are already overriding (i.e. one whose interface detection is
-    // provably wrong). `bound_if` does not fix DNS: `set_system_dns` calls the broken picker itself
-    // and on Windows 10 falls back to the dead `fec0::` anycast servers. A user-chosen value always
+    // provably wrong). The core reads the DNS servers of the pinned adapter since 3.3.1, but the
+    // router behind it may be the wrong one to ask on such a machine, and it may name none: then
+    // Windows 10 answers with the dead `fec0::` anycast servers. A user-chosen value always
     // wins, also one that an old profile holds above the tables: the key written here would hide it
     // from the core. A healthy machine never reaches this code, so nobody's working DNS is touched.
     if crate::session_override::dns_upstreams_item(doc).is_none() {
@@ -1188,6 +1234,62 @@ mod tests {
         assert!(there(&[vm()], &[7]), "an external switch is the way out");
         assert!(!there(&[radmin(), vm()], &[20]), "an inner switch is none");
         assert!(!there(&[], &[]));
+
+        // The way to one server: the adapter that Windows takes for it.
+        let adapters = [radmin(), wifi(), row(9, "wintun Tunnel")];
+        assert!(goes_an_own_way(5, &adapters));
+        assert!(
+            !goes_an_own_way(20, &adapters),
+            "another VPN's route to everywhere"
+        );
+        assert!(
+            !goes_an_own_way(1, &adapters),
+            "an adapter that is not in the list"
+        );
+    }
+
+    /// SECOND-VPN-VM-01: a PC that is a virtual machine goes out through the card its host gives it, a
+    /// PC with an external switch through that switch. The notice about another VPN named both.
+    #[cfg(windows)]
+    #[test]
+    fn the_card_of_a_virtual_machine_is_not_called_another_vpn() {
+        let row = |index: u32, name: &str, description: &str| imp::AdapterRow {
+            index,
+            ipv6_index: 0,
+            if_type: 6,
+            oper_status: 1,
+            has_unicast: true,
+            has_gateway: true,
+            description: description.into(),
+            friendly_name: name.into(),
+            guid: String::new(),
+            dns: vec![],
+            network_guid: [0; 16],
+        };
+        let named = |rows: &[imp::AdapterRow]| {
+            let routes: Vec<u32> = rows.iter().map(|a| a.index).collect();
+            names_of_other_vpns(rows, &picks(&routes), &picks(&[]))
+        };
+        for card in [
+            "Microsoft Hyper-V Network Adapter",
+            "Hyper-V Virtual Ethernet Adapter",
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "Npcap Loopback Adapter",
+        ] {
+            let card = row(5, "Ethernet", card);
+            assert!(card.looks_virtual(), "the rest of the app goes on asking");
+            assert!(named(&[card]).is_empty());
+        }
+        let guest = || row(5, "Ethernet", "Microsoft Hyper-V Network Adapter");
+        let radmin = row(20, "Radmin VPN", "Famatech Radmin VPN Ethernet Adapter");
+        assert_eq!(named(&[guest(), radmin]), ["Radmin VPN"]);
+        // The words "virtual ethernet" alone say nothing about a virtual machine.
+        let forti = row(21, "", "Fortinet Virtual Ethernet Adapter (NDIS 6.30)");
+        assert_eq!(
+            named(&[guest(), forti]),
+            ["Fortinet Virtual Ethernet Adapter (NDIS 6.30)"]
+        );
     }
 
     /// The question every start of a core asks first, on this very PC: with a network there is one.

@@ -83,6 +83,12 @@ void Vpn::update_upstream_config(AutoPod<VpnUpstreamConfig, vpn_upstream_config_
     if (this->upstream_config->recovery.attempts == 0) {
         this->upstream_config->recovery.attempts = VPN_DEFAULT_RECOVERY_ATTEMPTS;
     }
+    if (this->upstream_config->recovery.postponement_window_ms == 0) {
+        this->upstream_config->recovery.postponement_window_ms = VPN_DEFAULT_POSTPONEMENT_WINDOW_MS;
+    }
+    // The local stack gives a connection that waits for its decision up after 30 s
+    this->upstream_config->recovery.postponement_window_ms =
+            std::min<uint32_t>(this->upstream_config->recovery.postponement_window_ms, 25 * 1000);
 }
 
 vpn_client::Parameters Vpn::make_client_parameters() const {
@@ -445,6 +451,7 @@ void vpn_stop(Vpn *vpn) {
     socket_manager_complete_all(vpn->network_manager->socket);
     vpn->stop_pinging();
     vpn->postponement_window_timer.reset();
+    vpn->client.holding_for_tunnel = false;
     vpn->ev_loop.reset();
 
     vpn->recovery = {};

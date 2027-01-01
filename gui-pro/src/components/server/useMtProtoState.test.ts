@@ -46,6 +46,8 @@ function makeStatus(overrides?: Partial<MtProtoStatus>): MtProtoStatus {
     fixReason: null,
     needsUpgrade: false,
     tlsDomain: "",
+    mtprotoOn: true,
+    web: { on: false, link: null, block: null, needs: [], lost: null },
     ...overrides,
   };
 }
@@ -215,51 +217,32 @@ describe("useMtProtoState", () => {
     );
   });
 
-  it("retry resets error and calls install (MTPROTO-01)", async () => {
+  it("another install after a failed one clears the error and asks the server again (MTPROTO-01)", async () => {
+    let outcome: () => MtProtoStatus = () => { throw new Error("network down"); };
     mockInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "mtproto_get_status") {
         return { installed: false, active: false, port: 0, secret: "", proxy_link: "" };
       }
-      if (cmd === "mtproto_install") throw new Error("network down");
-      return null;
+      return cmd === "mtproto_install" ? outcome() : null;
     });
-
     const { result } = renderHook(() => useMtProtoState(mockSshParams, mockPushSuccess));
-
     await vi.waitFor(() => {
       expect(result.current.loading).toBe(false);
     });
-
-    // First install fails -> error populated.
     await act(async () => {
       await result.current.install(8443);
     });
     expect(result.current.error?.detail).toContain("network down");
 
-    // Now make install succeed.
-    const installed = makeStatus({ port: 9999 });
-    mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "mtproto_install") return installed;
-      if (cmd === "mtproto_get_status") {
-        return { installed: false, active: false, port: 0, secret: "", proxy_link: "" };
-      }
-      return null;
+    outcome = () => makeStatus({ port: 9999 });
+    await act(async () => {
+      await result.current.install(9999);
     });
-
-    act(() => {
-      result.current.retry(9999);
-    });
-
-    // Error is cleared synchronously by retry().
     expect(result.current.error).toBeNull();
-
-    // And a new mtproto_install was dispatched with the supplied port.
-    await vi.waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith(
-        "mtproto_install",
-        expect.objectContaining({ mtprotoPort: 9999 }),
-      );
-    });
+    expect(mockInvoke).toHaveBeenLastCalledWith(
+      "mtproto_install",
+      expect.objectContaining({ mtprotoPort: 9999 }),
+    );
   });
 
   it("persists proxy_link and port to localStorage (MTPROTO-06)", async () => {
@@ -290,6 +273,14 @@ describe("useMtProtoState", () => {
     const parsed = JSON.parse(raw!) as { proxy_link: string; port: number };
     expect(parsed.proxy_link).toBe(installed.proxy_link);
     expect(parsed.port).toBe(8443);
+  });
+
+  it("TG-04: the link of an MTProxy the app did not install is shown, not kept on this PC", async () => {
+    const proxy_link = "tg://proxy?server=host&port=8443&secret=dd00";
+    mockInvoke.mockResolvedValue(makeStatus({ port: 8443, proxy_link, managedByUs: false, legacyMtproxy: true }));
+    const { result } = renderHook(() => useMtProtoState(mockSshParams, mockPushSuccess));
+    await vi.waitFor(() => expect(result.current.status?.proxy_link).toBe(proxy_link));
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
   });
 
   // IN-20 (whole-phase review): the cache is a convenience; a storage that refuses the write
@@ -671,7 +662,7 @@ describe("useMtProtoState — error presentation (FIX-03)", () => {
     });
 
     expect(mockPushSuccess).toHaveBeenCalledWith(
-      "Не удалось запустить MTProto Proxy",
+      "Не удалось запустить прокси",
       "error",
       { detail: expect.stringContaining("telemt.service") },
     );
@@ -688,7 +679,7 @@ describe("useMtProtoState — error presentation (FIX-03)", () => {
       await result.current.start();
     });
 
-    expect(result.current.error?.text).toBe("Не удалось запустить MTProto Proxy");
+    expect(result.current.error?.text).toBe("Не удалось запустить прокси");
     expect(result.current.error?.detail).toContain("telemt.service");
   });
 
@@ -744,7 +735,7 @@ describe("useMtProtoState — error presentation (FIX-03)", () => {
       await result.current.install(8443);
     });
 
-    const expected = "Этот тип сервера пока не поддерживается для MTProto. Сервер не изменён.";
+    const expected = "Этот тип сервера пока не поддерживается. Сервер не изменён.";
     expect(result.current.error).toEqual({ text: expected });
     expect(mockPushSuccess).toHaveBeenCalledWith(expected, "error");
     expect(JSON.stringify(mockPushSuccess.mock.calls)).not.toContain("TELEMT_UNSUPPORTED_ARCH");
@@ -758,7 +749,7 @@ describe("useMtProtoState — error presentation (FIX-03)", () => {
       await result.current.start();
     });
 
-    expect(result.current.error?.text).toBe("Не удалось запустить MTProto Proxy");
+    expect(result.current.error?.text).toBe("Не удалось запустить прокси");
     expect(result.current.error?.text).not.toContain("SOMETHING_UNKNOWN");
   });
 
@@ -769,7 +760,7 @@ describe("useMtProtoState — error presentation (FIX-03)", () => {
       await result.current.stop();
     });
     expect(mockPushSuccess).toHaveBeenCalledWith(
-      "Не удалось остановить MTProto Proxy",
+      "Не удалось остановить прокси",
       "error",
       { detail: expect.stringContaining("not loaded") },
     );
@@ -781,7 +772,7 @@ describe("useMtProtoState — error presentation (FIX-03)", () => {
     });
     await vi.waitFor(() => {
       expect(mockPushSuccess).toHaveBeenCalledWith(
-        "Не удалось удалить MTProto Proxy",
+        "Не удалось удалить прокси",
         "error",
         { detail: expect.any(String) },
       );
@@ -797,7 +788,7 @@ describe("useMtProtoState — error presentation (FIX-03)", () => {
     });
 
     expect(mockPushSuccess).toHaveBeenCalledWith(
-      "Не удалось установить MTProto Proxy",
+      "Не удалось установить прокси",
       "error",
       { detail: expect.stringContaining("404") },
     );
@@ -1604,6 +1595,13 @@ describe("useMtProtoState — one server change at a time (UI-WR-03, UI-IN-06)",
     });
   });
 
+  /** The proxy is gone, and the server says so when it is read again. */
+  const uninstalled = async () => {
+    handlers.mtproto_get_status = async () =>
+      makeStatus({ installed: false, active: false, managedByUs: false, mtprotoOn: false });
+    return null;
+  };
+
   async function mount(onServerChanged?: () => void) {
     const hook = renderHook(() => useMtProtoState(mockSshParams, mockPushSuccess, onServerChanged));
     await vi.waitFor(() => {
@@ -1666,14 +1664,19 @@ describe("useMtProtoState — one server change at a time (UI-WR-03, UI-IN-06)",
       await result.current.replaceForeign();
       await result.current.requestUninstall();
       await result.current.install(8443);
+      await result.current.install(8443, true);
+      await result.current.changeKinds({ mtproto: true, web: true }, "web");
+      await result.current.load(); // the window opened over a running change
     });
     for (const cmd of [
       "mtproto_set_fix", "mtproto_start", "mtproto_stop", "mtproto_reinstall_clean",
       "mtproto_probe_foreign", "mtproto_replace_foreign", "mtproto_uninstall", "mtproto_install",
+      "telegram_proxy_set",
     ]) {
       expect(calls(cmd), cmd).toHaveLength(0);
     }
     expect(calls("mtproto_upgrade")).toHaveLength(1);
+    expect(calls("mtproto_get_status")).toHaveLength(1);
     expect(mockConfirm).not.toHaveBeenCalled();
     await act(async () => {
       finish(makeStatus());
@@ -1860,7 +1863,7 @@ describe("useMtProtoState — one server change at a time (UI-WR-03, UI-IN-06)",
     }
 
     it("a successful uninstall clears it", async () => {
-      handlers.mtproto_uninstall = async () => null;
+      handlers.mtproto_uninstall = uninstalled;
       const { result } = await mountWithRestoreFailure();
       await act(async () => {
         await result.current.requestUninstall();
@@ -1911,7 +1914,7 @@ describe("useMtProtoState — one server change at a time (UI-WR-03, UI-IN-06)",
 
   describe("the Overview follows install and uninstall (UI-WR-05)", () => {
     it("a successful uninstall tells the Overview once", async () => {
-      handlers.mtproto_uninstall = async () => null;
+      handlers.mtproto_uninstall = uninstalled;
       const onServerChanged = vi.fn();
       const { result } = await mount(onServerChanged);
       await act(async () => {
@@ -1955,6 +1958,293 @@ describe("useMtProtoState — one server change at a time (UI-WR-03, UI-IN-06)",
       });
       expect(onServerChanged).not.toHaveBeenCalled();
     });
+  });
+});
+
+// ─── Phase 47: MTProto, WEB or both ───
+
+describe("useMtProtoState — MTProto, WEB or both (phase 47)", () => {
+  type StepListener = (event: { payload: { step: string; status: string } }) => void;
+  const WEB_OFF = { on: false, link: null, block: null, needs: [], lost: null };
+  const WEB_ON = { ...WEB_OFF, on: true, link: "tg://webproxy?server=proxy.example.com%2Fa1b2&secret=cN00" };
+  const BOTH = { mtproto: true, web: true };
+
+  let server: MtProtoStatus | (() => never);
+  let report: StepListener = () => {};
+  /** Settles the running `telegram_proxy_set`. */
+  let answer: { done: () => void; fail: (code: string) => void };
+  const calls = (cmd: string) => mockInvoke.mock.calls.filter((c) => c[0] === cmd);
+  const step = (name: string, status: string) => act(() => report({ payload: { step: name, status } }));
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("ru");
+    localStorage.clear();
+    vi.clearAllMocks();
+    mockConfirm.mockResolvedValue(true);
+    server = makeStatus({ web: { ...WEB_OFF } as MtProtoStatus["web"] });
+    mockListen.mockImplementation(async (name: string, listener: StepListener) => {
+      if (name === "telegram-proxy-step") report = listener;
+      return () => {
+        if (name === "telegram-proxy-step") report = () => {};
+      };
+    });
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "mtproto_get_status") return typeof server === "function" ? server() : server;
+      if (cmd !== "telegram_proxy_set") return null;
+      return new Promise<void>((resolve, reject) => {
+        answer = { done: () => resolve(), fail: (code) => reject(code) };
+      });
+    });
+  });
+
+  async function mount(status: Partial<MtProtoStatus>, onServerChanged?: (changed?: { site: boolean }) => void) {
+    server = makeStatus(status);
+    const hook = renderHook(() => useMtProtoState(mockSshParams, mockPushSuccess, onServerChanged));
+    await vi.waitFor(() => expect(hook.result.current.status?.port).toBe(status.installed === false ? 0 : 8443));
+    return hook;
+  }
+
+  /** Starts the action and waits until the server has the call. */
+  async function start(action: () => Promise<void>) {
+    let running: Promise<void> = Promise.resolve();
+    act(() => {
+      running = action();
+    });
+    await vi.waitFor(() => expect(calls("telegram_proxy_set")).toHaveLength(1));
+    return async (settle: () => void) => {
+      await act(async () => {
+        settle();
+        await running;
+      });
+    };
+  }
+
+  const WITHOUT_PROXY: Partial<MtProtoStatus> = {
+    installed: false, active: false, port: 0, secret: "", proxy_link: "", managedByUs: false, mtprotoOn: false,
+  };
+
+  it("WEB on: asks first when something comes to the server, and a no changes nothing", async () => {
+    mockConfirm.mockResolvedValueOnce(false);
+    const { result } = await mount({ web: { ...WEB_OFF, needs: ["program", "site"] } as MtProtoStatus["web"] });
+    await act(async () => {
+      await result.current.changeKinds(BOTH, "web");
+    });
+    expect(mockConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Включить WEB?",
+        message: expect.stringContaining("VPN прервётся на несколько секунд."),
+      }),
+    );
+    expect(calls("telegram_proxy_set")).toHaveLength(0);
+    expect(result.current.anyBusy).toBe(false);
+  });
+
+  it("WEB on: shows the steps, reads the server over a fresh connection and tells the other cards", async () => {
+    const onServerChanged = vi.fn();
+    const { result } = await mount(
+      { web: { ...WEB_OFF, needs: ["program", "site"] } as MtProtoStatus["web"] },
+      onServerChanged,
+    );
+    const end = await start(() => result.current.changeKinds(BOTH, "web"));
+    expect(calls("telegram_proxy_set")[0][1]).toEqual({
+      ...mockSshParams, mtproto: true, web: true,
+    });
+    expect(result.current.change).toEqual({
+      kinds: BOTH,
+      pressed: "web",
+      long: true,
+      steps: ["check", "program", "site", "settings"].map((name) => ({ step: name, status: "pending" })),
+    });
+    expect(result.current.anyBusy).toBe(true);
+
+    for (const name of ["check", "program", "site"]) step(name, "done");
+    step("settings", "running");
+    expect(result.current.change?.steps.map((row) => row.status)).toEqual(["done", "done", "done", "running"]);
+
+    server = makeStatus({ web: WEB_ON as unknown as MtProtoStatus["web"] });
+    await end(() => answer.done());
+    expect(result.current.change).toBeNull();
+    expect(result.current.status?.web.on).toBe(true);
+    expect(calls("ssh_drop_connection")).toHaveLength(1);
+    expect(mockPushSuccess).toHaveBeenCalledWith("WEB включён");
+    expect(onServerChanged).toHaveBeenCalledExactlyOnceWith({ site: true });
+  });
+
+  it("a switch that adds nothing asks nothing, stays short and keeps the connection", async () => {
+    const onServerChanged = vi.fn();
+    const { result } = await mount({ web: WEB_ON as unknown as MtProtoStatus["web"] }, onServerChanged);
+    const end = await start(() => result.current.changeKinds({ mtproto: false, web: true }, "mtproto"));
+    expect(result.current.change).toMatchObject({ pressed: "mtproto", long: false });
+    await end(() => answer.done());
+    expect(mockConfirm).not.toHaveBeenCalled();
+    expect(calls("ssh_drop_connection")).toHaveLength(0);
+    expect(mockPushSuccess).toHaveBeenCalledWith("MTProto выключен");
+    expect(onServerChanged).toHaveBeenCalledExactlyOnceWith({ site: false });
+  });
+
+  it("a step the plan did not know makes the change long, and it stays long to the end", async () => {
+    const { result } = await mount({});
+    const end = await start(() => result.current.changeKinds(BOTH, "web"));
+    expect(result.current.change?.long).toBe(false);
+    step("check", "done");
+    step("proxy", "running");
+    expect(result.current.change?.long).toBe(true);
+    await end(() => answer.done());
+  });
+
+  it("an install with WEB needs no question: the window has said what comes to the server", async () => {
+    const { result } = await mount({ ...WITHOUT_PROXY, web: { ...WEB_OFF, needs: ["site"] } as MtProtoStatus["web"] });
+    const end = await start(() => result.current.install(9443, true));
+    expect(mockConfirm).not.toHaveBeenCalled();
+    expect(calls("telegram_proxy_set")[0][1]).toMatchObject({ mtproto: true, web: true, mtprotoPort: 9443 });
+    expect(result.current.change).toMatchObject({ pressed: undefined, long: true });
+    server = makeStatus({ web: WEB_ON as unknown as MtProtoStatus["web"] });
+    await end(() => answer.done());
+    expect(mockPushSuccess).toHaveBeenCalledWith("Прокси установлен");
+  });
+
+  it("WEB alone sends neither a port nor a domain", async () => {
+    const { result } = await mount(WITHOUT_PROXY);
+    const end = await start(() => result.current.install(null, true));
+    const sent = calls("telegram_proxy_set")[0][1];
+    expect(sent).toMatchObject({ mtproto: false, web: true });
+    expect(sent).not.toHaveProperty("mtprotoPort");
+    expect(sent).not.toHaveProperty("tlsDomain");
+    await end(() => answer.done());
+  });
+
+  it("MTProto alone is installed as before", async () => {
+    const { result } = await mount(WITHOUT_PROXY);
+    await act(async () => {
+      await result.current.install(8443);
+    });
+    expect(calls("mtproto_install")).toHaveLength(1);
+    expect(calls("telegram_proxy_set")).toHaveLength(0);
+  });
+
+  it("a failure stays in the window with what is left on the server, and the server is read again", async () => {
+    const onServerChanged = vi.fn();
+    const { result } = await mount({ web: { ...WEB_OFF, needs: ["site"] } as MtProtoStatus["web"] }, onServerChanged);
+    const end = await start(() => result.current.changeKinds(BOTH, "web"));
+    step("check", "done");
+    step("site", "done");
+    step("settings", "failed");
+    await end(() => answer.fail("WEB_CHECK_FAILED|restored"));
+    expect(result.current.changeFailure).toEqual({
+      text: "WEB не прошёл проверку. Прокси работает как раньше. Маскировка под сайт осталась.",
+      detail: "WEB_CHECK_FAILED|restored",
+    });
+    expect(result.current.change).toBeNull();
+    expect(calls("mtproto_get_status")).toHaveLength(2);
+    expect(mockPushSuccess).not.toHaveBeenCalled();
+    expect(onServerChanged).toHaveBeenCalledExactlyOnceWith({ site: true });
+
+    act(() => result.current.dismissFailure());
+    expect(result.current.changeFailure).toBeNull();
+  });
+
+  type Hook = ReturnType<typeof useMtProtoState>;
+  it.each<[string, (hook: Hook) => unknown]>([
+    ["mtproto_stop", (hook) => hook.stop()],
+    ["mtproto_start", (hook) => hook.start()],
+    ["mtproto_upgrade", (hook) => hook.upgrade()],
+    ["mtproto_reinstall_clean", (hook) => hook.forceReinstall()],
+    ["mtproto_uninstall", (hook) => hook.requestUninstall()],
+    ["mtproto_set_fix", (hook) => hook.setFixEnabled(false)],
+  ])("%s ends the notice about the change before it", async (command, run) => {
+    const { result } = await mount({});
+    const end = await start(() => result.current.changeKinds(BOTH, "web"));
+    await end(() => answer.fail("WEB_CHECK_FAILED|restored"));
+    expect(result.current.changeFailure).not.toBeNull();
+    mockInvoke.mockImplementation(async () => makeStatus());
+    await act(async () => {
+      await run(result.current);
+    });
+    expect(calls(command)).toHaveLength(1);
+    expect(result.current.changeFailure).toBeNull();
+  });
+
+  it("a step nobody saw the end of is told to the other cards", async () => {
+    const onServerChanged = vi.fn();
+    const { result } = await mount({ web: { ...WEB_OFF, needs: ["site"] } as MtProtoStatus["web"] }, onServerChanged);
+    const end = await start(() => result.current.changeKinds(BOTH, "web"));
+    step("check", "done");
+    step("site", "failed");
+    await end(() => answer.fail("WEB_SITE|CAMOUFLAGE_CONNECTION_LOST"));
+    expect(onServerChanged).toHaveBeenCalledExactlyOnceWith({ site: true });
+  });
+
+  it("an error without a sentence of its own still says what stayed", async () => {
+    const { result } = await mount({
+      ...WITHOUT_PROXY, web: { ...WEB_OFF, needs: ["program", "site"] } as MtProtoStatus["web"],
+    });
+    const end = await start(() => result.current.install(8443, true));
+    for (const name of ["check", "program", "site"]) step(name, "done");
+    step("proxy", "failed");
+    await end(() => answer.fail("TELEMT_CONFIG_WRITE_FAILED"));
+    expect(result.current.changeFailure?.text).toBe(
+      "Не удалось установить прокси. Мод сервера и маскировка под сайт остались.",
+    );
+  });
+
+  it("a failure of the login names the login, and nothing was changed for the other cards", async () => {
+    const onServerChanged = vi.fn();
+    const { result } = await mount({}, onServerChanged);
+    const end = await start(() => result.current.changeKinds(BOTH, "web"));
+    await end(() => answer.fail("SSH_PASSWORD_REJECTED"));
+    expect(result.current.changeFailure?.text).not.toBe(i18n.t("server.service.mtproto.change.error"));
+    expect(result.current.changeFailure?.text).not.toContain("SSH_");
+    expect(onServerChanged).not.toHaveBeenCalled();
+  });
+
+  it("a stopped change is no failure: one line says what stayed", async () => {
+    const { result } = await mount({ web: { ...WEB_OFF, needs: ["program", "site"] } as MtProtoStatus["web"] });
+    const end = await start(() => result.current.changeKinds(BOTH, "web"));
+    step("check", "done");
+    step("program", "done");
+    await act(async () => {
+      await result.current.cancelInstall();
+    });
+    expect(calls("mtproto_cancel_install")).toHaveLength(1);
+    await end(() => answer.fail("MTPROTO_INSTALL_CANCELLED"));
+    expect(result.current.changeFailure).toBeNull();
+    expect(mockPushSuccess).toHaveBeenCalledExactlyOnceWith("Отменено. Прокси работает как раньше. Мод сервера остался.");
+  });
+
+  it.each([
+    [
+      "a WEB that did not work is not said to work",
+      { mtprotoOn: false, web: { ...WEB_OFF, lost: "domain" } as MtProtoStatus["web"] },
+      "Отменено. Прокси не изменён.",
+    ],
+    ["an install that left nothing", WITHOUT_PROXY, "Установка отменена"],
+  ] as const)("a stopped change: %s", async (_name, before, said) => {
+    const { result } = await mount(before);
+    const end = await start(() =>
+      before === WITHOUT_PROXY
+        ? result.current.install(8443, true)
+        : result.current.changeKinds({ mtproto: false, web: true }, "web"),
+    );
+    await end(() => answer.fail("MTPROTO_INSTALL_CANCELLED"));
+    expect(mockPushSuccess).toHaveBeenCalledExactlyOnceWith(said);
+  });
+
+  it("a change whose result could not be read does not leave the old switches on screen", async () => {
+    const { result } = await mount({});
+    const end = await start(() => result.current.changeKinds(BOTH, "web"));
+    server = () => { throw new Error("ssh channel closed"); };
+    await end(() => answer.done());
+    expect(result.current.status).toBeNull();
+    expect(mockPushSuccess).toHaveBeenCalledWith("WEB включён");
+  });
+
+  it("D-29: neither a link nor the password reaches a message", async () => {
+    const { result } = await mount({ web: WEB_ON as unknown as MtProtoStatus["web"] });
+    const end = await start(() => result.current.changeKinds({ mtproto: true, web: false }, "web"));
+    await end(() => answer.fail(`telemt: ${mockSshParams.password} refused`));
+    const said = JSON.stringify([mockPushSuccess.mock.calls, result.current.changeFailure]);
+    expect(said).not.toContain("tg://");
+    expect(said).not.toContain(`: ${mockSshParams.password} `);
   });
 });
 

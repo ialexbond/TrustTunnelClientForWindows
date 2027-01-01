@@ -483,7 +483,7 @@ static std::function<void(VpnVerifyCertificateEvent *)> get_verify_certificate_c
 }
 
 static std::function<void(VpnStateChangedEvent *)> get_state_changed_callback() {
-    return [](VpnStateChangedEvent *event) {
+    return [connected_before = false](VpnStateChangedEvent *event) mutable {
         switch (event->state) {
         case VPN_SS_DISCONNECTED:
             if (event->error.code != 0) {
@@ -498,6 +498,12 @@ static std::function<void(VpnStateChangedEvent *)> get_state_changed_callback() 
             break;
         case VPN_SS_CONNECTED: {
             infolog(g_logger, "Successfully connected to endpoint");
+            // The network may have come back with other DNS servers. The first time they have just been read.
+            if (std::exchange(connected_before, true)) {
+                if (std::shared_ptr<TrustTunnelClient> client = g_client.lock()) {
+                    client->refresh_system_dns();
+                }
+            }
             break;
         }
         case VPN_SS_CONNECTING:

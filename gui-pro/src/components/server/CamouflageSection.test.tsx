@@ -79,6 +79,7 @@ function fakeState(
     failure: null,
     locked: false,
     refresh: () => Promise.resolve(),
+    reload: () => Promise.resolve(true),
     enable: () => Promise.resolve(),
     disable: () => Promise.resolve(),
     replaceManual: () => Promise.resolve(),

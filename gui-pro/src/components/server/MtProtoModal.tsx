@@ -1,41 +1,41 @@
-import { useState, useEffect, useCallback } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Send, Trash2, Loader2, Play, Square, Copy, ExternalLink } from "lucide-react";
+import { Send, Trash2, Play, Square, ExternalLink } from "lucide-react";
 import { Modal } from "../../shared/ui/Modal";
 import { ActionRow, type ActionRowItem } from "../../shared/ui/ActionRow";
-import { Tooltip } from "../../shared/ui/Tooltip";
 import { cn } from "../../shared/lib/cn";
-import { NumberInput, RowToggle, SettingsRow, Skeleton } from "../../shared/ui";
+import { NumberInput, RowToggle, SettingsRow } from "../../shared/ui";
+import { Button } from "../../shared/ui/Button";
 import { ErrorBanner } from "../../shared/ui/ErrorBanner";
-import { CopyDetailsButton } from "../../shared/ui/CopyDetailsButton";
 import { useSnackBar } from "../../shared/ui/SnackBarContext";
 import { useActivityLog } from "../../shared/hooks/useActivityLog";
 import { copyText } from "../../shared/utils/copyText";
 import { useOpenExternalLink } from "../../shared/utils/openExternalLink";
+import { ChangeSteps, type ChangeStep } from "./ChangeSteps";
+import { CopyLinkField } from "./CopyLinkField";
 import { DomainCheckBlock } from "./DomainCheckBlock";
 import { MtProtoUpgradeNoticeConnected } from "./MtProtoUpgradeNotice";
+import { kindsOf, needsKey, WEB_UNREAD, withKind, type ProxyKind, type ProxyKinds } from "./proxyKinds";
 import { isForeignProxy, proxyUnread, type MtProtoState } from "./useMtProtoState";
 
 /**
- * MtProtoModal — Phase 17 Plan 04 (D-4.1).
+ * MtProtoModal — the window «Прокси для Telegram» (Phase 17 Plan 04, D-4.1; phase 47).
  *
- * Modal compound для MTProto Proxy (аналог FirewallModal из Phase 16).
- * Принимает `state: MtProtoState` (hook instance с install/uninstall/retry/steps).
+ * One proxy on the server with two ways to it, each with its switch: MTProto on a port of its own
+ * and WEB, which looks like the server's website from outside. At least one of them stays on.
  *
- * Two visual states:
- *   — Install flow (`!installed`): port input (NumberInput) + Install button +
- *     полоса этапов когда installing.
- *   — Configured view (`installed`): port + proxy_link (mono) + Copy + Uninstall.
+ *  - Install view (no proxy): the switches choose what to install, with the port of MTProto.
+ *  - Installed view: a switch changes the server at once; every way shows its link under it.
+ *  - A change that takes minutes shows its steps in place of the settings, with a cancel.
+ *  - A proxy the app did not install shows only what belongs to it and can be replaced.
  *
- * T-03 invariants (Modal lifecycle):
- *   — НИКОГДА не делать `if (!isOpen) return null` перед <Modal> — Modal
- *     primitive управляет 200ms exit animation сам.
- *   — Cleanup локального state через setTimeout(200) — после exit animation.
+ * A switch moves nothing in the window: its texts and fields keep their places (0 px).
  *
- * D-29 invariant (security):
- *   — sshParams.password НИКОГДА не попадает в activityLog.
- *   — proxy_link (содержит MTProto secret) НИКОГДА не попадает в activityLog.
- *   — Логируем только metadata: port number (not secret). Введённый host в журнал не пишется.
+ * T-03 invariants (Modal lifecycle): never `if (!isOpen) return null` in front of <Modal>, the
+ * primitive owns its 200 ms exit animation; the local state is cleaned up after it.
+ *
+ * D-29 invariant: neither a link (both carry the key) nor anything typed reaches the activity
+ * log, only what was done: the port, which way was switched, that a link was copied.
  */
 
 export interface MtProtoModalProps {
@@ -53,67 +53,44 @@ export interface MtProtoModalProps {
   };
 }
 
-// `sshParams` stays in the props for the callers (the section and stories pass it), but
-// nothing here reads it: the modal logs no typed SSH value (D-29, WR-19).
 // MTP-04 / D-12: the fixed https address of the method the connection fix is adapted from.
 const MEKO_REPOSITORY_URL = "https://github.com/Mekotofeuka/MTPROTO_FIX_By_MEKO";
 
-/** Linear step bar shared by the install flow and the domain reinstall / proxy replacement. */
-function StepBar({ step, steps }: { step: number; steps: { key: string; label: string }[] }) {
-  const percent = Math.round((step / Math.max(steps.length - 1, 1)) * 100);
-  const label = steps[step]?.label ?? "";
-  return (
-    <div className="flex flex-col gap-2">
-      <div
-        className="relative w-full overflow-hidden rounded-full"
-        role="progressbar"
-        aria-valuenow={percent}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-label={label}
-        style={{
-          height: 8,
-          background: "var(--color-bg-surface)",
-          border: "1px solid var(--color-border)",
-        }}
-      >
-        <span
-          className="absolute top-0 bottom-0 left-0 transition-all duration-500"
-          style={{
-            width: `${percent}%`,
-            background: "var(--color-accent-interactive)",
-            borderRadius: "inherit",
-          }}
-        />
-      </div>
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-caption" style={{ color: "var(--color-text-secondary)" }}>
-          {label}
-        </p>
-        <p className="text-caption text-right" style={{ color: "var(--color-text-muted)" }}>
-          {percent}%
-        </p>
-      </div>
-    </div>
-  );
-}
+const onOff = (on: boolean) => (on ? "on" : "off");
 
 export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
   const { t } = useTranslation();
   const { log } = useActivityLog();
   const pushSnack = useSnackBar();
   const openExternalLink = useOpenExternalLink();
+  const webTextId = useId();
 
   // ── Local form state ──
   const [portInput, setPortInput] = useState<string>("");
   const [portError, setPortError] = useState<string | null>(null);
-  // UAT 2026-05-20 — `cancelling` is local UX state that flips to true the
-  // moment the user clicks «Отменить», BEFORE waiting for the backend to
-  // observe the cancel flag at its next checkpoint. Without this the button
-  // looks dead for as long as the current `exec_command` keeps running
-  // (apt-get install can easily take 30–60s). It resets to false when
-  // state.installing flips off (cancel observed, install done, or error).
+  // What the user chose in the install view; until then everything the server can do is on.
+  const [picked, setPicked] = useState<Partial<ProxyKinds>>({});
+  // UAT 2026-05-20 — `cancelling` flips to true the moment the user clicks «Отменить», BEFORE the
+  // backend observes the cancel flag at its next checkpoint. Without this the button looks dead
+  // for as long as the current command keeps running on the server.
   const [cancelling, setCancelling] = useState(false);
+  const [lostNoticeClosed, setLostNoticeClosed] = useState(false);
+
+  const { status, change } = state;
+  const installed = status?.installed ?? false;
+  const managedByUs = status?.managedByUs ?? false;
+  // D-09: installed, but not by the app (and not just a remembered guess).
+  const foreign = isForeignProxy(status);
+  const statusPending = state.statusSettled === false;
+  // Nothing here is known about the proxy before the server answers: a remembered link says only that
+  // there was one, so the window neither calls it stopped nor offers to start it.
+  const remembered = Boolean(status?.fromCache);
+  const unread = proxyUnread(state) || remembered;
+  const checking = statusPending || state.loading;
+  const ours = installed && !foreign && !unread;
+  const active = status?.active ?? false;
+  const proxyLink = status?.proxy_link ?? "";
+  const web = status?.web ?? WEB_UNREAD;
 
   // ── T-03: cleanup delayed by 200ms after close (matches Modal exit animation) ──
   useEffect(() => {
@@ -121,48 +98,64 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
     const timer = setTimeout(() => {
       setPortInput("");
       setPortError(null);
+      setPicked({});
       setCancelling(false);
+      setLostNoticeClosed(false);
     }, 200);
     return () => clearTimeout(timer);
   }, [isOpen]);
 
-  // Reset local cancelling state when install loop exits (cancel observed,
-  // install completed, or error). Prevents «Отменяем…» from getting stuck
-  // if the user reopens the modal during the same session.
+  // «Отменяем…» belongs to one run: it ends with it, however it ended.
+  const stoppable = state.installing || Boolean(change?.long);
   useEffect(() => {
-    if (!state.installing) setCancelling(false);
-  }, [state.installing]);
+    if (!stoppable) setCancelling(false);
+  }, [stoppable]);
 
   // ── Default port on first open when not installed ──
-  // Phase 17.1 (D-2.3 / D-2.4): default 8443 per mtproto-org/proxy guide.
-  // 443 занят sidecar TrustTunnel; 8443 — стандартный TLS-camouflage port для telemt.
-  // Пользователь может ввести свой port (validation 1024-65535 в backend).
+  // Phase 17.1 (D-2.3 / D-2.4): 8443 per the mtproto-org/proxy guide, 443 belongs to the VPN.
   // portInput excluded from deps intentionally — fires only when isOpen/installed flips
   // (the "initialize on open" pattern). Including portInput would re-fire on every keystroke.
   useEffect(() => {
-    if (isOpen && !state.status?.installed && portInput === "") {
+    if (isOpen && !installed && portInput === "") {
       setPortInput("8443");
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, state.status?.installed]);
+  }, [isOpen, installed]);
+
+  // The website, its domain and the server program belong to other cards, and WEB depends on all
+  // three: the server is read again at every opening. The last answer stays on screen meanwhile,
+  // and a notice about an earlier change has been seen by then.
+  useEffect(() => {
+    if (!isOpen) return;
+    state.dismissFailure();
+    if (!statusPending && !state.loading) void state.load({ silent: !unread });
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opening
+  }, [isOpen]);
+
+  // ── The two ways ──
+  const wantsWeb = web.block === null && (picked.web ?? true);
+  const wanted: ProxyKinds = { mtproto: (picked.mtproto ?? true) || !wantsWeb, web: wantsWeb };
+  const current: ProxyKinds = status ? kindsOf(status) : { mtproto: false, web: false };
+  // A change of the other way repairs a WEB that is switched on but does not work. One that nothing
+  // can repair now is left out: it would only make the server refuse the change.
+  const kept: ProxyKinds = { ...current, web: current.web && web.block === null };
+
+  const move = (kinds: ProxyKinds, kind: ProxyKind, on: boolean, then: (next: ProxyKinds) => void) => {
+    const next = withKind(kinds, kind, on);
+    if (next) then(next);
+    else pushSnack(t("server.service.mtproto.kinds.one_stays"), "warning");
+  };
+  const pickKind = (kind: ProxyKind, on: boolean) => move(wanted, kind, on, setPicked);
+  const changeKind = (kind: ProxyKind, on: boolean) =>
+    move(kept, kind, on, (next) => {
+      log("STATE", `mtproto.kinds.change mtproto=${onOff(next.mtproto)} web=${onOff(next.web)}`);
+      void state.changeKinds(next, kind);
+    });
 
   // ── Handlers ──
 
-  // Extract optional-chain reads to a local const so the React Compiler
-  // dep inference matches the manually-specified useCallback deps below.
-  // Mirrors commit 586110cf (`fix(lint): MtProtoSection — extract proxyLink
-  // to match React Compiler dep`) which solved the exact same
-  // `react-hooks/preserve-manual-memoization` conflict in the section.
-  // Keeps the deps array a single token list (`[proxyLink, ...]`) instead
-  // of the chain `[state.status?.proxy_link, ...]`.
-  const proxyLink = state.status?.proxy_link;
-
-  // E-14 (09-08): shared port-range guard. Returns the validated port number,
-  // or null after setting portError. Both the install path AND the retry path
-  // MUST go through this — previously retry called
-  // state.retry(parseInt(portInput,10) || 0), which sent port 0 on an empty
-  // field, bypassing this validation.
-  const validatePort = useCallback((): number | null => {
+  // E-14 (09-08): the port range is checked here before anything is sent.
+  const validatePort = (): number | null => {
     const parsed = parseInt(portInput, 10);
     if (isNaN(parsed) || parsed < 1024 || parsed > 65535) {
       setPortError(t("server.service.mtproto.port_validation_error"));
@@ -170,60 +163,40 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
     }
     setPortError(null);
     return parsed;
-  }, [portInput, t]);
+  };
 
-  const handleInstall = useCallback(async () => {
-    const parsed = validatePort();
-    if (parsed === null) return;
-    // D-29: log only metadata (port number) — NEVER password, secret or the typed host
-    log("STATE", `mtproto.install.start port=${parsed}`);
-    await state.install(parsed);
-  }, [validatePort, state, log]);
+  const handleInstall = () => {
+    const port = wanted.mtproto ? validatePort() : null;
+    if (wanted.mtproto && port === null) return;
+    log("STATE", `mtproto.install.start port=${port ?? "none"}${wanted.web ? " web=on" : ""}`);
+    void state.install(port, wanted.web);
+  };
 
-  const handleRetry = useCallback(() => {
-    // E-14: validate before retrying — never pass parseInt(...) || 0.
-    const parsed = validatePort();
-    if (parsed === null) return;
-    void state.retry(parsed);
-  }, [validatePort, state]);
-
-  const handleUninstall = useCallback(async () => {
-    // D-29: log only the event — NEVER password or the typed host
+  const handleUninstall = () => {
     log("STATE", "mtproto.uninstall.start");
-    await state.requestUninstall();
-  }, [state, log]);
+    void state.requestUninstall();
+  };
 
-  const handleCopy = useCallback(async () => {
-    if (!proxyLink) return;
-    if (await copyText(proxyLink)) {
-      // D-29: log only event metadata — NEVER log proxy_link (contains MTProto secret)
-      log("USER", "mtproto.link.copied");
+  const handleCopy = async (kind: ProxyKind, link: string) => {
+    if (await copyText(link)) {
+      if (kind === "web") log("USER", "mtproto.web_link.copied");
+      else log("USER", "mtproto.link.copied");
       pushSnack(t("server.users.link_copied"));
     } else {
       // IN-13: a failed copy says so instead of doing nothing.
       pushSnack(t("errors.copy_failed"), "error");
     }
-  }, [proxyLink, log, pushSnack, t]);
-
-  const installed = state.status?.installed ?? false;
+  };
 
   // D-05: the domain check runs once per open — for a new install, and for a proxy the app
-  // installed (its domain is fixed by the links). A proxy the app did not install is left alone.
+  // installed (its domain is fixed by the links). A proxy the app did not install is left alone,
+  // and so is the domain while MTProto, the only way that uses it, is off.
   // While the first status read is still pending nothing is checked, so one open is one check.
-  const managedByUs = state.status?.managedByUs ?? false;
-  // D-09: installed, but not by the app (and not just a remembered guess).
-  const foreign = isForeignProxy(state.status);
-  const statusPending = state.statusSettled === false;
-  // Nothing here is known about the proxy before the server answers: a remembered link says only that
-  // there was one, so the window neither calls it stopped nor offers to start it.
-  const remembered = Boolean(state.status?.fromCache);
-  const unread = proxyUnread(state) || remembered;
-  const checking = statusPending || state.loading;
   const domainMode: "install" | "existing" | null = !isOpen || statusPending || unread
     ? null
     : !installed
       ? "install"
-      : managedByUs
+      : managedByUs && current.mtproto
         ? "existing"
         : null;
   const checkDomain = state.checkDomain;
@@ -231,39 +204,84 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
     if (domainMode !== null) void checkDomain();
   }, [domainMode, checkDomain]);
 
-  // Any running server change (install, uninstall, start/stop, fix switch, upgrade, domain change,
-  // replacement) holds the window open and turns the other server-changing controls off.
+  // Any running server change (install, uninstall, start/stop, a way or the fix switched, upgrade,
+  // domain change, replacement) holds the window open and turns the other controls off.
   const serverBusy = state.anyBusy;
 
   // D-06 / D-07: the connection fix is shown only for a proxy the app installed and whose state
   // file it can read. An old proxy without that file gets the fix through the upgrade, not here.
-  const fixState = state.status?.fixState ?? "unknown";
-  const showFix = (state.status?.managedByUs ?? false) && fixState !== "unknown";
-  const fixReason = state.status?.fixReason ?? null;
+  const fixState = status?.fixState ?? "unknown";
+  const showFix = managedByUs && fixState !== "unknown";
+  const fixReason = status?.fixReason ?? null;
 
-  // 18-UAT (point of no return): the install is cancelable ONLY up to — but not including —
-  // the `start_service` step. Once the telemt service is starting/started the proxy is committed
-  // and the backend no longer honors cancel (STEP 5/6 just finish an already-working proxy).
-  // `committing` = past that point → the «Отмена» button goes DISABLED (not hidden), same as the
-  // corner × (the app's canonical in-flight pattern). To remove the proxy afterward the user uses
-  // «Отключить/Удалить».
-  const startServiceIdx = state.steps.findIndex((s) => s.key === "start_service");
-  const committing =
-    state.installing && startServiceIdx >= 0 && state.currentStep >= startServiceIdx;
+  // ── The steps of a change that takes a while ──
+
+  // The install, the reinstall with another domain and the replacement run the same pipeline.
+  const pipelineRows = (running: number, outcome: MtProtoState["stepStatus"]): ChangeStep[] =>
+    state.steps.flatMap((step, index): ChangeStep[] => {
+      if (step.key === "complete") return [];
+      if (index < running || outcome === "completed") return [{ ...step, status: "done" }];
+      if (index > running) return [{ ...step, status: "pending" }];
+      return [{ ...step, status: outcome === "error" ? "failed" : "running" }];
+    });
+
+  let steps: ChangeStep[] | null = null;
+  if (change?.long) {
+    steps = change.steps.map(({ step, status: stepStatus }) => ({
+      key: step,
+      label: t(`server.service.mtproto.change.steps.${step === "proxy" && installed ? "update" : step}`),
+      status: stepStatus,
+    }));
+  } else if (state.installing) {
+    steps = pipelineRows(state.currentStep, state.stepStatus);
+  } else if ((state.domainBusy || state.foreignBusy) && state.reinstallStep !== null) {
+    steps = pipelineRows(state.reinstallStep, "active");
+  }
+
+  // 18-UAT (point of no return): a run can be stopped until its last part begins: the start of
+  // the service in an install of MTProto alone, the new settings in every other change. After that
+  // the server finishes by itself, so «Отменить» stays in its place but goes DISABLED, like the
+  // corner ×: the button never offers a cancel it cannot perform.
+  const serviceStart = state.steps.findIndex((step) => step.key === "start_service");
+  const committing = change
+    ? change.steps.some(({ step, status: stepStatus }) => step === "settings" && stepStatus !== "pending")
+    : serviceStart >= 0 && state.currentStep >= serviceStart;
+
+  const siteRuns = change?.steps.some(({ step, status: s }) => step === "site" && s === "running");
+  const stepNote = cancelling
+    ? t("server.service.mtproto.change.cancel_note")
+    : siteRuns
+      ? t("server.service.camouflage.card.slow_web_server")
+      : undefined;
 
   // Pinned footer (Phase 37, D-18): the window actions never scroll away. Modal-footer standard
   // (09-25, owner §6):
-  //   - installed (configured view): left→right [Удалить (danger-outline)] then the primary slot
-  //     [Stop/Start]. «Остановить» = secondary (a reversible action), «Запустить» = solid primary
-  //     (teal) — both real actions, sharing one slot (owner §6.4). «Удалить» is the window's only
-  //     red control (39-UAT G-39-13). The corner × replaces the old labeled «Закрыть».
+  //   - a run that can be stopped: «Отменить» alone.
+  //   - unread: «Повторить» alone, because every other action depends on what the server says.
   //   - foreign (a proxy the app did not install, G-39-46): «Заменить прокси» alone, primary, on the
   //     right like the footers of other windows. Stop, Start and Delete are not offered for a
   //     proxy the app did not set up; the replacement goes through the hook's probe and confirm.
-  //   - !installed: Install/Retry primary; the cancel-install danger-outline stays while installing —
-  //     a real action, not a redundant close.
-  //   - unread: «Повторить» alone, because every other action depends on what the server says.
-  const footerActions: ActionRowItem[] = unread
+  //   - installed: left→right [Удалить (danger-outline)] then the primary slot [Stop/Start].
+  //     «Остановить» = secondary (a reversible action), «Запустить» = solid primary — both real
+  //     actions, sharing one slot (owner §6.4). «Удалить» is the window's only red control
+  //     (39-UAT G-39-13). The corner × replaces the old labeled «Закрыть».
+  //   - no proxy: «Установить».
+  const footerActions: ActionRowItem[] = stoppable
+    ? [
+        {
+          key: "cancel",
+          label: t(cancelling ? "server.service.mtproto.cancelling" : "server.service.mtproto.cancel_install"),
+          variant: "danger-outline",
+          loading: cancelling,
+          disabled: !cancelling && committing,
+          onClick: () => {
+            setCancelling(true);
+            void state.cancelInstall();
+          },
+          testId: "mtproto-cancel-install-button",
+        },
+      ]
+    : unread
     ? [
         {
           key: "read-again",
@@ -283,7 +301,7 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
           label: t("server.service.mtproto.foreign.button"),
           variant: "primary",
           loading: state.foreignBusy,
-          disabled: state.anyBusy,
+          disabled: serverBusy,
           onClick: () => void state.replaceForeign(),
           testId: "mtproto-replace-foreign-button",
         },
@@ -296,17 +314,17 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
           variant: "danger-outline",
           icon: <Trash2 className="w-3.5 h-3.5" />,
           loading: state.uninstalling,
-          disabled: state.anyBusy,
-          onClick: () => void handleUninstall(),
+          disabled: serverBusy,
+          onClick: handleUninstall,
         },
-        state.status?.active
+        active
           ? {
               key: "stop",
               label: t("server.service.mtproto.stop"),
               variant: "secondary",
               icon: <Square className="w-3.5 h-3.5" />,
               loading: state.toggling,
-              disabled: state.anyBusy,
+              disabled: serverBusy,
               onClick: () => void state.stop(),
               testId: "mtproto-stop-button",
             }
@@ -316,60 +334,88 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
               variant: "primary",
               icon: <Play className="w-3.5 h-3.5" />,
               loading: state.toggling,
-              disabled: state.anyBusy,
+              disabled: serverBusy,
               onClick: () => void state.start(),
               testId: "mtproto-start-button",
             },
       ]
     : [
-        ...(!state.installing
-          ? [
-              {
-                key: "install",
-                label: state.error
-                  ? t("server.service.mtproto.retry")
-                  : t("server.service.mtproto.install"),
-                variant: "primary" as const,
-                disabled: statusPending,
-                onClick: () => {
-                  if (state.error) {
-                    handleRetry();
-                  } else {
-                    void handleInstall();
-                  }
-                },
-                testId: "mtproto-install-button",
-              },
-            ]
-          : []),
-        // «Отмена» stays VISIBLE for the whole install but goes DISABLED once past the point
-        // of no return (start_service) — the proxy is up and cancel is no longer honored. Same
-        // disable pattern as the corner ×; no separate label (18-UAT «отменяем, и не отменяет»
-        // fix — the button never offers a cancel it cannot perform).
-        ...(state.installing
-          ? [
-              {
-                key: "cancel-install",
-                label: cancelling
-                  ? t("server.service.mtproto.cancelling")
-                  : t("server.service.mtproto.cancel_install"),
-                variant: "danger-outline" as const,
-                disabled: cancelling || committing,
-                icon: cancelling ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : undefined,
-                onClick: () => {
-                  setCancelling(true);
-                  void state.cancelInstall();
-                },
-                testId: "mtproto-cancel-install-button",
-              },
-            ]
-          : []),
+        {
+          key: "install",
+          label: t("server.service.mtproto.install"),
+          variant: "primary",
+          disabled: serverBusy || checking,
+          onClick: handleInstall,
+          testId: "mtproto-install-button",
+        },
       ];
+
+  // ── The body ──
+
+  const caption = (text: string) => (
+    <p className="text-caption pb-[var(--space-3)]" style={{ color: "var(--color-text-muted)" }}>
+      {text}
+    </p>
+  );
+
+  /** What stands under a switch belongs to it, so only the next row draws a line. */
+  const under = (content: ReactNode) => <div className="pb-[var(--space-3)]">{content}</div>;
+
+  const dimmed = "opacity-[var(--opacity-disabled)]";
+
+  const wayRows = (
+    kinds: ProxyKinds,
+    onToggle: (kind: ProxyKind, on: boolean) => void,
+    locked: boolean,
+    parts: { mtproto: ReactNode; web: ReactNode },
+  ) => {
+    const pressed = change?.pressed;
+    // The pressed switch stands where it was moved to until the server has answered.
+    const position = (kind: ProxyKind) => (change && pressed === kind ? change.kinds[kind] : kinds[kind]);
+    // What cannot be switched on can still be switched off.
+    const webBlock = kinds.web ? null : web.block;
+    return (
+      <>
+        <SettingsRow
+          label="MTProto"
+          description={t("server.service.mtproto.kinds.mtproto")}
+          control={
+            <RowToggle
+              checked={position("mtproto")}
+              onChange={(on) => onToggle("mtproto", on)}
+              busy={pressed === "mtproto"}
+              disabled={pressed !== "mtproto" && locked}
+              aria-label="MTProto"
+            />
+          }
+        />
+        {parts.mtproto}
+        <SettingsRow
+          separated
+          label="WEB"
+          description={
+            webBlock ? t(`server.service.mtproto.web.block.${webBlock}`) : t("server.service.mtproto.kinds.web")
+          }
+          descriptionId={webTextId}
+          control={
+            <RowToggle
+              checked={position("web")}
+              onChange={(on) => onToggle("web", on)}
+              busy={pressed === "web"}
+              disabled={pressed !== "web" && (locked || webBlock !== null)}
+              aria-label="WEB"
+              aria-describedby={webTextId}
+            />
+          }
+        />
+        {parts.web}
+      </>
+    );
+  };
 
   // D-12 / MTP-04: credit for the method, one line (owner rule 5, 2026-11-12: the long
   // «неофициальная адаптация» sentence was a lecture). «Модифицированный» keeps the wording clear
-  // of presenting this as an official MEKO release, which the method's licence requires. In the
-  // configured view it closes the body below the domain row; the install view ends with it too.
+  // of presenting this as an official MEKO release, which the method's licence requires.
   const creditNote = (
     <p
       className="text-caption"
@@ -394,6 +440,304 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
     </p>
   );
 
+  // The failure of an action is told by the snackbar too, except for a change of the ways: the
+  // window is always there to say it. In the install view it stays until the next attempt.
+  const failure = state.changeFailure ?? (installed ? null : state.error);
+  const failureNotice = failure && (
+    <ErrorBanner
+      variant="error"
+      message={failure.text}
+      detail={failure.detail}
+      onDismiss={state.dismissFailure}
+      data-testid="mtproto-failure"
+    />
+  );
+
+  const domainBlock = state.domainCheck && (
+    <DomainCheckBlock
+      mode={installed ? "existing" : "install"}
+      result={state.domainCheck.result}
+      domain={state.domainCheck.domain}
+      suggestedDomain={state.domainCheck.suggestedDomain}
+      choice={state.domainChoice}
+      onChoiceChange={state.setDomainChoice}
+      onRetry={() => void state.checkDomain()}
+      onChangeDomain={() => void state.reinstallWithDomain()}
+      busy={state.domainBusy}
+      disabled={serverBusy && !state.domainBusy}
+    />
+  );
+
+  // D-05: does the proxy domain work for iPhone? The result never blocks the install; the user's
+  // choice (recommended domain or their own) is read by the hook at install. It belongs to MTProto
+  // and keeps its place without it.
+  const domainRow = (off: boolean) => (
+    <div inert={off} className={cn("pb-[var(--space-3)]", off && dimmed)}>
+      {domainBlock}
+    </div>
+  );
+
+  const stepsView = steps && (
+    <div className="py-[var(--space-2)]">
+      <ChangeSteps
+        steps={steps}
+        note={stepNote}
+        statusLabels={{
+          done: t("server.service.camouflage.card.step_state.done"),
+          running: t("server.service.camouflage.card.step_state.running"),
+          pending: t("server.service.camouflage.card.step_state.pending"),
+          failed: t("server.service.camouflage.card.step_state.failed"),
+        }}
+        aria-label={t("server.service.mtproto.change.steps_label")}
+      />
+    </div>
+  );
+
+  const unreadNotice = (
+    <ErrorBanner
+      variant="info"
+      message={t(checking ? "server.service.mtproto.card.checking" : "server.service.mtproto.card.unread")}
+      className="w-full"
+      data-testid="mtproto-unread"
+    />
+  );
+
+  // Stopped proxy: one line, not a lecture. The footer offers «Запустить» for the app's own proxy
+  // only; a foreign one is replaced, not started (G-39-46).
+  const stoppedNotice = !active && (
+    <div
+      className="flex items-start gap-2 p-3 rounded-[var(--radius-md)] text-body-sm"
+      style={{
+        backgroundColor: "var(--color-warning-tint-08)",
+        border: "1px solid var(--color-status-connecting-border)",
+        color: "var(--color-text-secondary)",
+      }}
+      data-testid="mtproto-stopped-banner"
+    >
+      <Square
+        className="w-4 h-4 shrink-0 mt-0.5"
+        style={{ color: "var(--color-warning-fg)" }}
+        aria-hidden="true"
+      />
+      <span>{t("server.service.mtproto.stopped_line")}</span>
+    </div>
+  );
+
+  const webNeeds = needsKey(web.needs);
+  const installView = (
+    <div className="flex flex-col">
+      {failureNotice && under(failureNotice)}
+      {wayRows(wanted, pickKind, false, {
+        mtproto: (
+          <>
+            {under(
+              <>
+                <label
+                  className={cn("text-caption block mb-1", !wanted.mtproto && dimmed)}
+                  style={{ color: "var(--color-text-muted)" }}
+                >
+                  {t("server.service.mtproto.port_label")}
+                </label>
+                <NumberInput
+                  value={portInput}
+                  onChange={setPortInput}
+                  min={1024}
+                  max={65535}
+                  placeholder={t("server.service.mtproto.port_placeholder")}
+                  disabled={!wanted.mtproto}
+                  aria-label={t("server.service.mtproto.port_label")}
+                />
+                {portError && wanted.mtproto && (
+                  <p
+                    className="text-caption mt-1"
+                    style={{ color: "var(--color-status-error)" }}
+                    role="alert"
+                  >
+                    {portError}
+                  </p>
+                )}
+              </>,
+            )}
+            {domainBlock && domainRow(!wanted.mtproto)}
+          </>
+        ),
+        // Said whatever the switch says: the words must not come and go with it.
+        web: web.block === null && webNeeds && caption(t(`server.service.mtproto.web.needs.${webNeeds}`)),
+      })}
+      {creditNote}
+    </div>
+  );
+
+  // WEB is switched on, but a part of it is gone. The switch gives it up; the button brings it back,
+  // unless something stands in its way, and then the notice says what.
+  const lostNotice = active && web.lost !== null && !lostNoticeClosed && (
+    <ErrorBanner
+      variant="warning"
+      message={
+        web.block
+          ? `${t("server.service.mtproto.web.lost.blocked")} ${t(`server.service.mtproto.web.block.${web.block}`)}`
+          : t(`server.service.mtproto.web.lost.${web.lost}`)
+      }
+      action={
+        web.block === null && (
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={serverBusy}
+            onClick={() => changeKind("web", true)}
+            data-testid="mtproto-web-restore-button"
+          >
+            {t("server.service.mtproto.web.restore")}
+          </Button>
+        )
+      }
+      onDismiss={() => setLostNoticeClosed(true)}
+      data-testid="mtproto-web-lost"
+    />
+  );
+
+  const mtprotoPlaceholder = !current.mtproto
+    ? "server.service.mtproto.links.mtproto_off"
+    : active
+      ? "server.service.mtproto.fetching_link"
+      : "server.service.mtproto.links.stopped";
+  const webPlaceholder = !current.web
+    ? "server.service.mtproto.links.web_off"
+    : web.on
+      ? "server.service.mtproto.links.stopped"
+      : "server.service.mtproto.links.web_lost";
+
+  // Connection fix (D-06, G-39-13): one row, the switch in plain sight. A fix that was not applied
+  // says why in the row's own description line; the switch turns it on again. It is about the public
+  // port, so without MTProto there is nothing for it to do.
+  const fixRow = showFix && (
+    <div data-testid="mtproto-fix-row">
+      <SettingsRow
+        separated
+        disabled={!current.mtproto}
+        label={t("server.service.mtproto.fix.row")}
+        description={
+          fixState === "not_applied" && fixReason
+            ? t(`server.service.mtproto.fix.reason_row.${fixReason}`)
+            : t("server.service.mtproto.fix.summary")
+        }
+        control={
+          <RowToggle
+            checked={fixState === "on"}
+            onChange={(enabled) => void state.setFixEnabled(enabled)}
+            busy={state.fixBusy}
+            disabled={(serverBusy && !state.fixBusy) || !current.mtproto}
+            aria-label={t("server.service.mtproto.fix.row")}
+          />
+        }
+      />
+    </div>
+  );
+
+  // Port row. D-10 / G-39-13: no server setting helps when the port or IP is blocked, so the row's
+  // own description line says so in one sentence and points at the one thing that helps (a new
+  // port). Plain text, no port-change control by design. A foreign proxy shows the port alone: the
+  // hint is advice about the app's own install (39-UI-SPEC C7).
+  const portRow = (separated: boolean, off = false) => (
+    <SettingsRow
+      separated={separated}
+      disabled={off}
+      label={t("server.service.mtproto.port_label")}
+      description={foreign ? undefined : t("server.service.mtproto.port_hint_line")}
+      control={
+        <span className={cn("text-mono-sm", off && dimmed)} style={{ color: "var(--color-text-primary)" }}>
+          {status?.port}
+        </span>
+      }
+    />
+  );
+
+  const installedView = (
+    <div className="flex flex-col">
+      {/* Status notices first (owner rule 5, 2026-11-12), then the two ways. Phase 39 (D-07): the
+          upgrade offer renders nothing for an up-to-date, foreign or fix-off proxy. */}
+      <div className="flex flex-col gap-[var(--space-3)] pb-[var(--space-3)] empty:hidden">
+        {failureNotice}
+        <MtProtoUpgradeNoticeConnected state={state} />
+        {stoppedNotice}
+        {lostNotice}
+      </div>
+
+      {/* A change would switch off a WEB nobody could read. */}
+      {wayRows(current, changeKind, serverBusy || !active || web.block === "unread", {
+        mtproto: under(
+          <CopyLinkField
+            value={active && current.mtproto && proxyLink ? proxyLink : null}
+            placeholder={t(mtprotoPlaceholder)}
+            aria-label={t("server.service.mtproto.links.mtproto")}
+            copyLabel={t("server.service.mtproto.links.copy_mtproto")}
+            onCopy={() => void handleCopy("mtproto", proxyLink)}
+            data-testid="mtproto-proxy-link"
+          />,
+        ),
+        web: (current.web || web.block === null) && (
+          <>
+            {under(
+              <CopyLinkField
+                value={web.link}
+                placeholder={t(webPlaceholder)}
+                aria-label={t("server.service.mtproto.links.web")}
+                copyLabel={t("server.service.mtproto.links.copy_web")}
+                onCopy={() => void handleCopy("web", web.link ?? "")}
+                data-testid="mtproto-web-link"
+              />,
+            )}
+            {caption(t("server.service.mtproto.web.share_note"))}
+          </>
+        ),
+      })}
+
+      {fixRow}
+      {portRow(true, !current.mtproto)}
+      {domainBlock && domainRow(!current.mtproto)}
+      {creditNote}
+    </div>
+  );
+
+  // A proxy the app did not install (D-09 / G-39-46), or one it only remembers. The window shows
+  // what is known of it: one short notice, the link (of an official MTProxy when it is clear,
+  // TG-04) and the port.
+  const otherProxyView = (
+    <div className="flex flex-col gap-[var(--space-3)]">
+      {foreign ? (
+        <ErrorBanner
+          variant="info"
+          message={
+            status?.legacyMtproxy
+              ? t("server.service.mtproto.foreign.legacy.notice")
+              : t("server.service.mtproto.foreign.notice")
+          }
+          className="w-full"
+          data-testid="mtproto-foreign"
+        />
+      ) : (
+        unreadNotice
+      )}
+      {foreign && stoppedNotice}
+      {proxyLink && (remembered || status?.legacyMtproxy) && (
+        <div>
+          <p className="text-caption mb-1" style={{ color: "var(--color-text-muted)" }}>
+            {t("server.service.mtproto.proxy_link_label")}
+          </p>
+          <CopyLinkField
+            value={proxyLink}
+            aria-label={t("server.service.mtproto.proxy_link_label")}
+            copyLabel={t("server.service.mtproto.copy")}
+            onCopy={() => void handleCopy("mtproto", proxyLink)}
+            data-testid="mtproto-proxy-link"
+          />
+        </div>
+      )}
+      {(status?.port ?? 0) > 0 && portRow(false)}
+      {!foreign && creditNote}
+    </div>
+  );
+
   // T-03: NEVER `if (!isOpen) return null` — Modal primitive owns 200ms exit animation
   return (
     <Modal
@@ -401,15 +745,13 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
       onClose={onClose}
       size="md"
       showCloseButton
-      // 18-UAT: keep the corner × VISIBLE but DISABLED during install — the app's canonical
-      // in-flight pattern (UserConfigModal's SSH download, UserModal submit). Backdrop-click +
-      // Escape are also gated so the window can't be silently abandoned while the backend install
-      // keeps running on the server.
+      // 18-UAT: keep the corner × VISIBLE but DISABLED while the server is being changed — the
+      // app's canonical in-flight pattern. Backdrop-click + Escape are also gated so the window
+      // can't be silently abandoned while the backend keeps working on the server.
       closeButtonDisabled={serverBusy}
       closeOnBackdrop={!serverBusy}
       closeOnEscape={!serverBusy}
       // Pinned layout (Phase 37): the header and the footer stay in view, only the body scrolls.
-      // The corner × comes from Modal (showCloseButton, 09-25); the header keeps the icon + title.
       header={
         <div className="flex items-center gap-2 pr-[var(--space-7)]">
           <Send
@@ -417,285 +759,13 @@ export function MtProtoModal({ isOpen, onClose, state }: MtProtoModalProps) {
             style={{ color: "var(--color-accent-interactive)" }}
             aria-hidden="true"
           />
-          <h2 className="text-title">
-            {installed
-              ? t("server.service.mtproto.modal_title_configure")
-              : unread
-                ? t("server.service.mtproto.card.title")
-                : t("server.service.mtproto.modal_title_install")}
-          </h2>
+          <h2 className="text-title">{t("server.service.mtproto.card.title")}</h2>
         </div>
       }
       footer={<ActionRow surface="dialog" actions={footerActions} />}
     >
-
-      {unread && (
-        <ErrorBanner
-          variant="info"
-          message={t(checking ? "server.service.mtproto.card.checking" : "server.service.mtproto.card.unread")}
-          className={cn("w-full", installed && "mb-3")}
-          data-testid="mtproto-unread"
-        />
-      )}
-
-      {/* Install flow — shown when !installed */}
-      {!installed && !unread && (
-        <div className="space-y-3">
-          <p className="text-body-sm" style={{ color: "var(--color-text-secondary)" }}>
-            {t("server.service.mtproto.empty_hint")}
-          </p>
-
-          <div>
-            <label
-              className="text-caption block mb-1"
-              style={{ color: "var(--color-text-muted)" }}
-            >
-              {t("server.service.mtproto.port_label")}
-            </label>
-            <NumberInput
-              value={portInput}
-              onChange={setPortInput}
-              min={1024}
-              max={65535}
-              placeholder={t("server.service.mtproto.port_placeholder")}
-              disabled={state.installing}
-              aria-label={t("server.service.mtproto.port_label")}
-            />
-            {portError && (
-              <p
-                className="text-caption mt-1"
-                style={{ color: "var(--color-status-error)" }}
-                role="alert"
-              >
-                {portError}
-              </p>
-            )}
-          </div>
-
-          {/* D-05: does the proxy domain work for iPhone? The result never blocks the install; the
-              user's choice (recommended domain or their own) is read by the hook at install. */}
-          {state.domainCheck && !state.installing && (
-            <DomainCheckBlock
-              mode="install"
-              result={state.domainCheck.result}
-              domain={state.domainCheck.domain}
-              suggestedDomain={state.domainCheck.suggestedDomain}
-              choice={state.domainChoice}
-              onChoiceChange={state.setDomainChoice}
-              onRetry={() => void state.checkDomain()}
-              disabled={state.installing}
-            />
-          )}
-
-          {/* Install progress — horizontal bar that advances with each stage
-              (UAT 2026-05-20: a bar instead of dots). */}
-          {state.installing && <StepBar step={state.currentStep} steps={state.steps} />}
-
-          {/* Error state — show a friendly localized message (mapped from the backend code), not
-              the raw «TELEMT_DOWNLOAD_FAILED» token; retry is folded into the footer button. */}
-          {!state.installing && state.error && (
-            <div className="flex flex-wrap items-center gap-2">
-              <p
-                className="text-body-sm"
-                style={{ color: "var(--color-status-error)" }}
-              >
-                {state.error.text}
-              </p>
-              {state.error.detail && <CopyDetailsButton detail={state.error.detail} />}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Configured view — shown when installed */}
-      {installed && (
-        <div className="space-y-3">
-          {/* Status notices first (owner rule 5, 2026-11-12): the copy link is the first row of the
-              window, so only a notice about the proxy's state may sit above it. Phase 39 (D-07): the
-              upgrade offer renders nothing for an up-to-date, foreign or fix-off proxy. */}
-          <MtProtoUpgradeNoticeConnected state={state} />
-
-          {/* D-05 / D-09: progress of the clean reinstall (new domain) or of the proxy replacement. */}
-          {(state.domainBusy || state.foreignBusy) && state.reinstallStep !== null && (
-            <StepBar step={state.reinstallStep} steps={state.steps} />
-          )}
-
-          {/* D-09 / G-39-46: a proxy the app did not install. One short notice; the replacement is
-              the footer's only action, so no lone button floats under the notice. The window shows
-              only what belongs to that proxy: the notice, its port and its running state. The probe
-              and the confirm live in the hook action. */}
-          {foreign && (
-            <ErrorBanner
-              variant="info"
-              message={
-                state.status?.legacyMtproxy
-                  ? t("server.service.mtproto.foreign.legacy.notice")
-                  : t("server.service.mtproto.foreign.notice")
-              }
-              className="w-full"
-              data-testid="mtproto-foreign"
-            />
-          )}
-
-          {/* Stopped proxy: one line, not a lecture. The footer offers «Запустить» for the app's own
-              proxy only; a foreign one is replaced, not started (G-39-46). */}
-          {!state.status?.active && !remembered && (
-            <div
-              className="flex items-start gap-2 p-3 rounded-[var(--radius-md)] text-body-sm"
-              style={{
-                backgroundColor: "var(--color-warning-tint-08)",
-                border: "1px solid var(--color-status-connecting-border)",
-                color: "var(--color-text-secondary)",
-              }}
-              data-testid="mtproto-stopped-banner"
-            >
-              <Square
-                className="w-4 h-4 shrink-0 mt-0.5"
-                style={{ color: "var(--color-warning-fg)" }}
-                aria-hidden="true"
-              />
-              <span>{t("server.service.mtproto.stopped_line")}</span>
-            </div>
-          )}
-
-          {/* Proxy link display — Phase 17.1 post-UAT 2026-05-21:
-              clickable area, click → copy + snackbar. Copy button removed.
-              Если ссылка ещё не получена (telemt подтягивает IP) — skeleton
-              с подсказкой, фоновый polling в useMtProtoState подхватит её. */}
-          {/* G-39-46 (T-39-222): a foreign proxy has no link row; the app never reads its secret. */}
-          {(state.status?.active || (remembered && proxyLink)) && !foreign && (
-            <div>
-              <p
-                className="text-caption mb-1"
-                style={{ color: "var(--color-text-muted)" }}
-              >
-                {t("server.service.mtproto.proxy_link_label")}
-              </p>
-              {proxyLink ? (
-                // Owner UAT: single-line read-only field + a copy ICON button,
-                // reusing the canonical copyable-link pattern from UserConfigModal
-                // (deeplink field) verbatim — readonly <input> that selects all on
-                // focus, with an absolutely-positioned Copy button in the right
-                // slot. Replaces the old multi-line click-anywhere <code> block.
-                <div className="relative">
-                  <input
-                    type="text"
-                    readOnly
-                    value={proxyLink}
-                    aria-label={t("server.service.mtproto.proxy_link_label")}
-                    onFocus={(e) => e.currentTarget.select()}
-                    className={cn(
-                      "h-8 w-full pl-3 pr-10 text-sm font-mono rounded-[var(--radius-md)]",
-                      "border border-[var(--color-input-border)]",
-                      "bg-[var(--color-input-bg)]",
-                      "text-[var(--color-text-primary)]",
-                      "outline-none",
-                      "focus-visible:border-[var(--color-input-focus)] focus-visible:shadow-[var(--focus-ring)]",
-                    )}
-                    data-testid="mtproto-proxy-link"
-                  />
-                  <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center leading-none">
-                    <Tooltip text={t("server.service.mtproto.copy")}>
-                      <button
-                        type="button"
-                        aria-label={t("server.service.mtproto.copy")}
-                        onClick={() => void handleCopy()}
-                        className={cn(
-                          "p-1 rounded flex items-center",
-                          "text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]",
-                          "focus-visible:shadow-[var(--focus-ring)] outline-none",
-                          "transition-[color,transform] duration-[var(--transition-fast)]",
-                          "active:scale-[0.92]",
-                        )}
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                      </button>
-                    </Tooltip>
-                  </div>
-                </div>
-              ) : (
-                <div
-                  className="block py-2 px-3 rounded-[var(--radius-md)] space-y-1.5"
-                  style={{ backgroundColor: "var(--color-bg-secondary)" }}
-                  data-testid="mtproto-proxy-link-skeleton"
-                  aria-busy="true"
-                  aria-live="polite"
-                >
-                  <Skeleton variant="line" width="92%" height={14} />
-                  <Skeleton variant="line" width="78%" height={14} />
-                  <p
-                    className="text-caption mt-1"
-                    style={{ color: "var(--color-text-muted)" }}
-                  >
-                    {t("server.service.mtproto.fetching_link")}
-                  </p>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Connection fix (D-06, G-39-13): one row, the switch in plain sight. A fix that was not
-              applied says why in the row's own description line; the switch turns it on again.
-              The domain row (D-05, only when the domain does not work for iPhone) follows. */}
-          {showFix && (
-            <div data-testid="mtproto-fix-row">
-              <SettingsRow
-                label={t("server.service.mtproto.fix.row")}
-                description={
-                  fixState === "not_applied" && fixReason
-                    ? t(`server.service.mtproto.fix.reason_row.${fixReason}`)
-                    : t("server.service.mtproto.fix.summary")
-                }
-                control={
-                  <RowToggle
-                    checked={fixState === "on"}
-                    onChange={(enabled) => void state.setFixEnabled(enabled)}
-                    busy={state.fixBusy}
-                    disabled={state.anyBusy && !state.fixBusy}
-                    aria-label={t("server.service.mtproto.fix.row")}
-                  />
-                }
-              />
-            </div>
-          )}
-
-          {/* Port row. D-10 / G-39-13: no server setting helps when the port or IP is blocked, so the
-              row's own description line says so in one sentence and points at the one thing that
-              helps (a new port). Always visible, plain text, no port-change control by design. Both
-              rows have a one- or two-line description, so the switch and the value are centred on the
-              text block (39-UI-SPEC C1, C2). A foreign proxy shows the port alone: the hint is advice
-              about the app's own install (39-UI-SPEC C7). */}
-          <SettingsRow
-            label={t("server.service.mtproto.port_label")}
-            description={foreign ? undefined : t("server.service.mtproto.port_hint_line")}
-            control={
-              <span className="text-mono-sm" style={{ color: "var(--color-text-primary)" }}>
-                {state.status?.port}
-              </span>
-            }
-          />
-
-          {managedByUs && state.domainCheck && (
-            <DomainCheckBlock
-              mode="existing"
-              result={state.domainCheck.result}
-              domain={state.domainCheck.domain}
-              suggestedDomain={state.domainCheck.suggestedDomain}
-              choice={state.domainChoice}
-              onChoiceChange={state.setDomainChoice}
-              onRetry={() => void state.checkDomain()}
-              onChangeDomain={() => void state.reinstallWithDomain()}
-              busy={state.domainBusy}
-              disabled={state.anyBusy && !state.domainBusy}
-            />
-          )}
-
-          {!foreign && creditNote}
-        </div>
-      )}
-
-      {/* D-12 / MTP-04: the same credit closes the install view. */}
-      {!installed && !unread && <div className="mt-3">{creditNote}</div>}
+      {stepsView ??
+        (ours ? installedView : installed ? otherProxyView : unread || statusPending ? unreadNotice : installView)}
     </Modal>
   );
 }

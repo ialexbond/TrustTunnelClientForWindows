@@ -350,7 +350,7 @@ fn trust_the_lab_at(port: u16) {
 const TUNNEL: &str = r#"
 import base64, os, socket, ssl, sys, threading, time
 plain = socket.create_connection(("127.0.0.1", 443), 5)
-server = ssl._create_unverified_context().wrap_socket(plain, server_hostname="main.test")
+server = ssl._create_unverified_context().wrap_socket(plain, server_hostname=sys.argv[1])
 login = base64.b64encode(b"lab:lab-pass").decode()
 ssh = socket.gethostbyname(socket.gethostname()) + ":22"
 ask = "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic %s\r\n\r\n"
@@ -388,6 +388,7 @@ async fn port_through_the_endpoint() -> u16 {
             tokio::spawn(async move {
                 let mut tunnel = tokio::process::Command::new("docker")
                     .args(["exec", "-i", "tt-lab-server", "python3", "-c", TUNNEL])
+                    .arg(domain())
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
@@ -755,7 +756,7 @@ async fn lab_server_of_3_2_0() {
         "{}",
         old.proxy_link
     );
-    let new = mtproto_upgrade(app, login(&user)).await;
+    let new = mtproto_upgrade_alone(app, login(&user)).await;
     let new = new.unwrap_or_else(|e| panic!("{e}"));
     println!(
         "{:?} {} {:?}",
@@ -1085,4 +1086,272 @@ async fn lab_reinstall_over_3_2_0() {
         assert!(proxy.active && proxy.managed_by_us, "{overwrite}");
         println!("overwrite {overwrite} ok");
     }
+}
+
+const MTPROTO: Kinds = Kinds {
+    mtproto: true,
+    web: false,
+};
+const WEB: Kinds = Kinds {
+    mtproto: false,
+    web: true,
+};
+const BOTH: Kinds = Kinds {
+    mtproto: true,
+    web: true,
+};
+
+/// The Telegram proxy of the lab server, as the panel reads it and as strangers and Telegram meet it.
+struct TelegramProxy<'a> {
+    app: &'a tauri::AppHandle,
+    /// The way the changes go; the looks go straight to the server.
+    params: SshParams,
+    /// The path of WEB: it stays when WEB is off.
+    path: String,
+}
+
+impl TelegramProxy<'_> {
+    async fn set(&self, kinds: Kinds) -> Result<(), String> {
+        let since = std::time::Instant::now();
+        let (app, params) = (self.app, self.params.clone());
+        let answer = telegram_proxy_set(app, params, kinds, None, None, Arc::default()).await;
+        println!(
+            "{kinds:?}: {:.0} s, {answer:?}",
+            since.elapsed().as_secs_f32()
+        );
+        answer
+    }
+
+    async fn status(&self) -> MtProtoStatus {
+        let ssh = sign_in("root").await;
+        let status = mtproto_get_status(self.app, &ssh, "127.0.0.1").await;
+        status.unwrap()
+    }
+
+    /// Each kind works, or is gone as if it had never been there.
+    async fn is(&mut self, kinds: Kinds, names: &[&str], when: &str) -> MtProtoStatus {
+        process();
+        let status = self.status().await;
+        println!("{when}: {} {:?}", status.proxy_link, status.web);
+        assert!(status.installed && status.active && status.managed_by_us);
+        assert_eq!(status.mtproto_on, kinds.mtproto, "{when}");
+        assert_eq!(!status.proxy_link.is_empty(), kinds.mtproto, "{when}");
+        assert_eq!(
+            (status.web.on, status.web.lost),
+            (kinds.web, None),
+            "{when}"
+        );
+        if let Some(link) = &status.web.link {
+            let path = link.split_once("%2F").unwrap().1;
+            self.path = path.split_once('&').unwrap().0.to_string();
+        }
+        let port = status.port;
+        for name in names {
+            let proof = super::server_web_proxy::capability(&status.secret, name, &self.path);
+            let facts = inside(&format!(
+                r#"cd /tmp
+                ask() {{ code=$(curl -s -m 10 -o body -w '%{{http_code}}' "$@"); echo "$code $(sha256sum < body | cut -c1-12)"; }}
+                nobody=$(ask https://{name}/no-such-page)
+                echo "nobody ${{nobody%% *}}"
+                for path in '{path}/' '{path}' '{path}/deeper' '{path}/?bridge=wrong' '{path}/api/v1/session'; do
+                  for http in --http1.1 --http2; do
+                    seen=$(ask $http "https://{name}/$path")
+                    [ "$seen" = "$nobody" ] || echo "shows $http $path $seen"
+                  done
+                done
+                echo "page $(ask "https://{name}/{path}/?bridge={proof}" | cut -d' ' -f1)"
+                ss -ltnH 'sport = :{port}' | awk '{{print "open", $4}}' | sort
+                ufw status | grep -q 'TrustTunnel MTProto' && echo door"#,
+                path = self.path,
+                proof = proof.unwrap(),
+            ));
+            let page = if kinds.web { "200" } else { "404" };
+            let mut expected = format!("nobody 404\npage {page}\nopen ");
+            expected += &if kinds.mtproto {
+                format!("0.0.0.0:{port}\ndoor")
+            } else {
+                format!("127.0.0.1:{port}")
+            };
+            assert_eq!(facts, expected, "{when}, {name}");
+        }
+        assert_eq!(asks_as("lab", "lab-pass"), "200", "{when}");
+        status
+    }
+}
+
+/// MTProto, WEB or both on a server the wizard has just set up: a kind comes and goes without a new
+/// port, key or link, a WEB that lost a part comes back, and the removals leave nothing.
+/// `TT_LAB_OVER_VPN=1` sends the changes through the endpoint that they restart.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a bare lab server and TT_LAB_DOMAIN=main.example.org"]
+async fn lab_telegram_proxy() {
+    trust_the_lab();
+    let window = app();
+    let app = window.handle();
+    let user = std::env::var("TT_LAB_USER").unwrap_or("root".into());
+    let name = domain();
+    let seen = check_server_installation(app, login(&user)).await.unwrap();
+    if seen["installed"] == false {
+        let settings = EndpointSettings {
+            camouflage_enabled: false,
+            ..wizard_settings(true)
+        };
+        let made = deploy_server(app, login(&user), settings, false, 1).await;
+        assert!(made.is_ok(), "{made:?}");
+    }
+    let mut params = login(&user);
+    if std::env::var("TT_LAB_OVER_VPN").is_ok() {
+        inside("cd /opt/trusttunnel && sed -i 's/^allow_private_network_connections = .*/allow_private_network_connections = true/' vpn.toml && systemctl restart trusttunnel");
+        process();
+        params.port = port_through_the_endpoint().await;
+        trust_the_lab_at(params.port);
+    }
+    let mut proxy = TelegramProxy {
+        app,
+        params,
+        path: String::new(),
+    };
+    let nothing_left = || {
+        let left = "ls -d /etc/telemt /opt/telemt /bin/telemt /etc/systemd/system/telemt.service /var/lib/tt-mtproto /etc/nginx/tt-site.d /etc/nginx/conf.d/tt-web-proxy.conf 2>/dev/null; pgrep -l telemt; ufw status | grep MTProto; true";
+        assert_eq!(inside(left), "");
+    };
+
+    let first = proxy.status().await;
+    println!("{:?}", first.web);
+    assert!(!first.installed && first.web.block.is_none());
+
+    // Nobody asked for the proxy once the user has stopped the run that was to bring WEB.
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let stopped = telegram_proxy_set(app, proxy.params.clone(), WEB, None, None, cancel).await;
+    assert_eq!(stopped, Err("MTPROTO_INSTALL_CANCELLED".into()));
+    nothing_left();
+    assert_eq!(asks_as("lab", "lab-pass"), "200");
+
+    assert_eq!(proxy.set(BOTH).await, Ok(()));
+    let both = proxy.is(BOTH, &[&name], "new, with both").await;
+    let same_links = |status: &MtProtoStatus, kinds: Kinds, when: &str| {
+        if kinds.mtproto {
+            assert_eq!(status.proxy_link, both.proxy_link, "{when}");
+        }
+        if kinds.web {
+            assert_eq!(status.web.link, both.web.link, "{when}");
+        }
+    };
+    for (kinds, when) in [
+        (WEB, "MTProto off"),
+        (BOTH, "MTProto on again"),
+        (MTPROTO, "WEB off"),
+        (WEB, "one for the other"),
+        (MTPROTO, "and back"),
+        (BOTH, "both again"),
+        (BOTH, "nothing to change"),
+    ] {
+        assert_eq!(proxy.set(kinds).await, Ok(()), "{when}");
+        same_links(&proxy.is(kinds, &[&name], when).await, kinds, when);
+    }
+
+    // The buttons of the same window.
+    let ssh = sign_in(&user).await;
+    let stopped = mtproto_stop(app, &ssh, "127.0.0.1").await;
+    assert_eq!(stopped.map(|status| status.active), Ok(false));
+    let status = proxy.status().await;
+    assert!(!status.active && status.web.on && status.web.link.is_none());
+    let started = mtproto_start(app, &ssh, "127.0.0.1").await;
+    assert_eq!(started.map(|status| status.active), Ok(true));
+    same_links(&proxy.is(BOTH, &[&name], "started").await, BOTH, "started");
+    let updated = mtproto_upgrade_alone(app, proxy.params.clone()).await;
+    println!("updated: {:?}", updated.map(|status| status.telemt_version));
+    same_links(&proxy.is(BOTH, &[&name], "updated").await, BOTH, "updated");
+
+    // What WEB stands on goes, and one press brings it back.
+    let removed = "rm /etc/nginx/tt-site.d/web-proxy.conf && systemctl reload nginx";
+    for lost in ["site", "program", "files"] {
+        match lost {
+            "site" => {
+                let off = camouflage_disable(app, proxy.params.clone()).await;
+                assert_eq!(off.map(|s| s.status), Ok("off".into()));
+            }
+            "program" => {
+                let back = update_sidecar(app, proxy.params.clone(), "1.3.1".into()).await;
+                assert_eq!(back, Ok(()));
+            }
+            _ => assert_eq!(inside(removed), ""),
+        }
+        let status = proxy.status().await;
+        println!("without {lost}: {:?}", status.web);
+        assert_eq!((status.web.on, status.web.lost), (false, Some(lost)));
+        assert_eq!(proxy.set(BOTH).await, Ok(()), "{lost}");
+        same_links(&proxy.is(BOTH, &[&name], lost).await, BOTH, lost);
+    }
+    // Or it is given up.
+    let back = update_sidecar(app, proxy.params.clone(), "1.3.1".into()).await;
+    assert_eq!(back, Ok(()));
+    assert_eq!(proxy.set(MTPROTO).await, Ok(()));
+    let given_up = proxy.is(MTPROTO, &[&name], "given up").await;
+    same_links(&given_up, MTPROTO, "given up");
+    assert_eq!(given_up.web.needs, ["program"]);
+
+    // The name of a relay comes into the link the next time WEB is switched on.
+    let relay = "relay.example.org";
+    let hosts = inside("cat /opt/trusttunnel/hosts.toml") + "\n";
+    let with_relay = super::server_relay::add_relay_host(&hosts, relay).unwrap();
+    let state = super::server_relay::render_state(&super::server_relay::RelayState {
+        domain: relay.into(),
+        address: "203.0.113.7".parse().unwrap(),
+        port: 443,
+        ready: true,
+        cert_issued: false,
+    });
+    println!(
+        "{}",
+        inside(&format!(
+            r#"set -e
+            echo '127.0.0.1 {relay}' >> /etc/hosts
+            L=/etc/letsencrypt/live/{relay}; mkdir -p $L /opt/trusttunnel/relay; cd /tmp
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout $L/privkey.pem -out r.csr -subj '/CN={relay}' 2>/dev/null
+            printf 'subjectAltName=DNS:{relay}\n' > r.ext
+            openssl x509 -req -in r.csr -CA /lab/ca.pem -CAkey /lab/ca.key -CAcreateserial -days 90 -extfile r.ext -out r.pem 2>/dev/null
+            cat r.pem /lab/ca.pem > $L/fullchain.pem
+            printf %s '{hosts}' | base64 -d > /opt/trusttunnel/hosts.toml
+            printf %s '{state}' | base64 -d > /opt/trusttunnel/relay/state
+            systemctl restart trusttunnel; echo relay"#,
+            hosts = super::root_script::b64(&with_relay),
+            state = super::root_script::b64(&state),
+        ))
+    );
+    assert_eq!(proxy.set(BOTH).await, Ok(()));
+    let over_relay = proxy.is(BOTH, &[&name, relay], "with a relay").await;
+    let link = over_relay.web.link.unwrap();
+    assert!(
+        link.contains(&format!("server={relay}%2F{}&", proxy.path)),
+        "{link}"
+    );
+
+    // The server alone brings everything back.
+    let reboot = std::process::Command::new("docker")
+        .args(["restart", "tt-lab-server"])
+        .output();
+    assert!(reboot.unwrap().status.success());
+    inside(&format!("grep -q {relay} /etc/hosts || echo '127.0.0.1 {relay}' >> /etc/hosts; for i in $(seq 60); do ss -ltnH 'sport = :18080' | grep -q . && break; sleep 0.5; done"));
+    proxy.is(BOTH, &[&name, relay], "after a reboot").await;
+
+    // The proxy goes alone, then as a part of the protocol.
+    assert_eq!(mtproto_uninstall_alone(app, login(&user)).await, Ok(()));
+    nothing_left();
+    let site = camouflage_get_status(app, &sign_in(&user).await).await;
+    assert_eq!(site.map(|s| s.status), Ok("on_builtin".into()));
+    assert_eq!(asks_as("lab", "lab-pass"), "200");
+    assert_eq!(proxy.set(WEB).await, Ok(()));
+    proxy.is(WEB, &[&name, relay], "new, WEB alone").await;
+    assert_eq!(uninstall_server(app, login(&user), None).await, Ok(()));
+    nothing_left();
+    assert_eq!(
+        inside("ls -d /opt/trusttunnel /var/www/tt-site* 2>/dev/null; true"),
+        ""
+    );
 }

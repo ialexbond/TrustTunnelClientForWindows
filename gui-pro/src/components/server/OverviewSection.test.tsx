@@ -2524,7 +2524,7 @@ describe("OverviewSection", () => {
 
       const strip = screen.getByRole("status");
       expect(strip).toBeVisible();
-      expect(strip).toHaveTextContent("MTProto: доступно обновление прокси");
+      expect(strip).toHaveTextContent("Доступно обновление прокси для Telegram");
 
       fireEvent.click(within(strip).getByRole("button", { name: "Открыть «Сервис»" }));
       expect(onNavigate).toHaveBeenCalledTimes(1);

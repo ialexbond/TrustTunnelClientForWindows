@@ -1,6 +1,6 @@
 [package]
 name = "trusttunnel"
-version = "3.3.0"
+version = "3.3.1"
 description = "TrustTunnel VPN Client"
 authors = ["Alex Bond"]
 license = "Apache-2.0"
@@ -64,6 +64,7 @@ regex = "1"
 # браузеров, а иконка без альфы выглядит как чёрный квадрат на строке списка.
 png = "0.17"
 sha2 = "0.10"
+hmac = "0.12"
 trusttunnel-settings = { path = "../../trusttunnel/settings" }
 winreg = "0.55"
 chrono = "0.4"
@@ -139,15 +140,16 @@ rand = "0.8"
 # Phase 41 (processes.rs, another instance in this Windows session): Win32_System_RemoteDesktop, a FEATURE only.
 # Phase 41 (hotspot/sharing.rs, one call of Windows looked up at run time): Win32_System_LibraryLoader, a FEATURE only.
 # window_order.rs (is a window cloaked: on another virtual desktop): Win32_Graphics_Dwm, a FEATURE only.
+# window_drag.rs (ReleaseCapture): Win32_UI_Input_KeyboardAndMouse, a FEATURE only.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_NetworkManagement_Dns", "Win32_System_RemoteDesktop", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.59", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_NetworkManagement_Dns", "Win32_System_RemoteDesktop", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse"] }
 # Фаза 32 (D-10.2, src/task_scheduler.rs) — ЯВНОЕ, ЗАДОКУМЕНТИРОВАННОЕ ИСКЛЮЧЕНИЕ из правила
 # «не тянем windows crate» (комментарий выше, у tray.rs). Исключение держится на том же основании,
 # на котором стоит само правило — «нулевая новая загрузка»:
-#   • windows 0.61.3 УЖЕ в Cargo.lock транзитивно (через tauri 2.10.3), ровно эта версия. Прямое
+#   • windows 0.62.2 УЖЕ в Cargo.lock транзитивно (через tauri 2.13.1), ровно эта версия. Прямое
 #     объявление ПОВЫШАЕТ существующий пакет, а не добавляет новый: ни нового вендора, ни новой
-#     загрузки, ни второй копии в сборке (0.62.2 в lock тоже есть — берём 0.61.3 именно ту, что
-#     разрешает дерево tauri).
+#     загрузки, ни второй копии в сборке. Когда tauri перейдёт на другую версию, эта строка и
+#     webview2-com ниже идут следом: web_autofill.rs передаёт типы Tauri в этот crate.
 #   • Причина исходного правила (конфликт типа HWND с версией внутри Tauri) здесь не применима:
 #     Task Scheduler не оперирует HWND вовсе.
 #   • windows-sys 0.59 НЕ ПОДХОДИТ: в нём вообще нет Win32_System_TaskScheduler — ни одной строки
@@ -173,9 +175,9 @@ windows-sys = { version = "0.59", features = ["Win32_System_JobObjects", "Win32_
 #                                пакета.
 #   Win32_Foundation           — VARIANT_BOOL, который возвращает IRegisteredTask::Enabled, и
 #                                VARIANT_TRUE/VARIANT_FALSE. Формально ИЗБЫТОЧНА: в манифесте
-#                                windows-0.61.3 Win32_System_TaskScheduler = ["Win32_System"]
-#                                (:670), Win32_System = ["Win32"] (:582), Win32 =
-#                                ["Win32_Foundation"] (:397) — то есть она включается транзитивно
+#                                windows-0.62.2 Win32_System_TaskScheduler = ["Win32_System"]
+#                                (:649), Win32_System = ["Win32"] (:561), Win32 =
+#                                ["Win32_Foundation"] (:376) — то есть она включается транзитивно
 #                                и её удаление не меняет разрешённый набор ни на байт. Оставлена
 #                                НАМЕРЕННО: модуль импортирует символы именно из этого модуля, и
 #                                строка документирует намерение.
@@ -202,22 +204,22 @@ windows-sys = { version = "0.59", features = ["Win32_System_JobObjects", "Win32_
 #                                  и PSID, и токен пришлось бы гонять между ними приведением
 #                                  сырых указателей. Одна feature дешевле, чем каст, который
 #                                  компилятор проверить не может.
-# Phase 38 (protected_dir.rs and the secret store): three more FEATURES on the same pinned 0.61.3, no
+# Phase 38 (protected_dir.rs and the secret store): three more FEATURES on the same pinned version, no
 # new crate and no new download (Cargo.lock does not change).
 #   Win32_Storage_FileSystem      — CreateDirectoryW / CreateFileW / GetFileInformationByHandle for the
 #                                   handle-based owner, DACL and reparse check of the protected folders
 #   Win32_Security_Cryptography   — CryptProtectData / CryptUnprotectData (DPAPI secret store)
 #   Win32_Security_Credentials    — Credential Manager enumeration for the one-shot migration and erase
 # Phase 41 (hotspot/control.rs, the Mobile Hotspot of Windows): two more FEATURES on the same pinned
-# 0.61.3, no new crate and no new download (Cargo.lock does not change). `Foundation_Collections` is not
+# version, no new crate and no new download (Cargo.lock does not change). `Foundation_Collections` is not
 # needed: the vector type that GetConnectionProfiles returns comes from windows-collections, which the
 # crate already pulls in without a feature gate.
 #   Networking_NetworkOperators  - the tethering manager and its capability read
 #   Networking_Connectivity      - the connection profile the tethering manager is created from
-windows = { version = "0.61.3", features = ["Win32_System_TaskScheduler", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Services", "Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Networking_NetworkOperators", "Networking_Connectivity"] }
+windows = { version = "0.62.2", features = ["Win32_System_TaskScheduler", "Win32_System_Com", "Win32_System_Variant", "Win32_System_Ole", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Services", "Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Networking_NetworkOperators", "Networking_Connectivity"] }
 # web_autofill.rs: the settings of the web engine that Tauri does not offer. The very version Tauri itself
 # brings (its handle to the engine is a type of this crate), so nothing new is downloaded.
-webview2-com = "0.38.2"
+webview2-com = "0.39.1"
 
 [dev-dependencies]
 # Exercise the upgraded transport with the RNG version its crypto APIs require.

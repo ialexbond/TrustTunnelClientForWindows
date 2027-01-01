@@ -117,6 +117,13 @@ FsmTransitionTable vpn_fsm::get_transition_table() {
 
 static void postponement_window_timer_cb(evutil_socket_t, short, void *arg);
 
+static void start_postponement_window(Vpn *vpn) {
+    const uint32_t window_ms = vpn->upstream_config->recovery.postponement_window_ms;
+    const timeval tv = ms_to_timeval(window_ms);
+    evtimer_add(vpn->postponement_window_timer.get(), &tv);
+    vpn->postponement_window_end = SteadyClock::now() + Millis{window_ms};
+}
+
 static void initiate_recovery(Vpn *vpn) {
     if (vpn->recovery.attempts >= vpn->upstream_config->recovery.attempts) {
         log_vpn(vpn, dbg, "Maximum number of recovery attempts has been made");
@@ -135,10 +142,16 @@ static void initiate_recovery(Vpn *vpn) {
         elapsed = std::max(duration_cast<Millis>(now - vpn->recovery.time.attempt_start_ts), Millis{});
     } else {
         vpn->recovery.time.start_ts = now;
+    }
+
+    // `start_ts` starts over whenever the location is refreshed. A window armed along with it would come back every
+    // ten seconds, and one longer than that would never end. A network that goes and returns in the meantime begins a new
+    // recovery, but the requests that wait already must not wait twice as long.
+    if (!std::exchange(vpn->recovery.postponement_window_armed, true) && vpn->postponement_window_timer == nullptr) {
         vpn->postponement_window_timer.reset(
                 evtimer_new(vpn_event_loop_get_base(vpn->ev_loop.get()), postponement_window_timer_cb, vpn));
-        timeval tv = ms_to_timeval(VPN_DEFAULT_POSTPONEMENT_WINDOW_MS);
-        evtimer_add(vpn->postponement_window_timer.get(), &tv);
+        start_postponement_window(vpn);
+        vpn->client.holding_for_tunnel = true;
     }
 
     const Millis longest_pause = vpn->recovery.time.no_network ? vpn_manager::RecoveryInfo::LONGEST_PAUSE_NO_NETWORK
@@ -349,6 +362,14 @@ static void connect_client(void *ctx, void *) {
     log_vpn(vpn, trace, "Done");
 }
 
+// The tunnel is there: whoever has waited for it goes on, and whoever went past it comes back
+static void end_postponement_window(Vpn *vpn) {
+    vpn->postponement_window_timer.reset();
+    vpn->client.holding_for_tunnel = false;
+    vpn->complete_postponed_requests();
+    vpn->reset_bypassed_connections();
+}
+
 static void complete_connect(void *ctx, void *data) {
     Vpn *vpn = (Vpn *) ctx;
     log_vpn(vpn, trace, "...");
@@ -368,6 +389,8 @@ static void complete_connect(void *ctx, void *data) {
         // A listener that started before the session opened has not been asked yet whether direct IPv6 loops into it
         vpn->client.update_bypass_ip_availability();
         vpn->client.do_health_check();
+        // With `VPN_CRP_FALL_INTO_RECOVERY` there may have been a recovery before the first connect
+        end_postponement_window(vpn);
     }
 
     log_vpn(vpn, trace, "Done");
@@ -385,7 +408,8 @@ static void retry_connect(void *ctx, void *) {
     if (auto *several_attempts = std::get_if<vpn_manager::ConnectSeveralAttempts>(&vpn->connect_retry_info)) {
         several_attempts->attempts_left -= 1;
     } else {
-        assert(0);
+        // The network has come back before the first connect
+        assert(fall_into_recovery(ctx, nullptr));
     }
 
     vpn->disconnect();
@@ -437,9 +461,7 @@ static void finalize_recovery(void *ctx, void *) {
     vpn->client.update_bypass_ip_availability();
     vpn->recovery = {};
     vpn->stop_pinging();
-    vpn->postponement_window_timer.reset();
-    vpn->complete_postponed_requests();
-    vpn->reset_bypassed_connections();
+    end_postponement_window(vpn);
 
     log_vpn(vpn, trace, "Done");
 }
@@ -606,7 +628,17 @@ static void postponement_window_timer_cb(evutil_socket_t, short, void *arg) {
     auto *vpn = (Vpn *) arg;
     log_vpn(vpn, trace, "...");
 
+    // The countdown goes on while the computer sleeps, the recovery does not. Without another window the requests would
+    // go past the tunnel at the very moment of the wake. A sleep that ends before the countdown is not noticed here.
+    static constexpr Secs SLEPT{1};
+    if (SteadyClock::now() - vpn->postponement_window_end > SLEPT) {
+        log_vpn(vpn, info, "The computer has slept, requests go on waiting for the tunnel");
+        start_postponement_window(vpn);
+        return;
+    }
+
     vpn->postponement_window_timer.reset();
+    vpn->client.holding_for_tunnel = false;
     for (auto &request : vpn->postponed_requests) {
         if (vpn->client.kill_switch_on) {
             vpn->client.reject_connect_request(request.id);

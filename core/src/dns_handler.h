@@ -17,6 +17,7 @@
 #include "vpn/internal/server_upstream.h"
 
 #include "dns_client.h"
+#include "dns_proxy_watch.h"
 
 /*
                                  DNS traffic flow
@@ -201,12 +202,13 @@ private:
         bool read_enabled;
         std::vector<uint8_t> rcv_buf;                // TCP connections only.
         std::vector<uint8_t> snd_buf;                // TCP connections only.
-        std::list<std::vector<uint8_t>> udp_pending; // UDP payloads waiting for connect request completion.
+        std::list<std::vector<uint8_t>> udp_pending; // UDP payloads waiting until reading is on.
 
         Connection(uint64_t listener_conn_id, uint64_t upstream_conn_id, int proto);
     };
 
     std::vector<uint64_t> m_closed_connections;
+    std::vector<uint64_t> m_dead_connections;               // Closed for the handler as well, only to be erased.
     std::vector<uint64_t> m_connections_to_send;            // Connection IDs to raise buffered data on.
     std::unordered_map<uint64_t, Connection> m_connections; // Listener connection ID > Connection.
     std::unordered_map<uint64_t, uint64_t> m_conn_id_by_upstream_conn_id;
@@ -237,6 +239,7 @@ struct PendingDnsQuery {
     uint64_t upstream_conn_id;
     DnsStatClass cls;
     bool direct; // the name is not routed through the VPN; never set for `DnsStatClass::RES`
+    bool tcp = false; // its answer says nothing about the UDP sockets of the DNS proxy
 };
 
 struct DnsHandlerParameters {
@@ -276,6 +279,12 @@ public:
 
     void on_network_change();
 
+    /** Make the system DNS proxies anew, with the servers of the system as they are now. */
+    void restart_system_dns_proxy();
+
+    /** A test seam: tests shorten the period instead of sleeping. */
+    Millis silent_period = DnsProxyWatch::SILENT_PERIOD;
+
 private:
     DnsHandlerParameters m_parameters;
 
@@ -296,6 +305,21 @@ private:
     PendingByClientId m_upstream_conn_id_by_system_client_ipv6_id;
     /** Queries sent through the listener path (no user DNS), by upstream connection and DNS message ID. */
     std::unordered_map<uint64_t, std::unordered_map<uint16_t, PendingDnsQuery>> m_pending_listener_queries;
+
+    /** What the running system DNS proxies were made from. */
+    SystemDnsServers m_system_servers;
+    uint32_t m_system_outbound_interface = 0;
+
+    DnsProxyWatch m_user_watch;
+    DnsProxyWatch m_system_watch;
+    DnsProxyWatch m_system_ipv6_watch;
+    event_loop::AutoTaskId m_user_remake_task;
+    event_loop::AutoTaskId m_system_remake_task;
+
+    DnsProxyWatch &watch_of(const PendingByClientId &map);
+    void watch_sent(const PendingByClientId &map);
+    /** The two system proxies are made together, whichever of them asks for it. */
+    void schedule_remake(bool user, Millis after);
 
     bool start_dns_proxy();
     bool start_system_dns_proxy();

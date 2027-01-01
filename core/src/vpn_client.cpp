@@ -86,6 +86,7 @@ static constexpr FsmTransitionEntry TRANSITION_TABLE[] = {
 } // namespace vpn_client
 
 static VpnError start_dns_proxy_listener(VpnClient *self);
+static void stop_dns_proxy_listener(VpnClient *self);
 
 static void release_deferred_task(VpnClient *self, TaskId task) {
     if (auto n = self->deferred_tasks.extract(event_loop::make_auto_id(task)); !n.empty()) {
@@ -104,10 +105,17 @@ static void endpoint_connector_finalizer(void *arg, TaskId task_id) {
     }
 
     self->tunnel->upstream_handler(self->endpoint_upstream, SERVER_EVENT_SESSION_OPENED, nullptr);
+    const bool returned = std::exchange(self->connected_before, true);
     self->fsm.perform_transition(vpn_client::E_SESSION_OPENED, nullptr);
 
     // reconnect or `listen` was called before connection procedure completion
     if (self->client_listener != nullptr) {
+        if (returned) {
+            // The other half of what `endpoint_connector_handler` has done to the user DNS proxy. It comes after the
+            // transition, whose handler may have read the DNS servers of the system again, and before the exclusion
+            // lookups below, which a later restart would lose.
+            self->tunnel->restart_system_dns_proxy();
+        }
         // The user DNS proxy listener is started by whichever of three events comes last: the endpoint session
         // opens (`endpoint_connector_handler`, needs `listener_config` already set), `listen` runs in the
         // CONNECTED state, or this finalizer. A session that opens before `listen` sets `listener_config`, with
@@ -121,11 +129,6 @@ static void endpoint_connector_finalizer(void *arg, TaskId task_id) {
             if (error.code != VPN_EC_NOERROR) {
                 log_client(self, err, "Failed to start DNS proxy listener: {} ({})", safe_to_string_view(error.text),
                         error.code);
-                // Keep "listener exists" meaning "listener is running"
-                if (self->dns_proxy_listener != nullptr) {
-                    self->dns_proxy_listener->deinit();
-                    self->dns_proxy_listener = nullptr;
-                }
                 // The exclusions still have to be applied without the user DNS
                 self->tunnel->on_exclusions_updated();
                 VpnDnsUpstreamUnavailableEvent event = {};
@@ -153,6 +156,13 @@ static void endpoint_connector_handler(void *arg, EndpointConnectorResult result
     if (const auto *e = std::get_if<VpnError>(&result); e != nullptr) {
         self->pending_error = *e;
     } else {
+        if (self->connected_before) {
+            // Whatever broke the session may have cut the loopback sockets of the DNS proxies as well, and a proxy
+            // with a dead socket stays silent for good. So each return makes them anew, the user one here together
+            // with its listener, the system ones in the finalizer.
+            log_client(self, info, "Resolvers anew: cause=1");
+            stop_dns_proxy_listener(self);
+        }
         self->endpoint_upstream = std::move(std::get<std::unique_ptr<ServerUpstream>>(result));
         if (self->listener_config.dns_upstreams.size > 0 && self->dns_proxy_listener == nullptr) {
             VpnError error = start_dns_proxy_listener(self);
@@ -423,13 +433,38 @@ static VpnError start_dns_proxy_listener(VpnClient *self) {
     self->dns_proxy_listener = std::make_unique<SocksListener>(&dns_listener_config);
     if (self->dns_proxy_listener->init(self, {&dns_proxy_listener_handler, self})
             != ClientListener::InitResult::SUCCESS) {
+        // Keep "listener exists" meaning "listener is running", here and below: nobody starts one that exists
+        stop_dns_proxy_listener(self);
         return {VPN_EC_INVALID_SETTINGS, "Failed to initialize DNS proxy listener"};
     }
     self->dns_proxy_listener_password = std::move(password);
     if (!self->tunnel->update_dns_handler_parameters()) {
+        stop_dns_proxy_listener(self);
         return {VPN_EC_ERROR, "Failed to initialize the DNS handler"};
     }
     return {VPN_EC_NOERROR};
+}
+
+static void stop_dns_proxy_listener(VpnClient *self) {
+    if (self->dns_proxy_listener == nullptr) {
+        return;
+    }
+    // The connections go first: the tunnel refers to the listener through them
+    self->tunnel->reset_connections(self->dns_proxy_listener.get());
+    self->dns_proxy_listener->deinit();
+    self->dns_proxy_listener = nullptr;
+}
+
+bool VpnClient::restart_dns_proxy_listener() {
+    stop_dns_proxy_listener(this);
+    // Builds the parameters of the DNS handler from `listener_config` again. The handler cannot restart its proxy by
+    // itself: it has given its copy of the server list away to the old one.
+    if (VpnError error = start_dns_proxy_listener(this); error.code != VPN_EC_NOERROR) {
+        log_client(this, err, "Failed to start DNS proxy listener: {} ({})", safe_to_string_view(error.text),
+                error.code);
+        return false;
+    }
+    return true;
 }
 
 VpnError VpnClient::connect(vpn_client::EndpointConnectionConfig config, std::optional<Millis> timeout) {
@@ -599,6 +634,7 @@ void VpnClient::finalize_disconnect() {
 
     this->deferred_tasks.clear();
     this->fsm.reset();
+    this->connected_before = false;
 
     log_client(this, dbg, "Done");
 }

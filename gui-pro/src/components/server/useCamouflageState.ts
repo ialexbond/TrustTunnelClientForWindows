@@ -11,6 +11,7 @@ import {
   type PresentedError,
 } from "../../shared/utils/presentError";
 import { useConfirm } from "../../shared/ui/useConfirm";
+import type { WebKnown } from "./useMtProtoState";
 
 /**
  * useCamouflageState — Phase 39 (CAM-02, D-14, D-17, D-18, D-21).
@@ -255,16 +256,30 @@ function failureKind(code: string, parts: string[]): CamouflageFailure["kind"] {
   return parts.includes("restored") ? "restored" : "other";
 }
 
+/** WEB of the Telegram proxy looks like this website from outside, so the two depend on each other. */
+interface ProxyOnSite {
+  /** Switching the website off ends a WEB that is on. */
+  proxyWeb?: WebKnown;
+  /** Called when a change of the website is over, however it ended. */
+  onChanged?: () => void;
+}
+
 export function useCamouflageState(
   sshParams: CamouflageSshParams,
   pushSuccess: PushSuccess,
   /** Is the Service tab the visible one? The tabs stay mounted, so the tab says so. */
   active = true,
+  { proxyWeb = "off", onChanged }: ProxyOnSite = {},
 ) {
   const { t } = useTranslation();
   const confirm = useConfirm();
   const presentErr = usePresentError();
   const { host, port, user, password, keyPath } = sshParams;
+  // The latest callback without making every action depend on the caller's closure.
+  const onChangedRef = useRef(onChanged);
+  useEffect(() => {
+    onChangedRef.current = onChanged;
+  }, [onChanged]);
 
   const [status, setStatus] = useState<CamouflageStatus | null>(null);
   // True from the first render: the card never shows a guessed state before the probe answers.
@@ -358,6 +373,9 @@ export function useCamouflageState(
     setRecheckEnded(false);
     await load(false, true);
   }, [load]);
+
+  /** Reads the server again without a word: the website was changed from another card. */
+  const reload = useCallback(() => load(true, true), [load]);
 
   // A failure that left the server unchecked locks the switch "until refresh". The tab stays
   // mounted, so showing it again is the refresh the message asks for.
@@ -468,6 +486,7 @@ export function useCamouflageState(
         setCancelling(false);
         cancelRequested.current = false;
         setOperation(null);
+        onChangedRef.current?.();
       }
     },
     [host, port, user, password, keyPath, pushSuccess, t, present, load],
@@ -479,7 +498,11 @@ export function useCamouflageState(
       const copy = {
         disable: {
           title: t("server.service.camouflage.dialogs.disable.title"),
-          message: t("server.service.camouflage.dialogs.disable.message"),
+          message: [
+            t("server.service.camouflage.dialogs.disable.message"),
+            ...(proxyWeb === "on" ? [t("server.service.camouflage.dialogs.disable.web_note")] : []),
+            ...(proxyWeb === "unknown" ? [t("server.service.camouflage.dialogs.disable.web_note_unknown")] : []),
+          ].join(" "),
           confirmText: t("server.service.camouflage.dialogs.disable.confirm"),
         },
         replace: {
@@ -502,7 +525,7 @@ export function useCamouflageState(
       // (the camouflage, or their own files), so they ask the strong way (39-UI-SPEC C6).
       return confirm({ ...copy, variant: op === "disable" || op === "restore_builtin" ? "danger" : "warning" });
     },
-    [confirm, t],
+    [confirm, t, proxyWeb],
   );
 
   // The shared start of every server change: the lock, the running action and the synchronous
@@ -670,6 +693,7 @@ export function useCamouflageState(
     failure,
     locked,
     refresh,
+    reload,
     enable,
     disable,
     replaceManual,

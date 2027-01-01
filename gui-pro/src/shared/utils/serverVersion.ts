@@ -6,6 +6,11 @@ export function isOwnBuild(version: string): boolean {
   return /-mod\.\d+$/.test(version);
 }
 
+/** A known official release. What does not say its version is neither this nor our build. */
+export function isOfficialBuild(version: string): boolean {
+  return /^v?\d/.test(version) && !isOwnBuild(version);
+}
+
 /**
  * Is `version` an update of `installed`? Only inside one line: to go from an official release to
  * our build, or back, is a choice the user makes, never an update the app calls for.

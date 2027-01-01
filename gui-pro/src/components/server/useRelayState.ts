@@ -151,29 +151,41 @@ export function useRelayState(
   const readNumber = useRef(0);
 
   const leftRef = useLeftRef();
-  const load = useCallback(async () => {
-    if (leftRef.current) return;
+  /** Gives the state it read; undefined when nobody waits for this answer any more. */
+  const load = useCallback(async (): Promise<RelayStatus | null | undefined> => {
+    if (leftRef.current) return undefined;
     const mine = ++readNumber.current;
     setLoading(true);
     const [state, access] = await Promise.allSettled([
       invoke<RelayStatus | undefined>("relay_get_status", { host, port, user, password, keyPath, look: true }),
       invoke<RelaySavedAccess | null>("relay_saved_access", { host }),
     ]);
-    if (mine !== readNumber.current) return;
-    setStatus(state.status === "fulfilled" ? (state.value ?? null) : null);
+    if (leftRef.current || mine !== readNumber.current) return undefined;
+    const seen = state.status === "fulfilled" ? (state.value ?? null) : null;
+    setStatus(seen);
     setSaved(access.status === "fulfilled" ? (access.value ?? null) : null);
     setLoading(false);
+    return seen;
   }, [host, port, user, password, keyPath, leftRef]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  /** Reads the state again; the message of the last failed change goes with it. */
+  /**
+   * The check by hand; the message of the last failed change goes with it. The answer is always
+   * said: a state that stays the same changes nothing in the window, and the button looked dead.
+   */
   const refresh = useCallback(async () => {
     setFailure(null);
-    await load();
-  }, [load]);
+    const seen = await load();
+    if (seen === undefined) return;
+    const text = t(`server.service.relay.card.${seen?.state ?? "unread"}`);
+    if (seen?.state === "on") pushSnack(t("server.service.relay.snack.ready"));
+    // Another PC may have removed the relay: an answer, not a fault.
+    else if (seen?.state === "off" || seen?.state === "unavailable") pushSnack(text);
+    else pushSnack(text, "error");
+  }, [load, pushSnack, t]);
 
   // A state that could not be read is read again when the tab is shown again.
   const wasActive = useRef(active);

@@ -1074,6 +1074,65 @@ describe("ProtocolUpdateSection", () => {
       await waitFor(() => expect(asked()).toEqual(["1.3.1-mod.2", "1.3.1"]));
     });
 
+    it("with WEB of the Telegram proxy on, the way back asks first; our own build does not", async () => {
+      const user = userEvent.setup();
+      const card = (currentVersion: string) => (
+        <ProtocolUpdateSection
+          sshParams={SSH_PARAMS}
+          currentVersion={currentVersion}
+          shippedVersions={SHIPPED}
+          proxyWeb="on"
+        />
+      );
+      const asked = () =>
+        vi.mocked(invoke).mock.calls
+          .filter(([cmd]) => cmd === "update_sidecar")
+          .map(([, args]) => (args as { targetVersion: string }).targetVersion);
+      const title = i18n.t("server.service.mtproto.web.back.title");
+      const choose = async (index: number) => {
+        await user.click((await openList(user))[index]);
+        await user.click(screen.getByTestId("protocol-install-button"));
+      };
+
+      const { rerender } = render(card("1.3.1-mod.2"));
+      await waitFor(() => expect(screen.getByTestId("protocol-refresh-button")).toBeEnabled());
+      await choose(1);
+      expect(await screen.findByText(title)).toBeVisible();
+      await user.click(screen.getByRole("button", { name: i18n.t("buttons.cancel") }));
+      await waitFor(() => expect(screen.queryByText(title)).not.toBeInTheDocument());
+      expect(asked()).toEqual([]);
+
+      await user.click(screen.getByTestId("protocol-install-button"));
+      const dialog = (await screen.findByText(title)).parentElement!;
+      await user.click(within(dialog).getByRole("button", { name: "Установить" }));
+      await waitFor(() => expect(asked()).toEqual(["1.3.1"]));
+      await waitFor(() => expect(screen.queryByTestId("update-progress-modal")).not.toBeInTheDocument());
+
+      rerender(card("1.3.1"));
+      await choose(0);
+      await waitFor(() => expect(asked()).toEqual(["1.3.1", "1.3.1-mod.2"]));
+      expect(screen.queryByText(title)).not.toBeInTheDocument();
+    });
+
+    it.each([
+      ["on", "WEB в прокси для Telegram перестанет работать"],
+      ["unknown", "Если в прокси для Telegram включён WEB, он перестанет работать"],
+    ] as const)("the way back says only what is known about WEB (%s)", async (proxyWeb, said) => {
+      const user = userEvent.setup();
+      render(
+        <ProtocolUpdateSection
+          sshParams={SSH_PARAMS}
+          currentVersion="1.3.1-mod.2"
+          shippedVersions={SHIPPED}
+          proxyWeb={proxyWeb}
+        />,
+      );
+      await waitFor(() => expect(screen.getByTestId("protocol-refresh-button")).toBeEnabled());
+      await user.click((await openList(user))[1]);
+      await user.click(screen.getByTestId("protocol-install-button"));
+      expect(await screen.findByText(`${said}: он держится на моде сервера.`)).toBeVisible();
+    });
+
     it("a newer build of ours is an update of the older one", async () => {
       const user = userEvent.setup();
       render(<ProtocolUpdateSection sshParams={SSH_PARAMS} currentVersion="1.3.1-mod.1" shippedVersions={SHIPPED} />);

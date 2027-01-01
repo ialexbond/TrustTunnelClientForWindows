@@ -204,16 +204,29 @@ const DIAL_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// the connect.
 pub(crate) fn config_dial_ip(config_path: &str) -> Option<std::net::IpAddr> {
     servers().looked_up = None;
+    let (ip, name) = look_up_server(config_path)?;
+    servers().looked_up = name.map(|name| (name, ip));
+    Some(ip)
+}
+
+/// AUTOCONNECT-NO-NET-01: would the start of a core for this profile name it an adapter to take
+/// ([`crate::net_egress::decide`])? For a question before any start: nothing is written down.
+pub(crate) fn server_is_within_reach(config_path: &str) -> bool {
+    validate_app_path(config_path).is_ok()
+        && crate::net_egress::leads_to(|| look_up_server(config_path).map(|(ip, _)| ip))
+}
+
+/// The address a profile dials, and the name it was looked up by.
+fn look_up_server(config_path: &str) -> Option<(std::net::IpAddr, Option<String>)> {
     let content = std::fs::read_to_string(config_path).ok()?;
     let (host, port) = read_endpoint_host_port(&content).ok()?;
     // Strip brackets off a literal IPv6 (`[::1]`) before parsing.
     let trimmed = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
-        return Some(ip);
+        return Some((ip, None));
     }
     let ip = resolve_host_bounded(trimmed, port)?;
-    servers().looked_up = Some((trimmed.to_string(), ip));
-    Some(ip)
+    Some((ip, Some(trimmed.to_string())))
 }
 
 /// A server by its name, and the address it had. A dead tunnel takes the system resolver with it,

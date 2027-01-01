@@ -6,7 +6,9 @@ import { Button } from "../../shared/ui/Button";
 import { Badge } from "../../shared/ui/Badge";
 import { Skeleton } from "../../shared/ui/Skeleton";
 import { Select } from "../../shared/ui/Select";
+import { useConfirm } from "../../shared/ui/useConfirm";
 import { UpdateProgressModal } from "../update/UpdateProgressModal";
+import type { WebKnown } from "./useMtProtoState";
 import { useSidecarVersions, type SshParams } from "./useSidecarVersions";
 import { compareSemver } from "../../shared/utils/compareSemver";
 import { latestSemver } from "../../shared/utils/latestSemver";
@@ -39,6 +41,8 @@ export interface ProtocolUpdateSectionProps {
    * the list works when GitHub does not answer.
    */
   shippedVersions?: string[];
+  /** WEB of the Telegram proxy works only with our build, so the way back asks unless it is off. */
+  proxyWeb?: WebKnown;
   /**
    * Called after a successful update. The panel reads the server again; the progress window stays
    * open until the returned promise settles, so it closes over the new version.
@@ -52,9 +56,11 @@ export function ProtocolUpdateSection({
   sshParams,
   currentVersion,
   shippedVersions = NONE,
+  proxyWeb = "off",
   onSidecarUpdateApplied,
 }: ProtocolUpdateSectionProps) {
   const { t } = useTranslation();
+  const confirm = useConfirm();
   const { versions: released, loading, error, refresh } = useSidecarVersions(sshParams);
 
   const isUnknown = currentVersion === "unknown";
@@ -100,8 +106,20 @@ export function ProtocolUpdateSection({
     }
   }, [refreshing, loading, refresh]);
 
-  const handleInstall = () => {
+  const handleInstall = async () => {
     if (!installEnabled) return;
+    if (proxyWeb !== "off" && !isOwnBuild(selected)) {
+      const ok = await confirm({
+        title: t("server.service.mtproto.web.back.title"),
+        message:
+          proxyWeb === "on"
+            ? t("server.service.mtproto.web.back.message")
+            : t("server.service.mtproto.web.back.message_unknown"),
+        variant: "warning",
+        confirmText: t("server.service.mtproto.web.back.confirm"),
+      });
+      if (!ok) return;
+    }
     setRun({ from: installed, to: selected });
     setModalOpen(true);
   };
@@ -236,7 +254,7 @@ export function ProtocolUpdateSection({
           <Button
             variant="primary"
             size="sm"
-            onClick={handleInstall}
+            onClick={() => void handleInstall()}
             disabled={!installEnabled}
             className="shrink-0"
             title={

@@ -1569,9 +1569,8 @@ fn filter_out_own_adapter(names: Vec<String>) -> Vec<String> {
 
 /// Foreign VPN adapters that can actually get in our way — the list behind the second-VPN banner.
 ///
-/// Delegates to `net_egress::foreign_adapters_on_default_route`, the SAME definition the
-/// connect-time egress guard uses, so the banner and the fix cannot disagree about what "another
-/// VPN" means.
+/// Delegates to `net_egress::foreign_adapters_on_default_route`: the adapters the connect-time
+/// egress guard suspects, without the network cards of virtual machines, which are no VPN.
 ///
 /// This replaced a PowerShell scan that matched
 /// `InterfaceDescription -match 'WireGuard|Wintun|TAP-Windows|tun|Amnezia|OpenVPN'`. That scan was
@@ -2211,7 +2210,7 @@ pub fn spawn_connect_timeout_watchdog(app: &tauri::AppHandle, captured_gen: u64)
                 if let Some(state) = app_wd.try_state::<AppState>() {
                     record_failure_cause(&state, CONNECT_TIMEOUT_REASON);
                 }
-                child.child.kill().ok();
+                child.end_now();
             }
         }
         kill_stale_sidecar();
@@ -2680,7 +2679,7 @@ pub async fn vpn_connect(
         }
         // R8: take + kill a stale handle left by an idle/failed session (status not active).
         if let Some(child) = guard.take() {
-            child.child.kill().ok();
+            child.end_now();
             crate::logging::log_app(
                 "WARN",
                 "[vpn] stale sidecar handle on an idle/failed session — cleared it and proceeding with connect (R8)",
@@ -3231,7 +3230,7 @@ pub async fn respawn_sidecar(
     //          adapter that reaches nothing. The adapter was a symptom; the unresolvable name was
     //          the cause, and it was caused by us.
     //        • The hosts-file block the old session installed stayed behind.
-    //        • The bare `child.kill()` skipped the graceful window `kill_sidecar` opens — the one
+    //        • The bare hard kill skipped the graceful window `kill_sidecar` opens — the one
     //          chance the core gets to remove its own WFP / killswitch filters before dying.
     //
     //      `vpn_disconnect` runs all three, which is exactly why the manual route never failed.
@@ -8011,7 +8010,7 @@ mod hold_wiring_watchdog_tests {
             body.rfind("if let Ok(mut guard) = child_arc.lock()")
                 .expect("the child-lock block")
         });
-        let kill = body.find("child.child.kill()").expect("the kill");
+        let kill = body.find("child.end_now()").expect("the kill");
         assert!(
             lock.unwrap() < second && second < kill,
             "re-read inside the lock, before the kill"

@@ -105,8 +105,9 @@ pub(crate) async fn await_deploy_idle(max_ms: u64) {
 // other vpn.toml writer keeps the table (D-19): the configure script here re-appends it after
 // `[icmp]` (`extract_reverse_proxy_block` / `build_reverse_proxy_reappend`), the divergence
 // compare ignores it (`strip_reverse_proxy_section`, D-18), the loglevel cleanup in
-// server_journal.rs leaves it alone, and server_update.rs never writes vpn.toml at all. A table
-// the app did not write (a hand-made site) is kept the same way and shown as set up manually.
+// server_journal.rs leaves it alone, and server_update.rs changes the two lines of the HTTP/2
+// windows and nothing else. A table the app did not write (a hand-made site) is kept the same way
+// and shown as set up manually.
 // The base content from `build_intended_vpn_toml` itself never contains the table. The live gate
 // for this mechanism passed on 2026-10-27.
 //
@@ -150,6 +151,42 @@ fn validate_endpoint_settings(settings: &EndpointSettings) -> Result<(), String>
     // is the auth-failure code chooser, and since SRV-01 its set is 403|404|405|407, matching
     // upstream.
     Ok(())
+}
+
+/// How much a server takes on one HTTP/2 connection, and on one stream of it, before it has passed
+/// anything on. An upload gets about one window per round trip: 128 KB held it at 10 Mbit/s through
+/// a server 72 ms away, 256 KB gives 19. With 512 KB it would be 37, but on a line that sends
+/// 5 Mbit/s a small request beside the upload then waits 1.3 s instead of 0.6. The two belong
+/// together: uploads that nobody takes use up the window of the connection and hold all others, and
+/// as before it takes 64 of them.
+const HTTP2_WINDOWS: [&str; 2] = [
+    "initial_connection_window_size = 16777216",
+    "initial_stream_window_size = 262144",
+];
+/// What the app wrote before 3.3.1, and what the server takes without a setting.
+const OLD_HTTP2_WINDOWS: [&str; 2] = [
+    "initial_connection_window_size = 8388608",
+    "initial_stream_window_size = 131072",
+];
+
+/// `vpn.toml` with the windows of today when both old lines are there. Numbers that somebody has
+/// set by hand stay.
+fn raise_http2_windows(text: &str) -> String {
+    if !OLD_HTTP2_WINDOWS
+        .iter()
+        .all(|old| text.lines().any(|line| line == *old))
+    {
+        return text.to_string();
+    }
+    text.lines()
+        .map(|line| {
+            OLD_HTTP2_WINDOWS
+                .iter()
+                .position(|old| *old == line)
+                .map_or(line, |i| HTTP2_WINDOWS[i])
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Build the intended vpn.toml BASE content (without the server-side autodetected
@@ -203,8 +240,8 @@ rules_file = "rules.toml"
 upload_buffer_size = 32768
 
 [listen_protocols.http2]
-initial_connection_window_size = 8388608
-initial_stream_window_size = 131072
+{}
+{}
 max_concurrent_streams = 1000
 max_frame_size = 16384
 header_table_size = 65536
@@ -231,6 +268,8 @@ direct = {{}}"#,
         ALLOW_PRIVATE_NETWORK_DEFAULT,
         settings.auth_failure_status_code,
         non_connect_line,
+        HTTP2_WINDOWS[0],
+        HTTP2_WINDOWS[1],
     );
     // 06-uat install-wizard slimming: egress is always the default direct mode now (the
     // SOCKS5 alternative was removed with its wizard setting), so the `[forward_protocol]`
@@ -351,6 +390,21 @@ pub(crate) fn renewal_repair() -> String {
     let helper = build_renewal_helper_refresh("");
     format!(
         "if grep -q letsencrypt/live/ {ENDPOINT_DIR}/hosts.toml 2>/dev/null; then\n{hook}fi\n{helper}"
+    )
+}
+
+/// The windows of today for a server set up by an older app, as a root script. They count from the
+/// next start of the service. `|` separates the parts for sed, because the test harness takes a
+/// `/^initial` for a path.
+pub(crate) fn speed_refresh() -> String {
+    let [old_connection, old_stream] = OLD_HTTP2_WINDOWS;
+    let [connection, stream] = HTTP2_WINDOWS;
+    format!(
+        r#"F={ENDPOINT_DIR}/vpn.toml
+if grep -qx '{old_connection}' "$F" 2>/dev/null && grep -qx '{old_stream}' "$F"; then
+  sed -i -e 's|^{old_connection}$|{connection}|' -e 's|^{old_stream}$|{stream}|' "$F"
+fi
+"#
     )
 }
 
@@ -724,10 +778,11 @@ pub(crate) fn build_reverse_proxy_reappend(sudo: &str, dir: &str, block: &str) -
 
 /// An existing server vpn.toml normalised for the divergence compare: the server-appended
 /// `[icmp]` table, the legacy feature keys and the `[reverse_proxy]` site table (D-18: it is
-/// not a settings difference) are removed.
+/// not a settings difference) are removed, and the HTTP/2 windows of an older app count as those
+/// of today: a normal reinstall writes the new ones.
 pub(crate) fn normalize_vpn_toml_for_compare(existing_raw: &str) -> String {
-    strip_reverse_proxy_section(&strip_legacy_feature_keys(&strip_icmp_section(
-        existing_raw,
+    raise_http2_windows(&strip_reverse_proxy_section(&strip_legacy_feature_keys(
+        &strip_icmp_section(existing_raw),
     )))
     .trim()
     .to_string()
@@ -4429,6 +4484,59 @@ openssl() {{
             format!("{intended}\n\n{ICMP_BLOCK}\n{rp}")
         };
         (intended, file)
+    }
+
+    /// The file as an app before 3.3.1 wrote it.
+    fn with_old_windows(file: &str) -> String {
+        file.replace(HTTP2_WINDOWS[0], OLD_HTTP2_WINDOWS[0])
+            .replace(HTTP2_WINDOWS[1], OLD_HTTP2_WINDOWS[1])
+    }
+
+    #[test]
+    fn the_http2_windows_are_raised_together() {
+        let number = |line: &str| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap();
+        let (intended, _) = server_file(false, "");
+        assert!(HTTP2_WINDOWS
+            .iter()
+            .all(|line| intended.lines().any(|l| l == *line)));
+        assert!(number(HTTP2_WINDOWS[0]) >= 64 * number(HTTP2_WINDOWS[1]));
+        toml::from_str::<toml::Value>(&intended).expect("valid toml");
+    }
+
+    #[test]
+    fn the_windows_of_an_older_app_are_not_a_divergence() {
+        let (intended, file) = server_file(false, "");
+        let old = with_old_windows(&file);
+        let differs =
+            |text: &str| config_diverges(&normalize_vpn_toml_for_compare(text), &intended);
+        assert_ne!(old, file);
+        assert!(!differs(&file) && !differs(&old));
+        // Somebody has changed one of the two, or both to other numbers.
+        assert!(differs(&old.replace("= 131072", "= 262144")));
+        assert!(differs(
+            &old.replace("= 131072", "= 1048576")
+                .replace("= 8388608", "= 67108864")
+        ));
+    }
+
+    #[test]
+    fn the_speed_refresh_changes_only_the_windows_of_an_older_app() {
+        let Some(h) = crate::ssh::server::script_harness::ScriptHarness::new() else {
+            return;
+        };
+        let file = "/opt/trusttunnel/vpn.toml";
+        let (_, new) = server_file(false, RP_BLOCK);
+        let old = with_old_windows(&new);
+        h.write(file, &old);
+        for _ in 0..2 {
+            let run = h.run(&speed_refresh());
+            assert_eq!(run.status, 0, "{run:?}");
+            assert_eq!(h.read(file), new);
+        }
+        let by_hand = old.replace("= 131072", "= 262144");
+        h.write(file, &by_hand);
+        assert_eq!(h.run(&speed_refresh()).status, 0);
+        assert_eq!(h.read(file), by_hand);
     }
 
     #[test]

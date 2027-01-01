@@ -448,6 +448,22 @@ TEST(OutsideDnsConfigTest, IsBlockedOnlyOnRequest) {
     }
 }
 
+// How long new connections wait for a lost tunnel. A wrong value gives the default of the library, never an error.
+TEST(PostponementWindowConfigTest, IsReadAndFallsBackToTheDefault) {
+    for (auto [line, expected] : {std::pair{"", 0u}, std::pair{"postponement_window_ms = 20000", 20000u},
+                 std::pair{"postponement_window_ms = -1", 0u}, std::pair{"postponement_window_ms = \"20\"", 0u}}) {
+        auto config = config_with_rule_file("exclusions_file", unused_rule_path());
+        config.erase("exclusions_file");
+        toml::table extra = std::move(toml::parse(line)).table();
+        if (const auto *node = extra.get("postponement_window_ms"); node != nullptr) {
+            config.insert_or_assign("postponement_window_ms", *node);
+        }
+        auto result = TrustTunnelConfig::build_config(config);
+        ASSERT_TRUE(result.has_value()) << line;
+        EXPECT_EQ(result->postponement_window_ms, expected) << line;
+    }
+}
+
 // The hold core is the only caller that asks for `connect_retry = "recovery"`: a fresh core that never
 // connected then waits in recovery with its block instead of exiting after five attempts.
 static std::optional<TrustTunnelConfig> build_with_connect_retry(const toml::node *value) {

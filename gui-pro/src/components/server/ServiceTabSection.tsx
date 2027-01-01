@@ -33,9 +33,10 @@ import { Button } from "../../shared/ui/Button";
 import { Card } from "../../shared/ui/Card";
 import { Toggle } from "../../shared/ui/Toggle";
 import { Accordion } from "../../shared/ui/Accordion";
+import { isOfficialBuild } from "../../shared/utils/serverVersion";
 import type { ServerState } from "./useServerState";
 import { useBbrState } from "./useBbrState";
-import { proxyUnread, useMtProtoState } from "./useMtProtoState";
+import { proxyUnread, useMtProtoState, webKnown } from "./useMtProtoState";
 import { MtProtoSection } from "./MtProtoSection";
 import { useCamouflageState } from "./useCamouflageState";
 import { CamouflageSection } from "./CamouflageSection";
@@ -74,12 +75,19 @@ export function ServiceTabSection({
   // Phase 40 (D-23a): the IPv6 card shows only for a server that can do both protocols.
   const ipv6 = useIpv6State(sshParams, pushSuccess);
   // Phase 39 (D-07): after an upgrade the server info reloads silently, so the Overview mark
-  // (39-18) disappears without a manual refresh.
-  const mtproto = useMtProtoState(sshParams, pushSuccess, () => {
+  // (39-18) disappears without a manual refresh. WEB of the proxy may also have put the website on
+  // the server (phase 47); its card is read again then.
+  const reloadSiteRef = useRef<() => void>(() => {});
+  const mtproto = useMtProtoState(sshParams, pushSuccess, (changed) => {
     void state.loadServerInfo(true);
+    if (changed?.site) reloadSiteRef.current();
   });
   const { load: loadMtProto } = mtproto;
   const mtprotoUnread = proxyUnread(mtproto);
+  // WEB stands on our build of the server program, so under an official one it cannot be on.
+  const webSeen = webKnown(mtproto);
+  const proxyWeb =
+    webSeen === "unknown" && isOfficialBuild(state.serverInfo?.version ?? "") ? "off" : webSeen;
 
   // What the server did not answer is asked again when the tab is shown again, as the camouflage
   // and relay cards are.
@@ -95,7 +103,15 @@ export function ServiceTabSection({
 
   // Phase 39 (CAM-02, D-14): the site camouflage card. `active` lets a locked card read the
   // server again when the tab is shown again.
-  const camouflage = useCamouflageState(sshParams, pushSuccess, active);
+  const reloadMtProto = useCallback(() => void loadMtProto({ silent: true }), [loadMtProto]);
+  const camouflage = useCamouflageState(sshParams, pushSuccess, active, {
+    proxyWeb,
+    onChanged: reloadMtProto,
+  });
+  const { reload: reloadSite } = camouflage;
+  useEffect(() => {
+    reloadSiteRef.current = () => void reloadSite();
+  }, [reloadSite]);
 
   // ─── After-update version refresh ───────────────────────────────────────
   //
@@ -106,13 +122,16 @@ export function ServiceTabSection({
   //
   // The returned promise settles with the first read: the progress window waits for it, so the
   // card never comes back with the version that was just replaced (owner, build z3nkip).
+  //
+  // WEB of the Telegram proxy stands on the program, so the proxy is read again too.
   const handleAppliedWithRefresh = useCallback(() => {
     const firstRead = state.loadServerInfo(true);
     window.setTimeout(() => {
       void state.loadServerInfo(true);
+      reloadMtProto();
     }, 2500);
     return firstRead;
-  }, [state]);
+  }, [state, reloadMtProto]);
 
   return (
     <div aria-live="polite" className="space-y-4">
@@ -187,6 +206,7 @@ export function ServiceTabSection({
         sshParams={sshParams}
         currentVersion={state.serverInfo?.version || "unknown"}
         shippedVersions={state.serverInfo?.shippedVersions}
+        proxyWeb={proxyWeb}
         onSidecarUpdateApplied={handleAppliedWithRefresh}
       />
 
